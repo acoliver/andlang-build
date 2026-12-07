@@ -106,6 +106,31 @@ directory once, so every process in a build uses the same path.
   says so (`still_linked_bytes`).
 - **Preview.** A dry run reports the same numbers and removes nothing.
 
+## Job slots
+
+The store holds `slots/0` to `slots/N-1`. `N` is `ANDLANG_JOBS`, or the
+number of processors. A build takes a slot, an exclusive `flock` on one of
+those files, before it runs the compiler, a C compile or a link, and
+releases it when the tool exits. Every build sharing the store draws from
+the same slots, so at most `N` tools run at once across all of them, as with
+make's jobserver. There is no server, and no token to return: the kernel
+releases a dead process's locks. Results found in the store need no slot.
+The 20-worktree check runs 20 divergent builds with `ANDLANG_JOBS=4` and a
+C compiler wrapper that logs each run, and asserts that no more than 4 ran
+at once.
+
+Builds that share a store should agree on `N`. A build with a larger `N`
+can also use the extra slot files, so the bound is the largest `N` in use.
+
+## Collection after a build
+
+After a successful build, the build collects the store with the default
+policy if no process has collected it in the last 5 minutes (the
+modification time of `gc.last`). It only tries the GC lock without
+waiting: if another collection is running or a build is publishing, it
+skips. A build never waits for collection, and a collection failure does
+not fail the build. `cache gc` still collects on demand.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It
@@ -117,8 +142,13 @@ them then read as damaged, and the next build remakes them.
 ## Still to design
 
 - Numeric defaults for the policy, chosen from measurements of real
-  workloads.
-- CPU and memory fairness across concurrent builds (jobserver). Twenty
-  concurrent builds currently run their compilers all at once.
+  workloads. The current cap is 10 GiB with a 1 GiB free-space reserve and
+  a 1-hour grace period. The compiler's own build stores about 50 MB cold
+  and about 4.9 MB per body edit, so the cap holds roughly 2,000 edits of
+  it.
+- Memory as well as CPU: slots bound how many tools run, not how much
+  memory each uses.
+- Sharing slots with Cargo's jobserver once Cargo builds go through the
+  store (#21).
 - Disk exhaustion and running with the free-space reserve breached are not
   yet exercised by a test.

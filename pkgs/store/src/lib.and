@@ -54,6 +54,14 @@ pub struct ProducerLock {
     file: File
 }
 
+/// One of the store's job slots, held while a tool runs. Released when
+/// dropped, and by the kernel if the process dies, so a crash never leaks
+/// a slot.
+pub struct Slot {
+    file: File
+    pub index: usize
+}
+
 pkg fn bucket(name: str) -> str {
     name[0..2]
 }
@@ -261,6 +269,28 @@ impl Store {
         var f = self.open_lock(key)?
         if f.try_lock_exclusive()? {
             return Ok(Some(ProducerLock { file: f }))
+        }
+        Ok(None)
+    }
+
+    /// A free job slot of `count`, or `None` if every one is held. Every
+    /// build sharing the store draws from the same slots, so the number of
+    /// tools running at once across all of them stays at `count`, as make's
+    /// jobserver keeps it, without a server or a token to give back.
+    /// Slots are tried from a different start in each process, so that
+    /// concurrent builds do not all contend for slot 0.
+    pub fn try_slot(self, count: usize) -> Result[Slot?, Error] {
+        const d = "{self.dir}/slots"
+        mkdirs(d.as_str())?
+        const first = process.id() as usize % count
+        var k: usize = 0
+        while k < count {
+            const i = (first + k) % count
+            var f = File.append("{d}/{i}".as_str())?
+            if f.try_lock_exclusive()? {
+                return Ok(Some(Slot { file: f, index: i }))
+            }
+            k += 1
         }
         Ok(None)
     }

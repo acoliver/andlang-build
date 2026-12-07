@@ -115,6 +115,11 @@ struct Round {
 /// Starts a build in each of `dirs` against `stores[i]`, all released at
 /// once by a barrier file, and waits for them while sampling bytes.
 fn round(c: Ctx, dirs: [String], stores: [String], measure: [String]) -> Round {
+    round_with(c, dirs, stores, measure, [][..])
+}
+
+/// `round`, with extra environment for every build.
+fn round_with(c: Ctx, dirs: [String], stores: [String], measure: [String], env_vars: [(String, String)]) -> Round {
     const barrier = "{c.work}/barrier"
     const _ = fs.remove_file(barrier.as_str())
     // Each child waits for the barrier, then becomes the build.
@@ -122,8 +127,12 @@ fn round(c: Ctx, dirs: [String], stores: [String], measure: [String]) -> Round {
     var children = List[Child].new()
     var i: usize = 0
     while i < dirs.len() {
-        children.push(Command.new("/bin/sh").arg("-c").arg(script).arg("sh").arg(barrier.as_str()).arg(c.tool.as_str()).arg(dirs[i].as_str())
-            .env("ANDLANG_CACHE_DIR", stores[i].as_str()).stdout_to("/dev/null").stderr_to("{dirs[i]}.stderr".as_str()).spawn().unwrap())
+        var cmd = Command.new("/bin/sh").arg("-c").arg(script).arg("sh").arg(barrier.as_str()).arg(c.tool.as_str()).arg(dirs[i].as_str())
+            .env("ANDLANG_CACHE_DIR", stores[i].as_str())
+        for e in env_vars {
+            cmd = cmd.env(e.0.as_str(), e.1.as_str())
+        }
+        children.push(cmd.stdout_to("/dev/null").stderr_to("{dirs[i]}.stderr".as_str()).spawn().unwrap())
         i += 1
     }
     sleep_ns(200_000_000)
@@ -541,6 +550,46 @@ fn main() {
     println("  rebuild: {describe(r8)}")
     expect(mut k, all_ok(r8) && count(r8, 1, "hit") == 1 && count(r8, 2, "built") == 1, "only the link reran, not served from the damaged result")
     expect(mut k, run_program(victim.as_str(), work.as_str()) == "answer 401", "and prints answer 401")
+
+    println("9. Divergent builds with ANDLANG_JOBS=4 and a C compiler that logs when it runs")
+    // The wrapper appends `+` when a compile or link starts and `-` when it
+    // ends; the most `+` lines outstanding at once is the concurrency.
+    // `cc --version`, which identifies the toolchain, is not counted.
+    const log = "{work}/cc.log"
+    const wrapper = "{work}/cc-logged"
+    fs.write_file(wrapper.as_str(), "#!/bin/sh\n[ \"$1\" = --version ] && exec cc --version\necho + >> {log}\ncc \"$@\"\nstatus=$?\necho - >> {log}\nexit $status\n".as_str()).unwrap()
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    fs.write_file(log.as_str(), "").unwrap()
+    i = 0
+    while i < n {
+        write("{dirs[i]}/lib/src/lib.and".as_str(), lib_source(500 + i as! i64).as_str())
+        answers[i] = 501 + i as! i64
+        i += 1
+    }
+    var env9 = List[(String, String)].new()
+    env9.push(("ANDLANG_JOBS".to_string(), "4".to_string()))
+    env9.push(("CC".to_string(), wrapper.clone()))
+    const r9 = round_with(c, dirs[..], shared[..], measured[..], env9[..])
+    var now: i64 = 0
+    var most: i64 = 0
+    var runs: i64 = 0
+    for line in fs.read_to_string(log.as_str()).unwrap().as_str().split("\n") {
+        if line == "+" {
+            now += 1
+            runs += 1
+            if now > most {
+                most = now
+            }
+        } else if line == "-" {
+            now -= 1
+        }
+    }
+    println("  {describe(r9)}; {runs} compiler runs, at most {most} at once")
+    expect(mut k, all_ok(r9), "every build succeeded")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
+    expect(mut k, runs == 2 * n as! i64, "one compile and one link per worktree")
+    expect(mut k, most <= 4, "never more than 4 compilers at once across all {n} builds")
+    record(mut k, "divergent_jobs_4", r9, physical(measured[..]))
 
     if args.len() == 4 {
         var out = Value.object()

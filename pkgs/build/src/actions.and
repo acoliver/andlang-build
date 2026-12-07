@@ -25,7 +25,7 @@ import sys.proc.{Command, Child, Exit}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sha256.{digest_str, hex}
 import json.{Value}
-import store.{Store, Manifest, Output, Lookup, ProducerLock}
+import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
 import self.graph.{Graph, key_input}
 import self.toolchain.{Toolchain, CcFamily}
@@ -275,6 +275,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> 
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, ns: start.elapsed_ns(), outputs: m.outputs })
     }
+    const slot = wait_for_slot(st)?
     const work = work_dir(mut st)?
     const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
@@ -486,7 +487,10 @@ enum State {
 /// What `try_start` found for a pending job.
 enum Start {
     Found(Step),
+    /// Another process holds the job's producer lock.
     Busy,
+    /// Every job slot is in use.
+    Waiting,
     Started(Child, ProducerLock, String, String?),
 }
 
@@ -500,8 +504,10 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
     var locks = List[ProducerLock?].new()
     var works = List[String].new()
     var damages = List[String?].new()
+    var slots = List[Slot?].new()
     for _ in jobs {
         states.push(State.Pending(false))
+        slots.push(None)
         locks.push(None)
         works.push(String.new())
         damages.push(None)
@@ -520,8 +526,17 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                 pending = true
                 seen = s
             }
+            // A job that would run needs one of the store's slots, shared
+            // with every other build; a stored result needs none.
+            var slot: Slot? = None
             if pending && failure is None && running < parallel {
-                const next = try_start(mut st, jobs[i], tc, pins, seen, start)
+                slot = match st.try_slot(parallelism()) {
+                    Ok(s) => s,
+                    Err(e) => return Err(store_error(e)),
+                }
+            }
+            if pending && failure is None && running < parallel {
+                const next = try_start(mut st, jobs[i], tc, pins, seen, start, slot is Some(_))
                 match take next {
                     Ok(.Found(s)) => {
                         states[i] = State.Done(take s)
@@ -529,7 +544,9 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                         progress = true
                     },
                     Ok(.Busy) => { states[i] = State.Pending(true) },
+                    Ok(.Waiting) => {},
                     Ok(.Started(child, lock, work, damaged)) => {
+                        slots[i] = take slot
                         children.push(take child)
                         states[i] = State.Running(children.len() - 1)
                         locks[i] = Some(take lock)
@@ -545,11 +562,11 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     },
                 }
             }
-            var slot: usize? = None
+            var child_at: usize? = None
             if states[i] is .Running(k) {
-                slot = Some(k)
+                child_at = Some(k)
             }
-            if slot is Some(k) {
+            if child_at is Some(k) {
                 const exit = match children[k].try_wait() {
                     Ok(e) => e,
                     Err(e) => return Err(fail("waiting for the C compiler: {e}")),
@@ -561,6 +578,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     const finished = finish(mut st, jobs[i], e, works[i].as_str(), pins)
                     // Released only after the result is published.
                     locks[i] = None
+                    slots[i] = None
                     const _ = remove_dir_all(works[i].as_str())
                     match take finished {
                         Ok(outputs) => {
@@ -597,12 +615,15 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
 
 /// A pending job's result from the store, its compiler started, or `Busy`
 /// because another process holds its lock.
-fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, start: Instant) -> Result[Start, Failure] {
+fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, start: Instant, have_slot: bool) -> Result[Start, Failure] {
     var damaged: String? = None
     match lookup_and_pin(st, j.key.as_str(), pins)? {
         .Hit(m) => return Ok(Start.Found(found_step(j, if seen { "waited" } else { "hit" }, take m.outputs, start))),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
+    }
+    if !have_slot {
+        return Ok(Start.Waiting)
     }
     const lock = match st.try_lock(j.key.as_str()) {
         Ok(Some(l)) => l,
@@ -632,8 +653,38 @@ fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[O
     store_and_publish(mut st, j.key.as_str(), files[..], pins)
 }
 
-/// How many C compilers to run at once.
+/// How many tools run at once across every build sharing the store:
+/// `ANDLANG_JOBS`, or the number of processors. Builds that share a store
+/// should agree on it; slots are files `0` to `N - 1`, so a build with a
+/// larger number can use the extra ones.
 pub fn parallelism() -> usize {
+    if env.get("ANDLANG_JOBS") is Some(v) {
+        var n: usize = 0
+        var digits = 0
+        for b in v.as_str().bytes() {
+            if b < 0x30 || b > 0x39 {
+                panic("ANDLANG_JOBS must be a positive number, not `{v}`")
+            }
+            n = n * 10 + (b - 0x30) as usize
+            digits += 1
+        }
+        if digits == 0 || n == 0 {
+            panic("ANDLANG_JOBS must be a positive number, not `{v}`")
+        }
+        return n
+    }
     const n = env.available_parallelism()
     if n == 0 { 1 } else { n }
+}
+
+/// A job slot, waiting for one to come free.
+fn wait_for_slot(st: Store) -> Result[Slot, Failure] {
+    const count = parallelism()
+    loop {
+        match st.try_slot(count) {
+            Ok(Some(s)) => return Ok(s),
+            Ok(None) => sleep_ns(2_000_000),
+            Err(e) => return Err(store_error(e)),
+        }
+    }
 }

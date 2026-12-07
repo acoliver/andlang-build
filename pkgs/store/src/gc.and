@@ -7,7 +7,7 @@
 // belong to a producer that has stored outputs but not yet published.
 
 import std.fs
-import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space}
+import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space, touch}
 import sys.os.{Error}
 import sys.proc.{is_alive}
 import sha256.{Sha256, hex}
@@ -226,6 +226,37 @@ fn result_path(s: Store, key: str) -> String {
 pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
     var lock = File.append("{s.dir}/gc.lock".as_str())?
     lock.lock_exclusive()?
+    const report = collect_locked(s, policy, dry_run, now_ns)
+    lock.unlock()?
+    report
+}
+
+/// How often a build collects on its own: at most once per this interval
+/// per store, whichever build gets there first.
+pub const AUTO_INTERVAL_NS: i64 = 300_000_000_000
+
+/// Collection as a build runs it after finishing: skipped if any process
+/// collected within `interval_ns`, or if the GC lock is not free at once
+/// (another collection, or a build publishing). A build never waits for
+/// collection. `None` when skipped.
+pub fn collect_if_due(s: Store, policy: Policy, interval_ns: i64, now_ns: i64) -> Result[Report?, Error] {
+    const stamp = "{s.dir}/gc.last"
+    if metadata(stamp.as_str()) is Ok(m) && now_ns - m.modified_ns < interval_ns {
+        return Ok(None)
+    }
+    var lock = File.append("{s.dir}/gc.lock".as_str())?
+    if !lock.try_lock_exclusive()? {
+        return Ok(None)
+    }
+    // Created if absent; the time it records is the collection's.
+    const _ = File.append(stamp.as_str())?
+    touch(stamp.as_str())?
+    const report = collect_locked(s, policy, false, now_ns)
+    lock.unlock()?
+    Ok(Some(report?))
+}
+
+fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
     const staging = scan_staging(s)?
@@ -299,7 +330,6 @@ pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[R
             }
         }
     }
-    lock.unlock()?
     Ok(report)
 }
 

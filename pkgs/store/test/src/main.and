@@ -6,10 +6,10 @@ import std.fs
 import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
-import store.gc.{Policy, usage, collect, verify}
+import store.gc.{Policy, usage, collect, verify, collect_if_due}
 import store.location.{choose_root}
 import sys.time.{wall_ns}
-import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
+import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
 import sha256.{digest, digest_str, hex}
 
@@ -387,5 +387,46 @@ fn verify_finds_a_blob_changed_in_place() {
     assert(!st.has_blob(bad.as_str()))
     assert(st.has_blob(good.as_str()))
     assert(st.lookup(key("bad").as_str()).unwrap() is .Damaged(_))
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn slots_are_shared_and_bounded() {
+    const root = scratch("slots")
+    const st = Store.open(root.as_str()).unwrap()
+    var a = st.try_slot(2).unwrap()
+    const b = st.try_slot(2).unwrap().unwrap()
+    if a is Some(s) {
+        assert(s.index != b.index)
+    }
+    assert(a is Some(_))
+    // flock locks belong to the open file, so a second open of the same
+    // slot in this process is refused, as another process would be.
+    assert(st.try_slot(2).unwrap() is None)
+    // Dropping a slot frees it.
+    a = None
+    const c = st.try_slot(2).unwrap()
+    assert(c is Some(_))
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn a_build_collects_at_most_once_per_interval() {
+    const root = scratch("gc-due")
+    var st = Store.open(root.as_str()).unwrap()
+    publish_blob(mut st, "a", 4096)
+    const now = wall_ns()
+    const first = collect_if_due(st, policy(1), 1_000_000_000_000, now).unwrap()
+    assert(first is Some(_))
+    // Within the interval: skipped, even with an over-full store.
+    publish_blob(mut st, "b", 4096)
+    assert(collect_if_due(st, policy(1), 1_000_000_000_000, now).unwrap() is None)
+    // Held by another collector: skipped rather than waited for.
+    var other = File.append("{root}/v1/gc.lock".as_str()).unwrap()
+    other.lock_exclusive().unwrap()
+    assert(collect_if_due(st, policy(1), 0, wall_ns()).unwrap() is None)
+    other.unlock().unwrap()
+    const later = collect_if_due(st, policy(1), 0, wall_ns()).unwrap()
+    assert(later is Some(_))
     remove_dir_all(root.as_str()).unwrap()
 }

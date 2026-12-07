@@ -23,7 +23,7 @@ import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
 import store.{Store, Output}
 import store.location.{default_root}
-import store.gc.{Policy, Usage, Report, usage, collect, verify}
+import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
 import build.toolchain.{detect}
 import build.actions.{Profile, Step, Failure, Job, emit_c, units_of, compile_job, link_job, run_jobs, parallelism, pinned}
@@ -343,7 +343,29 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
+    // Keep the store within its limits without anyone running `cache gc`.
+    // Failing to collect does not fail a build that succeeded.
+    match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
+        Ok(Some(r)) => if r.freed_bytes > 0 || r.removed_staging > 0 {
+            eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+        },
+        Ok(None) => {},
+        Err(e) => eprintln("gc         skipped: {e}"),
+    }
     Ok(exe)
+}
+
+/// The store's limits: the given cap and grace period, or the defaults.
+fn default_policy(max_bytes: u64?, grace_seconds: u64?) -> Policy {
+    const max = match max_bytes {
+        Some(m) => m,
+        None => DEFAULT_MAX_BYTES,
+    }
+    const grace = match grace_seconds {
+        Some(s) => (s * 1_000_000_000) as! i64,
+        None => DEFAULT_GRACE_NS,
+    }
+    Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: grace }
 }
 
 fn run(o: Options) -> i32 {
@@ -414,15 +436,7 @@ fn cache(o: Options) -> i32 {
         return 0
     }
     if o.sub.as_str() == "gc" {
-        const max = match o.max_bytes {
-            Some(m) => m,
-            None => DEFAULT_MAX_BYTES,
-        }
-        const grace = match o.grace_seconds {
-            Some(s) => (s * 1_000_000_000) as! i64,
-            None => DEFAULT_GRACE_NS,
-        }
-        const policy = Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: grace }
+        const policy = default_policy(o.max_bytes, o.grace_seconds)
         const r = match collect(st, policy, o.dry_run, wall_ns()) {
             Ok(r) => r,
             Err(e) => {
