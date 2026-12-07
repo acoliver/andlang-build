@@ -1,0 +1,111 @@
+import json.{Value, parse}
+
+fn main() {}
+
+fn round(text: str) -> String {
+    match parse(text) {
+        Ok(v) => v.to_json(),
+        Err(e) => "error: {e}",
+    }
+}
+
+fn error_of(text: str) -> String {
+    match parse(text) {
+        Ok(v) => "parsed: {v.to_json()}",
+        Err(e) => "{e}",
+    }
+}
+
+@test
+fn scalars() {
+    assert_eq(round("null"), "null")
+    assert_eq(round(" true "), "true")
+    assert_eq(round("false"), "false")
+    assert_eq(round("0"), "0")
+    assert_eq(round("-17"), "-17")
+    assert_eq(round("1.5"), "1.5")
+    assert_eq(round("2e3"), "2000.0")
+    assert_eq(round("-0.25E-2"), "-0.0025")
+}
+
+@test
+fn integers_stay_exact() {
+    // 2^53 + 1 and the largest i64 cannot survive a trip through f64.
+    assert_eq(parse("9007199254740993").unwrap().as_i64().unwrap(), 9007199254740993)
+    assert_eq(round("9223372036854775807"), "9223372036854775807")
+    assert_eq(round("-9223372036854775808"), "-9223372036854775808")
+    assert_eq(round("0.1"), "0.1")
+    assert_eq(round("1e400"), "error: JSON error at byte 0: number out of range")
+    // Beyond i64 the value falls back to a float.
+    assert(parse("9223372036854775808").unwrap().as_f64() is Some(_))
+}
+
+@test
+fn strings_and_escapes() {
+    assert_eq(round("\"a\\\"b\\\\c\\/d\\n\\t\""), "\"a\\\"b\\\\c/d\\n\\t\"")
+    const bmp = parse("\"\\u00e9\\u4e2d\"").unwrap()
+    assert_eq(bmp.as_str().unwrap(), "é中")
+    // A surrogate pair is one astral character.
+    const astral = parse("\"\\ud83d\\ude00\"").unwrap()
+    assert_eq(astral.as_str().unwrap(), "😀")
+    assert_eq(round("\"\\u0001\""), "\"\\u0001\"")
+    assert_eq(round("\"naïve\""), "\"naïve\"")
+}
+
+@test
+fn containers_keep_member_order() {
+    assert_eq(round("{{ \"z\": 1, \"a\": [true, null, {{}}], \"m\": [] }}"), "{{\"z\":1,\"a\":[true,null,{{}}],\"m\":[]}}")
+    const v = parse("{{\"name\": \"cc\", \"args\": [\"-c\", \"x.c\"], \"jobs\": 4}}").unwrap()
+    const name = v.get("name").unwrap()
+    assert_eq(name.as_str().unwrap(), "cc")
+    assert_eq(v.get("jobs").unwrap().as_i64().unwrap(), 4)
+    assert_eq(v.get("args").unwrap().as_array().unwrap().len(), 2)
+    assert(v.get("missing") is None)
+}
+
+@test
+fn builder_output() {
+    var v = Value.object()
+    v.set("schema", Value.Int(1))
+    v.set("kind", Value.str("compile"))
+    var inputs = Value.array()
+    inputs.push(Value.str("src/main.and"))
+    inputs.push(Value.Float(0.5))
+    v.set("inputs", take inputs)
+    v.set("ok", Value.Bool(true))
+    assert_eq(v.to_json(), "{{\"schema\":1,\"kind\":\"compile\",\"inputs\":[\"src/main.and\",0.5],\"ok\":true}}")
+    assert_eq(round(v.to_json().as_str()), v.to_json())
+}
+
+@test(should_panic)
+fn builder_rejects_duplicate_key() {
+    var v = Value.object()
+    v.set("a", Value.Null)
+    v.set("a", Value.Null)
+}
+
+@test
+fn errors_report_offsets() {
+    assert_eq(error_of(""), "JSON error at byte 0: expected a value, found the end")
+    assert_eq(error_of("[1,]"), "JSON error at byte 3: expected a value")
+    assert_eq(error_of("{{\"a\":1,\"a\":2}}"), "JSON error at byte 7: duplicate key `a`")
+    assert_eq(error_of("01"), "JSON error at byte 0: leading zero")
+    assert_eq(error_of("1."), "JSON error at byte 2: expected a digit after `.`")
+    assert_eq(error_of("\"abc"), "JSON error at byte 4: unterminated string")
+    assert_eq(error_of("\"\\ud800\""), "JSON error at byte 7: unpaired surrogate")
+    assert_eq(error_of("\"a\nb\""), "JSON error at byte 2: control character in string")
+    assert_eq(error_of("true false"), "JSON error at byte 5: unexpected text after the value")
+    assert_eq(error_of("{{\"a\" 1}}"), "JSON error at byte 5: expected `:`")
+    assert_eq(error_of("nul"), "JSON error at byte 0: expected `null`")
+}
+
+@test
+fn deep_nesting_is_rejected() {
+    var deep = String.new()
+    var i = 0
+    while i < 200 {
+        deep.push('[')
+        i += 1
+    }
+    assert(error_of(deep.as_str()).as_str().contains("nested too deeply"))
+}
