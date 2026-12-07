@@ -85,19 +85,19 @@ fn table_rows(err: str, outcome: str) -> usize {
     var n: usize = 0
     var in_table = false
     for line in err.lines() {
-        if line == "    start    wait    time  outcome  action" {
+        if line == "    start    wait    time       peak  outcome  action" {
             in_table = true
             continue
         }
         if !in_table {
             continue
         }
-        // "  SSS.SSSs WWW.WWWs TTT.TTTs  outcome  action"
-        if line.len() < 27 || !line.starts_with("  ") || !line[2..9].trim().ends_with("s") {
+        // "  SSS.SSSs WWW.WWWs TTT.TTTs PPPP.P MiB  outcome  action"
+        if line.len() < 38 || !line.starts_with("  ") || !line[2..9].trim().ends_with("s") {
             in_table = false
             continue
         }
-        const word = line[27..line.len()].trim_start()
+        const word = line[38..line.len()].trim_start()
         if outcome.is_empty() || word.starts_with("{outcome} ".as_str()) {
             n += 1
         }
@@ -439,7 +439,7 @@ fn main() {
     // A body no other test builds, so the first build runs every tool.
     write("{timed}/src/main.and".as_str(), "fn main() {{\n    println(\"timed {s}\")\n}}\n".as_str())
     const cold = via(c, strs(["build", "--timings"][..])[..], timed.as_str(), null)
-    expect(mut failed, cold.status == "exit status 0" && cold.err.as_str().contains("timings    ") && cold.err.as_str().contains("\n  emit-c     ") && cold.err.as_str().contains("\n  cc-compile ") && cold.err.as_str().contains("\n  link       ") && cold.err.as_str().contains("    start    wait    time  outcome  action\n"), "build --timings reports inputs, tools, each phase, and a table of actions")
+    expect(mut failed, cold.status == "exit status 0" && cold.err.as_str().contains("timings    ") && cold.err.as_str().contains("\n  emit-c     ") && cold.err.as_str().contains("\n  cc-compile ") && cold.err.as_str().contains("\n  link       ") && cold.err.as_str().contains("    start    wait    time       peak  outcome  action\n"), "build --timings reports inputs, tools, each phase, and a table of actions")
     const (rows, built_rows) = (table_rows(cold.err.as_str(), ""), table_rows(cold.err.as_str(), "built"))
     const trace_text = fs.read_to_string("{timed}/target/andl/debug/build.json".as_str()).unwrap()
     var trace = parse(trace_text.as_str()).unwrap()
@@ -461,6 +461,13 @@ fn main() {
     }
     expect(mut failed, ordered, "every action was asked for, started and finished in that order, within the build")
     expect(mut failed, ran, "every built action took time between its start and end")
+    var measured = true
+    for st in steps {
+        if st.get("cpu_ns").unwrap().as_i64().unwrap() <= 0 || st.get("max_rss_bytes").unwrap().as_i64().unwrap() < 1024 * 1024 {
+            measured = false
+        }
+    }
+    expect(mut failed, measured && cold.err.as_str().contains("\n  memory     at most "), "every built action records its CPU time and a peak memory of at least 1 MiB, and --timings sums them")
     const warm = via(c, strs(["build", "--timings"][..])[..], timed.as_str(), null)
     const warm_text = fs.read_to_string("{timed}/target/andl/debug/build.json".as_str()).unwrap()
     var warm_trace = parse(warm_text.as_str()).unwrap()

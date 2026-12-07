@@ -51,6 +51,10 @@ pub struct Step {
     pub asked_ns: u64
     pub begin_ns: u64
     pub end_ns: u64
+    /// CPU time and peak resident memory of the tool, as the operating
+    /// system reports them when it exits; zero for a stored result.
+    pub cpu_ns: u64
+    pub max_rss_bytes: u64
     /// The outputs, in order.
     pub outputs: List[Output]
 }
@@ -294,7 +298,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     match lookup_and_pin(st, key.as_str(), pins)? {
         .Hit(m) => {
             const now = origin.elapsed_ns()
-            return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs: m.outputs })
+            return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
         },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -305,18 +309,18 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
-        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs: m.outputs })
+        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
     }
     const slot = wait_for_slot(st)?
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
-    const outputs = made?
-    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), outputs })
+    const (outputs, used) = made?
+    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs })
 }
 
-fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[List[Output], Failure] {
+fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
     const dir = "{work}/c"
     const errors = "{work}/stderr"
     var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--units").arg("--error-format=short")
@@ -360,7 +364,7 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     for name in [COMMON, UNIT_LIST, LIBRARY_LIST, CFLAGS, LDFLAGS] {
         files.push(Produced { name: name.to_string(), path: "{dir}/{name}", executable: false })
     }
-    store_and_publish(mut st, key, files[..], pins)
+    Ok((store_and_publish(mut st, key, files[..], pins)?, exit))
 }
 
 /// The non-empty lines of `text`.
@@ -644,7 +648,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     match take finished {
                         Ok(outputs) => {
                             const damaged = std.mem.replace(mut damages[i], None)
-                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begins[i], end_ns: origin.elapsed_ns(), outputs })
+                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begins[i], end_ns: origin.elapsed_ns(), cpu_ns: e.user_ns + e.system_ns, max_rss_bytes: e.max_rss_bytes, outputs })
                         },
                         Err(f) => {
                             states[i] = State.Failed
@@ -700,7 +704,7 @@ fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, origin
 
 fn found_step(j: Job, outcome: str, take outputs: List[Output], origin: Instant, asked: u64) -> Step {
     const now = origin.elapsed_ns()
-    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs }
+    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
 }
 
 fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[Output], Failure] {

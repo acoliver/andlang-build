@@ -122,6 +122,29 @@ at once.
 Builds that share a store should agree on `N`. A build with a larger `N`
 can also use the extra slot files, so the bound is the largest `N` in use.
 
+### Memory
+
+Slots bound how many tools run, so memory is bounded by `N` times the
+largest tool's peak. Each built action records its CPU time and peak
+resident memory, from `wait4`, in `build.json`. `--timings` reports the
+largest per phase and the most that tools running at once could have held.
+
+On the compiler itself (171 units, debug and release, M4 Max), the
+measured peaks were:
+
+| Tool | Peak resident memory |
+|---|---|
+| `emit-c` | 154 MiB |
+| `cc` per unit | median 68 MiB, 90th percentile 80 MiB, max 117 MiB |
+| link | 75 MiB |
+
+The most held at once was about 1.2 GiB. With 16 slots the worst case is
+16 × 154 MiB, about 2.4 GiB, however many worktrees build. That does not
+justify a separate memory budget yet, so there is none. A budget becomes
+worth building when a tool's peak times `N` approaches the memory
+available. Larger programs or LLVM code generation could get there, and
+`build.json` will show it.
+
 ## Collection after a build
 
 After a successful build, the build collects the store with the default
@@ -179,7 +202,5 @@ them then read as damaged, and the next build remakes them.
   a 1-hour grace period. The compiler's own build stores about 50 MB cold
   and about 4.9 MB per body edit, so the cap holds roughly 2,000 edits of
   it.
-- Memory as well as CPU: slots bound how many tools run, not how much
-  memory each uses.
 - Sharing slots with Cargo's jobserver once Cargo builds go through the
   store (#21).
