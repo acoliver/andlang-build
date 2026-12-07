@@ -196,7 +196,7 @@ fn build(o: Options) -> Result[String, i32] {
     }
     const graph_ns = graph_start.elapsed_ns()
     const tc_start = Instant.now()
-    const tc = match detect(st.scratch_path(".cc-version").as_str()) {
+    const tc = match detect(mut st) {
         Ok(t) => t,
         Err(e) => {
             eprintln("andlang-build: {e}")

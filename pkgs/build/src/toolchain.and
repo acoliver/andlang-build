@@ -9,7 +9,8 @@
 
 import std.env
 import std.fs
-import sys.fs.{read_dir, read_bytes, remove_file}
+import sys.fs.{read_dir, read_bytes, remove_file, metadata, write_atomic_str}
+import store.{Store}
 import sys.proc.{Command}
 import sha256.{Sha256, digest, digest_str, hex}
 import json.{Value}
@@ -40,6 +41,35 @@ fn required(name: str) -> Result[String, String] {
 fn digest_of(path: str) -> Result[String, String] {
     match read_bytes(path) {
         Ok(b) => Ok(hex(digest(b[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The digest of a tool binary, remembered by its file identity. A file
+/// with the same path, device, inode, size and modification time is taken
+/// to have the same contents, as ccache's default `compiler_check` does.
+/// Tools are replaced, not edited in place, so a new tool has a new
+/// identity. The memo lives in the store, so every worktree shares it.
+fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
+    const m = match metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    const id = hex(digest_str("{path}\n{m.dev}\n{m.ino}\n{m.len}\n{m.modified_ns}".as_str())[..])
+    const memo = "{st.root()}/memo/{id}"
+    if fs.read_to_string(memo.as_str()) is Ok(d) {
+        if d.len() == 64 {
+            return Ok(d)
+        }
+    }
+    const d = digest_of(path)?
+    match fs.create_dir_all("{st.root()}/memo".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {st.root()}/memo: {e}"),
+    }
+    const tmp = st.scratch_path(".memo")
+    match write_atomic_str(memo.as_str(), tmp.as_str(), d.as_str()) {
+        Ok(()) => Ok(d),
         Err(e) => Err("{e}"),
     }
 }
@@ -107,16 +137,16 @@ fn cc_identity(cc: [String], scratch: str) -> Result[String, String] {
     Ok(hex(h.finish()[..]))
 }
 
-/// The toolchain this process is configured with. `scratch` is a path the
-/// C compiler's version can be written to.
-pub fn detect(scratch: str) -> Result[Toolchain, String] {
+/// The toolchain this process is configured with.
+pub fn detect(mut st: Store) -> Result[Toolchain, String] {
+    const scratch = st.scratch_path(".cc-version")
     const compiler = required("ANDLANG_COMPILER")?
     const std_dir = required("ANDLANG_STD_DIR")?
     const runtime_dir = required("ANDLANG_RUNTIME_DIR")?
     var identity = Value.object()
     var timings = [0u64; 4]
     var clock = Instant.now()
-    const compiler_digest = digest_of(compiler.as_str())?
+    const compiler_digest = tool_digest(mut st, compiler.as_str())?
     identity.set("compiler", Value.str(compiler_digest.as_str()))
     timings[0] = clock.elapsed_ns()
     clock = Instant.now()
@@ -127,7 +157,7 @@ pub fn detect(scratch: str) -> Result[Toolchain, String] {
     timings[2] = clock.elapsed_ns()
     clock = Instant.now()
     const cc = cc_words()
-    const cc_id = cc_identity(cc[..], scratch)?
+    const cc_id = cc_identity(cc[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
     Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, timings })

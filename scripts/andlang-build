@@ -7,7 +7,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 src="$root/third_party/andlang"
 "$root/scripts/bootstrap.sh" > /dev/null
 tool="$root/out/bin/andlang-build"
-"$root/scripts/andlang" build --error-format=short "$root/cmd/andlang-build" -o "$tool.tmp" >&2
+"$root/scripts/andlang" build --release --error-format=short "$root/cmd/andlang-build" -o "$tool.tmp" >&2
 mv "$tool.tmp" "$tool"
 ANDLANG_COMPILER="$root/out/bin/andlang"
 ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}

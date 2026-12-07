@@ -63,6 +63,9 @@ prints it.
   until compile and link are split with stable object paths.
 - The `.dSYM` debug bundle is discarded, so stored executables are not yet
   debuggable on macOS.
-- A warm no-op build takes about 40 ms, mostly hashing the 4 MB compiler
-  binary and running `cc --version`. Both can be cached by file identity
-  later.
+- The compiler binary's digest is remembered in the store under its path,
+  device, inode, size and modification time (ccache's default
+  `compiler_check` rule), so it is hashed once per installed compiler, not
+  once per build. Before this, hashing it took about 6.7 s of every build on
+  the Linux CI runner. A warm no-op build is now about 16 ms on an M-series
+  Mac, most of it `cc --version`, which could be remembered the same way.
