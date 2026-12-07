@@ -8,3 +8,4 @@ build = { path = "../../pkgs/build" }
 store = { path = "../../pkgs/store" }
 sys = { path = "../../pkgs/sys" }
 json = { path = "../../pkgs/json" }
+toml = { path = "../../pkgs/toml" }

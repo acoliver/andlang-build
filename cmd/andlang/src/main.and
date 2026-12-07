@@ -21,6 +21,7 @@
 //                                           or workspace, through the store
 //   andlang metadata|tree|why ...           the workspace and its graph
 //   andlang new|init|clean ...            packages and their local outputs
+//   andlang add|remove ...                one dependency, edited in place
 //   andlang cache SUBCOMMAND ...            the shared store
 //   andlang --version                       versions of the installed tools
 //   andlang NAME ...                        PREFIX/lib/andlang/andlang-NAME,
@@ -47,11 +48,11 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 7] = ["cache", "metadata", "tree", "why", "new", "init", "clean"]
+const OWN_COMMANDS: [str; 9] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.
-const VALUE_OPTIONS: [str; 3] = ["-o", "-p", "--package"]
+const VALUE_OPTIONS: [str; 6] = ["-o", "-p", "--package", "--path", "--rename", "--name"]
 
 struct Layout {
     lib: String

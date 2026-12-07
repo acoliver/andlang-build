@@ -116,7 +116,7 @@ fn strings(m: Value, table: str, key: str, path: str) -> Result[List[String], St
     Ok(out)
 }
 
-fn package_name(dir: str) -> Result[String, String] {
+pub fn package_name(dir: str) -> Result[String, String] {
     const m = match manifest(dir)? {
         Some(m) => m,
         None => return Err("{dir}: no andlang.toml"),

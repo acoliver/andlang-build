@@ -1,5 +1,5 @@
 import std.fs
-import toml.{parse}
+import toml.{parse, add_key, remove_key, quote}
 
 fn main() {}
 
@@ -89,4 +89,66 @@ fn syntax_errors_have_positions() {
     assert_eq(j("[t\nx = 1"), "error: line 1, column 3: expected `]` to close the table header")
     assert_eq(j("= 1"), "error: line 1, column 1: expected a key")
     assert_eq(j("a ="), "error: line 1, column 4: expected a value")
+}
+
+// Edits that keep the rest of the document byte for byte.
+
+/// The error of an edit that should have failed.
+fn failure(take r: Result[String, String]) -> String {
+    match take r {
+        Ok(text) => panic("expected an error, got:\n{text}"),
+        Err(e) => e,
+    }
+}
+
+const MANIFEST: str = "# My app.\n[package]\nname = \"app\"   # the name\nversion = \"0.1.0\"\n\n[dependencies]\n# Shared code.\nutil = {{ path = \"../util\" }}\n\n# Not yet.\n\n[c]\nlibraries = []\n"
+
+@test
+fn add_goes_after_the_last_key_and_keeps_everything_else() {
+    const out = add_key(MANIFEST, "dependencies", "base", "{{ path = \"../base\" }}").unwrap()
+    assert_eq(out, "# My app.\n[package]\nname = \"app\"   # the name\nversion = \"0.1.0\"\n\n[dependencies]\n# Shared code.\nutil = {{ path = \"../util\" }}\nbase = {{ path = \"../base\" }}\n\n# Not yet.\n\n[c]\nlibraries = []\n".to_string())
+}
+
+@test
+fn add_follows_indentation_and_line_endings() {
+    const crlf = "[package]\r\nname = \"a\"\r\n[dependencies]\r\n    util = {{ path = \"u\" }}\r\n"
+    const out = add_key(crlf, "dependencies", "base", "{{ path = \"b\" }}").unwrap()
+    assert_eq(out, "[package]\r\nname = \"a\"\r\n[dependencies]\r\n    util = {{ path = \"u\" }}\r\n    base = {{ path = \"b\" }}\r\n".to_string())
+}
+
+@test
+fn add_creates_the_table_at_the_end() {
+    assert_eq(add_key("[package]\nname = \"a\"", "dependencies", "u", "{{ path = \"u\" }}").unwrap(), "[package]\nname = \"a\"\n\n[dependencies]\nu = {{ path = \"u\" }}\n".to_string())
+    assert_eq(add_key("", "dependencies", "u", "{{ path = \"u\" }}").unwrap(), "[dependencies]\nu = {{ path = \"u\" }}\n".to_string())
+    // An empty table: the key goes right after the header.
+    assert_eq(add_key("[dependencies]\n\n[c]\n", "dependencies", "u", "\"x\"").unwrap(), "[dependencies]\nu = \"x\"\n\n[c]\n".to_string())
+}
+
+@test
+fn remove_deletes_one_line() {
+    const out = remove_key(MANIFEST, "dependencies", "util").unwrap()
+    assert_eq(out, "# My app.\n[package]\nname = \"app\"   # the name\nversion = \"0.1.0\"\n\n[dependencies]\n# Shared code.\n\n# Not yet.\n\n[c]\nlibraries = []\n".to_string())
+    const quoted = remove_key("[dependencies]\n\"util\" = {{ path = \"u\" }}\nb = 1\n", "dependencies", "util").unwrap()
+    assert_eq(quoted, "[dependencies]\nb = 1\n".to_string())
+}
+
+@test
+fn edits_refuse_rather_than_guess() {
+    assert_eq(failure(add_key(MANIFEST, "dependencies", "util", "{{ path = \"x\" }}")), "`util` is already in [dependencies]".to_string())
+    assert_eq(failure(remove_key(MANIFEST, "dependencies", "nope")), "`nope` is not in [dependencies]".to_string())
+    assert_eq(failure(remove_key("[package]\n", "dependencies", "u")), "there is no [dependencies] table".to_string())
+    // A quoted header the line edit does not recognize: adding would open
+    // a second [dependencies], which does not parse.
+    const quoted_header = failure(add_key("[\"dependencies\"]\nu = 1\n", "dependencies", "v", "2"))
+    assert(quoted_header.as_str().contains("needs editing by hand"))
+    // A dotted key is there, but not as a line the edit can remove.
+    const dotted = failure(remove_key("[dependencies]\nutil.path = \"u\"\n", "dependencies", "util"))
+    assert(dotted.as_str().contains("in a form this edit does not handle"))
+    assert(failure(add_key(MANIFEST, "dependencies", "x", "{{ path = ")).as_str().starts_with("not a TOML value"))
+}
+
+@test
+fn quote_escapes_what_toml_requires() {
+    assert_eq(quote("a\"b\\c\nd"), "\"a\\\"b\\\\c\\u000ad\"".to_string())
+    assert_eq(quote("../my lib"), "\"../my lib\"".to_string())
 }

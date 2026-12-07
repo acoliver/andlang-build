@@ -484,3 +484,299 @@ impl Parser {
         r
     }
 }
+
+// Edits that keep everything else in the document byte for byte:
+// comments, blank lines, spacing, quoting and the order of keys. For
+// `andlang add` and `remove` (acoliver/andlang#19), which must not reformat
+// a manifest someone wrote by hand.
+//
+// The edits work on lines. A key is added after the last key of its
+// table, with that key's indentation, or in a new table at the end of the
+// document; a key is removed by deleting its line. Each edit is then
+// checked: the new text must parse to exactly the old document with that
+// one change. Layouts the line edit does not understand, such as a quoted
+// table header, a dotted key or a value spanning lines, fail that check
+// and are refused with a message, rather than being rewritten.
+
+/// `s` as a TOML basic string.
+pub fn quote(s: str) -> String {
+    var out = String.new()
+    out.push_str("\"")
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if (c as u32) < 0x20 || c as u32 == 0x7f {
+            const code = c as u32
+            out.push_str("\\u{code:04x}")
+        } else {
+            out.push(c)
+        }
+    }
+    out.push_str("\"")
+    out
+}
+
+/// The lines of `text`, each with its line ending if it had one.
+fn lines_of(text: str) -> List[String] {
+    var out = List[String].new()
+    var start: usize = 0
+    var i: usize = 0
+    for b in text.bytes() {
+        if b == 0x0a {
+            out.push(text[start..i + 1].to_string())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()].to_string())
+    }
+    out
+}
+
+/// The name in a `[table]` header line, with spaces removed; None for
+/// any other line, including `[[array]]` headers.
+fn header(line: str) -> String? {
+    const t = line.trim_start()
+    if !t.starts_with("[") || t.starts_with("[[") {
+        return None
+    }
+    var end: usize? = None
+    var i: usize = 0
+    for b in t.bytes() {
+        if b == 0x5d && end is None {
+            end = Some(i)
+        }
+        i += 1
+    }
+    const close = match end {
+        Some(e) => e,
+        None => return None,
+    }
+    var name = String.new()
+    for c in t[1..close].chars() {
+        if c != ' ' && c != '\t' {
+            name.push(c)
+        }
+    }
+    Some(name)
+}
+
+fn bare_key_byte(b: u8) -> bool {
+    (b >= 0x61 && b <= 0x7a) || (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) || b == 0x5f || b == 0x2d
+}
+
+/// The key a `key = value` line sets: bare or a simple quoted key. A
+/// dotted key is returned with its dot, so it matches no plain key.
+fn key_of(line: str) -> String? {
+    const t = line.trim_start()
+    if t.is_empty() || t.starts_with("#") || t.starts_with("[") {
+        return None
+    }
+    var key = String.new()
+    var rest_at: usize = 0
+    if t.starts_with("\"") {
+        var i: usize = 1
+        var closed = false
+        for b in t[1..t.len()].bytes() {
+            if b == 0x22 {
+                closed = true
+                break
+            }
+            i += 1
+        }
+        if !closed {
+            return None
+        }
+        key.push_str(t[1..i])
+        rest_at = i + 1
+    } else {
+        var i: usize = 0
+        for b in t.bytes() {
+            if !bare_key_byte(b) {
+                break
+            }
+            i += 1
+        }
+        key.push_str(t[0..i])
+        rest_at = i
+    }
+    const rest = t[rest_at..t.len()].trim_start()
+    if rest.starts_with("=") {
+        return Some(key)
+    }
+    if rest.starts_with(".") {
+        key.push_str(".")
+        return Some(key)
+    }
+    None
+}
+
+fn indent_of(line: str) -> String {
+    var n: usize = 0
+    for b in line.bytes() {
+        if b != 0x20 && b != 0x09 {
+            break
+        }
+        n += 1
+    }
+    line[0..n].to_string()
+}
+
+/// Where `[table]` is: the index of its header line and one past its last
+/// line. None if the document has no such header.
+fn table_span(lines: [String], table: str) -> (usize, usize)? {
+    var k: usize = 0
+    while k < lines.len() {
+        if header(lines[k].as_str()) is Some(h) && h.as_str() == table {
+            var end = k + 1
+            while end < lines.len() && header(lines[end].as_str()) is None {
+                end += 1
+            }
+            return Some((k, end))
+        }
+        k += 1
+    }
+    None
+}
+
+fn joined(lines: [String]) -> String {
+    var out = String.new()
+    for l in lines {
+        out.push_str(l.as_str())
+    }
+    out
+}
+
+/// The value of TOML text `value_text`, such as `{ path = "../util" }`.
+fn value_of(value_text: str) -> Result[Value, String] {
+    var doc = match parse("x = {value_text}".as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err("not a TOML value: {value_text}: {e}"),
+    }
+    Ok(doc.take_member("x").unwrap())
+}
+
+/// Whether `new` parses to `old` with `[table] key` set to `value`, or
+/// removed when `value` is None.
+fn check(old: str, new: str, table: str, key: str, take value: Value?) -> Result[(), String] {
+    var expected = match parse(old) {
+        Ok(d) => d,
+        Err(e) => return Err("the document does not parse: {e}"),
+    }
+    var t = match expected.take_member(table) {
+        Some(t) => t,
+        None => Value.object(),
+    }
+    match take value {
+        Some(v) => t.put(key, take v),
+        None => {
+            const _ = t.remove(key)
+        },
+    }
+    expected.put(table, take t)
+    const got = match parse(new) {
+        Ok(d) => d,
+        Err(e) => return Err("the edit would not parse ({e}); this layout of [{table}] needs editing by hand"),
+    }
+    if got.to_json() != expected.to_json() {
+        return Err("the edit would change more than `{key}`; this layout of [{table}] needs editing by hand")
+    }
+    Ok(())
+}
+
+/// `text` with `key = value_text` added to `[table]`. An error if the key
+/// is already there.
+pub fn add_key(text: str, table: str, key: str, value_text: str) -> Result[String, String] {
+    const value = value_of(value_text)?
+    var lines = lines_of(text)
+    const line = "{key} = {value_text}"
+    var new: String = String.new()
+    match table_span(lines[..], table) {
+        Some((h, end)) => {
+            var last: usize? = None
+            for k in h + 1..end {
+                if key_of(lines[k].as_str()) is Some(name) {
+                    if name.as_str() == key {
+                        return Err("`{key}` is already in [{table}]")
+                    }
+                    last = Some(k)
+                }
+            }
+            const after = match last {
+                Some(k) => k,
+                None => h,
+            }
+            // The new line uses the line ending of the one it follows.
+            const eol = if lines[after].as_str().ends_with("\r\n") { "\r\n" } else { "\n" }
+            if !lines[after].as_str().ends_with("\n") {
+                lines[after].push_str(eol)
+            }
+            const indent = match last {
+                Some(k) => indent_of(lines[k].as_str()),
+                None => String.new(),
+            }
+            lines.insert(after + 1, "{indent}{line}{eol}")
+            new = joined(lines[..])
+        },
+        None => {
+            new = text.to_string()
+            if !new.is_empty() && !new.as_str().ends_with("\n") {
+                new.push_str("\n")
+            }
+            if !new.is_empty() {
+                new.push_str("\n")
+            }
+            new.push_str("[{table}]\n{line}\n")
+        },
+    }
+    check(text, new.as_str(), table, key, Some(value))?
+    Ok(new)
+}
+
+/// `text` without `key` in `[table]`. An error if it is not there.
+pub fn remove_key(text: str, table: str, key: str) -> Result[String, String] {
+    var lines = lines_of(text)
+    const (h, end) = match table_span(lines[..], table) {
+        Some(s) => s,
+        None => return Err("there is no [{table}] table"),
+    }
+    var at: usize? = None
+    for k in h + 1..end {
+        if key_of(lines[k].as_str()) is Some(name) && name.as_str() == key {
+            at = Some(k)
+        }
+    }
+    const k = match at {
+        Some(k) => k,
+        None => {
+            for name in keys(text, table) {
+                if name.as_str() == key {
+                    return Err("`{key}` is in [{table}] in a form this edit does not handle, such as a dotted key; remove it by hand")
+                }
+            }
+            return Err("`{key}` is not in [{table}]")
+        },
+    }
+    const _ = lines.remove(k)
+    const new = joined(lines[..])
+    check(text, new.as_str(), table, key, None)?
+    Ok(new)
+}
+
+/// The keys of `[table]`, in document order.
+pub fn keys(text: str, table: str) -> List[String] {
+    var out = List[String].new()
+    if parse(text) is Ok(doc) {
+        if doc.get(table) is Some(t) {
+            if t.as_object() is Some(ms) {
+                for m in ms {
+                    out.push(m.key.clone())
+                }
+            }
+        }
+    }
+    out
+}

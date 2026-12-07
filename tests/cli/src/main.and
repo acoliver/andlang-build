@@ -474,6 +474,48 @@ fn main() {
     }
     expect(mut failed, table_rows(warm.err.as_str(), "hit") == rows && instant, "a warm build: every row a hit, each stored result starting and ending together")
 
+    println("8. add and remove")
+    const ed = "{s}/edits"
+    Command.new("/bin/cp").arg("-R").arg(ws.as_str()).arg(ed.as_str()).status().unwrap()
+    const app_toml = "{ed}/app/andlang.toml"
+    // A hand-written manifest: comments and spacing must survive edits.
+    const original = "# The app.\n[package]\nname = \"app\"   # keep this comment\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\n# Shared helpers.\nutil = {{ path = \"../util\" }}\n"
+    write(app_toml.as_str(), original)
+    const add1 = via(c, strs(["add", "--path", "../shared/base"][..])[..], "{ed}/app".as_str(), null)
+    const after_add = fs.read_to_string(app_toml.as_str()).unwrap()
+    expect(mut failed, add1.status == "exit status 0" && add1.err.as_str().contains("add        app: added base = {{ path = \"../shared/base\" }}") && after_add.as_str() == "# The app.\n[package]\nname = \"app\"   # keep this comment\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\n# Shared helpers.\nutil = {{ path = \"../util\" }}\nbase = {{ path = \"../shared/base\" }}\n", "add writes one line after the last dependency and leaves the comments and spacing alone")
+    if !add1.err.as_str().contains("added") {
+        println("    got {add1.status}: {add1.err}{after_add}")
+    }
+    const tr = via(c, strs(["tree", "-p", "app"][..])[..], ed.as_str(), null)
+    const built = via(c, strs(["build", "-p", "app"][..])[..], ed.as_str(), null)
+    expect(mut failed, tr.out.as_str().contains("├── base (shared/base)") && built.status == "exit status 0" && built.err.as_str().contains("lock       updated andlang.lock: changed app"), "the next build and tree see the new dependency, and the lock records it")
+    // --rename, from the workspace root with -p.
+    const add2 = via(c, strs(["add", "-p", "fmt", "--path", "legacy", "--rename", "old"][..])[..], ed.as_str(), null)
+    expect(mut failed, add2.status == "exit status 0" && fs.read_to_string("{ed}/tools/fmt/andlang.toml".as_str()).unwrap().as_str().contains("old = {{ path = \"../../legacy\" }}\n"), "add -p fmt --rename old writes the alias and a path relative to fmt's manifest")
+    // Refusals leave the manifest byte for byte as it was.
+    var refusals = List[(List[String], str, str, str)].new()
+    refusals.push((strs(["add", "--path", "../util"][..]), "app", "`util` is already in [dependencies]", "adding a dependency that is already there"))
+    refusals.push((strs(["add", "--path", "../nowhere"][..]), "app", "../nowhere:", "a path that does not exist"))
+    refusals.push((strs(["add", "--path", "."][..]), "app", "app cannot depend on itself", "the package itself"))
+    refusals.push((strs(["add", "--path", "../legacy", "--rename", "Bad"][..]), "app", "cannot name a package", "an alias that cannot be imported"))
+    refusals.push((strs(["add", "--path", "../app"][..]), "util", "package cycle", "a dependency that makes a cycle, rolled back"))
+    refusals.push((strs(["remove", "nope"][..]), "app", "`nope` is not in [dependencies]", "removing a dependency that is not there"))
+    refusals.push((strs(["add", "--workspace", "--path", "util"][..]), ".", "changes one package; choose one with -p", "more than one package selected"))
+    for r in refusals {
+        const dir = if r.1 == "." { ed.clone() } else { "{ed}/{r.1}" }
+        const target = if r.1 == "." { app_toml.clone() } else { "{dir}/andlang.toml" }
+        const before = fs.read_to_string(target.as_str()).unwrap()
+        const res = via(c, r.0[..], dir.as_str(), null)
+        const unchanged = fs.read_to_string(target.as_str()).unwrap() == before
+        if !res.err.as_str().contains(r.2) {
+            println("    got {res.status}: {res.err}")
+        }
+        expect(mut failed, res.status == "exit status 2" && res.err.as_str().contains(r.2) && unchanged, "{r.3}: refused, manifest unchanged")
+    }
+    const rm = via(c, strs(["remove", "base"][..])[..], "{ed}/app".as_str(), null)
+    expect(mut failed, rm.status == "exit status 0" && fs.read_to_string(app_toml.as_str()).unwrap().as_str() == original, "remove restores the manifest exactly as it was written")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

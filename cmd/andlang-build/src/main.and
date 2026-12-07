@@ -21,7 +21,8 @@ import std.process
 import sys.proc.{Command, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir}
 import sys.dirs.{current_dir, absolute, canonical}
-import build.scaffold.{name_for, create, init}
+import build.scaffold.{name_for, create, init, check_name}
+import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
 import store.{Store, Output}
@@ -35,12 +36,12 @@ import build.toolchain.{Toolchain}
 import build.view.{Made}
 import build.view.{materialize}
 import build.tests.{run_tests}
-import build.workspace.{Workspace, discover, select, metadata_json}
+import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
-import build.lock.{LOCK_FILE, render, differences}
+import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -68,6 +69,10 @@ struct Options {
     lib: bool
     /// `--timings`: after building, how the time was spent.
     timings: bool
+    /// `add --path DIR`.
+    dep_path: String?
+    /// `add --rename ALIAS`.
+    rename: String?
     /// `new --name NAME`, `init --name NAME`.
     name: String?
     /// Whether a directory was given.
@@ -83,7 +88,7 @@ fn with_package(o: Options, dir: str) -> Options {
         },
         package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
-        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings,
+        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings, dep_path: None, rename: None,
     }
 }
 
@@ -92,7 +97,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
-        lib: false, name: None, package_given: false, timings: false,
+        lib: false, name: None, package_given: false, timings: false, dep_path: None, rename: None,
     }
     var have_package = false
     var k: usize = 1
@@ -114,6 +119,16 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 return Err("`{a}` needs a package name")
             }
             o.target = Some(args[k].clone())
+            k += 1
+        } else if a == "--path" || a == "--rename" {
+            if k >= args.len() {
+                return Err("`{a}` needs a value".to_string())
+            }
+            if a == "--path" {
+                o.dep_path = Some(args[k].clone())
+            } else {
+                o.rename = Some(args[k].clone())
+            }
             k += 1
         } else if a == "--timings" {
             o.timings = true
@@ -161,7 +176,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             return Err("unknown option `{a}`")
         } else if o.command.is_empty() {
             o.command = a.to_string()
-        } else if o.command.as_str() == "why" && o.target is None {
+        } else if (o.command.as_str() == "why" || o.command.as_str() == "remove") && o.target is None {
             o.target = Some(a.to_string())
         } else if o.command.as_str() == "cache" && o.sub.is_empty() {
             o.sub = a.to_string()
@@ -933,6 +948,119 @@ fn scaffold_command(o: Options) -> i32 {
     0
 }
 
+/// `add --path DIR [--rename ALIAS]` and `remove ALIAS`: one dependency
+/// of the one selected package, edited in place so the rest of the
+/// manifest keeps its layout and comments. The edited graph must load; if
+/// it does not (a cycle, say), the manifest is put back as it was.
+fn edit_command(o: Options) -> i32 {
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    if selected.len() != 1 {
+        eprintln("andlang-build: `{o.command}` changes one package; choose one with -p: {names(ws)}")
+        return 2
+    }
+    ref mb = ws.members[selected[0]]
+    const manifest = "{mb.dir}/andlang.toml"
+    const text = match fs.read_to_string(manifest.as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: {manifest}: {e}")
+            return 2
+        },
+    }
+    var change = String.new()
+    const edited = if o.command.as_str() == "add" {
+        const given = match o.dep_path {
+            Some(p) => p.clone(),
+            None => {
+                eprintln("andlang-build: `add` needs --path DIR: only path dependencies exist yet\n\n{USAGE}")
+                return 2
+            },
+        }
+        const here = match current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        const dep_dir = match canonical(absolute(given.as_str(), here.as_str()).as_str()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln("andlang-build: {given}: {e}")
+                return 2
+            },
+        }
+        if dep_dir == mb.dir {
+            eprintln("andlang-build: {mb.name} cannot depend on itself")
+            return 2
+        }
+        const dep_name = match package_name(dep_dir.as_str()) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        const alias = match o.rename {
+            Some(r) => r.clone(),
+            None => dep_name.clone(),
+        }
+        match check_name(alias.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: {e}; choose another name with --rename")
+                return 2
+            },
+        }
+        const rel = relative(mb.dir.as_str(), dep_dir.as_str())
+        const value = "{{ path = {quote(rel.as_str())} }}"
+        change = "added {alias} = {value}"
+        add_key(text.as_str(), "dependencies", alias.as_str(), value.as_str())
+    } else {
+        const alias = match o.target {
+            Some(a) => a.clone(),
+            None => {
+                eprintln("andlang-build: `remove` needs the dependency's name\n\n{USAGE}")
+                return 2
+            },
+        }
+        change = "removed {alias}"
+        remove_key(text.as_str(), "dependencies", alias.as_str())
+    }
+    const new = match take edited {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln("andlang-build: {manifest}: {e}")
+            return 2
+        },
+    }
+    const temp = "{manifest}.tmp{process.id()}"
+    match write_atomic_str(manifest.as_str(), temp.as_str(), new.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: cannot write {manifest}: {e}")
+            return 2
+        },
+    }
+    match load(mb.dir.as_str()) {
+        Ok(_) => {},
+        Err(e) => {
+            const restored = write_atomic_str(manifest.as_str(), temp.as_str(), text.as_str())
+            eprintln("andlang-build: {e}")
+            match restored {
+                Ok(()) => eprintln("andlang-build: {manifest} is unchanged"),
+                Err(re) => eprintln("andlang-build: and {manifest} could not be put back: {re}"),
+            }
+            return 2
+        },
+    }
+    eprintln("{padded(o.command.as_str(), 10)} {mb.name}: {change}")
+    0
+}
+
 /// `clean`: removes the selected packages' local outputs, target/andl, or
 /// with `--release` only the release outputs. The shared store is not
 /// touched; other checkouts' outputs and running programs keep their
@@ -1149,6 +1277,7 @@ fn main() {
         "metadata" => metadata(o),
         "tree" => tree_command(o),
         "new" | "init" => scaffold_command(o),
+        "add" | "remove" => edit_command(o),
         "clean" => clean(o),
         "why" => why_command(o),
         "cache" => cache(o),

@@ -92,6 +92,29 @@ a test of it) or `src/lib.and`, and `.gitignore` with `/target/`
 - **Libraries:** `--lib` notes that a library cannot yet be built or
   tested on its own (acoliver/andlang#33).
 
+## add and remove
+
+`add --path DIR [--rename ALIAS]` and `remove ALIAS` change one
+dependency of the one selected package (`-p` at a workspace root).
+
+- **Editing in place:** the manifest is edited, not rewritten
+  (`add_key` and `remove_key` in `pkgs/toml`). `add` puts one line after
+  the last dependency, with its indentation and line ending, or opens
+  `[dependencies]` at the end of the file. `remove` deletes that one
+  line. Comments, blank lines, spacing and quoting elsewhere are kept
+  byte for byte.
+- **Checking each edit:** the edited text must parse to the old manifest
+  with exactly that one change. Layouts the line edit does not handle,
+  such as a quoted table header, a dotted key or a value over several
+  lines, are refused with a message rather than rewritten.
+- **The new dependency:** named after its package unless `--rename` is
+  given. The name must be importable, and the package cannot depend on
+  itself. The path is written relative to the manifest.
+- **Rollback:** after writing, the package graph is loaded again. If that
+  fails (a cycle, for instance), the original manifest is restored and the
+  command exits 2.
+- **The lock:** the next build records the change in `andlang.lock`.
+
 ## andlang.lock
 
 `build`, `run` and `test` keep `andlang.lock` at the workspace root, or
@@ -126,8 +149,6 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 
 ## Not yet
 
-- `add` and `remove`, which edit a manifest and need formatting-preserving
-  TOML edits.
 
 - A root that is also a package, and checking or testing a library on
   its own, both depend on acoliver/andlang#33.

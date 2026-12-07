@@ -105,6 +105,32 @@ impl Value {
         }
     }
 
+    /// Removes member `key` from an object and returns its value; the
+    /// other members keep their order. `None` if absent or if this is not
+    /// an object.
+    pub fn remove(mut self, key: str) -> Value? {
+        const old = std.mem.replace(mut self, Value.Null)
+        match take old {
+            .Object(var members) => {
+                var found: Value? = None
+                var kept = List[Member].new()
+                for m in take members {
+                    if found is None && m.key.as_str() == key {
+                        found = Some(take m.value)
+                    } else {
+                        kept.push(take m)
+                    }
+                }
+                self = Value.Object(kept)
+                found
+            },
+            other => {
+                self = other
+                None
+            },
+        }
+    }
+
     /// The member `key` of an object.
     pub fn get(self, key: str) -> ref Value? {
         if self is .Object(members) {

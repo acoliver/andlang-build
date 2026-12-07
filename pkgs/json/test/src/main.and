@@ -127,3 +127,17 @@ fn put_and_take_member_keep_position() {
     assert(n.take_member("a") is None)
     assert_eq(n.to_json(), "5")
 }
+
+@test
+fn remove_drops_a_member_and_keeps_the_order() {
+    var v = Value.object()
+    v.put("a", Value.Int(1))
+    v.put("b", Value.Int(2))
+    v.put("c", Value.Int(3))
+    assert_eq(v.remove("b").unwrap().as_i64().unwrap(), 2)
+    assert_eq(v.to_json(), "{{\"a\":1,\"c\":3}}")
+    assert(v.remove("b") is None)
+    var n = Value.Int(5)
+    assert(n.remove("a") is None)
+    assert_eq(n.to_json(), "5")
+}

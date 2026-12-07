@@ -24,7 +24,7 @@
 // "git+URL"`, `rev` and `hash` once the compiler reads them.
 
 import json.{Value}
-import toml.{parse}
+import toml.{parse, quote}
 import self.graph.{Graph}
 
 pub const LOCK_FILE: str = "andlang.lock"
@@ -67,27 +67,6 @@ fn parts(p: str) -> List[String] {
     out
 }
 
-/// TOML basic string for `s`. Package names, aliases and paths seldom need
-/// escaping, but a directory name may hold anything.
-fn quoted(s: str) -> String {
-    var out = String.new()
-    out.push_str("\"")
-    for c in s.chars() {
-        if c == '"' {
-            out.push_str("\\\"")
-        } else if c == '\\' {
-            out.push_str("\\\\")
-        } else if (c as u32) < 0x20 || c as u32 == 0x7f {
-            const code = c as u32
-            out.push_str("\\u{code:04x}")
-        } else {
-            out.push(c)
-        }
-    }
-    out.push_str("\"")
-    out
-}
-
 struct Entry {
     key: String
     text: String
@@ -98,8 +77,8 @@ pub fn render(g: Graph, at: str) -> String {
     var entries = List[Entry].new()
     for pk in g.packages {
         const key = relative(at, pk.dir.as_str())
-        var text = "[package.{quoted(key.as_str())}]\n"
-        text.push_str("name = {quoted(pk.name.as_str())}\n")
+        var text = "[package.{quote(key.as_str())}]\n"
+        text.push_str("name = {quote(pk.name.as_str())}\n")
         text.push_str("source = \"path\"\n")
         var deps = List[(String, String)].new()
         for d in pk.deps {
@@ -118,7 +97,7 @@ pub fn render(g: Graph, at: str) -> String {
         text.push_str("dependencies = {{")
         for (k, d) in deps.enumerate() {
             const sep = if k == 0 { " " } else { ", " }
-            text.push_str("{sep}{quoted(d.0.as_str())} = {quoted(d.1.as_str())}")
+            text.push_str("{sep}{quote(d.0.as_str())} = {quote(d.1.as_str())}")
         }
         text.push_str(if deps.is_empty() { "}}\n" } else { " }}\n" })
         entries.push(Entry { key, text })
