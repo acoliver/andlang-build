@@ -90,9 +90,11 @@ time went:
 - **Per action:** one row each, in start order, with start, wait and run
   time.
 
-On the compiler itself (171 units, 6.1 s cold, machine load not
-controlled), an average of 8.4 compiles ran at once, and the longest wait
-for a job slot was 4.2 s. A warm build took 0.126 s from start to program.
+On the compiler itself (171 units, machine load not controlled), the
+first `--timings` runs showed an average of 8.4 compiles at once with 16
+slots. That report led to finding that tools inherited other jobs' slot
+locks (`docs/design/store.md`, Job slots). With that fixed, 13.4 to 15.0
+ran at once. A warm build took 0.126 s from start to program.
 
 ## Known limits of v0
 
