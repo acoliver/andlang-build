@@ -1,0 +1,154 @@
+// A full disk under the store (acoliver/andlang#20): builds into a store
+// on a small dedicated volume, fills the volume, and checks that a build
+// then fails cleanly, publishes nothing partial, holds no lock, and that
+// the next build after space returns succeeds with a store that verifies.
+//
+//   diskfull TOOL VOLUME APP
+//
+// TOOL is andlang-build, configured as scripts/diskfull.sh does; VOLUME is
+// an empty, small filesystem mounted for this test alone; APP is a
+// package whose `lib/src/lib.and` the test edits. Exits 1 if an
+// expectation fails.
+
+import std.env
+import std.fs
+import std.process
+import sys.fs.{available_space, read_dir, remove_dir_all, remove_file, write_bytes}
+import sys.proc.{Command}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+struct Ran {
+    ok: bool
+    stderr: String
+}
+
+fn build(tool: str, store: str, app: str, scratch: str) -> Ran {
+    const err = "{scratch}/build.stderr"
+    const e = Command.new(tool).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
+        .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    Ran { ok: e.success(), stderr: fs.read_to_string(err.as_str()).unwrap() }
+}
+
+fn tool_out(tool: str, args: [str], store: str, scratch: str) -> String {
+    const out = "{scratch}/tool.stdout"
+    var cmd = Command.new(tool)
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    cmd.env("ANDLANG_CACHE_DIR", store).stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    fs.read_to_string(out.as_str()).unwrap()
+}
+
+fn lib_source(secret: i64) -> String {
+    "fn secret() -> i64 {{ {secret} }}\n\npub fn answer() -> i64 {{\n    secret() + 1\n}}\n"
+}
+
+/// Writes filler files until the volume has less than `leave` bytes free.
+fn fill(dir: str, leave: u64) -> u64 {
+    fs.create_dir_all(dir).unwrap()
+    var chunk = List[u8].new()
+    var i = 0
+    while i < 65536 {
+        chunk.push(0x5a)
+        i += 1
+    }
+    var n: u64 = 0
+    var written: u64 = 0
+    while available_space(dir).unwrap() > leave {
+        // A failed write means the volume is full already.
+        if write_bytes("{dir}/{n}".as_str(), chunk[..]).is_err() {
+            break
+        }
+        n += 1
+        written += 65536
+    }
+    written
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 4 {
+        eprintln("usage: diskfull ANDLANG_BUILD VOLUME APP")
+        process.exit(2)
+    }
+    const tool = args[1].as_str()
+    const vol = args[2].as_str()
+    const app = args[3].as_str()
+    const store = "{vol}/store"
+    const filler = "{vol}/filler"
+    const scratch = path_parent(app)
+    var failed: u64 = 0
+
+    println("1. Build with room to spare")
+    fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(41).as_str()).unwrap()
+    const a = build(tool, store.as_str(), app, scratch.as_str())
+    expect(mut failed, a.ok, "the build succeeded")
+
+    // Leaving different amounts of space moves the failure through the
+    // build: the compiler's output, storing blobs, the compile, the link.
+    // Whatever fails, nothing partial may be published, no lock may stay
+    // held, and the next build with room must succeed.
+    var step = 2
+    var secret: i64 = 100
+    var failures = 0
+    for leave_kib in [16u64, 96, 160, 224, 288, 352, 416] {
+        println("{step}. Fill the volume to {leave_kib} KiB free, then build a change")
+        fill(filler.as_str(), leave_kib * 1024)
+        fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str()).unwrap()
+        const b = build(tool, store.as_str(), app, scratch.as_str())
+        var said = String.new()
+        for l in b.stderr.as_str().split("\n") {
+            if said.is_empty() && (l.contains("andlang-build") || l.contains("error") || l.contains("space")) {
+                said = l.to_string()
+            }
+        }
+        if b.ok {
+            println("  the build fit")
+        } else {
+            failures += 1
+            println("  failed: {said}")
+            expect(mut failed, b.stderr.as_str().contains("No space left") || b.stderr.as_str().contains("os error 28"), "and said the disk was full")
+        }
+        const v = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
+        expect(mut failed, v.as_str().contains("0 did not match"), "every stored blob matches its digest")
+        remove_dir_all(filler.as_str()).unwrap()
+        const c = build(tool, store.as_str(), app, scratch.as_str())
+        expect(mut failed, c.ok, "with room again the build succeeds, so no lock was left held")
+        const out = "{scratch}/run.stdout"
+        Command.new("{app}/target/andl/debug/app".as_str()).stdout_to(out.as_str()).status().unwrap()
+        const printed = fs.read_to_string(out.as_str()).unwrap()
+        expect(mut failed, printed.as_str().trim() == "answer {secret + 1}", "and the program prints answer {secret + 1}")
+        expect(mut failed, !c.stderr.as_str().contains("unusable"), "no stored result was damaged")
+        expect(mut failed, read_dir("{store}/v1/tmp".as_str()).unwrap().is_empty(), "no staging files were left behind")
+        secret += 1
+        step += 1
+    }
+    expect(mut failed, failures >= 2, "the disk filled during at least two of the builds ({failures})")
+
+    if failed == 0 {
+        println("\nall expectations met")
+        process.exit(0)
+    }
+    println("\n{failed} expectations failed")
+    process.exit(1)
+}
+
+fn path_parent(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    p[0..cut].to_string()
+}

@@ -54,6 +54,36 @@ pub struct ProducerLock {
     file: File
 }
 
+/// Writes `data` to the new file `tmp` and syncs it.
+fn write_staged(tmp: str, data: [u8]) -> Result[(), Error] {
+    var f = File.create_new(tmp)?
+    f.write(data)?
+    f.sync_all()?
+    f.close()
+}
+
+/// Copies `path` to the new file `tmp`, hashing the bytes copied; their
+/// digest and count.
+fn copy_hashing(path: str, tmp: str) -> Result[(String, u64), Error] {
+    var src = File.open(path)?
+    var dst = File.create_new(tmp)?
+    var h = Sha256.new()
+    var buf = [0u8; CHUNK]
+    var size: u64 = 0
+    loop {
+        const n = src.read(mut buf[..])?
+        if n == 0 {
+            break
+        }
+        h.update(buf[0..n])
+        dst.write(buf[0..n])?
+        size += n as u64
+    }
+    dst.sync_all()?
+    dst.close()?
+    Ok((hex(h.finish()[..]), size))
+}
+
 /// One of the store's job slots, held while a tool runs. Released when
 /// dropped, and by the kernel if the process dies, so a crash never leaks
 /// a slot.
@@ -143,10 +173,11 @@ impl Store {
             return Ok(digest)
         }
         const tmp = self.temp_path()
-        var f = File.create_new(tmp.as_str())?
-        f.write(data)?
-        f.sync_all()?
-        f.close()?
+        const written = write_staged(tmp.as_str(), data)
+        if written is Err(_) {
+            const _ = remove_file(tmp.as_str())
+        }
+        written?
         self.install(tmp.as_str(), digest.as_str(), 0o444)?
         Ok(digest)
     }
@@ -158,23 +189,13 @@ impl Store {
     /// same bytes as data and as a program are separate blobs.
     pub fn put_file(mut self, path: str, executable: bool) -> Result[(String, u64), Error] {
         const tmp = self.temp_path()
-        var src = File.open(path)?
-        var dst = File.create_new(tmp.as_str())?
-        var h = Sha256.new()
-        var buf = [0u8; CHUNK]
-        var size: u64 = 0
-        loop {
-            const n = src.read(mut buf[..])?
-            if n == 0 {
-                break
-            }
-            h.update(buf[0..n])
-            dst.write(buf[0..n])?
-            size += n as u64
+        // A failed copy, for example on a full disk, removes its staging
+        // file rather than leave it for collection.
+        const copied = copy_hashing(path, tmp.as_str())
+        if copied is Err(_) {
+            const _ = remove_file(tmp.as_str())
         }
-        dst.sync_all()?
-        dst.close()?
-        const digest = hex(h.finish()[..])
+        const (digest, size) = copied?
         const id = if executable { "{digest}.x" } else { digest }
         self.install(tmp.as_str(), id.as_str(), if executable { 0o555 } else { 0o444 })?
         Ok((id, size))
@@ -184,10 +205,14 @@ impl Store {
     /// Another process may publish the same digest first; its bytes are the
     /// same, so that is success.
     fn install(self, tmp: str, digest: str, mode: u32) -> Result[(), Error] {
-        set_permissions(tmp, mode)?
         const d = "{self.dir}/blobs/{bucket(digest)}"
-        mkdirs(d.as_str())?
-        const linked = hard_link(tmp, self.blob_path(digest).as_str())
+        var linked = set_permissions(tmp, mode)
+        if linked is Ok(()) {
+            linked = mkdirs(d.as_str())
+        }
+        if linked is Ok(()) {
+            linked = hard_link(tmp, self.blob_path(digest).as_str())
+        }
         remove_file(tmp)?
         match take linked {
             Ok(()) => Ok(()),

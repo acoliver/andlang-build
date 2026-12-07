@@ -131,6 +131,19 @@ waiting: if another collection is running or a build is publishing, it
 skips. A build never waits for collection, and a collection failure does
 not fail the build. `cache gc` still collects on demand.
 
+## A full disk
+
+`tests/diskfull` (`scripts/diskfull.sh`) puts the store on a 32 MiB volume
+made for the test: a disk image on macOS, a tmpfs on Linux. It fills the
+volume to 16, 96, 160, 224, 288, 352 and 416 KiB free and builds a change
+each time. At the lower levels the build fails in the compiler's own
+output or while storing a blob; at the higher ones it fits. After each,
+`cache verify` must find every blob intact, and once the filler is removed
+the next build must succeed, print the new value, find no damaged result
+and leave no staging files. The first run found that a blob whose copy
+into the store failed left its partial staging file behind; `put_file`
+and `put_bytes` now remove it.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It
@@ -150,5 +163,5 @@ them then read as damaged, and the next build remakes them.
   memory each uses.
 - Sharing slots with Cargo's jobserver once Cargo builds go through the
   store (#21).
-- Disk exhaustion and running with the free-space reserve breached are not
-  yet exercised by a test.
+- Collection does not yet run before a build when free space is below the
+  reserve; it runs after a build, every 5 minutes at most.
