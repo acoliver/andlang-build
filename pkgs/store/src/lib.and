@@ -58,6 +58,14 @@ pkg fn bucket(name: str) -> str {
     name[0..2]
 }
 
+/// A blob's name: a digest, or a digest plus `.x` for an executable.
+pkg fn is_blob_id(s: str) -> bool {
+    if s.len() == 66 && s.ends_with(".x") {
+        return is_digest(s[0..64])
+    }
+    is_digest(s)
+}
+
 pkg fn is_digest(s: str) -> bool {
     if s.len() != 64 {
         return false
@@ -90,8 +98,9 @@ impl Store {
 
     pub fn root(self) -> str { self.dir.as_str() }
 
-    /// Where the blob with `digest` lives. It is read-only; link or clone
-    /// it, never write to it.
+    /// Where the blob with id `digest` lives (a digest, or a digest plus
+    /// `.x` for an executable). It is read-only; link or clone it, never
+    /// write to it.
     pub fn blob_path(self, digest: str) -> String {
         "{self.dir}/blobs/{bucket(digest)}/{digest}"
     }
@@ -103,6 +112,14 @@ impl Store {
     fn temp_path(mut self) -> String {
         self.seq += 1
         "{self.dir}/tmp/{process.id()}-{wall_ns()}-{self.seq}"
+    }
+
+    /// A fresh path in the store's staging directory, on the same
+    /// filesystem as its blobs, for an action's working files. Nothing is
+    /// created; remove what you create, or collection removes it after the
+    /// grace period. `suffix` lets tools that infer a file type see one.
+    pub fn scratch_path(mut self, suffix: str) -> String {
+        "{self.temp_path()}{suffix}"
     }
 
     pub fn has_blob(self, digest: str) -> bool {
@@ -122,14 +139,16 @@ impl Store {
         f.write(data)?
         f.sync_all()?
         f.close()?
-        self.install(tmp.as_str(), digest.as_str())?
+        self.install(tmp.as_str(), digest.as_str(), 0o444)?
         Ok(digest)
     }
 
     /// Stores a copy of the file at `path`, hashing it as it is copied, and
-    /// returns its digest and size. The bytes stored are the bytes hashed,
-    /// even if the file changes during the copy.
-    pub fn put_file(mut self, path: str) -> Result[(String, u64), Error] {
+    /// returns its blob id and size. The bytes stored are the bytes hashed,
+    /// even if the file changes during the copy. An executable blob is
+    /// stored with execute permission under its digest plus `.x`, so the
+    /// same bytes as data and as a program are separate blobs.
+    pub fn put_file(mut self, path: str, executable: bool) -> Result[(String, u64), Error] {
         const tmp = self.temp_path()
         var src = File.open(path)?
         var dst = File.create_new(tmp.as_str())?
@@ -148,15 +167,16 @@ impl Store {
         dst.sync_all()?
         dst.close()?
         const digest = hex(h.finish()[..])
-        self.install(tmp.as_str(), digest.as_str())?
-        Ok((digest, size))
+        const id = if executable { "{digest}.x" } else { digest }
+        self.install(tmp.as_str(), id.as_str(), if executable { 0o555 } else { 0o444 })?
+        Ok((id, size))
     }
 
     /// Moves a complete, synced staging file into place as blob `digest`.
     /// Another process may publish the same digest first; its bytes are the
     /// same, so that is success.
-    fn install(self, tmp: str, digest: str) -> Result[(), Error] {
-        set_permissions(tmp, 0o444)?
+    fn install(self, tmp: str, digest: str, mode: u32) -> Result[(), Error] {
+        set_permissions(tmp, mode)?
         const d = "{self.dir}/blobs/{bucket(digest)}"
         mkdirs(d.as_str())?
         const linked = hard_link(tmp, self.blob_path(digest).as_str())
@@ -292,7 +312,7 @@ pkg fn manifest_of(text: str) -> Result[Manifest, String] {
         const size = int_field(item, "size")
         match (take name, take digest, size) {
             (Some(n), Some(d), Some(s)) => {
-                if !is_digest(d.as_str()) || s < 0 {
+                if !is_blob_id(d.as_str()) || s < 0 {
                     return Err("result names an invalid blob".to_string())
                 }
                 outputs.push(Output { name: n, digest: d, size: s as! u64 })

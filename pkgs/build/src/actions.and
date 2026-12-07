@@ -1,0 +1,283 @@
+// The two actions a build runs over today's compiler, each keyed on its
+// actual inputs and reused from the store:
+//
+//   emit-c   package graph + compiler identity + profile -> one C file
+//   cc-link  C file + C compiler identity + flags        -> executable
+//
+// These are coarse: any source change re-runs emit-c for the whole
+// program. Finer actions replace them as the compiler supplies interfaces
+// and read sets (acoliver/andlang#3, #4); the store and keys stay.
+
+import std.fs
+import sys.fs.{remove_file, remove_dir_all}
+import sys.proc.{Command}
+import sys.time.{Instant, wall_ns}
+import sha256.{digest_str, hex}
+import json.{Value}
+import store.{Store, Manifest, Output, Lookup, ProducerLock}
+import sys.os.{Error}
+import self.graph.{Graph, key_input}
+import self.toolchain.{Toolchain}
+
+/// Bump when the meaning of a key's inputs changes.
+const KEY_SCHEMA: i64 = 1
+
+/// What one action did, for the summary and the trace.
+pub struct Step {
+    pub kind: String
+    pub key: String
+    /// `hit`, `built`, or `waited` (another process built it meanwhile).
+    pub outcome: String
+    /// Why a stored result could not be used, if one existed.
+    pub damaged: String?
+    pub ns: u64
+    /// Blob ids of the outputs, in order.
+    pub outputs: List[Output]
+}
+
+/// A compile error or a tool failure: the text to show and the status to
+/// exit with.
+pub struct Failure {
+    pub message: String
+    pub status: i32
+}
+
+fn fail(message: str) -> Failure {
+    Failure { message: message.to_string(), status: 2 }
+}
+
+fn key_of(v: Value) -> String {
+    hex(digest_str(v.to_json().as_str())[..])
+}
+
+pub copy struct Profile {
+    pub release: bool
+    /// 0 none, 1 safety, 2 all; the compiler's defaults are 2 for debug and
+    /// 1 for release.
+    pub contracts: i32
+}
+
+impl Profile {
+    pub fn name(self) -> str { if self.release { "release" } else { "debug" } }
+}
+
+/// The emit-c key: everything the compiler reads to translate the program.
+pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
+    var v = Value.object()
+    v.set("schema", Value.Int(KEY_SCHEMA))
+    v.set("kind", Value.str("emit-c"))
+    v.set("toolchain", Value.str(tc.compiler_identity.as_str()))
+    v.set("release", Value.Bool(p.release))
+    v.set("packages", key_input(g))
+    key_of(v)
+}
+
+/// The C compiler flags, as the compiler itself uses them
+/// (compiler/src/driver.and `cc_flags`).
+pub fn cc_flags(p: Profile) -> List[String] {
+    var flags = List[String].new()
+    for f in ["-std=c11", "-g", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-w"] {
+        flags.push(f.to_string())
+    }
+    if p.release {
+        flags.push("-O2".to_string())
+    } else {
+        flags.push("-O1".to_string())
+        flags.push("-DAND_COUNT_ALLOCS".to_string())
+    }
+    flags.push("-DAND_CONTRACTS={p.contracts}")
+    flags
+}
+
+pub fn cc_link_key(c_blob: str, tc: Toolchain, p: Profile) -> String {
+    var flags = Value.array()
+    for f in cc_flags(p) {
+        flags.push(Value.str(f.as_str()))
+    }
+    var v = Value.object()
+    v.set("schema", Value.Int(KEY_SCHEMA))
+    v.set("kind", Value.str("cc-link"))
+    v.set("c", Value.str(c_blob))
+    v.set("cc", Value.str(tc.cc_identity.as_str()))
+    v.set("flags", take flags)
+    key_of(v)
+}
+
+enum Found {
+    Hit(Manifest),
+    Waited(Manifest),
+    Produce(ProducerLock, String?),
+}
+
+fn store_error(e: Error) -> Failure {
+    fail("build store: {e}")
+}
+
+/// A usable result for `key`, or the producer lock to make one. Waiting
+/// for another producer of the same key, then finding its result, is
+/// `Waited`.
+fn find_or_lock(st: Store, key: str) -> Result[Found, Failure] {
+    var damaged: String? = None
+    match st.lookup(key) {
+        Ok(.Hit(m)) => return Ok(Found.Hit(m)),
+        Ok(.Miss) => {},
+        Ok(.Damaged(why)) => { damaged = Some(why) },
+        Err(e) => return Err(store_error(e)),
+    }
+    const lock = match st.lock(key) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    match st.lookup(key) {
+        Ok(.Hit(m)) => Ok(Found.Waited(m)),
+        Ok(_) => Ok(Found.Produce(lock, damaged)),
+        Err(e) => Err(store_error(e)),
+    }
+}
+
+fn publish(mut st: Store, key: str, take outputs: List[Output]) -> Result[(), Failure] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(store_error(e)),
+    }
+    const m = Manifest { outputs, created_ns: wall_ns() }
+    match st.publish(key, m) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(store_error(e)),
+    }
+}
+
+fn step(kind: str, key: str, outcome: str, take damaged: String?, start: Instant, take outputs: List[Output]) -> Step {
+    Step { kind: kind.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged, ns: start.elapsed_ns(), outputs }
+}
+
+/// Runs `cmd`, which writes `out`; on failure, its diagnostics.
+fn run_tool(take cmd: Command, errors: str, what: str) -> Result[(), Failure] {
+    const exit = match cmd.stdin_from("/dev/null").stderr_to(errors).status() {
+        Ok(e) => e,
+        Err(e) => return Err(fail("cannot run {what}: {e}")),
+    }
+    const text = match fs.read_to_string(errors) {
+        Ok(t) => t,
+        Err(_) => String.new(),
+    }
+    const _ = remove_file(errors)
+    if exit.success() {
+        return Ok(())
+    }
+    const status = match exit.code {
+        Some(c) => c,
+        None => 2,
+    }
+    Err(Failure { message: if text.is_empty() { "{what} failed: {exit}" } else { text }, status })
+}
+
+/// The program as C, from the store or by running the compiler.
+pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile) -> Result[Step, Failure] {
+    const start = Instant.now()
+    const key = emit_c_key(g, tc, p)
+    var lock: ProducerLock? = None
+    var damaged: String? = None
+    match find_or_lock(st, key.as_str())? {
+        .Hit(m) => return Ok(step("emit-c", key.as_str(), "hit", None, start, take m.outputs)),
+        .Waited(m) => return Ok(step("emit-c", key.as_str(), "waited", None, start, take m.outputs)),
+        .Produce(l, why) => {
+            lock = Some(l)
+            damaged = why
+        },
+    }
+    // Tools may leave more than their output (clang -g on macOS writes a
+    // .dSYM bundle), so each run gets a directory that is removed whole.
+    const work = work_dir(mut st)?
+    const c_path = "{work}/program.c"
+    const errors = "{work}/stderr"
+    var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--error-format=short")
+    if p.release {
+        cmd = cmd.arg("--release")
+    }
+    cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(c_path.as_str())
+        .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
+    // The compiler reports paths relative to its working directory.
+    cmd = cmd.current_dir(g.packages[0].dir.as_str())
+    match run_tool(take cmd, errors.as_str(), "the compiler") {
+        Ok(()) => {},
+        Err(f) => {
+            const _ = remove_dir_all(work.as_str())
+            return Err(f)
+        },
+    }
+    const stored = st.put_file(c_path.as_str(), false)
+    const _ = remove_dir_all(work.as_str())
+    const (blob, size) = match take stored {
+        Ok(r) => r,
+        Err(e) => return Err(store_error(e)),
+    }
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "program.c".to_string(), digest: blob, size })
+    publish(mut st, key.as_str(), copy_outputs(outputs[..]))?
+    Ok(step("emit-c", key.as_str(), "built", take damaged, start, take outputs))
+}
+
+/// The executable from the C file `c_blob`, from the store or by running
+/// the C compiler.
+pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile) -> Result[Step, Failure] {
+    const start = Instant.now()
+    const key = cc_link_key(c_blob, tc, p)
+    var lock: ProducerLock? = None
+    var damaged: String? = None
+    match find_or_lock(st, key.as_str())? {
+        .Hit(m) => return Ok(step("cc-link", key.as_str(), "hit", None, start, take m.outputs)),
+        .Waited(m) => return Ok(step("cc-link", key.as_str(), "waited", None, start, take m.outputs)),
+        .Produce(l, why) => {
+            lock = Some(l)
+            damaged = why
+        },
+    }
+    const work = work_dir(mut st)?
+    const exe = "{work}/program"
+    const errors = "{work}/stderr"
+    var cmd = Command.new(tc.cc[0].as_str())
+    var i: usize = 1
+    while i < tc.cc.len() {
+        cmd = cmd.arg(tc.cc[i].as_str())
+        i += 1
+    }
+    for f in cc_flags(p) {
+        cmd = cmd.arg(f.as_str())
+    }
+    // The C blob is read in place; cc only reads it.
+    cmd = cmd.arg("-x").arg("c").arg(st.blob_path(c_blob).as_str()).arg("-o").arg(exe.as_str()).arg("-lm")
+    match run_tool(take cmd, errors.as_str(), "the C compiler") {
+        Ok(()) => {},
+        Err(f) => {
+            const _ = remove_dir_all(work.as_str())
+            return Err(f)
+        },
+    }
+    const stored = st.put_file(exe.as_str(), true)
+    const _ = remove_dir_all(work.as_str())
+    const (blob, size) = match take stored {
+        Ok(r) => r,
+        Err(e) => return Err(store_error(e)),
+    }
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "program".to_string(), digest: blob, size })
+    publish(mut st, key.as_str(), copy_outputs(outputs[..]))?
+    Ok(step("cc-link", key.as_str(), "built", take damaged, start, take outputs))
+}
+
+fn copy_outputs(outputs: [Output]) -> List[Output] {
+    var out = List[Output].new()
+    for o in outputs {
+        out.push(Output { name: o.name.clone(), digest: o.digest.clone(), size: o.size })
+    }
+    out
+}
+
+fn work_dir(mut st: Store) -> Result[String, Failure] {
+    const dir = st.scratch_path(".work")
+    match fs.create_dir_all(dir.as_str()) {
+        Ok(()) => Ok(dir),
+        Err(e) => Err(fail("build store: create {dir}: {e}")),
+    }
+}

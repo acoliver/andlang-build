@@ -2,7 +2,7 @@
 // rules as Go's os.UserCacheDir).
 
 import std.env
-import self.os.{Error, last_error, EILSEQ}
+import self.os.{Error, last_error, cpath, EILSEQ}
 
 /// The per-user cache directory for `os` (as `env.target_os()` names it),
 /// given the relevant environment values, or `None` if they do not
@@ -67,4 +67,25 @@ pub fn absolute(path: str, base: str) -> String {
         return path.to_string()
     }
     if base.ends_with("/") { "{base}{path}" } else { "{base}/{path}" }
+}
+
+extern "C" {
+    fn realpath(path: *u8, resolved: *mut u8) -> *mut u8
+    fn free(p: *mut u8)
+}
+
+/// `path` as an absolute path with `.`, `..` and symbolic links resolved.
+/// The path must exist.
+pub fn canonical(path: str) -> Result[String, Error] {
+    const c = cpath(path, "realpath")?
+    const r = unsafe { realpath(c.as_ptr(), std.ptr.null[u8]()) }
+    if r.is_null() {
+        return Err(last_error("realpath {path}"))
+    }
+    const s = unsafe { CStr.from_ptr(r) }.to_string()
+    unsafe { free(r) }
+    match take s {
+        Some(text) => Ok(text),
+        None => Err(Error.new(EILSEQ, "realpath {path}: the result is not UTF-8")),
+    }
 }

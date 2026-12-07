@@ -1,0 +1,223 @@
+// The first reviewable result of acoliver/andlang#18, as an executable
+// check: a two-package application built in two directories through one
+// store, a private edit proven by its output, a deleted worktree view
+// rebuilt from the store, a reverted edit, and a clean-store oracle. It
+// prints what each build did and the physical bytes involved, and exits 1
+// on the first expectation that fails.
+//
+//   first_result TOOL
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/first-result.sh does this).
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{metadata, symlink_metadata, read_dir, remove_dir_all}
+import sys.proc.{Command}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+fn lib_source(secret: i32) -> String {
+    "// A private value: changing it changes no signature.\nfn secret() -> i32 {{ {secret} }}\n\npub fn answer() -> i32 {{\n    secret() + 1\n}}\n"
+}
+
+fn make_app(dir: str) {
+    write("{dir}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{dir}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    write("{dir}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{dir}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+}
+
+/// What one build reported: the outcome and key of each action.
+struct Built {
+    status: i32
+    outcomes: List[String]
+    keys: List[String]
+    blobs: List[String]
+    total_ms: i64
+}
+
+fn build(c: Ctx, app: str, store: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
+        .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var b = Built { status: if exit.success() { 0 } else { 1 }, outcomes: List.new(), keys: List.new(), blobs: List.new(), total_ms: 0 }
+    if !exit.success() {
+        println("  build failed:\n{fs.read_to_string(err.as_str()).unwrap()}")
+        return b
+    }
+    const text_of_trace = fs.read_to_string("{app}/target/andl/debug/build.json".as_str()).unwrap()
+    const trace = parse(text_of_trace.as_str()).unwrap()
+    const total = trace.get("total_ns").unwrap()
+    b.total_ms = total.as_i64().unwrap() / 1_000_000
+    const steps_v = trace.get("steps").unwrap()
+    const steps = steps_v.as_array().unwrap()
+    for s in steps {
+        b.outcomes.push(field(s, "outcome"))
+        b.keys.push(field(s, "key"))
+        const outputs_v = s.get("outputs").unwrap()
+        const outs = outputs_v.as_array().unwrap()
+        b.blobs.push(field(outs[0], "blob"))
+    }
+    println("  build {app}: emit-c {b.outcomes[0]}, cc-link {b.outcomes[1]}, {b.total_ms} ms")
+    b
+}
+
+fn field(v: Value, k: str) -> String {
+    const f = v.get(k).unwrap()
+    f.as_str().unwrap().to_string()
+}
+
+fn outcomes(b: Built) -> String {
+    b.outcomes.join(",")
+}
+
+fn run(c: Ctx, app: str) -> String {
+    const out = "{c.work}/run.stdout"
+    Command.new("{app}/target/andl/debug/app".as_str()).stdout_to(out.as_str()).status().unwrap()
+    fs.read_to_string(out.as_str()).unwrap().as_str().trim().to_string()
+}
+
+fn inode(path: str) -> (u64, u64) {
+    const m = metadata(path).unwrap()
+    (m.dev, m.ino)
+}
+
+/// Allocated bytes under each root, counting a file reachable by several
+/// hard links once.
+fn physical(roots: [String]) -> u64 {
+    var seen = List[(u64, u64)].new()
+    var total: u64 = 0
+    for r in roots {
+        total += walk(r.as_str(), mut seen)
+    }
+    total
+}
+
+fn walk(path: str, mut seen: List[(u64, u64)]) -> u64 {
+    const m = symlink_metadata(path).unwrap()
+    if m.is_dir() {
+        var total = m.allocated_bytes()
+        for name in read_dir(path).unwrap() {
+            total += walk("{path}/{name}".as_str(), mut seen)
+        }
+        return total
+    }
+    for s in seen {
+        if s.0 == m.dev && s.1 == m.ino {
+            return 0
+        }
+    }
+    seen.push((m.dev, m.ino))
+    m.allocated_bytes()
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 2 {
+        eprintln("usage: first_result ANDLANG_BUILD")
+        process.exit(2)
+    }
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-first-result-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    var failed: u64 = 0
+    const store = "{work}/store"
+    const a = "{work}/a/app"
+    const b = "{work}/b/app"
+    make_app(a.as_str())
+    make_app(b.as_str())
+
+    println("1. Build checkout A into an empty store")
+    const a1 = build(c, a.as_str(), store.as_str())
+    expect(mut failed, outcomes(a1) == "built,built", "both actions ran")
+    expect(mut failed, run(c, a.as_str()) == "answer 42", "A prints answer 42")
+
+    println("2. Build checkout B, the same sources in another directory")
+    const b1 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, outcomes(b1) == "hit,hit", "both actions reused from the store")
+    expect(mut failed, b1.keys.join(",") == a1.keys.join(","), "same action keys in both directories")
+    const exe_a = "{a}/target/andl/debug/app"
+    const exe_b = "{b}/target/andl/debug/app"
+    const blob = "{store}/v1/blobs/{b1.blobs[1].as_str()[0..2]}/{b1.blobs[1]}"
+    expect(mut failed, inode(exe_a.as_str()) == inode(exe_b.as_str()) && inode(exe_b.as_str()) == inode(blob.as_str()), "one physical executable: both views link the store blob")
+
+    println("3. Change a private value in B's dependency")
+    write("{b}/lib/src/lib.and".as_str(), lib_source(99).as_str())
+    const b2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, outcomes(b2) == "built,built", "the edit re-ran both actions (coarse actions; #3 will narrow this)")
+    expect(mut failed, run(c, b.as_str()) == "answer 100", "B prints answer 100: the new value was used")
+    expect(mut failed, run(c, a.as_str()) == "answer 42", "A still prints answer 42")
+
+    println("4. Delete B's local view and rebuild from the store")
+    remove_dir_all("{b}/target".as_str()).unwrap()
+    const b3 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, outcomes(b3) == "hit,hit", "nothing recompiled")
+    expect(mut failed, run(c, b.as_str()) == "answer 100", "B still prints answer 100")
+
+    println("5. Revert the edit in B")
+    write("{b}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const b4 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, outcomes(b4) == "hit,hit", "the reverted sources hit A's results")
+    expect(mut failed, b4.keys.join(",") == a1.keys.join(","), "and have A's keys")
+    expect(mut failed, run(c, b.as_str()) == "answer 42", "B prints answer 42 again")
+
+    println("6. Clean-build oracle: B again into a second, empty store")
+    const fresh = "{work}/fresh-store"
+    const o = build(c, b.as_str(), fresh.as_str())
+    expect(mut failed, outcomes(o) == "built,built", "everything built from scratch")
+    expect(mut failed, o.blobs[0] == b4.blobs[0], "the same C as the warm build")
+    if o.blobs[1] == b4.blobs[1] {
+        println("  ok    the same executable bytes as the warm build")
+    } else {
+        println("  note  executable bytes differ from the warm build (the C compiler or linker is not deterministic here)")
+    }
+    expect(mut failed, run(c, b.as_str()) == "answer 42", "and the same behavior")
+
+    println("7. Physical bytes (allocated blocks; a hard-linked file counted once)")
+    var store_only = List[String].new()
+    store_only.push(store.clone())
+    var with_views = List[String].new()
+    with_views.push(store.clone())
+    with_views.push("{a}/target")
+    with_views.push("{b}/target")
+    const s = physical(store_only[..])
+    const sv = physical(with_views[..])
+    println("  shared store                       {s} bytes")
+    println("  added by the two worktree views    {sv - s} bytes (directories and build.json; the executables are links)")
+
+    if failed == 0 {
+        println("\nall expectations met")
+        remove_dir_all(work.as_str()).unwrap()
+        process.exit(0)
+    }
+    println("\n{failed} expectations failed; work left in {work}")
+    process.exit(1)
+}

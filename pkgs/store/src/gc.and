@@ -7,7 +7,7 @@
 // belong to a producer that has stored outputs but not yet published.
 
 import std.fs
-import sys.fs.{File, metadata, read_dir, remove_file, available_space}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space}
 import sys.os.{Error}
 import self.lib.{Store, manifest_of}
 
@@ -167,15 +167,29 @@ fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i6
     u
 }
 
+// Staging holds files and, for actions whose tools leave more than their
+// output, whole directories.
 fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
     var out = List[(String, u64, i64)].new()
     const root = "{s.dir}/tmp"
     for name in listing(root.as_str())? {
         const path = "{root}/{name}"
-        const m = metadata(path.as_str())?
-        out.push((path, m.allocated_bytes(), m.modified_ns))
+        const m = symlink_metadata(path.as_str())?
+        const bytes = allocated_under(path.as_str())?
+        out.push((path, bytes, m.modified_ns))
     }
     Ok(out)
+}
+
+fn allocated_under(path: str) -> Result[u64, Error] {
+    const m = symlink_metadata(path)?
+    var total = m.allocated_bytes()
+    if m.is_dir() {
+        for name in read_dir(path)? {
+            total += allocated_under("{path}/{name}".as_str())?
+        }
+    }
+    Ok(total)
 }
 
 /// What the store holds now.
@@ -257,7 +271,7 @@ pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[R
         if now_ns - t.2 >= policy.grace_ns {
             report.removed_staging += 1
             if !dry_run {
-                remove_file(t.0.as_str())?
+                remove_dir_all(t.0.as_str())?
             }
         }
     }

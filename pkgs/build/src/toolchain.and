@@ -1,0 +1,121 @@
+// The tools a build uses and their identities. An identity goes into
+// every key the tool's output depends on, so a new compiler, standard
+// library, runtime or C compiler produces new results instead of reusing
+// old ones.
+//
+// The compiler is named by ANDLANG_COMPILER, and it finds std and the
+// runtime through ANDLANG_STD_DIR and ANDLANG_RUNTIME_DIR until it can find
+// them itself (acoliver/andlang#26).
+
+import std.env
+import std.fs
+import sys.fs.{read_dir, read_bytes, remove_file}
+import sys.proc.{Command}
+import sha256.{Sha256, digest, digest_str, hex}
+import json.{Value}
+
+pub struct Toolchain {
+    pub compiler: String
+    pub std_dir: String
+    pub runtime_dir: String
+    /// The C compiler command, `CC` split at spaces, or `cc`.
+    pub cc: List[String]
+    /// Digest of the compiler, std and runtime digests, for keys.
+    pub compiler_identity: String
+    /// Digest of the C compiler command and its `--version` output.
+    pub cc_identity: String
+}
+
+fn required(name: str) -> Result[String, String] {
+    match env.get(name) {
+        Some(v) => if v.is_empty() { Err("{name} is empty") } else { Ok(v) },
+        None => Err("{name} is not set: it names the Andlang compiler setup to use"),
+    }
+}
+
+fn digest_of(path: str) -> Result[String, String] {
+    match read_bytes(path) {
+        Ok(b) => Ok(hex(digest(b[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Every file in `dir` with `suffix`, as [name, digest] pairs.
+fn directory_identity(dir: str, suffix: str) -> Result[Value, String] {
+    var out = Value.array()
+    const names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        if name.as_str().ends_with(suffix) {
+            var pair = Value.array()
+            pair.push(Value.str(name.as_str()))
+            const d = digest_of("{dir}/{name}".as_str())?
+            pair.push(Value.str(d.as_str()))
+            out.push(take pair)
+        }
+    }
+    Ok(out)
+}
+
+fn cc_words() -> List[String] {
+    var words = List[String].new()
+    if env.get("CC") is Some(v) {
+        for w in v.as_str().split(" ") {
+            if !w.is_empty() {
+                words.push(w.to_string())
+            }
+        }
+    }
+    if words.is_empty() {
+        words.push("cc".to_string())
+    }
+    words
+}
+
+/// The C compiler's identity: its command and what it says it is.
+fn cc_identity(cc: [String], scratch: str) -> Result[String, String] {
+    var cmd = Command.new(cc[0].as_str())
+    var i: usize = 1
+    while i < cc.len() {
+        cmd = cmd.arg(cc[i].as_str())
+        i += 1
+    }
+    const status = match cmd.arg("--version").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status() {
+        Ok(s) => s,
+        Err(e) => return Err("cannot run the C compiler `{cc[0]}`: {e} (set CC to choose another)"),
+    }
+    const text = match fs.read_to_string(scratch) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read `{cc[0]} --version` output: {e}"),
+    }
+    const _ = remove_file(scratch)
+    if !status.success() {
+        return Err("`{cc[0]} --version` failed: {status}")
+    }
+    var h = Sha256.new()
+    for w in cc {
+        h.update_str(w.as_str())
+        h.update_str("\n")
+    }
+    h.update_str(text.as_str())
+    Ok(hex(h.finish()[..]))
+}
+
+/// The toolchain this process is configured with. `scratch` is a path the
+/// C compiler's version can be written to.
+pub fn detect(scratch: str) -> Result[Toolchain, String] {
+    const compiler = required("ANDLANG_COMPILER")?
+    const std_dir = required("ANDLANG_STD_DIR")?
+    const runtime_dir = required("ANDLANG_RUNTIME_DIR")?
+    var identity = Value.object()
+    const compiler_digest = digest_of(compiler.as_str())?
+    identity.set("compiler", Value.str(compiler_digest.as_str()))
+    identity.set("std", directory_identity(std_dir.as_str(), ".and")?)
+    identity.set("runtime", directory_identity(runtime_dir.as_str(), ".h")?)
+    const cc = cc_words()
+    const cc_id = cc_identity(cc[..], scratch)?
+    const id = hex(digest_str(identity.to_json().as_str())[..])
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id })
+}

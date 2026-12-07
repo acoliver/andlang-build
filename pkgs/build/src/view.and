@@ -1,0 +1,90 @@
+// Outputs as the worktree sees them: a name under `target/andl/<profile>/`
+// that refers to a store blob. The worktree holds no copy of its own when
+// it can avoid one.
+//
+// A hard link is preferred: no new bytes, and the blob is read-only, so the
+// view cannot be used to change shared data. Across filesystems a
+// copy-on-write clone is tried, then a plain copy, which is reported
+// because those bytes belong to the worktree, not the store.
+
+import std.fs
+import std.path
+import std.process
+import sys.fs.{metadata, hard_link, clone_file, rename_file, remove_file, set_permissions}
+import store.{Store}
+
+/// How a view was made.
+pub enum Made {
+    /// The view already referred to this blob.
+    Unchanged,
+    Linked,
+    Cloned,
+    /// A copy of `u64` bytes the worktree owns.
+    Copied(u64),
+}
+
+impl Display for Made {
+    fn fmt(self, mut f: Formatter) -> Result[(), FmtError] {
+        match self {
+            .Unchanged => f.write_str("unchanged"),
+            .Linked => f.write_str("linked"),
+            .Cloned => f.write_str("cloned"),
+            .Copied(n) => f.write_str("copied {n} bytes"),
+        }
+    }
+}
+
+/// Makes `dest` refer to blob `id`, replacing what was there atomically so
+/// a running program keeps the file it opened.
+pub fn materialize(mut st: Store, id: str, dest: str) -> Result[Made, String] {
+    const blob = st.blob_path(id)
+    const b = match metadata(blob.as_str()) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    if metadata(dest) is Ok(d) && d.dev == b.dev && d.ino == b.ino {
+        return Ok(Made.Unchanged)
+    }
+    if path.parent(dest) is Some(dir) && !dir.is_empty() {
+        match fs.create_dir_all(dir) {
+            Ok(()) => {},
+            Err(e) => return Err("create {dir}: {e}"),
+        }
+    }
+    const tmp = "{dest}.tmp{process.id()}"
+    const _ = remove_file(tmp.as_str())
+    var made = Made.Linked
+    match hard_link(blob.as_str(), tmp.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            if !e.is_cross_device() {
+                return Err("{e}")
+            }
+            made = copy_across(blob.as_str(), tmp.as_str(), b.permissions, b.len)?
+        },
+    }
+    match rename_file(tmp.as_str(), dest) {
+        Ok(()) => Ok(made),
+        Err(e) => {
+            const _ = remove_file(tmp.as_str())
+            Err("{e}")
+        },
+    }
+}
+
+fn copy_across(blob: str, tmp: str, permissions: u32, len: u64) -> Result[Made, String] {
+    match clone_file(blob, tmp) {
+        Ok(()) => return Ok(Made.Cloned),
+        Err(e) => if !e.is_unsupported() && !e.is_cross_device() {
+            return Err("{e}")
+        },
+    }
+    match fs.copy_file(blob, tmp) {
+        Ok(()) => {},
+        Err(e) => return Err("copy {blob} to {tmp}: {e}"),
+    }
+    match set_permissions(tmp, permissions) {
+        Ok(()) => Ok(Made.Copied(len)),
+        Err(e) => Err("{e}"),
+    }
+}

@@ -1,0 +1,68 @@
+# Build driver v0: two coarse actions over today's compiler
+
+Status: implemented in `pkgs/build` and `cmd/andlang-build`; checked by
+`tests/first-result` (`scripts/first-result.sh`, run in CI).
+
+The compiler today offers one stable product to an outside driver: `andlang
+emit-c PACKAGE -o FILE`, a self-contained C translation unit for the whole
+program with the runtime included. v0 builds on that and nothing else, so
+that the store, keys, views and traces can be exercised now and keep their
+shape when finer actions arrive (acoliver/andlang#3, #4).
+
+## Actions
+
+| Action | Key inputs | Output |
+|---|---|---|
+| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | `program.c` |
+| `cc-link` | key schema; the C blob; digest of the C compiler command and its `--version` output; the flags | `program`, stored executable |
+
+Keys contain no absolute paths, checkout names, times or Git state. The
+same sources in two directories give the same keys, which the first-result
+check asserts. `emit-c` output was checked to be byte-identical across
+checkout directories before relying on this.
+
+The flags are the compiler's own (`compiler/src/driver.and` `cc_flags`):
+`-std=c11 -g -fno-strict-aliasing -fwrapv -ffp-contract=off -w`, then `-O1
+-DAND_COUNT_ALLOCS` for debug or `-O2` for release, then
+`-DAND_CONTRACTS=2` for debug or `1` for release.
+
+## Running an action
+
+Look up the key; on a hit, use it. Otherwise take the key's producer lock,
+look up again (another process may have finished meanwhile; reported as
+`waited`), run the tool in a fresh directory under the store's staging
+area, store the output, then publish under the store's shared GC guard.
+The tool's working directory is removed whole afterwards: `clang -g` on
+macOS leaves a `.dSYM` bundle beside the executable.
+
+A compile error is printed with the compiler's exit status and nothing is
+stored.
+
+## Views and traces
+
+The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,
+replacing any previous view by rename. Across filesystems it is cloned,
+then copied; a copy is reported because its bytes belong to the worktree.
+`build.json` beside it records the store, every action's key, outcome,
+time and output blobs, and how the view was made. `andlang-build explain`
+prints it.
+
+## Known limits of v0
+
+- Any source change re-runs `emit-c` for the whole program and the C
+  compile and link. The store and keys are ready for finer actions; the
+  compiler does not yet expose interfaces or read sets.
+- Libraries named by `@link` are not reported by `emit-c`, so programs that
+  link native libraries are not supported yet.
+- `andlang test` has no `emit-c` equivalent, so tests cannot go through the
+  store yet.
+- On macOS the executable embeds the path of the C compiler's temporary
+  object file in its debug map, so two builds of the same C differ in a few
+  bytes. Keys are unaffected (they are computed from inputs), but the
+  clean-build oracle compares behavior and C rather than executable bytes
+  until compile and link are split with stable object paths.
+- The `.dSYM` debug bundle is discarded, so stored executables are not yet
+  debuggable on macOS.
+- A warm no-op build takes about 40 ms, mostly hashing the 4 MB compiler
+  binary and running `cc --version`. Both can be cached by file identity
+  later.

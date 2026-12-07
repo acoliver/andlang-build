@@ -1,0 +1,193 @@
+// The package graph of a build: the root package and its path
+// dependencies (spec section 9.5), each with its manifest and source files
+// hashed. Packages are numbered in depth-first manifest order from the
+// root, so the numbering is the same in every checkout.
+
+import std.fs
+import json.{Value}
+import toml.{parse as parse_toml}
+import sys.fs.{read_dir, metadata, read_bytes}
+import sys.dirs.{canonical}
+import sha256.{digest, hex}
+
+pub struct SourceFile {
+    /// Relative to the package directory, `/`-separated.
+    pub path: String
+    pub digest: String
+}
+
+pub struct Dep {
+    pub alias: String
+    /// Index into `Graph.packages`.
+    pub package: usize
+}
+
+pub struct Package {
+    pub name: String
+    /// Canonical absolute directory. Not part of any key.
+    pub dir: String
+    pub manifest_digest: String
+    pub files: List[SourceFile]
+    pub deps: List[Dep]
+}
+
+pub struct Graph {
+    /// `packages[0]` is the root.
+    pub packages: List[Package]
+}
+
+fn file_digest(path: str) -> Result[String, String] {
+    match read_bytes(path) {
+        Ok(bytes) => Ok(hex(digest(bytes[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The `.and` files under `dir`, as paths relative to `base`, in sorted
+/// order.
+fn sources(base: str, rel: str, mut out: List[SourceFile]) -> Result[(), String] {
+    const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
+    const names = match read_dir(dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        const child_rel = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        const child = "{base}/{child_rel}"
+        const m = match metadata(child.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            sources(base, child_rel.as_str(), mut out)?
+        } else if name.as_str().ends_with(".and") {
+            out.push(SourceFile { path: child_rel, digest: file_digest(child.as_str())? })
+        }
+    }
+    Ok(())
+}
+
+fn manifest(dir: str) -> Result[Value, String] {
+    const path = "{dir}/andlang.toml"
+    const text = match fs.read_to_string(path.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("{path}: {e}"),
+    }
+    match parse_toml(text.as_str()) {
+        Ok(v) => Ok(v),
+        Err(e) => Err("{path}: {e}"),
+    }
+}
+
+fn package_name(m: Value, dir: str) -> Result[String, String] {
+    match m.get("package") {
+        Some(p) => match p.get("name") {
+            Some(n) => match n.as_str() {
+                Some(s) => Ok(s.to_string()),
+                None => Err("{dir}/andlang.toml: [package] name is not a string"),
+            },
+            None => Err("{dir}/andlang.toml: [package] has no name"),
+        },
+        None => Err("{dir}/andlang.toml: no [package] table"),
+    }
+}
+
+/// The dependencies a manifest declares, as (alias, directory) pairs.
+fn declared_deps(m: Value, dir: str) -> Result[List[(String, String)], String] {
+    var out = List[(String, String)].new()
+    const table = match m.get("dependencies") {
+        Some(t) => t,
+        None => return Ok(out),
+    }
+    const members = match table.as_object() {
+        Some(ms) => ms,
+        None => return Err("{dir}/andlang.toml: [dependencies] is not a table"),
+    }
+    for member in members {
+        const path = match member.value.get("path") {
+            Some(p) => match p.as_str() {
+                Some(s) => s.to_string(),
+                None => return Err("{dir}/andlang.toml: dependency `{member.key}`: path is not a string"),
+            },
+            None => return Err("{dir}/andlang.toml: dependency `{member.key}`: only path dependencies are supported"),
+        }
+        const target = if path.as_str().starts_with("/") { path.clone() } else { "{dir}/{path}" }
+        out.push((member.key.clone(), target))
+    }
+    Ok(out)
+}
+
+/// Loads the graph rooted at the package in `dir`.
+pub fn load(dir: str) -> Result[Graph, String] {
+    var g = Graph { packages: List.new() }
+    var stack = List[String].new()
+    const root = match canonical(dir) {
+        Ok(c) => c,
+        Err(e) => return Err("{e}"),
+    }
+    visit(mut g, mut stack, root.as_str())?
+    Ok(g)
+}
+
+fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, String] {
+    for s in stack {
+        if s.as_str() == dir {
+            return Err("package cycle through {dir}")
+        }
+    }
+    var i: usize = 0
+    while i < g.packages.len() {
+        if g.packages[i].dir.as_str() == dir {
+            return Ok(i)
+        }
+        i += 1
+    }
+    const m = manifest(dir)?
+    const index = g.packages.len()
+    var files = List[SourceFile].new()
+    sources("{dir}/src".as_str(), "", mut files)?
+    g.packages.push(Package {
+        name: package_name(m, dir)?, dir: dir.to_string(),
+        manifest_digest: file_digest("{dir}/andlang.toml".as_str())?, files, deps: List.new(),
+    })
+    stack.push(dir.to_string())
+    for d in declared_deps(m, dir)? {
+        const target = match canonical(d.1.as_str()) {
+            Ok(c) => c,
+            Err(e) => return Err("{dir}/andlang.toml: dependency `{d.0}`: {e}"),
+        }
+        const dep = visit(mut g, mut stack, target.as_str())?
+        g.packages[index].deps.push(Dep { alias: d.0.clone(), package: dep })
+    }
+    const _ = stack.pop()
+    Ok(index)
+}
+
+/// The graph's contribution to an action key: everything the compiler
+/// reads from the packages, and nothing about where they are on disk.
+pub fn key_input(g: Graph) -> Value {
+    var packages = Value.array()
+    for p in g.packages {
+        var files = Value.array()
+        for f in p.files {
+            var pair = Value.array()
+            pair.push(Value.str(f.path.as_str()))
+            pair.push(Value.str(f.digest.as_str()))
+            files.push(take pair)
+        }
+        var deps = Value.array()
+        for d in p.deps {
+            var pair = Value.array()
+            pair.push(Value.str(d.alias.as_str()))
+            pair.push(Value.Int(d.package as! i64))
+            deps.push(take pair)
+        }
+        var v = Value.object()
+        v.set("name", Value.str(p.name.as_str()))
+        v.set("manifest", Value.str(p.manifest_digest.as_str()))
+        v.set("files", take files)
+        v.set("deps", take deps)
+        packages.push(take v)
+    }
+    packages
+}

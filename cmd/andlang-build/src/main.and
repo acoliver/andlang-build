@@ -1,0 +1,360 @@
+// andlang-build: builds a package through the shared store.
+//
+//   andlang-build build [--release] [--cache-dir DIR] [PACKAGE]
+//   andlang-build run   [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]
+//   andlang-build explain [--release] [PACKAGE]
+//   andlang-build cache status [--cache-dir DIR]
+//   andlang-build cache gc [--cache-dir DIR] [--max-bytes N] [--dry-run]
+//
+// PACKAGE is a package directory, the current directory by default. The
+// compiler is named by ANDLANG_COMPILER, with ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR (scripts/andlang-build in this repository sets all
+// three). The program is linked from the store to
+// PACKAGE/target/andl/<profile>/<package name>, and what each action did is
+// written beside it in build.json.
+
+import std.env
+import std.fs
+import std.process
+import sys.proc.{Command, environment}
+import sys.time.{Instant, wall_ns}
+import json.{Value, parse}
+import store.{Store, Output}
+import store.location.{default_root}
+import store.gc.{Policy, Usage, Report, usage, collect}
+import build.graph.{load}
+import build.toolchain.{detect}
+import build.actions.{Profile, Step, Failure, emit_c, cc_link}
+import build.view.{materialize}
+
+const USAGE: str = "usage: andlang-build build|run|explain [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc [--cache-dir DIR] [--max-bytes N] [--dry-run]"
+
+struct Options {
+    command: String
+    sub: String
+    release: bool
+    cache_dir: String?
+    package: String
+    max_bytes: u64?
+    dry_run: bool
+    run_args: List[String]
+}
+
+fn parse_options(args: [String]) -> Result[Options, String] {
+    var o = Options {
+        command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
+        max_bytes: None, dry_run: false, run_args: List.new(),
+    }
+    var have_package = false
+    var k: usize = 1
+    while k < args.len() {
+        const a = args[k].as_str()
+        k += 1
+        if a == "--release" {
+            o.release = true
+        } else if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--cache-dir" || a == "--max-bytes" {
+            if k >= args.len() {
+                return Err("`{a}` needs a value")
+            }
+            const v = args[k].clone()
+            k += 1
+            if a == "--cache-dir" {
+                o.cache_dir = Some(v)
+            } else {
+                o.max_bytes = Some(parse_u64(v.as_str())?)
+            }
+        } else if a == "--" {
+            while k < args.len() {
+                o.run_args.push(args[k].clone())
+                k += 1
+            }
+        } else if a.starts_with("-") {
+            return Err("unknown option `{a}`")
+        } else if o.command.is_empty() {
+            o.command = a.to_string()
+        } else if o.command.as_str() == "cache" && o.sub.is_empty() {
+            o.sub = a.to_string()
+        } else if !have_package {
+            o.package = a.to_string()
+            have_package = true
+        } else {
+            return Err("unexpected argument `{a}`")
+        }
+    }
+    if o.command.is_empty() {
+        return Err("no command given".to_string())
+    }
+    Ok(o)
+}
+
+fn parse_u64(s: str) -> Result[u64, String] {
+    var v: u64 = 0
+    if s.is_empty() {
+        return Err("`{s}` is not a number of bytes")
+    }
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return Err("`{s}` is not a number of bytes")
+        }
+        const times_ten = match v.checked_mul(10) {
+            Some(x) => x,
+            None => return Err("`{s}` is too large"),
+        }
+        v = match times_ten.checked_add((b - 0x30) as u64) {
+            Some(x) => x,
+            None => return Err("`{s}` is too large"),
+        }
+    }
+    Ok(v)
+}
+
+fn open_store(o: Options) -> Result[Store, String] {
+    const flag = match o.cache_dir {
+        Some(d) => Some(d.clone()),
+        None => None,
+    }
+    const root = default_root(take flag, None)?
+    match Store.open(root.as_str()) {
+        Ok(s) => Ok(s),
+        Err(e) => Err("build store: {e}"),
+    }
+}
+
+fn seconds(ns: u64) -> String {
+    const ms = ns / 1_000_000
+    "{ms / 1000}.{(ms % 1000) / 100}{(ms % 100) / 10}{ms % 10}s"
+}
+
+fn show_step(s: Step) {
+    var line = "{s.kind}"
+    while line.len() < 9 {
+        line.push(' ')
+    }
+    line.push_str(s.outcome.as_str())
+    while line.len() < 17 {
+        line.push(' ')
+    }
+    line.push_str("{seconds(s.ns)}  {s.key.as_str()[0..12]}")
+    for o in s.outputs {
+        line.push_str("  {o.name} {o.size} bytes")
+    }
+    eprintln(line)
+    if s.damaged is Some(why) {
+        eprintln("         rebuilt because the stored result was damaged: {why}")
+    }
+}
+
+fn step_json(s: Step) -> Value {
+    var outputs = Value.array()
+    for o in s.outputs {
+        var v = Value.object()
+        v.set("name", Value.str(o.name.as_str()))
+        v.set("blob", Value.str(o.digest.as_str()))
+        v.set("size", Value.Int(o.size as! i64))
+        outputs.push(take v)
+    }
+    var v = Value.object()
+    v.set("kind", Value.str(s.kind.as_str()))
+    v.set("key", Value.str(s.key.as_str()))
+    v.set("outcome", Value.str(s.outcome.as_str()))
+    v.set("damaged", match s.damaged {
+        Some(why) => Value.str(why.as_str()),
+        None => Value.Null,
+    })
+    v.set("ns", Value.Int(s.ns as! i64))
+    v.set("outputs", take outputs)
+    v
+}
+
+fn failed(f: Failure) -> i32 {
+    eprint(f.message)
+    if !f.message.as_str().ends_with("\n") {
+        eprintln("")
+    }
+    f.status
+}
+
+/// Builds the package; the path of its program, or the exit status.
+fn build(o: Options) -> Result[String, i32] {
+    const start = Instant.now()
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
+    const g = match load(o.package.as_str()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
+    const tc = match detect(st.scratch_path(".cc-version").as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
+    const p = Profile { release: o.release, contracts: if o.release { 1 } else { 2 } }
+    const c = match emit_c(mut st, g, tc, p) {
+        Ok(s) => s,
+        Err(f) => return Err(failed(f)),
+    }
+    show_step(c)
+    const linked = match cc_link(mut st, c.outputs[0].digest.as_str(), tc, p) {
+        Ok(s) => s,
+        Err(f) => return Err(failed(f)),
+    }
+    show_step(linked)
+    const root = g.packages[0].dir.as_str()
+    const dir = "{root}/target/andl/{p.name()}"
+    const exe = "{dir}/{g.packages[0].name}"
+    const made = match materialize(mut st, linked.outputs[0].digest.as_str(), exe.as_str()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln("andlang-build: cannot link {exe}: {e}")
+            return Err(2)
+        },
+    }
+    eprintln("view     {made}  {exe}")
+    var steps = Value.array()
+    steps.push(step_json(c))
+    steps.push(step_json(linked))
+    var trace = Value.object()
+    trace.set("schema", Value.Int(1))
+    trace.set("store", Value.str(st.root()))
+    trace.set("profile", Value.str(p.name()))
+    trace.set("finished_ns", Value.Int(wall_ns()))
+    trace.set("total_ns", Value.Int(start.elapsed_ns() as! i64))
+    trace.set("steps", take steps)
+    trace.set("view", Value.str("{made}".as_str()))
+    match fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: cannot write {dir}/build.json: {e}")
+            return Err(2)
+        },
+    }
+    Ok(exe)
+}
+
+fn run(o: Options) -> i32 {
+    const exe = match build(o) {
+        Ok(e) => e,
+        Err(status) => return status,
+    }
+    match Command.new(exe.as_str()).args(o.run_args[..]).status() {
+        Ok(e) => match e.code {
+            Some(c) => c,
+            None => match e.signal {
+                Some(s) => 128 + s,
+                None => 2,
+            },
+        },
+        Err(e) => {
+            eprintln("andlang-build: cannot run {exe}: {e}")
+            2
+        },
+    }
+}
+
+fn explain(o: Options) -> i32 {
+    const profile = if o.release { "release" } else { "debug" }
+    const path = "{o.package}/target/andl/{profile}/build.json"
+    const text = match fs.read_to_string(path.as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: no build to explain at {path}: {e}")
+            return 2
+        },
+    }
+    // The trace is this tool's own output; show it as written.
+    println(text)
+    0
+}
+
+fn show_usage(u: Usage) {
+    println("results       {u.results}")
+    println("blobs         {u.blobs}")
+    println("blob bytes    {u.blob_bytes} allocated")
+    println("also linked   {u.shared_bytes} bytes still referenced by views")
+    println("staging       {u.staging_files} files, {u.staging_bytes} bytes")
+}
+
+// Proposed defaults until measurements choose them (#20).
+const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024
+const DEFAULT_MIN_FREE: u64 = 1024 * 1024 * 1024
+const DEFAULT_GRACE_NS: i64 = 3_600_000_000_000
+
+fn cache(o: Options) -> i32 {
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    if o.sub.as_str() == "status" {
+        println("store         {st.root()}")
+        match usage(st) {
+            Ok(u) => show_usage(u),
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        return 0
+    }
+    if o.sub.as_str() == "gc" {
+        const max = match o.max_bytes {
+            Some(m) => m,
+            None => DEFAULT_MAX_BYTES,
+        }
+        const policy = Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: DEFAULT_GRACE_NS }
+        const r = match collect(st, policy, o.dry_run, wall_ns()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        const verb = if o.dry_run { "would remove" } else { "removed" }
+        println("before:")
+        show_usage(r.before)
+        println("{verb} {r.evicted_results} results, {r.damaged.len()} damaged results, {r.removed_blobs} blobs, {r.removed_staging} staging files")
+        println("freed {r.freed_bytes} bytes; {r.still_linked_bytes} more stay allocated through views")
+        return 0
+    }
+    eprintln("andlang-build: unknown cache command `{o.sub}`\n\n{USAGE}")
+    2
+}
+
+fn main() {
+    const args = env.args()
+    const o = match parse_options(args[..]) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln("andlang-build: {e}\n\n{USAGE}")
+            process.exit(2)
+        },
+    }
+    const status = match o.command.as_str() {
+        "build" => match build(o) {
+            Ok(_) => 0,
+            Err(s) => s,
+        },
+        "run" => run(o),
+        "explain" => explain(o),
+        "cache" => cache(o),
+        _ => {
+            eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
+            2
+        },
+    }
+    process.exit(status)
+}

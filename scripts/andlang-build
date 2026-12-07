@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs andlang-build (cmd/andlang-build) with the bootstrapped compiler as
+# its toolchain. The tool itself is built by the compiler's own `build`
+# here; building it with itself is a later step (#18).
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+src="$root/third_party/andlang"
+"$root/scripts/bootstrap.sh" > /dev/null
+tool="$root/out/bin/andlang-build"
+"$root/scripts/andlang" build --error-format=short "$root/cmd/andlang-build" -o "$tool.tmp" >&2
+mv "$tool.tmp" "$tool"
+ANDLANG_COMPILER="$root/out/bin/andlang"
+ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
+ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
+exec "$tool" "$@"

@@ -1,0 +1,10 @@
+[package]
+name = "andlang_build"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+build = { path = "../../pkgs/build" }
+store = { path = "../../pkgs/store" }
+sys = { path = "../../pkgs/sys" }
+json = { path = "../../pkgs/json" }

@@ -16,6 +16,7 @@ repository; this repository consumes a pinned revision of it.
 git clone --recurse-submodules https://github.com/acoliver/andlang-build
 cd andlang-build
 scripts/test.sh
+scripts/first-result.sh   # the #18 first reviewable result, end to end
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
@@ -27,11 +28,14 @@ network access is needed once the submodule is checked out.
 ## Layout
 
 ```
+cmd/          executables: andlang-build
 pkgs/         Andlang packages; each has its tests in pkgs/NAME/test
+tests/        end-to-end checks: first-result (acoliver/andlang#18)
 scripts/      bootstrap, the compiler wrapper and the test runner
 third_party/
   andlang/    pinned compiler, standard library and runtime (submodule)
-docs/notes/   working notes: CLI baseline, standard library requests
+docs/design/  store and driver designs
+docs/notes/   working notes: CLI baseline, standard library requests, compiler gaps
 ```
 
 | Package | Purpose | State |
@@ -41,6 +45,7 @@ docs/notes/   working notes: CLI baseline, standard library requests
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
 | `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
 | `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, location, LRU eviction done; views next |
+| `build` | the driver over today's compiler: package graph, toolchain identity, emit-c and cc-link actions, worktree views ([design](docs/design/build-v0.md)) | v0 done |
 
 ## Compiler pin
 

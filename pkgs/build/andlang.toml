@@ -1,0 +1,11 @@
+[package]
+name = "build"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+sys = { path = "../sys" }
+sha256 = { path = "../sha256" }
+json = { path = "../json" }
+toml = { path = "../toml" }
+store = { path = "../store" }
