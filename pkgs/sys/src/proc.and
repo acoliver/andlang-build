@@ -8,7 +8,7 @@
 // pointer, and the C ABI is the same.
 
 import std.fs
-import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL}
+import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL, EPERM}
 
 extern "C" {
     fn posix_spawnp(pid: *mut i32, file: *u8, actions: *u64, attr: *u64, argv: *usize, envp: *usize) -> i32
@@ -434,4 +434,17 @@ pub fn wait_any() -> Result[(i32, Exit), Error] {
         Some(r) => Ok(r),
         None => Err(Error.new(EINVAL, "wait: no status")),
     }
+}
+
+/// Whether a process with id `pid` exists, including one owned by another
+/// user. Process ids are reused, so a `true` can name a different process
+/// than the one that once had the id.
+pub fn is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false
+    }
+    if unsafe { kill(pid, 0) } == 0 {
+        return true
+    }
+    errno() == EPERM
 }

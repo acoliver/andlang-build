@@ -89,21 +89,36 @@ directory once, so every process in a build uses the same path.
   until enough bytes are freed, with each blob removed once no remaining
   result names it. Blobs no result names (left by a producer that died
   before publishing) and staging files go once older than the grace period.
-- **Safety.** Collection holds `gc.lock` exclusively. Publishing, and
-  linking blobs out into views, hold it shared through `Store.guard`, which
-  is taken after compiling, so the exclusive lock never waits on a compile.
-  Nothing younger than the grace period is removed, which covers a producer
-  between storing its outputs and publishing.
+- **Safety.** Collection holds `gc.lock` exclusively. A build holds it
+  shared only for short steps, never while compiling: looking a result up
+  and pinning its blobs; storing outputs, publishing the result and
+  pinning them. A pin is a hard link from the build's own directory in
+  `tmp/` to the blob, so collection can evict the blob from the store
+  without taking it from a build that is using it. A build's directories
+  in `tmp/` are named after its process id, and collection does not
+  remove one whose process is still running. Once the process has ended,
+  for example because it was killed, they go after the grace period. Builds
+  create and remove staging entries without the lock, so collection skips
+  entries that vanish while it scans.
 - **Accounting.** Bytes are allocated blocks, counted once per blob. A blob
   also hard-linked from a worktree view is reported as shared; removing the
   store's name for it frees nothing until the view goes, and the report
   says so (`still_linked_bytes`).
 - **Preview.** A dry run reports the same numbers and removes nothing.
 
+## Verification (`cache verify`)
+
+A lookup checks that a result's blobs exist and have the recorded sizes. It
+does not rehash them, so a blob changed in place with its size kept would
+still be used. `cache verify` rehashes every blob under the exclusive lock
+and removes those that no longer match their name. The results that named
+them then read as damaged, and the next build remakes them.
+
 ## Still to design
 
-- Pins for long-running consumers (a test binary run from a view) and
-  numeric defaults for the policy, chosen from measurements.
-- Worktree views: hard links for read-only managed outputs, clones for user
-  outputs, copies across volumes.
-- CPU and memory fairness across concurrent builds (jobserver).
+- Numeric defaults for the policy, chosen from measurements of real
+  workloads.
+- CPU and memory fairness across concurrent builds (jobserver). Twenty
+  concurrent builds currently run their compilers all at once.
+- Disk exhaustion and running with the free-space reserve breached are not
+  yet exercised by a test.

@@ -3,6 +3,7 @@
 
 extern "C" {
     fn clock_gettime(clock: i32, out: *mut i64) -> i32
+    fn nanosleep(req: *i64, rem: *mut i64) -> i32
 }
 
 const CLOCK_REALTIME: i32 = 0
@@ -37,3 +38,12 @@ impl Instant {
 
 /// Nanoseconds since the Unix epoch on the wall clock, which can jump.
 pub fn wall_ns() -> i64 { read_clock(CLOCK_REALTIME) }
+
+/// Sleeps for at least `ns` nanoseconds, resuming after interruptions.
+pub fn sleep_ns(ns: u64) {
+    var req = [(ns / 1_000_000_000) as! i64, (ns % 1_000_000_000) as! i64]
+    var rem = [0i64; 2]
+    while unsafe { nanosleep(req.as_ptr(), rem.as_mut_ptr()) } != 0 {
+        req = rem
+    }
+}

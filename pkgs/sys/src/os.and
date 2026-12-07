@@ -27,6 +27,7 @@ pub fn clear_errno() {
     unsafe { *p = 0 }
 }
 
+pub const EPERM: i32 = 1
 pub const ENOENT: i32 = 2
 pub const EINTR: i32 = 4
 pub const EEXIST: i32 = 17

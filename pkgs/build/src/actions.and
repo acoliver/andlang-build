@@ -9,7 +9,7 @@
 // and read sets (acoliver/andlang#3, #4); the store and keys stay.
 
 import std.fs
-import sys.fs.{remove_file, remove_dir_all}
+import sys.fs.{remove_file, remove_dir_all, hard_link}
 import sys.proc.{Command}
 import sys.time.{Instant, wall_ns}
 import sha256.{digest_str, hex}
@@ -113,38 +113,95 @@ fn store_error(e: Error) -> Failure {
     fail("build store: {e}")
 }
 
-/// A usable result for `key`, or the producer lock to make one. Waiting
-/// for another producer of the same key, then finding its result, is
-/// `Waited`.
-fn find_or_lock(st: Store, key: str) -> Result[Found, Failure] {
-    var damaged: String? = None
-    match st.lookup(key) {
-        Ok(.Hit(m)) => return Ok(Found.Hit(m)),
-        Ok(.Miss) => {},
-        Ok(.Damaged(why)) => { damaged = Some(why) },
+/// The path of blob `id` pinned for this build.
+pub fn pinned(pins: str, id: str) -> String {
+    "{pins}/{id}"
+}
+
+/// Hard-links each output's blob into `pins`, the build's own directory in
+/// the store's staging area. The caller holds the GC guard. Collection can
+/// then evict the blobs without taking them from this build, and does not
+/// remove `pins` while this process runs.
+fn pin(st: Store, pins: str, outputs: [Output]) -> Result[(), Failure] {
+    for o in outputs {
+        match hard_link(st.blob_path(o.digest.as_str()).as_str(), pinned(pins, o.digest.as_str()).as_str()) {
+            Ok(()) => {},
+            Err(e) => if !e.already_exists() {
+                return Err(store_error(e))
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Looks `key` up and pins a hit's outputs, under the GC guard so nothing
+/// is evicted between the two.
+fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
+    const guard = match st.guard() {
+        Ok(g) => g,
         Err(e) => return Err(store_error(e)),
+    }
+    const found = match st.lookup(key) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if found is .Hit(m) {
+        pin(st, pins, m.outputs[..])?
+    }
+    Ok(found)
+}
+
+/// A usable result for `key`, pinned, or the producer lock to make one.
+/// Waiting for another producer of the same key, then finding its result,
+/// is `Waited`.
+fn find_or_lock(st: Store, key: str, pins: str) -> Result[Found, Failure] {
+    var damaged: String? = None
+    match lookup_and_pin(st, key, pins)? {
+        .Hit(m) => return Ok(Found.Hit(m)),
+        .Miss => {},
+        .Damaged(why) => { damaged = Some(why) },
     }
     const lock = match st.lock(key) {
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
-    match st.lookup(key) {
-        Ok(.Hit(m)) => Ok(Found.Waited(m)),
-        Ok(_) => Ok(Found.Produce(lock, damaged)),
-        Err(e) => Err(store_error(e)),
+    match lookup_and_pin(st, key, pins)? {
+        .Hit(m) => Ok(Found.Waited(m)),
+        _ => Ok(Found.Produce(lock, damaged)),
     }
 }
 
-fn publish(mut st: Store, key: str, take outputs: List[Output]) -> Result[(), Failure] {
+/// One file an action wrote, to be stored as its output.
+struct Produced {
+    name: String
+    path: String
+    executable: bool
+}
+
+/// Stores the files, publishes them as the result of `key`, and pins
+/// them, all under the store's GC guard, so collection cannot remove a
+/// stored output before the result that names it exists.
+fn store_and_publish(mut st: Store, key: str, files: [Produced], pins: str) -> Result[List[Output], Failure] {
     const guard = match st.guard() {
         Ok(g) => g,
         Err(e) => return Err(store_error(e)),
     }
-    const m = Manifest { outputs, created_ns: wall_ns() }
-    match st.publish(key, m) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(store_error(e)),
+    var outputs = List[Output].new()
+    for f in files {
+        const stored = st.put_file(f.path.as_str(), f.executable)
+        const (blob, size) = match take stored {
+            Ok(r) => r,
+            Err(e) => return Err(store_error(e)),
+        }
+        outputs.push(Output { name: f.name.clone(), digest: blob, size })
     }
+    const m = Manifest { outputs: copy_outputs(outputs[..]), created_ns: wall_ns() }
+    match st.publish(key, m) {
+        Ok(()) => {},
+        Err(e) => return Err(store_error(e)),
+    }
+    pin(st, pins, outputs[..])?
+    Ok(outputs)
 }
 
 fn step(kind: str, key: str, outcome: str, take damaged: String?, start: Instant, take outputs: List[Output]) -> Step {
@@ -172,13 +229,27 @@ fn run_tool(take cmd: Command, errors: str, what: str) -> Result[(), Failure] {
     Err(Failure { message: if text.is_empty() { "{what} failed: {exit}" } else { text }, status })
 }
 
+/// Runs `cmd` in `work`, then stores the files it made as the result of
+/// `key`. `work` is removed whole either way: tools may leave more than
+/// their output (clang -g on macOS writes a .dSYM bundle).
+fn produce(mut st: Store, key: str, take cmd: Command, work: str, files: [Produced], what: str, pins: str) -> Result[List[Output], Failure] {
+    const errors = "{work}/stderr"
+    const ran = run_tool(take cmd, errors.as_str(), what)
+    const stored = match take ran {
+        Ok(()) => store_and_publish(mut st, key, files, pins),
+        Err(f) => Err(f),
+    }
+    const _ = remove_dir_all(work)
+    stored
+}
+
 /// The program as C, from the store or by running the compiler.
-pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile) -> Result[Step, Failure] {
+pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
     const start = Instant.now()
     const key = emit_c_key(g, tc, p)
     var lock: ProducerLock? = None
     var damaged: String? = None
-    match find_or_lock(st, key.as_str())? {
+    match find_or_lock(st, key.as_str(), pins)? {
         .Hit(m) => return Ok(step("emit-c", key.as_str(), "hit", None, start, take m.outputs)),
         .Waited(m) => return Ok(step("emit-c", key.as_str(), "waited", None, start, take m.outputs)),
         .Produce(l, why) => {
@@ -186,46 +257,30 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile) -> Result[Step
             damaged = why
         },
     }
-    // Tools may leave more than their output (clang -g on macOS writes a
-    // .dSYM bundle), so each run gets a directory that is removed whole.
     const work = work_dir(mut st)?
     const c_path = "{work}/program.c"
-    const errors = "{work}/stderr"
     var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--error-format=short")
     if p.release {
         cmd = cmd.arg("--release")
     }
+    // The compiler reports paths relative to its working directory.
     cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(c_path.as_str())
         .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
-    // The compiler reports paths relative to its working directory.
-    cmd = cmd.current_dir(g.packages[0].dir.as_str())
-    match run_tool(take cmd, errors.as_str(), "the compiler") {
-        Ok(()) => {},
-        Err(f) => {
-            const _ = remove_dir_all(work.as_str())
-            return Err(f)
-        },
-    }
-    const stored = st.put_file(c_path.as_str(), false)
-    const _ = remove_dir_all(work.as_str())
-    const (blob, size) = match take stored {
-        Ok(r) => r,
-        Err(e) => return Err(store_error(e)),
-    }
-    var outputs = List[Output].new()
-    outputs.push(Output { name: "program.c".to_string(), digest: blob, size })
-    publish(mut st, key.as_str(), copy_outputs(outputs[..]))?
+        .current_dir(g.packages[0].dir.as_str())
+    var files = List[Produced].new()
+    files.push(Produced { name: "program.c".to_string(), path: c_path, executable: false })
+    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], "the compiler", pins)?
     Ok(step("emit-c", key.as_str(), "built", take damaged, start, take outputs))
 }
 
 /// The executable from the C file `c_blob`, from the store or by running
 /// the C compiler.
-pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile) -> Result[Step, Failure] {
+pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
     const start = Instant.now()
     const key = cc_link_key(c_blob, tc, p)
     var lock: ProducerLock? = None
     var damaged: String? = None
-    match find_or_lock(st, key.as_str())? {
+    match find_or_lock(st, key.as_str(), pins)? {
         .Hit(m) => return Ok(step("cc-link", key.as_str(), "hit", None, start, take m.outputs)),
         .Waited(m) => return Ok(step("cc-link", key.as_str(), "waited", None, start, take m.outputs)),
         .Produce(l, why) => {
@@ -234,8 +289,17 @@ pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile) -> Result[
         },
     }
     const work = work_dir(mut st)?
+    // emit-c pinned the C file for this build, so it stays readable even
+    // if collection evicts the blob. cc infers the language from `.c`.
+    const c_path = "{work}/program.c"
+    match hard_link(pinned(pins, c_blob).as_str(), c_path.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            const _ = remove_dir_all(work.as_str())
+            return Err(store_error(e))
+        },
+    }
     const exe = "{work}/program"
-    const errors = "{work}/stderr"
     var cmd = Command.new(tc.cc[0].as_str())
     var i: usize = 1
     while i < tc.cc.len() {
@@ -245,24 +309,10 @@ pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile) -> Result[
     for f in cc_flags(p) {
         cmd = cmd.arg(f.as_str())
     }
-    // The C blob is read in place; cc only reads it.
-    cmd = cmd.arg("-x").arg("c").arg(st.blob_path(c_blob).as_str()).arg("-o").arg(exe.as_str()).arg("-lm")
-    match run_tool(take cmd, errors.as_str(), "the C compiler") {
-        Ok(()) => {},
-        Err(f) => {
-            const _ = remove_dir_all(work.as_str())
-            return Err(f)
-        },
-    }
-    const stored = st.put_file(exe.as_str(), true)
-    const _ = remove_dir_all(work.as_str())
-    const (blob, size) = match take stored {
-        Ok(r) => r,
-        Err(e) => return Err(store_error(e)),
-    }
-    var outputs = List[Output].new()
-    outputs.push(Output { name: "program".to_string(), digest: blob, size })
-    publish(mut st, key.as_str(), copy_outputs(outputs[..]))?
+    cmd = cmd.arg(c_path.as_str()).arg("-o").arg(exe.as_str()).arg("-lm")
+    var files = List[Produced].new()
+    files.push(Produced { name: "program".to_string(), path: exe, executable: true })
+    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], "the C compiler", pins)?
     Ok(step("cc-link", key.as_str(), "built", take damaged, start, take outputs))
 }
 

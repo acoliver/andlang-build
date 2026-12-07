@@ -7,8 +7,10 @@
 // belong to a producer that has stored outputs but not yet published.
 
 import std.fs
-import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space}
+import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space}
 import sys.os.{Error}
+import sys.proc.{is_alive}
+import sha256.{Sha256, hex}
 import self.lib.{Store, manifest_of}
 
 /// Limits the store is held to.
@@ -168,24 +170,39 @@ fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i6
 }
 
 // Staging holds files and, for actions whose tools leave more than their
-// output, whole directories.
+// output, whole directories. Builds create and remove them without the GC
+// lock, so an entry can vanish while it is scanned; it is then skipped.
 fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
     var out = List[(String, u64, i64)].new()
     const root = "{s.dir}/tmp"
     for name in listing(root.as_str())? {
         const path = "{root}/{name}"
-        const m = symlink_metadata(path.as_str())?
+        const m = match present(symlink_metadata(path.as_str()))? {
+            Some(m) => m,
+            None => continue,
+        }
         const bytes = allocated_under(path.as_str())?
         out.push((path, bytes, m.modified_ns))
     }
     Ok(out)
 }
 
+/// `Ok(None)` for a file that no longer exists.
+fn present(take r: Result[Metadata, Error]) -> Result[Metadata?, Error] {
+    match take r {
+        Ok(m) => Ok(Some(m)),
+        Err(e) => if e.is_not_found() { Ok(None) } else { Err(e) },
+    }
+}
+
 fn allocated_under(path: str) -> Result[u64, Error] {
-    const m = symlink_metadata(path)?
+    const m = match present(symlink_metadata(path))? {
+        Some(m) => m,
+        None => return Ok(0),
+    }
     var total = m.allocated_bytes()
     if m.is_dir() {
-        for name in read_dir(path)? {
+        for name in listing(path)? {
             total += allocated_under("{path}/{name}".as_str())?
         }
     }
@@ -268,15 +285,42 @@ pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[R
         }
     }
     for t in staging {
-        if now_ns - t.2 >= policy.grace_ns {
+        // A staging entry is named `<pid>-...` by the process that made it.
+        // One whose process still runs may be a compile in progress.
+        if now_ns - t.2 >= policy.grace_ns && !is_alive(owner_of(t.0.as_str())) {
             report.removed_staging += 1
             if !dry_run {
-                remove_dir_all(t.0.as_str())?
+                match remove_dir_all(t.0.as_str()) {
+                    Ok(()) => {},
+                    Err(e) => if !e.is_not_found() {
+                        return Err(e)
+                    },
+                }
             }
         }
     }
     lock.unlock()?
     Ok(report)
+}
+
+/// The process id at the start of a staging entry's name, or 0.
+fn owner_of(path: str) -> i32 {
+    var start: usize = 0
+    var i: usize = 0
+    for b in path.bytes() {
+        i += 1
+        if b == 0x2f {
+            start = i
+        }
+    }
+    var pid: i32 = 0
+    for b in path[start..path.len()].bytes() {
+        if b < 0x30 || b > 0x39 || pid > 100_000_000 {
+            break
+        }
+        pid = pid * 10 + (b - 0x30) as i32
+    }
+    pid
 }
 
 fn remove_blob(mut report: Report, b: BlobInfo, dry_run: bool) -> Result[(), Error] {
@@ -290,4 +334,49 @@ fn remove_blob(mut report: Report, b: BlobInfo, dry_run: bool) -> Result[(), Err
         remove_file(b.path.as_str())?
     }
     Ok(())
+}
+
+/// What `verify` found.
+pub struct Verified {
+    pub blobs: u64
+    /// Blobs whose bytes no longer hash to their name. Removed unless
+    /// `dry_run`; the results that name them then read as damaged and are
+    /// rebuilt.
+    pub corrupt: List[String]
+}
+
+/// Rehashes every blob. A lookup checks that a result's blobs exist and
+/// have the recorded size, not their content, so a blob changed in place
+/// with its size kept is found only here.
+pub fn verify(s: Store, dry_run: bool) -> Result[Verified, Error] {
+    var lock = File.append("{s.dir}/gc.lock".as_str())?
+    lock.lock_exclusive()?
+    const blobs = scan_blobs(s)?
+    var out = Verified { blobs: blobs.len() as u64, corrupt: List.new() }
+    for b in blobs {
+        const name = if b.digest.as_str().ends_with(".x") { b.digest.as_str()[0..64] } else { b.digest.as_str() }
+        const actual = hash_file(b.path.as_str())?
+        if actual.as_str() != name {
+            out.corrupt.push(b.digest.clone())
+            if !dry_run {
+                remove_file(b.path.as_str())?
+            }
+        }
+    }
+    lock.unlock()?
+    Ok(out)
+}
+
+fn hash_file(path: str) -> Result[String, Error] {
+    var f = File.open(path)?
+    var h = Sha256.new()
+    var buf = [0u8; 65536]
+    loop {
+        const n = f.read(mut buf[..])?
+        if n == 0 {
+            break
+        }
+        h.update(buf[0..n])
+    }
+    Ok(hex(h.finish()[..]))
 }

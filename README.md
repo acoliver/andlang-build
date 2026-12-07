@@ -17,6 +17,7 @@ git clone --recurse-submodules https://github.com/acoliver/andlang-build
 cd andlang-build
 scripts/test.sh
 scripts/first-result.sh   # the #18 first reviewable result, end to end
+scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
@@ -30,11 +31,12 @@ network access is needed once the submodule is checked out.
 ```
 cmd/          executables: andlang-build
 pkgs/         Andlang packages; each has its tests in pkgs/NAME/test
-tests/        end-to-end checks: first-result (acoliver/andlang#18)
+tests/        end-to-end checks: first-result (#18), worktrees (#20)
 scripts/      bootstrap, the compiler wrapper and the test runner
 third_party/
   andlang/    pinned compiler, standard library and runtime (submodule)
 docs/design/  store and driver designs
+docs/results/ measured runs
 docs/notes/   working notes: CLI baseline, standard library requests, compiler gaps
 ```
 
@@ -44,7 +46,7 @@ docs/notes/   working notes: CLI baseline, standard library requests, compiler g
 | `sys` | files, metadata, directories, links, clones, locks, free space, clocks, cache directory, processes with cwd, env, redirection, groups, rusage: what std lacks (#25) | fs, time, dirs, processes done |
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
 | `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
-| `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, location, LRU eviction done; views next |
+| `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, pins, LRU eviction, verify; checked with 20 concurrent worktrees |
 | `build` | the driver over today's compiler: package graph, toolchain identity, emit-c and cc-link actions, worktree views ([design](docs/design/build-v0.md)) | v0 done |
 
 ## Compiler pin

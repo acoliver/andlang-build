@@ -11,7 +11,6 @@ import std.fs
 import std.path
 import std.process
 import sys.fs.{metadata, hard_link, clone_file, rename_file, remove_file, set_permissions}
-import store.{Store}
 
 /// How a view was made.
 pub enum Made {
@@ -34,11 +33,12 @@ impl Display for Made {
     }
 }
 
-/// Makes `dest` refer to blob `id`, replacing what was there atomically so
-/// a running program keeps the file it opened.
-pub fn materialize(mut st: Store, id: str, dest: str) -> Result[Made, String] {
-    const blob = st.blob_path(id)
-    const b = match metadata(blob.as_str()) {
+/// Makes `dest` refer to `pinned`, this build's pin of a store blob,
+/// replacing what was there atomically so a running program keeps the
+/// file it opened.
+pub fn materialize(pinned: str, dest: str) -> Result[Made, String] {
+    const blob = pinned
+    const b = match metadata(blob) {
         Ok(m) => m,
         Err(e) => return Err("{e}"),
     }
@@ -54,13 +54,13 @@ pub fn materialize(mut st: Store, id: str, dest: str) -> Result[Made, String] {
     const tmp = "{dest}.tmp{process.id()}"
     const _ = remove_file(tmp.as_str())
     var made = Made.Linked
-    match hard_link(blob.as_str(), tmp.as_str()) {
+    match hard_link(blob, tmp.as_str()) {
         Ok(()) => {},
         Err(e) => {
             if !e.is_cross_device() {
                 return Err("{e}")
             }
-            made = copy_across(blob.as_str(), tmp.as_str(), b.permissions, b.len)?
+            made = copy_across(blob, tmp.as_str(), b.permissions, b.len)?
         },
     }
     match rename_file(tmp.as_str(), dest) {

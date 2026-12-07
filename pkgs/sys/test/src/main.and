@@ -5,7 +5,7 @@ import std.fs
 import std.process
 import std.path
 import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch}
-import sys.time.{Instant, wall_ns}
+import sys.time.{Instant, wall_ns, sleep_ns}
 import sys.dirs.{cache_dir_for, current_dir, absolute}
 import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
 
@@ -397,4 +397,11 @@ fn touch_moves_modification_time_forward() {
     touch(f.as_str()).unwrap()
     assert(metadata(f.as_str()).unwrap().modified_ns > before)
     remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn sleep_waits_at_least_as_long_as_asked() {
+    const start = Instant.now()
+    sleep_ns(20_000_000)
+    assert(start.elapsed_ns() >= 20_000_000)
 }

@@ -25,6 +25,7 @@ jobs:
       # Python, as #18 requires for a pure build.
       - run: env PATH=/usr/bin:/bin scripts/test.sh
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
+      - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
 
   andlang-main:
     name: andlang main (${{ matrix.os }})
@@ -41,3 +42,4 @@ jobs:
       - run: git -C third_party/andlang fetch --depth 1 origin main && git -C third_party/andlang checkout FETCH_HEAD
       - run: env PATH=/usr/bin:/bin scripts/test.sh
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
+      - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20

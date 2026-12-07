@@ -4,7 +4,8 @@
 //   andlang-build run   [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]
 //   andlang-build explain [--release] [PACKAGE]
 //   andlang-build cache status [--cache-dir DIR]
-//   andlang-build cache gc [--cache-dir DIR] [--max-bytes N] [--dry-run]
+//   andlang-build cache verify [--cache-dir DIR] [--dry-run]
+//   andlang-build cache gc [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]
 //
 // PACKAGE is a package directory, the current directory by default. The
 // compiler is named by ANDLANG_COMPILER, with ANDLANG_STD_DIR and
@@ -17,17 +18,21 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, environment}
+import sys.fs.{remove_dir_all}
 import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
 import store.{Store, Output}
 import store.location.{default_root}
-import store.gc.{Policy, Usage, Report, usage, collect}
+import store.gc.{Policy, Usage, Report, usage, collect, verify}
 import build.graph.{load}
 import build.toolchain.{detect}
-import build.actions.{Profile, Step, Failure, emit_c, cc_link}
+import build.actions.{Profile, Step, Failure, emit_c, cc_link, pinned}
+import build.graph.{Graph}
+import build.toolchain.{Toolchain}
+import build.view.{Made}
 import build.view.{materialize}
 
-const USAGE: str = "usage: andlang-build build|run|explain [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc [--cache-dir DIR] [--max-bytes N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|explain [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -36,6 +41,7 @@ struct Options {
     cache_dir: String?
     package: String
     max_bytes: u64?
+    grace_seconds: u64?
     dry_run: bool
     run_args: List[String]
 }
@@ -43,7 +49,7 @@ struct Options {
 fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
-        max_bytes: None, dry_run: false, run_args: List.new(),
+        max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(),
     }
     var have_package = false
     var k: usize = 1
@@ -54,7 +60,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.release = true
         } else if a == "--dry-run" {
             o.dry_run = true
-        } else if a == "--cache-dir" || a == "--max-bytes" {
+        } else if a == "--cache-dir" || a == "--max-bytes" || a == "--grace-seconds" {
             if k >= args.len() {
                 return Err("`{a}` needs a value")
             }
@@ -62,8 +68,10 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             k += 1
             if a == "--cache-dir" {
                 o.cache_dir = Some(v)
-            } else {
+            } else if a == "--max-bytes" {
                 o.max_bytes = Some(parse_u64(v.as_str())?)
+            } else {
+                o.grace_seconds = Some(parse_u64(v.as_str())?)
             }
         } else if a == "--" {
             while k < args.len() {
@@ -176,6 +184,20 @@ fn failed(f: Failure) -> i32 {
     f.status
 }
 
+/// The two actions and the view.
+fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str) -> Result[(Step, Step, Made), Failure] {
+    const c = emit_c(mut st, g, tc, p, pins)?
+    show_step(c)
+    const linked = cc_link(mut st, c.outputs[0].digest.as_str(), tc, p, pins)?
+    show_step(linked)
+    const made = match materialize(pinned(pins, linked.outputs[0].digest.as_str()).as_str(), exe) {
+        Ok(m) => m,
+        Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
+    }
+    eprintln("view     {made}  {exe}")
+    Ok((c, linked, made))
+}
+
 /// Builds the package; the path of its program, or the exit status.
 fn build(o: Options) -> Result[String, i32] {
     const start = Instant.now()
@@ -211,27 +233,24 @@ fn build(o: Options) -> Result[String, i32] {
     eprintln("inputs   {seconds(graph_ns)}  {g.packages.len()} packages, {files} source files hashed")
     eprintln("tools    {seconds(tc_ns)}  compiler, std, runtime and C compiler identified")
     const p = Profile { release: o.release, contracts: if o.release { 1 } else { 2 } }
-    const c = match emit_c(mut st, g, tc, p) {
-        Ok(s) => s,
-        Err(f) => return Err(failed(f)),
-    }
-    show_step(c)
-    const linked = match cc_link(mut st, c.outputs[0].digest.as_str(), tc, p) {
-        Ok(s) => s,
-        Err(f) => return Err(failed(f)),
-    }
-    show_step(linked)
     const root = g.packages[0].dir.as_str()
     const dir = "{root}/target/andl/{p.name()}"
     const exe = "{dir}/{g.packages[0].name}"
-    const made = match materialize(mut st, linked.outputs[0].digest.as_str(), exe.as_str()) {
-        Ok(m) => m,
+    // This build's pins of the blobs it uses; see build.actions.pin.
+    const pins = st.scratch_path(".pins")
+    match fs.create_dir_all(pins.as_str()) {
+        Ok(()) => {},
         Err(e) => {
-            eprintln("andlang-build: cannot link {exe}: {e}")
+            eprintln("andlang-build: build store: create {pins}: {e}")
             return Err(2)
         },
     }
-    eprintln("view     {made}  {exe}")
+    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str())
+    const _ = remove_dir_all(pins.as_str())
+    const (c, linked, made) = match take ran {
+        Ok(r) => r,
+        Err(f) => return Err(failed(f)),
+    }
     var steps = Value.array()
     steps.push(step_json(c))
     steps.push(step_json(linked))
@@ -335,7 +354,11 @@ fn cache(o: Options) -> i32 {
             Some(m) => m,
             None => DEFAULT_MAX_BYTES,
         }
-        const policy = Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: DEFAULT_GRACE_NS }
+        const grace = match o.grace_seconds {
+            Some(s) => (s * 1_000_000_000) as! i64,
+            None => DEFAULT_GRACE_NS,
+        }
+        const policy = Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: grace }
         const r = match collect(st, policy, o.dry_run, wall_ns()) {
             Ok(r) => r,
             Err(e) => {
@@ -349,6 +372,21 @@ fn cache(o: Options) -> i32 {
         println("{verb} {r.evicted_results} results, {r.damaged.len()} damaged results, {r.removed_blobs} blobs, {r.removed_staging} staging files")
         println("freed {r.freed_bytes} bytes; {r.still_linked_bytes} more stay allocated through views")
         return 0
+    }
+    if o.sub.as_str() == "verify" {
+        const r = match verify(st, o.dry_run) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        const verb = if o.dry_run { "would remove" } else { "removed" }
+        println("checked {r.blobs} blobs; {r.corrupt.len()} did not match their digest")
+        for c in r.corrupt {
+            println("  {verb} {c}")
+        }
+        return if r.corrupt.is_empty() { 0 } else { 1 }
     }
     eprintln("andlang-build: unknown cache command `{o.sub}`\n\n{USAGE}")
     2

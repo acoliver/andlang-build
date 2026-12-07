@@ -1,0 +1,555 @@
+// The concurrent-worktree check of acoliver/andlang#20: N independent Git
+// worktrees of one repository, their builds started together at a
+// barrier, against one shared store. It asserts results, counts which
+// builds did the work, and measures the physical bytes involved, then
+// repeats the cold case with one store per worktree for comparison.
+//
+//   worktrees TOOL [N] [RESULTS.json]
+//
+// TOOL is andlang-build with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/worktrees.sh does this). N defaults to
+// 20. Exits 1 on the first failed expectation, leaving the work directory.
+
+import std.env
+import std.fs
+import std.path
+import std.process
+import sys.fs.{metadata, symlink_metadata, read_dir, remove_dir_all, read_bytes, write_bytes, set_permissions}
+import sys.proc.{Command, Child, Exit}
+import sys.time.{Instant, sleep_ns}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+    repo: String
+    n: usize
+}
+
+fn wt(c: Ctx, i: usize) -> String {
+    "{c.work}/wt{i}"
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+fn sh(cmd: str, dir: str) {
+    const out = Command.new("/bin/sh").arg("-c").arg(cmd).current_dir(dir).stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    if !out.success() {
+        panic("`{cmd}` failed in {dir}: {out}")
+    }
+}
+
+fn lib_source(secret: i64) -> String {
+    "import json.{{parse}}\n\n// A private value: changing it changes no signature.\nfn secret() -> i64 {{ {secret} }}\n\npub fn answer() -> i64 {{\n    const v = parse(\"[1]\").unwrap()\n    const items = v.as_array().unwrap()\n    secret() + items[0].as_i64().unwrap()\n}}\n"
+}
+
+/// A Git repository holding an application, its library, and a copy of
+/// the json package the library uses, then N worktrees of it.
+fn make_repo(c: Ctx, json_src: str) {
+    const r = c.repo.as_str()
+    write("{r}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{r}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    write("{r}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\njson = {{ path = \"../json\" }}\n")
+    write("{r}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    write("{r}/json/andlang.toml".as_str(), "[package]\nname = \"json\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{r}/json/src/lib.and".as_str(), fs.read_to_string(json_src).unwrap().as_str())
+    write("{r}/.gitignore".as_str(), "target/\n")
+    sh("git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -q -m base", r)
+    var i: usize = 0
+    while i < c.n {
+        sh("git worktree add -q -b wt{i} {wt(c, i)}".as_str(), r)
+        i += 1
+    }
+}
+
+/// One build's outcome, from its exit status, trace and stderr.
+struct Built {
+    ok: bool
+    outcomes: List[String]
+    keys: List[String]
+    blobs: List[String]
+    ms: i64
+}
+
+fn field(v: Value, k: str) -> String {
+    const f = v.get(k).unwrap()
+    f.as_str().unwrap().to_string()
+}
+
+fn read_build(dir: str, exit: Exit, err: str) -> Built {
+    var b = Built { ok: exit.success(), outcomes: List.new(), keys: List.new(), blobs: List.new(), ms: 0 }
+    const stderr = fs.read_to_string(err).unwrap()
+    if !b.ok {
+        println("  build in {dir} failed ({exit}):\n{stderr}")
+        return b
+    }
+    const text = fs.read_to_string("{dir}/target/andl/debug/build.json".as_str()).unwrap()
+    const trace = parse(text.as_str()).unwrap()
+    const total = trace.get("total_ns").unwrap()
+    b.ms = total.as_i64().unwrap() / 1_000_000
+    const steps_v = trace.get("steps").unwrap()
+    for s in steps_v.as_array().unwrap() {
+        b.outcomes.push(field(s, "outcome"))
+        b.keys.push(field(s, "key"))
+        const outs_v = s.get("outputs").unwrap()
+        const outs = outs_v.as_array().unwrap()
+        b.blobs.push(field(outs[0], "blob"))
+    }
+    b
+}
+
+/// What a round of concurrent builds did.
+struct Round {
+    builds: List[Built]
+    wall_ms: u64
+    /// Highest physical bytes of the stores and worktree outputs seen while
+    /// the builds ran, sampled every 20 ms.
+    peak_bytes: u64
+}
+
+/// Starts a build in each of `dirs` against `stores[i]`, all released at
+/// once by a barrier file, and waits for them while sampling bytes.
+fn round(c: Ctx, dirs: [String], stores: [String], measure: [String]) -> Round {
+    const barrier = "{c.work}/barrier"
+    const _ = fs.remove_file(barrier.as_str())
+    // Each child waits for the barrier, then becomes the build.
+    const script = "while [ ! -e \"$1\" ]; do sleep 0.01; done; exec \"$2\" build \"$3\""
+    var children = List[Child].new()
+    var i: usize = 0
+    while i < dirs.len() {
+        children.push(Command.new("/bin/sh").arg("-c").arg(script).arg("sh").arg(barrier.as_str()).arg(c.tool.as_str()).arg(dirs[i].as_str())
+            .env("ANDLANG_CACHE_DIR", stores[i].as_str()).stdout_to("/dev/null").stderr_to("{dirs[i]}.stderr".as_str()).spawn().unwrap())
+        i += 1
+    }
+    sleep_ns(200_000_000)
+    const start = Instant.now()
+    fs.write_file(barrier.as_str(), "").unwrap()
+    var exits = List[Exit?].new()
+    for _ in dirs {
+        exits.push(None)
+    }
+    var peak: u64 = 0
+    var running = dirs.len()
+    while running > 0 {
+        const now = physical(measure)
+        if now > peak {
+            peak = now
+        }
+        running = 0
+        var k: usize = 0
+        while k < children.len() {
+            if exits[k] is None {
+                exits[k] = children[k].try_wait().unwrap()
+                if exits[k] is None {
+                    running += 1
+                }
+            }
+            k += 1
+        }
+        if running > 0 {
+            sleep_ns(20_000_000)
+        }
+    }
+    const wall_ms = start.elapsed_ns() / 1_000_000
+    var builds = List[Built].new()
+    var k: usize = 0
+    while k < dirs.len() {
+        const e = match exits[k] {
+            Some(e) => e,
+            None => unreachable(),
+        }
+        builds.push(read_build(dirs[k].as_str(), e, "{dirs[k]}.stderr".as_str()))
+        k += 1
+    }
+    Round { builds, wall_ms, peak_bytes: peak }
+}
+
+fn count(r: Round, step: usize, outcome: str) -> usize {
+    var n: usize = 0
+    for b in r.builds {
+        if b.ok && b.outcomes[step].as_str() == outcome {
+            n += 1
+        }
+    }
+    n
+}
+
+fn all_ok(r: Round) -> bool {
+    for b in r.builds {
+        if !b.ok {
+            return false
+        }
+    }
+    true
+}
+
+fn describe(r: Round) -> String {
+    var s = String.new()
+    const steps = ["emit-c", "cc-link"]
+    var i: usize = 0
+    while i < 2 {
+        const built = count(r, i, "built")
+        const waited = count(r, i, "waited")
+        const hit = count(r, i, "hit")
+        s.push_str("{steps[i]} built {built}, waited {waited}, hit {hit}; ")
+        i += 1
+    }
+    s.push_str("{r.wall_ms} ms wall, peak {r.peak_bytes / 1024} KiB")
+    s
+}
+
+fn run_program(dir: str, scratch: str) -> String {
+    const out = "{scratch}/run.stdout"
+    Command.new("{dir}/target/andl/debug/app".as_str()).stdout_to(out.as_str()).status().unwrap()
+    fs.read_to_string(out.as_str()).unwrap().as_str().trim().to_string()
+}
+
+/// Whether every worktree's program prints `answer {expected(i)}`.
+fn outputs_are(c: Ctx, dirs: [String], expected: [i64]) -> bool {
+    var i: usize = 0
+    while i < dirs.len() {
+        const got = run_program(dirs[i].as_str(), c.work.as_str())
+        const want = "answer {expected[i]}"
+        if got != want {
+            println("  {dirs[i]} printed `{got}`, expected `{want}`")
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Allocated bytes under each root, counting a file reachable by several
+/// hard links once.
+fn physical(roots: [String]) -> u64 {
+    var seen = List[(u64, u64)].new()
+    var total: u64 = 0
+    for r in roots {
+        if symlink_metadata(r.as_str()).is_ok() {
+            total += walk(r.as_str(), mut seen)
+        }
+    }
+    total
+}
+
+fn walk(p: str, mut seen: List[(u64, u64)]) -> u64 {
+    // A file can vanish between listing and reading while builds run.
+    const m = match symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    }
+    if m.is_dir() {
+        var total = m.allocated_bytes()
+        const names = match read_dir(p) {
+            Ok(n) => n,
+            Err(_) => return total,
+        }
+        for name in names {
+            total += walk("{p}/{name}".as_str(), mut seen)
+        }
+        return total
+    }
+    if m.nlink > 1 {
+        for s in seen {
+            if s.0 == m.dev && s.1 == m.ino {
+                return 0
+            }
+        }
+        seen.push((m.dev, m.ino))
+    }
+    m.allocated_bytes()
+}
+
+fn distinct(xs: [String]) -> usize {
+    var seen = List[String].new()
+    for x in xs {
+        if !seen.contains(x.as_str()) {
+            seen.push(x.clone())
+        }
+    }
+    seen.len()
+}
+
+fn blobs_in(store: str) -> usize {
+    var n: usize = 0
+    const root = "{store}/v1/blobs"
+    for bucket in read_dir(root.as_str()).unwrap() {
+        n += read_dir("{root}/{bucket}".as_str()).unwrap().len()
+    }
+    n
+}
+
+fn tool(c: Ctx, args: [str], store: str) -> String {
+    const out = "{c.work}/tool.stdout"
+    var cmd = Command.new(c.tool.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    cmd.env("ANDLANG_CACHE_DIR", store).stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    fs.read_to_string(out.as_str()).unwrap()
+}
+
+fn one_line(text: str) -> String {
+    var out = String.new()
+    for line in text.trim().split("\n") {
+        if !out.is_empty() {
+            out.push_str("; ")
+        }
+        out.push_str(line.trim())
+    }
+    out
+}
+
+struct Checks {
+    failed: u64
+    results: Value
+}
+
+fn expect(mut k: Checks, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        k.failed += 1
+    }
+}
+
+fn record(mut k: Checks, name: str, r: Round, settled: u64) {
+    var v = Value.object()
+    v.set("emit_c_built", Value.Int(count(r, 0, "built") as! i64))
+    v.set("cc_link_built", Value.Int(count(r, 1, "built") as! i64))
+    v.set("wall_ms", Value.Int(r.wall_ms as! i64))
+    v.set("peak_bytes", Value.Int(r.peak_bytes as! i64))
+    v.set("settled_bytes", Value.Int(settled as! i64))
+    k.results.set(name, take v)
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() < 2 || args.len() > 4 {
+        eprintln("usage: worktrees ANDLANG_BUILD [N] [RESULTS.json]")
+        process.exit(2)
+    }
+    var n: usize = 20
+    if args.len() >= 3 {
+        n = 0
+        for b in args[2].as_str().bytes() {
+            n = n * 10 + (b - 0x30) as usize
+        }
+    }
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-worktrees-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone(), repo: "{work}/repo", n }
+    const here = path.parent(args[0].as_str()).unwrap()
+    make_repo(c, "{here}/../../pkgs/json/src/lib.and".as_str())
+    var k = Checks { failed: 0, results: Value.object() }
+    var dirs = List[String].new()
+    var i: usize = 0
+    while i < n {
+        dirs.push(wt(c, i))
+        i += 1
+    }
+    const store = "{work}/store"
+    var shared = List[String].new()
+    var isolated = List[String].new()
+    var measured = List[String].new()
+    measured.push(store.clone())
+    i = 0
+    while i < n {
+        shared.push(store.clone())
+        isolated.push("{work}/iso{i}")
+        measured.push("{dirs[i]}/target")
+        i += 1
+    }
+    var iso_measured = List[String].new()
+    for s in isolated {
+        iso_measured.push(s.clone())
+    }
+    i = 0
+    while i < n {
+        iso_measured.push("{dirs[i]}/target")
+        i += 1
+    }
+    var answers = List[i64].new()
+    for _ in dirs {
+        answers.push(42)
+    }
+
+    println("1. {n} identical worktrees, one empty shared store, started together")
+    const r1 = round(c, dirs[..], shared[..], measured[..])
+    println("  {describe(r1)}")
+    expect(mut k, all_ok(r1), "every build succeeded")
+    expect(mut k, count(r1, 0, "built") == 1 && count(r1, 1, "built") == 1, "each action ran exactly once")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 42")
+    expect(mut k, blobs_in(store.as_str()) == 2, "the store holds two blobs: the C and the program")
+    const exe0 = metadata("{dirs[0]}/target/andl/debug/app".as_str()).unwrap()
+    var one_inode = true
+    for d in dirs {
+        const m = metadata("{d}/target/andl/debug/app".as_str()).unwrap()
+        one_inode = one_inode && m.ino == exe0.ino && m.dev == exe0.dev
+    }
+    expect(mut k, one_inode, "all {n} views are one physical file")
+    const settled1 = physical(measured[..])
+    println("  settled {settled1 / 1024} KiB")
+    record(mut k, "cold_identical_shared", r1, settled1)
+
+    println("2. The same, with one store per worktree (comparison)")
+    var d2 = List[String].new()
+    i = 0
+    while i < n {
+        d2.push(dirs[i].clone())
+        remove_dir_all("{dirs[i]}/target".as_str()).unwrap()
+        i += 1
+    }
+    const r2 = round(c, d2[..], isolated[..], iso_measured[..])
+    println("  {describe(r2)}")
+    expect(mut k, all_ok(r2), "every build succeeded")
+    expect(mut k, count(r2, 0, "built") == n && count(r2, 1, "built") == n, "each worktree ran both actions itself")
+    const settled2 = physical(iso_measured[..])
+    println("  settled {settled2 / 1024} KiB, {settled2 / settled1}x the shared store")
+    record(mut k, "cold_identical_isolated", r2, settled2)
+    for s in isolated {
+        remove_dir_all(s.as_str()).unwrap()
+    }
+    // The views still hold round 2's programs, one per isolated store.
+    for d in dirs {
+        remove_dir_all("{d}/target".as_str()).unwrap()
+    }
+
+    println("3. Warm: the same {n} worktrees again against the shared store")
+    const r3 = round(c, dirs[..], shared[..], measured[..])
+    println("  {describe(r3)}")
+    expect(mut k, all_ok(r3) && count(r3, 0, "hit") == n && count(r3, 1, "hit") == n, "every action hit, with the views rebuilt from the store")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 42")
+    record(mut k, "warm_identical", r3, physical(measured[..]))
+
+    println("4. Divergent: each worktree changes the private value differently")
+    const before4 = blobs_in(store.as_str())
+    i = 0
+    while i < n {
+        write("{dirs[i]}/lib/src/lib.and".as_str(), lib_source(100 + i as! i64).as_str())
+        answers[i] = 101 + i as! i64
+        i += 1
+    }
+    const r4 = round(c, dirs[..], shared[..], measured[..])
+    println("  {describe(r4)}")
+    expect(mut k, all_ok(r4) && count(r4, 0, "built") == n && count(r4, 1, "built") == n, "each worktree built its own change")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
+    expect(mut k, blobs_in(store.as_str()) == before4 + 2 * n, "two new blobs per distinct change")
+    const settled4 = physical(measured[..])
+    println("  settled {settled4 / 1024} KiB, {(settled4 - settled1) / n as u64 / 1024} KiB per divergent worktree")
+    record(mut k, "divergent", r4, settled4)
+
+    println("5. Overlapping: worktrees i and i+{n / 2} make the same change")
+    const before5 = blobs_in(store.as_str())
+    const half = n / 2
+    i = 0
+    while i < n {
+        const v = 200 + (i % half) as! i64
+        write("{dirs[i]}/lib/src/lib.and".as_str(), lib_source(v).as_str())
+        answers[i] = v + 1
+        i += 1
+    }
+    const r5 = round(c, dirs[..], shared[..], measured[..])
+    println("  {describe(r5)}")
+    expect(mut k, all_ok(r5) && count(r5, 0, "built") == half && count(r5, 1, "built") == half, "each distinct change built once")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
+    expect(mut k, blobs_in(store.as_str()) == before5 + 2 * half, "two new blobs per distinct change")
+    record(mut k, "overlapping", r5, physical(measured[..]))
+
+    println("6. Divergent builds while `cache gc` evicts everything it can, repeatedly")
+    i = 0
+    while i < n {
+        write("{dirs[i]}/lib/src/lib.and".as_str(), lib_source(300 + i as! i64).as_str())
+        answers[i] = 301 + i as! i64
+        i += 1
+    }
+    const stop = "{work}/stop-gc"
+    // Each collection appends one character to gc.count.
+    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --max-bytes 1 --grace-seconds 0 > /dev/null || exit 1; printf . >> \"$3\"; done"
+    fs.write_file("{work}/gc.count".as_str(), "").unwrap()
+    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(c.tool.as_str()).arg("{work}/gc.count".as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).stdout_to("/dev/null").stderr_to("{work}/gc.stderr".as_str()).spawn().unwrap()
+    const r6 = round(c, dirs[..], shared[..], measured[..])
+    fs.write_file(stop.as_str(), "").unwrap()
+    const gc_exit = gc.wait().unwrap()
+    const gc_runs = fs.read_to_string("{work}/gc.count".as_str()).unwrap().as_str().trim().len()
+    println("  {describe(r6)}; {gc_runs} collections ran meanwhile")
+    expect(mut k, gc_exit.success() && gc_runs > 0, "every collection succeeded")
+    expect(mut k, all_ok(r6), "every build succeeded")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
+    record(mut k, "divergent_under_gc", r6, physical(measured[..]))
+
+    println("7. Kill a build mid-action, then build again")
+    const victim = dirs[0].clone()
+    write("{victim}/lib/src/lib.and".as_str(), lib_source(400).as_str())
+    var killed = Command.new(c.tool.as_str()).arg("build").arg(victim.as_str()).env("ANDLANG_CACHE_DIR", store.as_str())
+        .own_process_group().stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
+    // Wait until it is running an action: its working directory exists.
+    var waited = 0
+    while waited < 500 && read_dir("{store}/v1/tmp".as_str()).unwrap().is_empty() {
+        sleep_ns(2_000_000)
+        waited += 1
+    }
+    killed.kill(9).unwrap()
+    const kexit = killed.wait().unwrap()
+    expect(mut k, kexit.signal == Some(9), "the build was killed ({kexit})")
+    const left = read_dir("{store}/v1/tmp".as_str()).unwrap().len()
+    var one = List[String].new()
+    one.push(victim.clone())
+    var one_store = List[String].new()
+    one_store.push(store.clone())
+    var one_measured = List[String].new()
+    one_measured.push(store.clone())
+    const r7 = round(c, one[..], one_store[..], one_measured[..])
+    println("  rebuild: {describe(r7)}")
+    expect(mut k, all_ok(r7), "the next build succeeded, so no lock was left held")
+    expect(mut k, run_program(victim.as_str(), work.as_str()) == "answer 401", "and prints answer 401")
+    const gc7 = tool(c, ["cache", "gc", "--grace-seconds", "0"][..], store.as_str())
+    println("  {left} staging entries left by the killed build; gc: {gc7.as_str().trim()}")
+    expect(mut k, read_dir("{store}/v1/tmp".as_str()).unwrap().is_empty(), "collection removed the killed build's work")
+
+    println("8. Corrupt the program blob in place, keeping its size")
+    const blob_id = r7.builds[0].blobs[1].clone()
+    const blob = "{store}/v1/blobs/{blob_id.as_str()[0..2]}/{blob_id}"
+    set_permissions(blob.as_str(), 0o755).unwrap()
+    var bytes = read_bytes(blob.as_str()).unwrap()
+    const mid = bytes.len() / 2
+    bytes[mid] = bytes[mid] ^ 0xff
+    write_bytes(blob.as_str(), bytes[..]).unwrap()
+    const v8 = tool(c, ["cache", "verify"][..], store.as_str())
+    println("  verify: {one_line(v8.as_str())}")
+    expect(mut k, v8.as_str().contains(blob_id.as_str()), "verify named the corrupted blob")
+    remove_dir_all("{victim}/target".as_str()).unwrap()
+    const r8 = round(c, one[..], one_store[..], one_measured[..])
+    println("  rebuild: {describe(r8)}")
+    expect(mut k, all_ok(r8) && count(r8, 1, "built") == 1, "the program was rebuilt, not served from the damaged result")
+    expect(mut k, run_program(victim.as_str(), work.as_str()) == "answer 401", "and prints answer 401")
+
+    if args.len() == 4 {
+        var out = Value.object()
+        out.set("schema", Value.Int(1))
+        out.set("worktrees", Value.Int(n as! i64))
+        out.set("failed", Value.Int(k.failed as! i64))
+        out.set("rounds", take k.results)
+        fs.write_file(args[3].as_str(), out.to_json().as_str()).unwrap()
+    }
+    if k.failed == 0 {
+        println("\nall expectations met")
+        sh("git worktree prune", c.repo.as_str())
+        remove_dir_all(work.as_str()).unwrap()
+        process.exit(0)
+    }
+    println("\n{k.failed} expectations failed; work left in {work}")
+    process.exit(1)
+}

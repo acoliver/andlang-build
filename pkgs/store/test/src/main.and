@@ -6,10 +6,10 @@ import std.fs
 import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
-import store.gc.{Policy, usage, collect}
+import store.gc.{Policy, usage, collect, verify}
 import store.location.{choose_root}
 import sys.time.{wall_ns}
-import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link}
+import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
 import sha256.{digest, digest_str, hex}
 
@@ -342,16 +342,50 @@ fn executables_are_separate_blobs_with_execute_permission() {
 }
 
 @test
-fn gc_removes_old_staging_directories() {
+fn gc_removes_staging_only_when_its_process_has_ended() {
     const root = scratch("gc-staging")
     var st = Store.open(root.as_str()).unwrap()
-    const work = st.scratch_path(".work")
-    fs.create_dir_all("{work}/bundle/inner".as_str()).unwrap()
-    write_bytes("{work}/bundle/inner/f".as_str(), hello()[..]).unwrap()
-    assert_eq(usage(st).unwrap().staging_files, 1)
-    assert(usage(st).unwrap().staging_bytes > 0)
+    // This process's own work: a compile in progress.
+    const live = st.scratch_path(".work")
+    fs.create_dir_all("{live}/bundle".as_str()).unwrap()
+    // Work left by a process that has exited.
+    var gone = Command.new("/usr/bin/true").spawn().unwrap()
+    const pid = gone.id()
+    gone.wait().unwrap()
+    const dead = "{root}/v1/tmp/{pid}-1-1.work"
+    fs.create_dir_all("{dead}/bundle/inner".as_str()).unwrap()
+    write_bytes("{dead}/bundle/inner/f".as_str(), hello()[..]).unwrap()
+    assert_eq(usage(st).unwrap().staging_files, 2)
     const r = collect(st, policy(1 << 40), false, wall_ns()).unwrap()
     assert_eq(r.removed_staging, 1)
-    assert_eq(read_dir("{root}/v1/tmp".as_str()).unwrap().len(), 0)
+    assert(metadata(live.as_str()).is_ok())
+    assert(metadata(dead.as_str()).is_err())
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn verify_finds_a_blob_changed_in_place() {
+    const root = scratch("verify")
+    var st = Store.open(root.as_str()).unwrap()
+    const good = publish_blob(mut st, "good", 1000)
+    const bad = publish_blob(mut st, "bad", 1000)
+    // Change one byte, keeping the size, as a disk error or a stray write
+    // through a writable copy could.
+    const path = st.blob_path(bad.as_str())
+    set_permissions(path.as_str(), 0o644).unwrap()
+    var bytes = read_bytes(path.as_str()).unwrap()
+    bytes[10] = bytes[10] ^ 0xff
+    write_bytes(path.as_str(), bytes[..]).unwrap()
+    // A lookup checks sizes, so it still hits.
+    assert(st.lookup(key("bad").as_str()).unwrap() is .Hit(_))
+    const preview = verify(st, true).unwrap()
+    assert_eq(preview.blobs, 2)
+    assert_eq(preview.corrupt.len(), 1)
+    assert(st.has_blob(bad.as_str()))
+    const r = verify(st, false).unwrap()
+    assert_eq(r.corrupt[0].as_str(), bad.as_str())
+    assert(!st.has_blob(bad.as_str()))
+    assert(st.has_blob(good.as_str()))
+    assert(st.lookup(key("bad").as_str()).unwrap() is .Damaged(_))
     remove_dir_all(root.as_str()).unwrap()
 }
