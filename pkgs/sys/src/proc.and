@@ -21,6 +21,7 @@ extern "C" {
     fn posix_spawnattr_setpgroup(attr: *mut u64, group: i32) -> i32
     fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut u64) -> i32
     fn kill(pid: i32, signal: i32) -> i32
+    fn execve(path: *u8, argv: *usize, envp: *usize) -> i32
 }
 
 @cfg(target_os = "macos")
@@ -277,6 +278,44 @@ impl Command {
             out.push("{kv.0}={kv.1}")
         }
         out
+    }
+
+    /// Replaces this process with the program, keeping its process id,
+    /// standard streams, working directory and signal state. Its exit
+    /// status becomes this process's. `program` must be a path; the
+    /// working directory, stream redirections and process group of this
+    /// `Command` do not apply. Returns only on failure.
+    pub fn exec(self) -> Error {
+        var strings = List[CString].new()
+        match cpath(self.program.as_str(), "exec") {
+            Ok(c) => strings.push(take c),
+            Err(e) => return e,
+        }
+        for a in self.args {
+            match cpath(a.as_str(), "exec {self.program}") {
+                Ok(c) => strings.push(take c),
+                Err(e) => return e,
+            }
+        }
+        const argc = strings.len()
+        for e in self.environment_for() {
+            match cpath(e.as_str(), "exec {self.program}") {
+                Ok(c) => strings.push(take c),
+                Err(err) => return err,
+            }
+        }
+        var argv = List[usize].new()
+        var envp = List[usize].new()
+        var k: usize = 0
+        while k < strings.len() {
+            const addr = unsafe { strings[k].as_ptr() as usize }
+            if k < argc { argv.push(addr) } else { envp.push(addr) }
+            k += 1
+        }
+        argv.push(0)
+        envp.push(0)
+        unsafe { execve(strings[0].as_ptr(), argv[..].as_ptr(), envp[..].as_ptr()) }
+        last_error("exec {self.program}")
     }
 
     pub fn spawn(self) -> Result[Child, Error] {

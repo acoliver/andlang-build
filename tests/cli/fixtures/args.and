@@ -1,0 +1,8 @@
+import std.env
+
+fn main() {
+    const a = env.args()
+    for x in a[1..a.len()] {
+        println("[{x}]")
+    }
+}

@@ -1,0 +1,190 @@
+// The `andlang` command of an installed toolchain (acoliver/andlang#19):
+// a thin dispatcher in front of the compiler and the other tools.
+//
+// Installed layout, found from this executable's own path:
+//
+//   PREFIX/bin/andlang                 this program
+//   PREFIX/lib/andlang/compiler        the compiler
+//   PREFIX/lib/andlang/andlang-build   the store-backed build tool
+//   PREFIX/lib/andlang/andlang-NAME    other installed tools
+//   PREFIX/lib/andlang/std, runtime    the standard library and runtime
+//
+// Every invocation the compiler accepts today goes to the compiler
+// unchanged, by exec: the arguments, environment, working directory,
+// standard streams, signals and exit status are the compiler's own. This
+// program only takes over invocations the compiler rejects as usage
+// errors:
+//
+//   andlang build|run [OPTIONS] [-- ARGS]   no file, in a directory with
+//                                           andlang.toml: that package,
+//                                           through the shared store
+//   andlang cache SUBCOMMAND ...            the shared store
+//   andlang --version                       versions of the installed tools
+//   andlang NAME ...                        PREFIX/lib/andlang/andlang-NAME,
+//                                           for a NAME that is not built in
+//
+// Tools are looked up only in PREFIX/lib/andlang, never in PATH or the
+// current directory, so a checkout cannot put a program behind a command,
+// and no tool can shadow a built-in command.
+
+import std.env
+import std.fs
+import std.process
+import sys.proc.{Command}
+import sys.dirs.{current_exe}
+
+/// The version of this dispatcher and of the installed layout it reads.
+const VERSION: str = "0.1.0"
+
+/// The compiler's commands (compiler/src/driver.and COMMANDS, and the ones
+/// main.and handles before option parsing).
+const COMPILER_COMMANDS: [str; 14] = [
+    "run", "build", "check", "emit-c", "test", "ir", "decls", "types", "flow", "interp", "core",
+    "fmt", "lex", "parse",
+]
+
+/// Commands this program handles itself.
+const OWN_COMMANDS: [str; 1] = ["cache"]
+
+/// Compiler options that take the next argument as their value.
+const VALUE_OPTIONS: [str; 1] = ["-o"]
+
+struct Layout {
+    lib: String
+    compiler: String
+}
+
+fn layout() -> Layout {
+    const exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => fatal("cannot find this program's own path: {e}"),
+    }
+    // PREFIX/bin/andlang -> PREFIX
+    const bin = parent(exe.as_str())
+    const prefix = parent(bin.as_str())
+    const lib = "{prefix}/lib/andlang"
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) if !c.is_empty() => c,
+        _ => "{lib}/compiler",
+    }
+    Layout { lib, compiler }
+}
+
+fn parent(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == 0 { "/".to_string() } else { p[0..cut].to_string() }
+}
+
+fn fatal(msg: str) -> Never {
+    eprintln("andlang: {msg}")
+    process.exit(2)
+}
+
+fn exists(p: str) -> bool {
+    fs.exists(p).unwrap_or(false)
+}
+
+/// `tool` with `args`, replacing this process. The standard library and
+/// runtime of the installation are used unless the environment names
+/// others.
+fn exec(l: Layout, tool: str, args: [String]) -> Never {
+    var cmd = Command.new(tool).args(args)
+    for pair in [("ANDLANG_STD_DIR", "std"), ("ANDLANG_RUNTIME_DIR", "runtime")] {
+        const unset = match env.get(pair.0) {
+            Some(v) => v.is_empty(),
+            None => true,
+        }
+        const installed = "{l.lib}/{pair.1}"
+        if unset && exists(installed.as_str()) {
+            cmd = cmd.env(pair.0, installed.as_str())
+        }
+    }
+    if tool != l.compiler.as_str() && env.get("ANDLANG_COMPILER") is None {
+        // The build tool runs the compiler it finds here.
+        cmd = cmd.env("ANDLANG_COMPILER", l.compiler.as_str())
+    }
+    const e = cmd.exec()
+    if e.is_not_found() {
+        fatal("`{tool}` is not installed")
+    }
+    fatal("cannot run `{tool}`: {e}")
+}
+
+/// Whether `args`, after the command, name a file or package: any word
+/// that is not an option, an option's value, or after `--`.
+fn names_a_file(args: [String]) -> bool {
+    var k: usize = 1
+    while k < args.len() {
+        const a = args[k].as_str()
+        if a == "--" {
+            return false
+        }
+        if VALUE_OPTIONS[..].contains(a) {
+            k += 2
+            continue
+        }
+        if !a.starts_with("-") {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+/// The installed tool `andlang-NAME`, if there is one. `NAME` may not
+/// contain a path separator or start with a dot.
+fn installed_tool(l: Layout, name: str) -> String? {
+    if name.is_empty() || name.starts_with(".") || name.contains("/") {
+        return None
+    }
+    const p = "{l.lib}/andlang-{name}"
+    if exists(p.as_str()) { Some(p) } else { None }
+}
+
+fn version(l: Layout) -> Never {
+    println("andlang {VERSION}")
+    const rev = match fs.read_to_string("{l.lib}/compiler.rev".as_str()) {
+        Ok(r) => r.as_str().trim().to_string(),
+        Err(_) => "unknown".to_string(),
+    }
+    println("compiler {l.compiler} (andlang {rev})")
+    for t in ["andlang-build"] {
+        const p = "{l.lib}/{t}"
+        const at = if exists(p.as_str()) { p } else { "not installed".to_string() }
+        println("{t} {at}")
+    }
+    process.exit(0)
+}
+
+fn main() {
+    const all = env.args()
+    const args = all[1..all.len()]
+    const l = layout()
+    if args.is_empty() {
+        exec(l, l.compiler.as_str(), args)
+    }
+    const command = args[0].as_str()
+    if args.len() == 1 && (command == "--version" || command == "version") {
+        version(l)
+    }
+    // Only in a package: elsewhere the compiler's own usage error stands.
+    if (command == "build" || command == "run") && !names_a_file(args) && exists("andlang.toml") {
+        exec(l, "{l.lib}/andlang-build".as_str(), args)
+    }
+    if OWN_COMMANDS[..].contains(command) {
+        exec(l, "{l.lib}/andlang-build".as_str(), args)
+    }
+    if !COMPILER_COMMANDS[..].contains(command) && !command.starts_with("-") {
+        if installed_tool(l, command) is Some(tool) {
+            exec(l, tool.as_str(), args[1..args.len()])
+        }
+    }
+    exec(l, l.compiler.as_str(), args)
+}

@@ -1,0 +1,6 @@
+import std.process
+
+fn main() {
+    eprintln("leaving")
+    process.exit(3)
+}

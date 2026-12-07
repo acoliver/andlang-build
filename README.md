@@ -19,6 +19,8 @@ scripts/test.sh
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/diskfull.sh       # a full disk under the store (#20); mounts a small volume
+scripts/cli.sh            # the installed `andlang` against the compiler (#19)
+scripts/install.sh PREFIX # install the toolchain: PREFIX/bin/andlang and PREFIX/lib/andlang
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
@@ -30,9 +32,9 @@ network access is needed once the submodule is checked out.
 ## Layout
 
 ```
-cmd/          executables: andlang-build
+cmd/          executables: andlang (the dispatcher) and andlang-build
 pkgs/         Andlang packages; each has its tests in pkgs/NAME/test
-tests/        end-to-end checks: first-result (#18), worktrees and diskfull (#20)
+tests/        end-to-end checks: first-result (#18), worktrees and diskfull (#20), cli (#19)
 scripts/      bootstrap, the compiler wrapper and the test runner
 third_party/
   andlang/    pinned compiler, standard library and runtime (submodule)

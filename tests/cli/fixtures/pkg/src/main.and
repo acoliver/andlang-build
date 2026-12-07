@@ -1,0 +1,5 @@
+import std.env
+
+fn main() {
+    println("pkg {env.args().len() - 1}")
+}

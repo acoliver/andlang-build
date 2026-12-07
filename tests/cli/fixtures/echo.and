@@ -1,0 +1,7 @@
+import std.io
+
+fn main() {
+    var line = String.new()
+    io.stdin().read_line(mut line).unwrap()
+    print("got {line}")
+}

@@ -27,6 +27,7 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
+      - run: env PATH=/usr/bin:/bin scripts/cli.sh
 
   andlang-main:
     name: andlang main (${{ matrix.os }})
@@ -45,3 +46,4 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
+      - run: env PATH=/usr/bin:/bin scripts/cli.sh

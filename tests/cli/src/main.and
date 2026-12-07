@@ -1,0 +1,181 @@
+// Conformance of the installed `andlang` dispatcher (acoliver/andlang#19):
+//
+//   cli PREFIX SCRATCH
+//
+// PREFIX is a fresh install from scripts/install.sh; SCRATCH an empty
+// directory. Part 1 runs each invocation the compiler accepts, and each it
+// rejects, twice: with the compiler itself and with PREFIX/bin/andlang,
+// and requires identical standard output, standard error and exit status.
+// Part 2 checks what the dispatcher adds and the limits on where it looks
+// for tools. Exits 1 if an expectation fails.
+
+import std.env
+import std.fs
+import std.process
+import sys.proc.{Command, Exit}
+import sys.fs.{set_permissions, remove_dir_all}
+
+struct Ran {
+    status: String
+    out: String
+    err: String
+}
+
+struct Ctx {
+    prefix: String
+    scratch: String
+    compiler: String
+    andlang: String
+}
+
+fn run(c: Ctx, program: str, args: [String], cwd: str, stdin: str, vars: [(String, String)]) -> Ran {
+    const out = "{c.scratch}/run.stdout"
+    const err = "{c.scratch}/run.stderr"
+    var cmd = Command.new(program).args(args).current_dir(cwd)
+        // The same cache for both, so built executables have the same path.
+        .env("ANDLANG_CACHE_DIR", "{c.scratch}/cache".as_str())
+        .env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR").env_remove("ANDLANG_COMPILER")
+    for v in vars {
+        cmd = cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    const e = cmd.stdin_from(stdin).stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
+    Ran { status: "{e}", out: fs.read_to_string(out.as_str()).unwrap(), err: fs.read_to_string(err.as_str()).unwrap() }
+}
+
+/// The compiler run directly, configured as the dispatcher configures it.
+fn direct(c: Ctx, args: [String], cwd: str, stdin: str) -> Ran {
+    var vars = List[(String, String)].new()
+    vars.push(("ANDLANG_STD_DIR".to_string(), "{c.prefix}/lib/andlang/std"))
+    vars.push(("ANDLANG_RUNTIME_DIR".to_string(), "{c.prefix}/lib/andlang/runtime"))
+    run(c, c.compiler.as_str(), args, cwd, stdin, vars[..])
+}
+
+fn via(c: Ctx, args: [String], cwd: str, stdin: str) -> Ran {
+    run(c, c.andlang.as_str(), args, cwd, stdin, [][..])
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn strs(items: [str]) -> List[String] {
+    var out = List[String].new()
+    for i in items {
+        out.push(i.to_string())
+    }
+    out
+}
+
+fn write(p: str, text: str) {
+    fs.write_file(p, text).unwrap()
+}
+
+/// A shell script that prints its path and arguments.
+const TOOL: str = "#!/bin/sh\necho \"$0 $*\"\n"
+const EVIL: str = "#!/bin/sh\necho ran evil\n"
+
+/// One invocation, run both ways and compared.
+fn same(mut failed: u64, c: Ctx, what: str, args: [str], cwd: str, stdin: str) {
+    const a = direct(c, strs(args)[..], cwd, stdin)
+    const b = via(c, strs(args)[..], cwd, stdin)
+    const ok = a.status == b.status && a.out == b.out && a.err == b.err
+    if !ok {
+        println("  compiler:   {a.status}\n    stdout [{a.out}]\n    stderr [{a.err}]")
+        println("  dispatcher: {b.status}\n    stdout [{b.out}]\n    stderr [{b.err}]")
+    }
+    expect(mut failed, ok, "{what}: same output and {a.status}")
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 3 {
+        eprintln("usage: cli PREFIX SCRATCH")
+        process.exit(2)
+    }
+    const prefix = args[1].clone()
+    const s = args[2].clone()
+    const c = Ctx { prefix: prefix.clone(), scratch: s.clone(), compiler: "{prefix}/lib/andlang/compiler", andlang: "{prefix}/bin/andlang" }
+    var failed: u64 = 0
+
+    // The fixtures are copied in by scripts/cli.sh. One directory name has
+    // a space and a non-ASCII letter.
+    const odd = "{s}/dir with space ü"
+    const null = "/dev/null"
+
+    println("1. Invocations the compiler handles: compiler and dispatcher agree")
+    same(mut failed, c, "no arguments", [][..], s.as_str(), null)
+    same(mut failed, c, "unknown command", ["bogus", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "unknown option", ["run", "--bogus", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "run", ["run", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "run from another directory", ["run", "{s}/hello.and".as_str()][..], odd.as_str(), null)
+    same(mut failed, c, "run, a path with a space and ü, arguments after --", ["run", "{odd}/args.and".as_str(), "--", "a", "b c", "ü", "--", "-x"][..], s.as_str(), null)
+    same(mut failed, c, "run, arguments after the file", ["run", "{odd}/args.and".as_str(), "one", "two"][..], s.as_str(), null)
+    same(mut failed, c, "the program's exit status", ["run", "exit3.and"][..], s.as_str(), null)
+    same(mut failed, c, "a panic", ["run", "panics.and"][..], s.as_str(), null)
+    same(mut failed, c, "standard input", ["run", "echo.and"][..], s.as_str(), "{s}/input.txt".as_str())
+    same(mut failed, c, "check, a type error", ["check", "--error-format=short", "bad.and"][..], s.as_str(), null)
+    same(mut failed, c, "check, a good file", ["check", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "emit-c", ["emit-c", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "lex, two files", ["lex", "hello.and", "bad.and"][..], s.as_str(), null)
+    same(mut failed, c, "parse", ["parse", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "fmt --check", ["fmt", "--check", "ugly.and", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "test, one failing", ["test", "tests.and"][..], s.as_str(), null)
+    same(mut failed, c, "interp", ["interp", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "build -o", ["build", "hello.and", "-o", "{s}/built".as_str()][..], s.as_str(), null)
+    same(mut failed, c, "build without a file, outside a package", ["build", "--release", "-o", "x"][..], s.as_str(), null)
+    same(mut failed, c, "--lib on run", ["run", "--lib", "hello.and"][..], s.as_str(), null)
+    same(mut failed, c, "a file that does not exist", ["run", "missing.and"][..], s.as_str(), null)
+
+    println("2. What the dispatcher adds")
+    const v = via(c, strs(["--version"][..])[..], s.as_str(), null)
+    expect(mut failed, v.status == "exit status 0" && v.out.as_str().contains("compiler {prefix}") && v.out.as_str().contains("andlang-build {prefix}"), "--version names the installed compiler and build tool")
+    // A package, built through the shared store when no file is named.
+    const package = "{s}/pkg"
+    const b = via(c, strs(["build"][..])[..], package.as_str(), null)
+    expect(mut failed, b.status == "exit status 0" && b.err.as_str().contains("emit-c") && b.err.as_str().contains("view"), "build with no file builds the package through the store")
+    const r = via(c, strs(["run", "--", "x", "y"][..])[..], package.as_str(), null)
+    const wrong = via(c, strs(["build", "-o", "x"][..])[..], package.as_str(), null)
+    expect(mut failed, wrong.status == "exit status 2" && wrong.err.as_str().contains("andlang-build: unknown option `-o`"), "in a package, a compiler option without a file is the build tool's usage error")
+    expect(mut failed, r.status == "exit status 0" && r.out == "pkg 2\n", "run with no file runs it, with the arguments after --")
+    const st = via(c, strs(["cache", "status"][..])[..], package.as_str(), null)
+    expect(mut failed, st.status == "exit status 0" && st.out.as_str().contains("{s}/cache"), "cache status reports the store ANDLANG_CACHE_DIR names")
+
+    println("3. Where tools come from")
+    const lib = "{prefix}/lib/andlang"
+    write("{lib}/andlang-hello".as_str(), TOOL)
+    set_permissions("{lib}/andlang-hello".as_str(), 0o755).unwrap()
+    const h = via(c, strs(["hello", "a b", "c"][..])[..], s.as_str(), null)
+    expect(mut failed, h.status == "exit status 0" && h.out == "{lib}/andlang-hello a b c\n", "an installed andlang-NAME runs as `andlang NAME`, with its arguments")
+    // A tool named after a built-in command is never run.
+    write("{lib}/andlang-check".as_str(), TOOL)
+    set_permissions("{lib}/andlang-check".as_str(), 0o755).unwrap()
+    same(mut failed, c, "an installed andlang-check does not replace check", ["check", "bad.and"][..], s.as_str(), null)
+    fs.remove_file("{lib}/andlang-check".as_str()).unwrap()
+    // Tools in the working directory or PATH are never run.
+    const bin = "{s}/bin"
+    fs.create_dir_all(bin.as_str()).unwrap()
+    for d in [s.as_str(), bin.as_str()] {
+        write("{d}/andlang-evil".as_str(), EVIL)
+        set_permissions("{d}/andlang-evil".as_str(), 0o755).unwrap()
+    }
+    var path_vars = List[(String, String)].new()
+    path_vars.push(("PATH".to_string(), "{bin}:/usr/bin:/bin"))
+    const e = run(c, c.andlang.as_str(), strs(["evil"][..])[..], s.as_str(), null, path_vars[..])
+    expect(mut failed, !e.out.as_str().contains("ran evil") && e.status == "exit status 2", "andlang-evil in the working directory and PATH is not run")
+    expect(mut failed, e.err.as_str().contains("unknown command `evil`"), "and the compiler reports the unknown command")
+    const traversal = via(c, strs(["../bin/andlang", "x"][..])[..], s.as_str(), null)
+    expect(mut failed, traversal.err.as_str().contains("unknown command"), "a command with a path separator is not looked up as a tool")
+    fs.remove_file("{lib}/andlang-hello".as_str()).unwrap()
+
+    if failed == 0 {
+        println("\nall expectations met")
+        process.exit(0)
+    }
+    println("\n{failed} expectations failed")
+    process.exit(1)
+}
