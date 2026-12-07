@@ -32,9 +32,16 @@ struct Ran {
 }
 
 fn build(tool: str, store: str, app: str, scratch: str) -> Ran {
+    build_with(tool, store, app, scratch, [][..])
+}
+
+fn build_with(tool: str, store: str, app: str, scratch: str, vars: [(String, String)]) -> Ran {
     const err = "{scratch}/build.stderr"
-    const e = Command.new(tool).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
-        .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var cmd = Command.new(tool).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
+    for v in vars {
+        cmd = cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    const e = cmd.stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
     Ran { ok: e.success(), exit: "{e}", stderr: fs.read_to_string(err.as_str()).unwrap() }
 }
 
@@ -137,6 +144,32 @@ fn main() {
         step += 1
     }
     expect(mut failed, failures >= 2, "the disk filled during at least two of the builds ({failures})")
+
+    // The store now holds a result for every change above. Fill the disk
+    // to the level where a build failed, with a 1 MiB reserve: the build
+    // must evict old results before it starts, and succeed.
+    println("{step}. Fill the volume to 16 KiB free with old results in the store, reserve 1 MiB")
+    fill(filler.as_str(), 16 * 1024)
+    fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str()).unwrap()
+    var vars = List[(String, String)].new()
+    vars.push(("ANDLANG_CACHE_MIN_FREE_BYTES".to_string(), "1048576".to_string()))
+    vars.push(("ANDLANG_CACHE_GRACE_SECONDS".to_string(), "0".to_string()))
+    const d = build_with(tool, store.as_str(), app, scratch.as_str(), vars[..])
+    var gc_line = String.new()
+    for l in d.stderr.as_str().split("\n") {
+        if l.starts_with("gc") && gc_line.is_empty() {
+            gc_line = l.to_string()
+        }
+    }
+    println("  {gc_line}")
+    expect(mut failed, gc_line.contains("under the 1048576-byte reserve"), "the build collected before starting")
+    expect(mut failed, d.ok, "and then succeeded")
+    const out9 = "{scratch}/run.stdout"
+    Command.new("{app}/target/andl/debug/app".as_str()).stdout_to(out9.as_str()).status().unwrap()
+    expect(mut failed, fs.read_to_string(out9.as_str()).unwrap().as_str().trim() == "answer {secret + 1}", "and the program prints answer {secret + 1}")
+    const v9 = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
+    expect(mut failed, v9.as_str().contains("0 did not match"), "every stored blob matches its digest")
+    remove_dir_all(filler.as_str()).unwrap()
 
     if failed == 0 {
         println("\nall expectations met")

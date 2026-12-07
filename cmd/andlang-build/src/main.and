@@ -18,7 +18,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, environment}
-import sys.fs.{remove_dir_all}
+import sys.fs.{remove_dir_all, available_space}
 import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
 import store.{Store, Output}
@@ -311,6 +311,16 @@ fn build(o: Options) -> Result[String, i32] {
         None => if o.release { 1 } else { 2 },
     }
     const p = Profile { release: o.release, contracts }
+    // A store already short of its free-space reserve is collected before
+    // the build writes anything, so the build has room. This waits for the
+    // GC lock, unlike the collection after a build.
+    const policy = default_policy(None, None)
+    if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
+        match collect(st, policy, false, wall_ns()) {
+            Ok(r) => eprintln("gc         {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results"),
+            Err(e) => eprintln("gc         {free} bytes free, under the reserve; collection failed: {e}"),
+        }
+    }
     const root = g.packages[0].dir.as_str()
     const dir = "{root}/target/andl/{p.name()}"
     const exe = "{dir}/{g.packages[0].name}"
@@ -370,17 +380,38 @@ fn build(o: Options) -> Result[String, i32] {
     Ok(exe)
 }
 
-/// The store's limits: the given cap and grace period, or the defaults.
+/// The store's limits: the given cap and grace period, then
+/// `ANDLANG_CACHE_MAX_BYTES`, `ANDLANG_CACHE_MIN_FREE_BYTES` and
+/// `ANDLANG_CACHE_GRACE_SECONDS`, then the defaults. A malformed variable
+/// is an error rather than silently ignored.
 fn default_policy(max_bytes: u64?, grace_seconds: u64?) -> Policy {
     const max = match max_bytes {
         Some(m) => m,
-        None => DEFAULT_MAX_BYTES,
+        None => env_u64("ANDLANG_CACHE_MAX_BYTES", DEFAULT_MAX_BYTES),
     }
     const grace = match grace_seconds {
         Some(s) => (s * 1_000_000_000) as! i64,
-        None => DEFAULT_GRACE_NS,
+        None => match env.get("ANDLANG_CACHE_GRACE_SECONDS") {
+            Some(_) => (env_u64("ANDLANG_CACHE_GRACE_SECONDS", 0) * 1_000_000_000) as! i64,
+            None => DEFAULT_GRACE_NS,
+        },
     }
-    Policy { max_bytes: max, target_percent: 80, min_free_bytes: DEFAULT_MIN_FREE, grace_ns: grace }
+    const min_free = env_u64("ANDLANG_CACHE_MIN_FREE_BYTES", DEFAULT_MIN_FREE)
+    Policy { max_bytes: max, target_percent: 80, min_free_bytes: min_free, grace_ns: grace }
+}
+
+/// The variable `name` as a number, or `default` if unset.
+fn env_u64(name: str, default: u64) -> u64 {
+    match env.get(name) {
+        Some(v) => match parse_u64(v.as_str()) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln("andlang-build: {name}: {e}")
+                process.exit(2)
+            },
+        },
+        None => default,
+    }
 }
 
 fn run(o: Options) -> i32 {

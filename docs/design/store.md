@@ -144,6 +144,26 @@ and leave no staging files. The first run found that a blob whose copy
 into the store failed left its partial staging file behind; `put_file`
 and `put_bytes` now remove it.
 
+## Collection before a build
+
+If the store's filesystem has less free space than the reserve when a
+build starts, the build collects first, waiting for the GC lock, so that
+it has room. The disk check covers this: with results from earlier
+changes in the store and the volume filled to 16 KiB free, a level at
+which builds fail, a build with a 1 MiB reserve evicts the oldest
+results and succeeds.
+
+## Policy settings
+
+| Setting | Flag (`cache gc`) | Environment | Default |
+|---|---|---|---|
+| Byte cap on blobs | `--max-bytes` | `ANDLANG_CACHE_MAX_BYTES` | 10 GiB |
+| Free space to keep | | `ANDLANG_CACHE_MIN_FREE_BYTES` | 1 GiB |
+| Grace period | `--grace-seconds` | `ANDLANG_CACHE_GRACE_SECONDS` | 1 hour |
+| Job slots | | `ANDLANG_JOBS` | processors |
+
+Flags override the environment. A malformed value is an error.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It
@@ -163,5 +183,3 @@ them then read as damaged, and the next build remakes them.
   memory each uses.
 - Sharing slots with Cargo's jobserver once Cargo builds go through the
   store (#21).
-- Collection does not yet run before a build when free space is below the
-  reserve; it runs after a build, every 5 minutes at most.
