@@ -186,6 +186,7 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
+    const graph_start = Instant.now()
     const g = match load(o.package.as_str()) {
         Ok(g) => g,
         Err(e) => {
@@ -193,6 +194,8 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
+    const graph_ns = graph_start.elapsed_ns()
+    const tc_start = Instant.now()
     const tc = match detect(st.scratch_path(".cc-version").as_str()) {
         Ok(t) => t,
         Err(e) => {
@@ -200,6 +203,13 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
+    const tc_ns = tc_start.elapsed_ns()
+    var files = 0
+    for pk in g.packages {
+        files += pk.files.len()
+    }
+    eprintln("inputs   {seconds(graph_ns)}  {g.packages.len()} packages, {files} source files hashed")
+    eprintln("tools    {seconds(tc_ns)}  compiler, std, runtime and C compiler identified")
     const p = Profile { release: o.release, contracts: if o.release { 1 } else { 2 } }
     const c = match emit_c(mut st, g, tc, p) {
         Ok(s) => s,
@@ -231,6 +241,8 @@ fn build(o: Options) -> Result[String, i32] {
     trace.set("profile", Value.str(p.name()))
     trace.set("finished_ns", Value.Int(wall_ns()))
     trace.set("total_ns", Value.Int(start.elapsed_ns() as! i64))
+    trace.set("inputs_ns", Value.Int(graph_ns as! i64))
+    trace.set("tools_ns", Value.Int(tc_ns as! i64))
     trace.set("steps", take steps)
     trace.set("view", Value.str("{made}".as_str()))
     match fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str()) {
