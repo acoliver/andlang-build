@@ -1,0 +1,11 @@
+// Operating system access the standard library does not provide yet
+// (acoliver/andlang#25): `sys.fs`, `sys.time`, `sys.dirs` and `sys.os`.
+// Each item is deleted here once std has an equivalent.
+//
+// Supported targets: macOS arm64, Linux x86-64 and Linux AArch64. Struct
+// layouts that differ between them are read at per-target offsets in
+// `sys.os`; another target fails to compile rather than misread memory.
+//
+// Variadic C functions (`open`, `fcntl`, `ioctl`) are avoided where the
+// target passes variadic arguments differently from fixed ones (Apple
+// arm64). Files go through C stdio instead.

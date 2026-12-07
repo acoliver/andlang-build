@@ -1,0 +1,499 @@
+// Files and directories: metadata with inode and allocated blocks, sorted
+// directory listings, byte I/O, exclusive creation, hard links, clones,
+// durable writes, advisory locks and free space.
+
+import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, EILSEQ, ENOTSUP, EINTR}
+
+extern "C" {
+    fn stat(path: *u8, out: *mut u64) -> i32
+    fn lstat(path: *u8, out: *mut u64) -> i32
+    fn opendir(path: *u8) -> *mut u8
+    fn readdir(dir: *mut u8) -> *u8
+    fn closedir(dir: *mut u8) -> i32
+    fn fopen(path: *u8, mode: *u8) -> *mut u8
+    fn fread(buf: *mut u8, size: usize, count: usize, fp: *mut u8) -> usize
+    fn fwrite(buf: *u8, size: usize, count: usize, fp: *mut u8) -> usize
+    fn fflush(fp: *mut u8) -> i32
+    fn fclose(fp: *mut u8) -> i32
+    fn ferror(fp: *mut u8) -> i32
+    fn fileno(fp: *mut u8) -> i32
+    fn fsync(fd: i32) -> i32
+    fn flock(fd: i32, op: i32) -> i32
+    fn link(from: *u8, to: *u8) -> i32
+    fn symlink(target: *u8, path: *u8) -> i32
+    fn unlink(path: *u8) -> i32
+    fn rmdir(path: *u8) -> i32
+    fn rename(from: *u8, to: *u8) -> i32
+}
+
+@cfg(target_os = "macos")
+extern "C" {
+    fn clonefile(from: *u8, to: *u8, flags: u32) -> i32
+    fn statfs(path: *u8, out: *mut u64) -> i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    // ioctl is variadic; on Linux x86-64 and AArch64 a variadic integer
+    // argument is passed exactly as a fixed one.
+    fn ioctl(fd: i32, request: u64, arg: i32) -> i32
+    fn statvfs(path: *u8, out: *mut u64) -> i32
+}
+
+const LOCK_SH: i32 = 1
+const LOCK_EX: i32 = 2
+const LOCK_NB: i32 = 4
+const LOCK_UN: i32 = 8
+
+const S_IFMT: u32 = 0o170000
+const S_IFDIR: u32 = 0o040000
+const S_IFREG: u32 = 0o100000
+const S_IFLNK: u32 = 0o120000
+
+pub copy enum Kind { File, Dir, Symlink, Other }
+
+/// What `stat` reports, in the same units on every target.
+pub copy struct Metadata {
+    pub kind: Kind
+    /// Length in bytes.
+    pub len: u64
+    /// Permission bits (`mode & 0o7777`).
+    pub permissions: u32
+    pub dev: u64
+    pub ino: u64
+    pub nlink: u64
+    /// Allocated 512-byte blocks.
+    pub blocks: u64
+    /// Last modification, in nanoseconds since the Unix epoch.
+    pub modified_ns: i64
+}
+
+impl Metadata {
+    pub fn is_dir(self) -> bool { self.kind is .Dir }
+    pub fn is_file(self) -> bool { self.kind is .File }
+    pub fn is_symlink(self) -> bool { self.kind is .Symlink }
+
+    /// Bytes the filesystem allocated, which can differ from `len`.
+    pub fn allocated_bytes(self) -> u64 { self.blocks * 512 }
+}
+
+fn kind_of(mode: u32) -> Kind {
+    const t = mode & S_IFMT
+    if t == S_IFREG { Kind.File } else if t == S_IFDIR { Kind.Dir } else if t == S_IFLNK { Kind.Symlink } else { Kind.Other }
+}
+
+fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, size: i64, blocks: i64, sec: i64, nsec: i64) -> Metadata {
+    Metadata {
+        kind: kind_of(mode),
+        len: size as! u64,
+        permissions: mode & 0o7777,
+        dev,
+        ino,
+        nlink,
+        blocks: blocks as! u64,
+        modified_ns: sec * 1_000_000_000 + nsec,
+    }
+}
+
+// struct stat: dev i32 @0, mode u16 @4, nlink u16 @6, ino @8, mtimespec
+// @48, size @96, blocks @104.
+@cfg(target_os = "macos")
+unsafe fn decode_stat(b: *u64) -> Metadata {
+    metadata_of(read_u16(b, 4) as u32, read_u32(b, 0) as u64, read_u64(b, 8), read_u16(b, 6) as u64,
+        read_i64(b, 96), read_i64(b, 104), read_i64(b, 48), read_i64(b, 56))
+}
+
+// struct stat: dev @0, ino @8, nlink u64 @16, mode u32 @24, size @48,
+// blocks @64, st_mtim @88.
+@cfg(all(target_os = "linux", target_arch = "x86_64"))
+unsafe fn decode_stat(b: *u64) -> Metadata {
+    metadata_of(read_u32(b, 24), read_u64(b, 0), read_u64(b, 8), read_u64(b, 16),
+        read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
+}
+
+// The generic Linux layout: dev @0, ino @8, mode u32 @16, nlink u32 @20,
+// size @48, blocks @64, st_mtim @88.
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+unsafe fn decode_stat(b: *u64) -> Metadata {
+    metadata_of(read_u32(b, 16), read_u64(b, 0), read_u64(b, 8), read_u32(b, 20) as u64,
+        read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
+}
+
+/// Metadata of `path`, following symbolic links.
+pub fn metadata(path: str) -> Result[Metadata, Error] {
+    const c = cpath(path, "stat")?
+    var buf = [0u64; STRUCT_WORDS]
+    unsafe {
+        if stat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return Err(last_error("stat {path}"))
+        }
+        Ok(decode_stat(buf.as_ptr()))
+    }
+}
+
+/// Metadata of `path` itself, not of what a symbolic link points to.
+pub fn symlink_metadata(path: str) -> Result[Metadata, Error] {
+    const c = cpath(path, "lstat")?
+    var buf = [0u64; STRUCT_WORDS]
+    unsafe {
+        if lstat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return Err(last_error("lstat {path}"))
+        }
+        Ok(decode_stat(buf.as_ptr()))
+    }
+}
+
+// Offset of d_name in struct dirent.
+@cfg(target_os = "macos")
+const DIRENT_NAME: usize = 21
+@cfg(target_os = "linux")
+const DIRENT_NAME: usize = 19
+
+/// The names in directory `path`, sorted by bytes, without `.` and `..`.
+/// A name that is not UTF-8 is an error (EILSEQ), not skipped.
+pub fn read_dir(path: str) -> Result[List[String], Error] {
+    const c = cpath(path, "opendir")?
+    var names = List[String].new()
+    unsafe {
+        const dir = opendir(c.as_ptr())
+        if dir.is_null() {
+            return Err(last_error("opendir {path}"))
+        }
+        loop {
+            clear_errno()
+            const entry = readdir(dir)
+            if entry.is_null() {
+                const code = errno()
+                closedir(dir)
+                if code != 0 {
+                    return Err(Error.new(code, "readdir {path}"))
+                }
+                break
+            }
+            const name = match CStr.from_ptr((entry as *u8).add(DIRENT_NAME)).to_string() {
+                Some(n) => n,
+                None => {
+                    closedir(dir)
+                    return Err(Error.new(EILSEQ, "readdir {path}: name is not UTF-8"))
+                },
+            }
+            if name != "." && name != ".." {
+                names.push(take name)
+            }
+        }
+    }
+    names.sort()
+    Ok(names)
+}
+
+/// An open file. Closed when dropped; use `close` to see close errors.
+pub struct File {
+    fp: *mut u8
+    path: String
+}
+
+impl Drop for File {
+    fn drop(mut self) {
+        if !self.fp.is_null() {
+            unsafe { fclose(self.fp) }
+        }
+    }
+}
+
+fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
+    const c = cpath(path, what)?
+    const m = cpath(mode, what)?
+    const fp = unsafe { fopen(c.as_ptr(), m.as_ptr()) }
+    if fp.is_null() {
+        return Err(last_error("{what} {path}"))
+    }
+    Ok(File { fp, path: path.to_string() })
+}
+
+impl File {
+    /// Opens `path` for reading.
+    pub fn open(path: str) -> Result[File, Error] {
+        open_with(path, "rb", "open")
+    }
+
+    /// Creates or truncates `path` for writing.
+    pub fn create(path: str) -> Result[File, Error] {
+        open_with(path, "wb", "create")
+    }
+
+    /// Creates `path` for writing; fails with EEXIST if it exists, even if
+    /// another process creates it at the same moment.
+    pub fn create_new(path: str) -> Result[File, Error] {
+        open_with(path, "wbx", "create_new")
+    }
+
+    /// Opens `path` for appending, creating it if needed.
+    pub fn append(path: str) -> Result[File, Error] {
+        open_with(path, "ab", "append")
+    }
+
+    /// Reads up to `buf.len()` bytes; 0 at the end of the file.
+    pub fn read(mut self, mut buf: [u8]) -> Result[usize, Error] {
+        clear_errno()
+        const n = unsafe { fread(buf.as_mut_ptr(), 1, buf.len(), self.fp) }
+        if n < buf.len() && unsafe { ferror(self.fp) } != 0 {
+            return Err(last_error("read {self.path}"))
+        }
+        Ok(n)
+    }
+
+    pub fn write(mut self, data: [u8]) -> Result[(), Error] {
+        const n = unsafe { fwrite(data.as_ptr(), 1, data.len(), self.fp) }
+        if n != data.len() {
+            return Err(last_error("write {self.path}"))
+        }
+        Ok(())
+    }
+
+    pub fn write_str(mut self, s: str) -> Result[(), Error] {
+        const n = unsafe { fwrite(s.as_ptr(), 1, s.len(), self.fp) }
+        if n != s.len() {
+            return Err(last_error("write {self.path}"))
+        }
+        Ok(())
+    }
+
+    /// Flushes buffered data and asks the OS to store it durably.
+    pub fn sync_all(mut self) -> Result[(), Error] {
+        unsafe {
+            if fflush(self.fp) != 0 {
+                return Err(last_error("flush {self.path}"))
+            }
+            if fsync(fileno(self.fp)) != 0 {
+                return Err(last_error("fsync {self.path}"))
+            }
+        }
+        Ok(())
+    }
+
+    /// Blocks until this process holds the exclusive lock on the file.
+    pub fn lock_exclusive(mut self) -> Result[(), Error] {
+        self.lock(LOCK_EX, "lock")
+    }
+
+    /// Blocks until this process holds a shared lock on the file.
+    pub fn lock_shared(mut self) -> Result[(), Error] {
+        self.lock(LOCK_SH, "lock_shared")
+    }
+
+    /// Takes the exclusive lock if it is free; `Ok(false)` if another holder
+    /// has it.
+    pub fn try_lock_exclusive(mut self) -> Result[bool, Error] {
+        match self.lock(LOCK_EX | LOCK_NB, "try_lock") {
+            Ok(()) => Ok(true),
+            Err(e) => if e.would_block() { Ok(false) } else { Err(e) },
+        }
+    }
+
+    pub fn unlock(mut self) -> Result[(), Error] {
+        self.lock(LOCK_UN, "unlock")
+    }
+
+    fn lock(mut self, op: i32, what: str) -> Result[(), Error] {
+        loop {
+            if unsafe { flock(fileno(self.fp), op) } == 0 {
+                return Ok(())
+            }
+            if errno() != EINTR {
+                return Err(last_error("{what} {self.path}"))
+            }
+        }
+    }
+
+    /// Closes the file, reporting a failure to write buffered data.
+    pub fn close(take self) -> Result[(), Error] {
+        var f = self
+        const fp = f.fp
+        f.fp = std.ptr.null[u8]()
+        if unsafe { fclose(fp) } != 0 {
+            return Err(last_error("close {f.path}"))
+        }
+        Ok(())
+    }
+}
+
+const CHUNK: usize = 65536
+
+/// The bytes of the file at `path`.
+pub fn read_bytes(path: str) -> Result[List[u8], Error] {
+    var f = File.open(path)?
+    var out = List[u8].new()
+    var buf = [0u8; CHUNK]
+    loop {
+        const n = f.read(mut buf[..])?
+        if n == 0 {
+            break
+        }
+        var i: usize = 0
+        while i < n {
+            out.push(buf[i])
+            i += 1
+        }
+    }
+    Ok(out)
+}
+
+/// Writes `data` to `path`, creating or replacing it.
+pub fn write_bytes(path: str, data: [u8]) -> Result[(), Error] {
+    var f = File.create(path)?
+    f.write(data)?
+    f.close()
+}
+
+/// Creates `path` holding `data`; EEXIST if it exists. The file is complete
+/// and durable before this returns, but another process can see it while
+/// it is being written: publish through `write_atomic` instead when readers
+/// must never see a partial file.
+pub fn create_new(path: str, data: [u8]) -> Result[(), Error] {
+    var f = File.create_new(path)?
+    f.write(data)?
+    f.sync_all()?
+    f.close()
+}
+
+/// Replaces `path` with `data` so that readers see either the old file or
+/// the complete new one: write `temp` (which must not exist and must be on
+/// the same filesystem), sync it, and rename it over `path`.
+pub fn write_atomic(path: str, temp: str, data: [u8]) -> Result[(), Error] {
+    var f = File.create_new(temp)?
+    const written = match f.write(data) {
+        Ok(()) => f.sync_all(),
+        Err(e) => Err(e),
+    }
+    const closed = f.close()
+    if written is Err(_) || closed is Err(_) {
+        const _ = remove_file(temp)
+    }
+    written?
+    closed?
+    rename_file(temp, path)
+}
+
+pub fn rename_file(from: str, to: str) -> Result[(), Error] {
+    const a = cpath(from, "rename")?
+    const b = cpath(to, "rename")?
+    if unsafe { rename(a.as_ptr(), b.as_ptr()) } != 0 {
+        return Err(last_error("rename {from} to {to}"))
+    }
+    Ok(())
+}
+
+pub fn remove_file(path: str) -> Result[(), Error] {
+    const c = cpath(path, "unlink")?
+    if unsafe { unlink(c.as_ptr()) } != 0 {
+        return Err(last_error("unlink {path}"))
+    }
+    Ok(())
+}
+
+/// A second name for the file at `from`. Fails with EXDEV across
+/// filesystems and EEXIST if `to` exists.
+pub fn hard_link(from: str, to: str) -> Result[(), Error] {
+    const a = cpath(from, "link")?
+    const b = cpath(to, "link")?
+    if unsafe { link(a.as_ptr(), b.as_ptr()) } != 0 {
+        return Err(last_error("link {from} to {to}"))
+    }
+    Ok(())
+}
+
+pub fn symlink_to(target: str, path: str) -> Result[(), Error] {
+    const a = cpath(target, "symlink")?
+    const b = cpath(path, "symlink")?
+    if unsafe { symlink(a.as_ptr(), b.as_ptr()) } != 0 {
+        return Err(last_error("symlink {path} to {target}"))
+    }
+    Ok(())
+}
+
+/// A copy-on-write copy of `from` at `to`, which must not exist. The two
+/// share storage until one is written. Fails with ENOTSUP (`is_unsupported`)
+/// where the filesystem cannot clone, so the caller can copy instead.
+@cfg(target_os = "macos")
+pub fn clone_file(from: str, to: str) -> Result[(), Error] {
+    const a = cpath(from, "clonefile")?
+    const b = cpath(to, "clonefile")?
+    if unsafe { clonefile(a.as_ptr(), b.as_ptr(), 0) } != 0 {
+        return Err(last_error("clonefile {from} to {to}"))
+    }
+    Ok(())
+}
+
+// FICLONE, _IOW(0x94, 9, int).
+@cfg(target_os = "linux")
+const FICLONE: u64 = 0x40049409
+
+@cfg(target_os = "linux")
+pub fn clone_file(from: str, to: str) -> Result[(), Error] {
+    const src = File.open(from)?
+    var dst = File.create_new(to)?
+    if unsafe { ioctl(fileno(dst.fp), FICLONE, fileno(src.fp)) } != 0 {
+        var e = last_error("clone {from} to {to}")
+        // EOPNOTSUPP and EXDEV/EINVAL mean this filesystem pair cannot clone.
+        if e.code() == 95 || e.code() == 18 || e.code() == 22 {
+            e = Error.new(ENOTSUP, "clone {from} to {to}")
+        }
+        const _ = dst.close()
+        const _ = remove_file(to)
+        return Err(e)
+    }
+    dst.close()
+}
+
+// struct statfs on macOS holds two MAXPATHLEN names: 2168 bytes.
+@cfg(target_os = "macos")
+const STATFS_WORDS: usize = 280
+
+/// Bytes available to this user on the filesystem holding `path`.
+@cfg(target_os = "macos")
+pub fn available_space(path: str) -> Result[u64, Error] {
+    const c = cpath(path, "statfs")?
+    var buf = [0u64; STATFS_WORDS]
+    unsafe {
+        if statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return Err(last_error("statfs {path}"))
+        }
+        // struct statfs: f_bsize u32 @0, f_bavail u64 @24.
+        Ok(read_u32(buf.as_ptr(), 0) as u64 * read_u64(buf.as_ptr(), 24))
+    }
+}
+
+@cfg(target_os = "linux")
+pub fn available_space(path: str) -> Result[u64, Error] {
+    const c = cpath(path, "statvfs")?
+    var buf = [0u64; STRUCT_WORDS]
+    unsafe {
+        if statvfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return Err(last_error("statvfs {path}"))
+        }
+        // struct statvfs: f_frsize @8, f_bavail @32.
+        Ok(read_u64(buf.as_ptr(), 8) * read_u64(buf.as_ptr(), 32))
+    }
+}
+
+/// Removes the empty directory `path`.
+pub fn remove_dir(path: str) -> Result[(), Error] {
+    const c = cpath(path, "rmdir")?
+    if unsafe { rmdir(c.as_ptr()) } != 0 {
+        return Err(last_error("rmdir {path}"))
+    }
+    Ok(())
+}
+
+/// Removes `path` and everything under it. Symbolic links are removed, not
+/// followed. Stops at the first error.
+pub fn remove_dir_all(path: str) -> Result[(), Error] {
+    const m = symlink_metadata(path)?
+    if !m.is_dir() {
+        return remove_file(path)
+    }
+    for name in read_dir(path)? {
+        remove_dir_all("{path}/{name}".as_str())?
+    }
+    remove_dir(path)
+}

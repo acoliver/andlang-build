@@ -1,0 +1,119 @@
+// Errors, errno, C paths and the per-target constants and struct offsets.
+
+extern "C" {
+    fn strerror(code: i32) -> *u8
+}
+
+@cfg(target_os = "macos")
+extern "C" {
+    fn __error() -> *mut i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn __errno_location() -> *mut i32
+}
+
+@cfg(target_os = "macos")
+fn errno_ptr() -> *mut i32 { unsafe { __error() } }
+
+@cfg(target_os = "linux")
+fn errno_ptr() -> *mut i32 { unsafe { __errno_location() } }
+
+pub fn errno() -> i32 { unsafe { *errno_ptr() } }
+
+pub fn clear_errno() {
+    const p = errno_ptr()
+    unsafe { *p = 0 }
+}
+
+pub const ENOENT: i32 = 2
+pub const EINTR: i32 = 4
+pub const EEXIST: i32 = 17
+pub const EXDEV: i32 = 18
+pub const EINVAL: i32 = 22
+pub const ENOSPC: i32 = 28
+
+@cfg(target_os = "macos")
+pub const EAGAIN: i32 = 35
+@cfg(target_os = "linux")
+pub const EAGAIN: i32 = 11
+
+@cfg(target_os = "macos")
+pub const ENOTSUP: i32 = 45
+@cfg(target_os = "linux")
+pub const ENOTSUP: i32 = 95
+
+@cfg(target_os = "macos")
+pub const EILSEQ: i32 = 92
+@cfg(target_os = "linux")
+pub const EILSEQ: i32 = 84
+
+/// An operating system error: the errno value and what was being done.
+pub struct Error {
+    code: i32
+    what: String
+}
+
+impl Error {
+    pub fn new(code: i32, what: str) -> Error {
+        Error { code, what: what.to_string() }
+    }
+
+    /// The errno value.
+    pub fn code(self) -> i32 { self.code }
+
+    pub fn is_not_found(self) -> bool { self.code == ENOENT }
+
+    pub fn already_exists(self) -> bool { self.code == EEXIST }
+
+    pub fn is_unsupported(self) -> bool { self.code == ENOTSUP }
+
+    pub fn is_cross_device(self) -> bool { self.code == EXDEV }
+
+    pub fn would_block(self) -> bool { self.code == EAGAIN }
+}
+
+impl Display for Error {
+    fn fmt(self, mut f: Formatter) -> Result[(), FmtError] {
+        const message = match unsafe { CStr.from_ptr(strerror(self.code)) }.to_string() {
+            Some(m) => m,
+            None => "unknown error".to_string(),
+        }
+        f.write_str("{self.what}: {message} (os error {self.code})")
+    }
+}
+
+/// The error errno describes now, for the operation `what`.
+pub fn last_error(what: str) -> Error {
+    Error.new(errno(), what)
+}
+
+/// `path` as a C string; a NUL inside it is EINVAL.
+pub fn cpath(path: str, what: str) -> Result[CString, Error] {
+    match CString.new(path) {
+        Some(c) => Ok(c),
+        None => Err(Error.new(EINVAL, "{what} {path}: path contains NUL")),
+    }
+}
+
+/// Reads a value of a C struct held in an 8-byte-aligned buffer.
+pkg unsafe fn read_u64(buf: *u64, offset: usize) -> u64 {
+    *((buf as *u8).add(offset) as *u64)
+}
+
+pkg unsafe fn read_i64(buf: *u64, offset: usize) -> i64 {
+    *((buf as *u8).add(offset) as *i64)
+}
+
+pkg unsafe fn read_u32(buf: *u64, offset: usize) -> u32 {
+    *((buf as *u8).add(offset) as *u32)
+}
+
+pkg unsafe fn read_u16(buf: *u64, offset: usize) -> u16 {
+    *((buf as *u8).add(offset) as *u16)
+}
+
+/// Room for any of the C structs read here (`struct stat` is 144 bytes on
+/// the supported targets).
+pub const STRUCT_WORDS: usize = 64

@@ -1,0 +1,43 @@
+// Per-user directories, following each platform's convention (the same
+// rules as Go's os.UserCacheDir).
+
+import std.env
+
+/// The per-user cache directory for `os` (as `env.target_os()` names it),
+/// given the relevant environment values, or `None` if they do not
+/// determine one.
+///
+/// - macOS: `$HOME/Library/Caches`
+/// - Linux and other Unix: `$XDG_CACHE_HOME` if absolute, otherwise
+///   `$HOME/.cache` (the XDG spec says to ignore a relative value)
+/// - Windows: `%LOCALAPPDATA%`
+pub fn cache_dir_for(os: str, home: String?, xdg_cache_home: String?, local_app_data: String?) -> String? {
+    if os == "windows" {
+        return nonempty(local_app_data)
+    }
+    if os != "macos" {
+        if nonempty(xdg_cache_home) is Some(x) && x.as_str().starts_with("/") {
+            return Some(x.clone())
+        }
+    }
+    const h = nonempty(home)?
+    if !h.as_str().starts_with("/") {
+        return None
+    }
+    if os == "macos" {
+        return Some("{h}/Library/Caches")
+    }
+    Some("{h}/.cache")
+}
+
+fn nonempty(v: String?) -> String? {
+    match v {
+        Some(s) => if s.is_empty() { None } else { Some(s.clone()) },
+        None => None,
+    }
+}
+
+/// This user's cache directory on this machine.
+pub fn user_cache_dir() -> String? {
+    cache_dir_for(env.target_os().as_str(), env.get("HOME"), env.get("XDG_CACHE_HOME"), env.get("LOCALAPPDATA"))
+}

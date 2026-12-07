@@ -1,0 +1,39 @@
+// Clocks: a monotonic clock for durations and the wall clock for lease
+// expiry and ages. std.time is full-profile only (acoliver/andlang#25).
+
+extern "C" {
+    fn clock_gettime(clock: i32, out: *mut i64) -> i32
+}
+
+const CLOCK_REALTIME: i32 = 0
+@cfg(target_os = "macos")
+const CLOCK_MONOTONIC: i32 = 6
+@cfg(target_os = "linux")
+const CLOCK_MONOTONIC: i32 = 1
+
+fn read_clock(clock: i32) -> i64 {
+    var ts = [0i64; 2]
+    // Only fails for an invalid clock id, which these are not.
+    const r = unsafe { clock_gettime(clock, ts.as_mut_ptr()) }
+    assert(r == 0)
+    ts[0] * 1_000_000_000 + ts[1]
+}
+
+/// A point on the monotonic clock.
+pub copy struct Instant {
+    ns: i64
+}
+
+impl Instant {
+    pub fn now() -> Instant { Instant { ns: read_clock(CLOCK_MONOTONIC) } }
+
+    /// Nanoseconds from `earlier` to `self`; 0 if `earlier` is later.
+    pub fn since_ns(self, earlier: Instant) -> u64 {
+        if self.ns > earlier.ns { (self.ns - earlier.ns) as! u64 } else { 0 }
+    }
+
+    pub fn elapsed_ns(self) -> u64 { Instant.now().since_ns(self) }
+}
+
+/// Nanoseconds since the Unix epoch on the wall clock, which can jump.
+pub fn wall_ns() -> i64 { read_clock(CLOCK_REALTIME) }

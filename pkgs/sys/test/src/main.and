@@ -1,0 +1,237 @@
+// Each test works in its own scratch directory under $TMPDIR (or /tmp),
+// named by the process id, since the runner starts one process per test.
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all}
+import sys.time.{Instant, wall_ns}
+import sys.dirs.{cache_dir_for}
+
+fn main() {}
+
+fn scratch(name: str) -> String {
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dir = path.join(base.as_str(), "andlang-sys-{name}-{process.id()}")
+    fs.create_dir_all(dir.as_str()).unwrap()
+    dir
+}
+
+fn p(dir: str, name: str) -> String {
+    path.join(dir, name)
+}
+
+@test
+fn metadata_reports_file_and_links() {
+    const d = scratch("meta")
+    const a = p(d.as_str(), "a")
+    write_bytes(a.as_str(), [0x68u8, 0x65, 0x6c, 0x6c, 0x6f][..]).unwrap()
+    const m = metadata(a.as_str()).unwrap()
+    assert(m.is_file())
+    assert_eq(m.len, 5)
+    assert_eq(m.nlink, 1)
+    assert(m.allocated_bytes() >= m.len)
+    assert(m.modified_ns > 1_600_000_000_000_000_000)
+
+    const b = p(d.as_str(), "b")
+    hard_link(a.as_str(), b.as_str()).unwrap()
+    const ma = metadata(a.as_str()).unwrap()
+    const mb = metadata(b.as_str()).unwrap()
+    assert_eq(ma.nlink, 2)
+    assert_eq(ma.ino, mb.ino)
+    assert_eq(ma.dev, mb.dev)
+    assert(metadata(d.as_str()).unwrap().is_dir())
+}
+
+@test
+fn symlink_metadata_does_not_follow() {
+    const d = scratch("link")
+    const a = p(d.as_str(), "target")
+    write_bytes(a.as_str(), [1u8, 2, 3][..]).unwrap()
+    const l = p(d.as_str(), "link")
+    symlink_to(a.as_str(), l.as_str()).unwrap()
+    assert(symlink_metadata(l.as_str()).unwrap().is_symlink())
+    const followed = metadata(l.as_str()).unwrap()
+    assert(followed.is_file())
+    assert_eq(followed.len, 3)
+}
+
+@test
+fn missing_file_error_names_path() {
+    const e = match metadata("/nonexistent/andlang-sys") {
+        Ok(_) => panic("expected an error"),
+        Err(e) => e,
+    }
+    assert(e.is_not_found())
+    const text = "{e}"
+    assert(text.as_str().contains("/nonexistent/andlang-sys"))
+    assert(text.as_str().contains("(os error 2)"))
+}
+
+@test
+fn read_dir_is_sorted_without_dots() {
+    const d = scratch("dir")
+    for name in ["zeta", "alpha", "Beta", "mid"] {
+        write_bytes(p(d.as_str(), name).as_str(), [0u8][..]).unwrap()
+    }
+    fs.create_dir_all(p(d.as_str(), "sub").as_str()).unwrap()
+    const names = read_dir(d.as_str()).unwrap()
+    assert_eq(names.join(","), "Beta,alpha,mid,sub,zeta")
+    match read_dir(p(d.as_str(), "missing").as_str()) {
+        Ok(_) => panic("expected an error"),
+        Err(e) => assert(e.is_not_found()),
+    }
+}
+
+@test
+fn bytes_round_trip_beyond_one_chunk() {
+    const d = scratch("bytes")
+    var data = List[u8].new()
+    var i: u32 = 0
+    while i < 70000 {
+        data.push((i * 7 % 256) as! u8)
+        i += 1
+    }
+    const f = p(d.as_str(), "blob")
+    write_bytes(f.as_str(), data[..]).unwrap()
+    const back = read_bytes(f.as_str()).unwrap()
+    assert_eq(back.len(), 70000)
+    var k: usize = 0
+    while k < back.len() {
+        assert_eq(back[k], data[k])
+        k += 1
+    }
+    assert_eq(metadata(f.as_str()).unwrap().len, 70000)
+}
+
+@test
+fn create_new_refuses_existing() {
+    const d = scratch("excl")
+    const f = p(d.as_str(), "lease")
+    create_new(f.as_str(), [1u8][..]).unwrap()
+    match create_new(f.as_str(), [2u8][..]) {
+        Ok(()) => panic("second create_new succeeded"),
+        Err(e) => assert(e.already_exists()),
+    }
+    assert_eq(read_bytes(f.as_str()).unwrap()[0], 1)
+}
+
+@test
+fn write_atomic_replaces_and_removes_temp() {
+    const d = scratch("atomic")
+    const f = p(d.as_str(), "index")
+    const t = p(d.as_str(), "index.tmp")
+    write_bytes(f.as_str(), [1u8][..]).unwrap()
+    write_atomic(f.as_str(), t.as_str(), [9u8, 9][..]).unwrap()
+    assert_eq(read_bytes(f.as_str()).unwrap().len(), 2)
+    assert(!fs.exists(t.as_str()).unwrap())
+    // An existing temp file means another writer: refuse rather than clobber.
+    write_bytes(t.as_str(), [0u8][..]).unwrap()
+    match write_atomic(f.as_str(), t.as_str(), [5u8][..]) {
+        Ok(()) => panic("overwrote a live temp file"),
+        Err(e) => assert(e.already_exists()),
+    }
+    assert_eq(read_bytes(f.as_str()).unwrap().len(), 2)
+}
+
+@test
+fn clone_copies_or_reports_unsupported() {
+    const d = scratch("clone")
+    const a = p(d.as_str(), "a")
+    const b = p(d.as_str(), "b")
+    write_bytes(a.as_str(), [4u8, 5, 6][..]).unwrap()
+    match clone_file(a.as_str(), b.as_str()) {
+        Ok(()) => {
+            const back = read_bytes(b.as_str()).unwrap()
+            assert_eq(back.len(), 3)
+            assert_eq(back[2], 6)
+            assert(metadata(a.as_str()).unwrap().ino != metadata(b.as_str()).unwrap().ino)
+        },
+        Err(e) => {
+            assert(e.is_unsupported())
+            assert(!fs.exists(b.as_str()).unwrap())
+        },
+    }
+}
+
+@test
+fn second_handle_cannot_take_held_lock() {
+    const d = scratch("lock")
+    const f = p(d.as_str(), "lock")
+    write_bytes(f.as_str(), [0u8][..]).unwrap()
+    var first = File.open(f.as_str()).unwrap()
+    var second = File.open(f.as_str()).unwrap()
+    assert(first.try_lock_exclusive().unwrap())
+    assert(!second.try_lock_exclusive().unwrap())
+    first.unlock().unwrap()
+    assert(second.try_lock_exclusive().unwrap())
+}
+
+@test
+fn free_space_is_reported() {
+    const d = scratch("space")
+    assert(available_space(d.as_str()).unwrap() > 0)
+}
+
+@test
+fn clocks_move_forward() {
+    // macOS reports the monotonic clock in microseconds, so two reads can be
+    // equal. It must never go back, and must advance eventually.
+    const start = Instant.now()
+    var last = start
+    var advanced = false
+    var i = 0
+    while i < 10_000_000 && !advanced {
+        const now = Instant.now()
+        assert_eq(last.since_ns(now), 0)
+        advanced = now.since_ns(start) > 0
+        last = now
+        i += 1
+    }
+    assert(advanced)
+    assert(wall_ns() > 1_600_000_000_000_000_000)
+}
+
+fn s(v: str) -> String? { Some(v.to_string()) }
+
+fn show(o: String?) -> String {
+    match o {
+        Some(v) => "some:{v}",
+        None => "none".to_string(),
+    }
+}
+
+@test
+fn cache_dir_follows_platform_conventions() {
+    assert_eq(show(cache_dir_for("macos", s("/Users/a"), s("/x"), None)), show(s("/Users/a/Library/Caches")))
+    assert_eq(show(cache_dir_for("linux", s("/home/a"), None, None)), show(s("/home/a/.cache")))
+    assert_eq(show(cache_dir_for("linux", s("/home/a"), s("/xdg"), None)), show(s("/xdg")))
+    assert_eq(show(cache_dir_for("linux", s("/home/a"), s("rel/dir"), None)), show(s("/home/a/.cache")))
+    assert_eq(show(cache_dir_for("linux", s("/home/a"), s(""), None)), show(s("/home/a/.cache")))
+    assert_eq(show(cache_dir_for("freebsd", s("/home/a"), None, None)), show(s("/home/a/.cache")))
+    assert_eq(show(cache_dir_for("linux", None, None, None)), show(None))
+    assert_eq(show(cache_dir_for("linux", s("relative"), None, None)), show(None))
+    assert_eq(show(cache_dir_for("windows", s("/home/a"), None, s("C:\\Users\\a\\AppData\\Local"))), show(s("C:\\Users\\a\\AppData\\Local")))
+    assert_eq(show(cache_dir_for("windows", None, None, None)), show(None))
+}
+
+@test
+fn remove_dir_all_removes_tree_not_link_targets() {
+    const d = scratch("rmtree")
+    const outside = scratch("rmtree-outside")
+    const kept = p(outside.as_str(), "kept")
+    write_bytes(kept.as_str(), [1u8][..]).unwrap()
+    const tree = p(d.as_str(), "tree")
+    fs.create_dir_all(p(tree.as_str(), "a/b").as_str()).unwrap()
+    write_bytes(p(tree.as_str(), "a/b/f").as_str(), [1u8][..]).unwrap()
+    write_bytes(p(tree.as_str(), "top").as_str(), [1u8][..]).unwrap()
+    symlink_to(outside.as_str(), p(tree.as_str(), "link").as_str()).unwrap()
+    remove_dir_all(tree.as_str()).unwrap()
+    assert(!fs.exists(tree.as_str()).unwrap())
+    assert(fs.exists(kept.as_str()).unwrap())
+    remove_dir_all(d.as_str()).unwrap()
+    remove_dir_all(outside.as_str()).unwrap()
+}
