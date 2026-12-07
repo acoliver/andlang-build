@@ -75,6 +75,9 @@ fn write(p: str, text: str) {
     fs.write_file(p, text).unwrap()
 }
 
+/// The lock for the workspace fixture.
+const LOCK: str = "# Written by andlang-build: the package graph this workspace resolves to.\n# Commit it. It changes only when a manifest changes the graph.\nversion = 1\n\n[package.\"app\"]\nname = \"app\"\nsource = \"path\"\ndependencies = {{ \"util\" = \"util\" }}\n\n[package.\"legacy\"]\nname = \"legacy\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"vendor/base\" }}\n\n[package.\"shared/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n\n[package.\"tools/fmt\"]\nname = \"fmt\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\", \"u\" = \"util\" }}\n\n[package.\"util\"]\nname = \"util\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\" }}\n\n[package.\"vendor/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n"
+
 struct Golden {
     args: List[String]
     out: String
@@ -288,6 +291,60 @@ fn main() {
         }
     }
     fs.write_file(manifest.as_str(), good.as_str()).unwrap()
+
+    println("5. andlang.lock")
+    const lock = "{ws}/andlang.lock"
+    const _ = fs.remove_file(lock.as_str())
+    const no_lock = via(c, strs(["build", "--locked"][..])[..], ws.as_str(), null)
+    expect(mut failed, no_lock.status == "exit status 2" && no_lock.err.as_str().contains("andlang.lock does not match the package graph (it does not exist), and --locked forbids updating it"), "--locked without a lock is refused")
+    const first = via(c, strs(["build"][..])[..], ws.as_str(), null)
+    expect(mut failed, first.status == "exit status 0" && first.err.as_str().contains("lock       updated andlang.lock: it does not exist"), "build writes the lock")
+    const written = fs.read_to_string(lock.as_str()).unwrap()
+    if written.as_str() != LOCK {
+        println("    got:\n{written}")
+    }
+    expect(mut failed, written.as_str() == LOCK, "the lock holds every package reachable from the members, by directory relative to the root, with no digests")
+    const again = via(c, strs(["build", "-p", "fmt"][..])[..], ws.as_str(), null)
+    expect(mut failed, !again.err.as_str().contains("lock ") && again.status == "exit status 0", "a build with -p checks the whole workspace's graph and leaves a current lock alone")
+    const lib = "{ws}/util/src/lib.and"
+    const lib_text = fs.read_to_string(lib.as_str()).unwrap()
+    write(lib.as_str(), "{lib_text}// an edit\n".as_str())
+    const edited = via(c, strs(["build", "--locked"][..])[..], ws.as_str(), null)
+    expect(mut failed, edited.status == "exit status 0", "a source edit does not change the lock: --locked passes")
+    write(lib.as_str(), lib_text.as_str())
+    // Relocated: the same workspace under another directory.
+    const moved = "{s}/moved ws"
+    const cp = Command.new("/bin/cp").arg("-R").arg(ws.as_str()).arg(moved.as_str()).status().unwrap()
+    const relocated = via(c, strs(["run", "--locked"][..])[..], moved.as_str(), null)
+    expect(mut failed, cp.success() && relocated.status == "exit status 0" && relocated.out == "app 42\n", "a copy of the workspace in another directory passes --locked")
+    // A manifest that changes the graph.
+    const fmt = "{ws}/tools/fmt/andlang.toml"
+    const fmt_text = fs.read_to_string(fmt.as_str()).unwrap()
+    write(fmt.as_str(), "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    const frozen = via(c, strs(["build", "--frozen"][..])[..], ws.as_str(), null)
+    expect(mut failed, frozen.status == "exit status 2" && frozen.err.as_str().contains("(changed tools/fmt)"), "--frozen refuses a changed graph and names the package")
+    const after = via(c, strs(["build", "--workspace"][..])[..], ws.as_str(), null)
+    expect(mut failed, after.err.as_str().contains("lock       updated andlang.lock: changed tools/fmt"), "build updates the lock and names the change")
+    write(fmt.as_str(), fmt_text.as_str())
+    const restored = via(c, strs(["build"][..])[..], ws.as_str(), null)
+    expect(mut failed, fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK && restored.status == "exit status 0", "restoring the manifest restores the lock exactly")
+    // Spacing and comments do not count; an unreadable lock does.
+    var spread = "# mine\n".to_string()
+    for line in LOCK.lines() {
+        if line.starts_with("name = ") {
+            spread.push_str("name   =   {line[7..line.len()]}\n")
+        } else {
+            spread.push_str("{line}\n")
+        }
+    }
+    write(lock.as_str(), spread.as_str())
+    const spaced = via(c, strs(["build", "--locked"][..])[..], ws.as_str(), null)
+    expect(mut failed, spaced.status == "exit status 0", "a reformatted lock with the same meaning passes --locked")
+    write(lock.as_str(), "nonsense [\n")
+    const bad = via(c, strs(["build", "--locked"][..])[..], ws.as_str(), null)
+    expect(mut failed, bad.status == "exit status 2" && bad.err.as_str().contains("it cannot be read: line 1"), "an unreadable lock is reported with where it fails to parse")
+    const fixed = via(c, strs(["build"][..])[..], ws.as_str(), null)
+    expect(mut failed, fixed.status == "exit status 0" && fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK, "and build rewrites it")
 
     if failed == 0 {
         println("\nall expectations met")

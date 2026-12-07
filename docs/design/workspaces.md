@@ -65,10 +65,42 @@ tool from any directory at or below a manifest, and `andlang metadata`,
 `tree` and `why` always do. `-p` and `--package` take a value, so their argument is never
 mistaken for a file.
 
+## andlang.lock
+
+`build`, `run` and `test` keep `andlang.lock` at the workspace root, or
+beside a lone package's manifest, in step with the package graph of the
+whole workspace, whatever `-p` selects (`pkgs/build/src/lock.and`):
+
+```toml
+# Written by andlang-build: the package graph this workspace resolves to.
+# Commit it. It changes only when a manifest changes the graph.
+version = 1
+
+[package."tools/fmt"]
+name = "fmt"
+source = "path"
+dependencies = { "base" = "shared/base", "u" = "util" }
+```
+
+- **Keys:** packages are keyed by directory relative to the lock and
+  sorted, because two directories can provide packages with the same name.
+- **Contents:** no absolute paths and no source digests. Moving or copying
+  the checkout, or editing code, leaves the lock unchanged. Only a
+  manifest that changes the graph changes it.
+- **Comparison:** by meaning. Comments and spacing do not count.
+- **Updating:** when the graph changes, the lock is rewritten atomically
+  and the build prints what was added, removed or changed.
+- **`--locked`, `--frozen`:** refuse to change the lock. Each lists the
+  difference, or the parse error for an unreadable lock, and exits 2.
+  `--frozen` will also mean offline once there is anything to fetch.
+
+Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
+`rev` and `hash` once the compiler reads them.
+
 ## Not yet
 
 - A root that is also a package, and checking or testing a library on
   its own, both depend on acoliver/andlang#33.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
-- A lockfile.
+- Git dependencies, `--offline`, `update`, `fetch` and `vendor`.

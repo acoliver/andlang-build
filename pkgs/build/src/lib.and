@@ -10,3 +10,4 @@
 //   build.tests      running a test program as `andlang test` does
 //   build.workspace  workspaces and package selection
 //   build.deps       tree, inverse tree, duplicates and why
+//   build.lock       andlang.lock
