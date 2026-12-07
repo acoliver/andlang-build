@@ -655,8 +655,12 @@ fn main() {
     const cl = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{js}/ja".as_str(), "/dev/null", closed_env[..])
     const one = most_at_once("{js}/counts".as_str())
     expect(mut failed, cl.status == "exit status 0" && cl.err.as_str().contains("not open here; running one tool at a time") && one == 1, "a jobserver whose descriptors are not open: one compile at a time, and a note saying why (saw {one})")
-    const helpers = run(c, "/bin/sh", strs(["-c", "pgrep -f __jobserver-take || true"][..])[..], js.as_str(), "/dev/null", [][..])
+    // The bracket keeps the pattern from matching the shell running it.
+    const helpers = run(c, "/bin/sh", strs(["-c", "pgrep -fl '[_]_jobserver-take' || true"][..])[..], js.as_str(), "/dev/null", [][..])
     expect(mut failed, helpers.out.as_str().trim().is_empty(), "no jobserver helper is left running")
+    if !helpers.out.as_str().trim().is_empty() {
+        println("    found: {helpers.out}")
+    }
 
     if failed == 0 {
         println("\nall expectations met")
