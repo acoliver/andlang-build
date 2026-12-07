@@ -4,9 +4,9 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch}
 import sys.time.{Instant, wall_ns}
-import sys.dirs.{cache_dir_for}
+import sys.dirs.{cache_dir_for, current_dir, absolute}
 import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
 
 fn main() {}
@@ -375,5 +375,26 @@ fn permissions_can_be_set() {
         Err(e) => assert_eq(e.code(), 13),
     }
     set_permissions(f.as_str(), 0o644).unwrap()
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn current_dir_and_absolute_paths() {
+    const cwd = current_dir().unwrap()
+    assert(cwd.as_str().starts_with("/"))
+    assert_eq(absolute("a/b", "/x"), "/x/a/b")
+    assert_eq(absolute("a", "/x/"), "/x/a")
+    assert_eq(absolute("/abs", "/x"), "/abs")
+}
+
+@test
+fn touch_moves_modification_time_forward() {
+    const d = scratch("touch")
+    const f = p(d.as_str(), "f")
+    write_bytes(f.as_str(), [1u8][..]).unwrap()
+    const before = metadata(f.as_str()).unwrap().modified_ns
+    Command.new("/bin/sleep").arg("1").status().unwrap()
+    touch(f.as_str()).unwrap()
+    assert(metadata(f.as_str()).unwrap().modified_ns > before)
     remove_dir_all(d.as_str()).unwrap()
 }

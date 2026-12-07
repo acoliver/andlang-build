@@ -6,7 +6,10 @@ import std.fs
 import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
-import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file}
+import store.gc.{Policy, usage, collect}
+import store.location.{choose_root}
+import sys.time.{wall_ns}
+import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link}
 import sys.proc.{Command, Child}
 import sha256.{digest, digest_str, hex}
 
@@ -95,10 +98,10 @@ fn results_round_trip_and_misses_are_explained() {
     const root = scratch("results")
     var s = Store.open(root.as_str()).unwrap()
     const k = key("compile main.and")
-    assert_eq(describe(s.lookup(k.as_str())), "miss")
+    assert_eq(describe(s.lookup(k.as_str()).unwrap()), "miss")
     const d = s.put_bytes(hello()[..]).unwrap()
     s.publish(k.as_str(), one_output(s, "main.o", d.as_str())).unwrap()
-    match s.lookup(k.as_str()) {
+    match s.lookup(k.as_str()).unwrap() {
         .Hit(m) => {
             assert_eq(m.outputs[0].name.as_str(), "main.o")
             assert_eq(m.outputs[0].digest.as_str(), d.as_str())
@@ -111,13 +114,13 @@ fn results_round_trip_and_misses_are_explained() {
     // result unusable, and says which output.
     const blob = s.blob_path(d.as_str())
     remove_file(blob.as_str()).unwrap()
-    assert_eq(describe(s.lookup(k.as_str())), "damaged: blob {d} for main.o is missing")
+    assert_eq(describe(s.lookup(k.as_str()).unwrap()), "damaged: blob {d} for main.o is missing")
 
     // A result that is not a manifest is reported, not trusted.
     const k2 = key("other")
     fs.create_dir_all("{root}/v1/actions/{k2[0..2]}".as_str()).unwrap()
     fs.write_file("{root}/v1/actions/{k2[0..2]}/{k2}".as_str(), "{{\"schema\":7}}").unwrap()
-    assert_eq(describe(s.lookup(k2.as_str())), "damaged: result has an unknown schema")
+    assert_eq(describe(s.lookup(k2.as_str()).unwrap()), "damaged: result has an unknown schema")
     remove_dir_all(root.as_str()).unwrap()
 }
 
@@ -191,5 +194,126 @@ fn concurrent_writers_of_one_blob_agree() {
     assert_eq(blobs.len(), 1)
     assert_eq(metadata("{root}/v1/blobs/{buckets[0]}/{blobs[0]}".as_str()).unwrap().len, 100000)
     assert_eq(read_dir("{root}/v1/tmp".as_str()).unwrap().len(), 0)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+fn s(v: str) -> String? { Some(v.to_string()) }
+
+fn root_of(take r: Result[String, String]) -> String {
+    match take r {
+        Ok(p) => p,
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn store_location_precedence() {
+    const cwd = "/work/tree"
+    assert_eq(root_of(choose_root(s("/flag"), s("/env"), s("/cfg"), s("/cache"), cwd)), "/flag")
+    assert_eq(root_of(choose_root(None, s("/env"), s("/cfg"), s("/cache"), cwd)), "/env")
+    assert_eq(root_of(choose_root(s(""), s(""), s("/cfg"), s("/cache"), cwd)), "/cfg")
+    assert_eq(root_of(choose_root(None, None, None, s("/home/a/.cache"), cwd)), "/home/a/.cache/andlang")
+    // Relative choices are fixed against the working directory once.
+    assert_eq(root_of(choose_root(None, s(".andlang-cache"), None, None, cwd)), "/work/tree/.andlang-cache")
+    assert_eq(root_of(choose_root(None, None, None, None, cwd)), "error: no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME")
+}
+
+fn publish_blob(mut st: Store, name: str, size: usize) -> String {
+    var data = List[u8].new()
+    var i: usize = 0
+    while i < size {
+        data.push((i % 256) as! u8)
+        i += 1
+    }
+    for c in name.bytes() {
+        data.push(c)
+    }
+    const d = st.put_bytes(data[..]).unwrap()
+    st.publish(key(name).as_str(), one_output(st, name, d.as_str())).unwrap()
+    d
+}
+
+fn policy(max_bytes: u64) -> Policy {
+    Policy { max_bytes, target_percent: 50, min_free_bytes: 0, grace_ns: 0 }
+}
+
+@test
+fn gc_evicts_least_recently_used_first() {
+    const root = scratch("gc")
+    var st = Store.open(root.as_str()).unwrap()
+    const old = publish_blob(mut st, "old", 40000)
+    const mid = publish_blob(mut st, "mid", 40000)
+    const new = publish_blob(mut st, "new", 40000)
+    // Use "old" so it becomes the most recent; "mid" is now the oldest.
+    Command.new("/bin/sleep").arg("1").status().unwrap()
+    assert(st.lookup(key("old").as_str()).unwrap() is .Hit(_))
+    const u = usage(st).unwrap()
+    assert_eq(u.results, 3)
+    assert_eq(u.blobs, 3)
+    assert(u.blob_bytes >= 120000)
+
+    // Within the cap: nothing happens.
+    const quiet = collect(st, policy(u.blob_bytes), false, wall_ns()).unwrap()
+    assert_eq(quiet.evicted_results, 0)
+    assert_eq(quiet.removed_blobs, 0)
+
+    // A dry run reports without removing.
+    const preview = collect(st, policy(u.blob_bytes - 1), true, wall_ns()).unwrap()
+    assert(preview.evicted_results >= 1)
+    assert_eq(usage(st).unwrap().results, 3)
+
+    // Over the cap: evict down to half, least recently used first.
+    const r = collect(st, policy(u.blob_bytes - 1), false, wall_ns()).unwrap()
+    assert_eq(r.evicted_results, 2)
+    assert_eq(r.removed_blobs, 2)
+    assert(r.freed_bytes >= 80000)
+    assert(st.lookup(key("old").as_str()).unwrap() is .Hit(_))
+    assert(st.lookup(key("mid").as_str()).unwrap() is .Miss)
+    assert(st.lookup(key("new").as_str()).unwrap() is .Miss)
+    assert(!st.has_blob(mid.as_str()))
+    assert(st.has_blob(old.as_str()))
+    assert(!st.has_blob(new.as_str()))
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn gc_spares_young_blobs_and_counts_shared_ones() {
+    const root = scratch("gc-grace")
+    var st = Store.open(root.as_str()).unwrap()
+    // An orphan blob, as a producer that died before publishing leaves.
+    const orphan = st.put_bytes(hello()[..]).unwrap()
+    // A published blob also linked into a worktree view.
+    const kept = publish_blob(mut st, "viewed", 10000)
+    const view = "{root}/view.o"
+    hard_link(st.blob_path(kept.as_str()).as_str(), view.as_str()).unwrap()
+
+    // With a long grace period the young orphan survives.
+    var p = policy(1 << 40)
+    p.grace_ns = 3_600_000_000_000
+    const r1 = collect(st, p, false, wall_ns()).unwrap()
+    assert_eq(r1.removed_blobs, 0)
+    assert(st.has_blob(orphan.as_str()))
+    assert(r1.before.shared_bytes > 0)
+
+    // Without one, the orphan goes; evicting the viewed result removes the
+    // store's name but frees nothing while the view still links it.
+    const r2 = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(!st.has_blob(orphan.as_str()))
+    assert(!st.has_blob(kept.as_str()))
+    assert(r2.still_linked_bytes > 0)
+    assert_eq(metadata(view.as_str()).unwrap().len, 10006)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn gc_removes_damaged_results() {
+    const root = scratch("gc-damaged")
+    var st = Store.open(root.as_str()).unwrap()
+    const k = key("bad")
+    fs.create_dir_all("{root}/v1/actions/{k[0..2]}".as_str()).unwrap()
+    fs.write_file("{root}/v1/actions/{k[0..2]}/{k}".as_str(), "not json").unwrap()
+    const r = collect(st, policy(1 << 40), false, wall_ns()).unwrap()
+    assert_eq(r.damaged.len(), 1)
+    assert(st.lookup(k.as_str()).unwrap() is .Miss)
     remove_dir_all(root.as_str()).unwrap()
 }

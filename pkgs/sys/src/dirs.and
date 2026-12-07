@@ -2,6 +2,7 @@
 // rules as Go's os.UserCacheDir).
 
 import std.env
+import self.os.{Error, last_error, EILSEQ}
 
 /// The per-user cache directory for `os` (as `env.target_os()` names it),
 /// given the relevant environment values, or `None` if they do not
@@ -40,4 +41,30 @@ fn nonempty(v: String?) -> String? {
 /// This user's cache directory on this machine.
 pub fn user_cache_dir() -> String? {
     cache_dir_for(env.target_os().as_str(), env.get("HOME"), env.get("XDG_CACHE_HOME"), env.get("LOCALAPPDATA"))
+}
+
+extern "C" {
+    fn getcwd(buf: *mut u8, size: usize) -> *mut u8
+}
+
+/// The process's working directory.
+pub fn current_dir() -> Result[String, Error] {
+    var buf = [0u8; 4096]
+    const p = unsafe { getcwd(buf.as_mut_ptr(), buf.len()) }
+    if p.is_null() {
+        return Err(last_error("getcwd"))
+    }
+    match unsafe { CStr.from_ptr(buf.as_ptr()) }.to_string() {
+        Some(s) => Ok(s),
+        None => Err(Error.new(EILSEQ, "getcwd: the directory name is not UTF-8")),
+    }
+}
+
+/// `path` made absolute against `base`. Purely textual: `.` and `..` are
+/// kept, and symbolic links are not resolved.
+pub fn absolute(path: str, base: str) -> String {
+    if path.starts_with("/") {
+        return path.to_string()
+    }
+    if base.ends_with("/") { "{base}{path}" } else { "{base}/{path}" }
 }

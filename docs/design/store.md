@@ -71,10 +71,39 @@ Different actions use different lock files, so 20 worktrees building
 different things never wait on each other, and nothing holds a lock across
 the whole store.
 
+## Location
+
+`store.location.default_root` applies the precedence above. A relative
+`--cache-dir` or `ANDLANG_CACHE_DIR` is made absolute against the working
+directory once, so every process in a build uses the same path.
+
+## Eviction (`store.gc`)
+
+- **Recording use.** A lookup that hits sets the result's modification
+  time to now. Eviction removes results in that order, oldest first.
+- **Policy.** A byte cap on allocated blob bytes, a target percentage to
+  evict down to once over the cap (so a store at its limit is not collected
+  on every build), a free-space reserve for the filesystem, and a grace
+  period.
+- **What goes.** Damaged results always. Then results by least recent use
+  until enough bytes are freed, with each blob removed once no remaining
+  result names it. Blobs no result names (left by a producer that died
+  before publishing) and staging files go once older than the grace period.
+- **Safety.** Collection holds `gc.lock` exclusively. Publishing, and
+  linking blobs out into views, hold it shared through `Store.guard`, which
+  is taken after compiling, so the exclusive lock never waits on a compile.
+  Nothing younger than the grace period is removed, which covers a producer
+  between storing its outputs and publishing.
+- **Accounting.** Bytes are allocated blocks, counted once per blob. A blob
+  also hard-linked from a worktree view is reported as shared; removing the
+  store's name for it frees nothing until the view goes, and the report
+  says so (`still_linked_bytes`).
+- **Preview.** A dry run reports the same numbers and removes nothing.
+
 ## Still to design
 
-- Eviction: access recording (index mtime on hit), byte and entry caps,
-  free-space reserve, pins for live builds and runs.
+- Pins for long-running consumers (a test binary run from a view) and
+  numeric defaults for the policy, chosen from measurements.
 - Worktree views: hard links for read-only managed outputs, clones for user
   outputs, copies across volumes.
 - CPU and memory fairness across concurrent builds (jobserver).

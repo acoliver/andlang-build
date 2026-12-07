@@ -5,8 +5,8 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, hard_link, remove_file, set_permissions, write_atomic_str}
-import sys.os.{Error}
+import sys.fs.{File, metadata, hard_link, remove_file, set_permissions, write_atomic_str, touch}
+import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
 import json.{Value, parse}
@@ -16,9 +16,14 @@ const CHUNK: usize = 65536
 
 pub struct Store {
     /// `<root>/v1`.
-    dir: String
+    pkg dir: String
     /// Distinguishes this process's staging files from each other.
     seq: u64
+}
+
+/// Keeps garbage collection out while held; see `Store.guard`.
+pub struct Guard {
+    file: File
 }
 
 /// One file an action produced.
@@ -49,11 +54,11 @@ pub struct ProducerLock {
     file: File
 }
 
-fn bucket(name: str) -> str {
+pkg fn bucket(name: str) -> str {
     name[0..2]
 }
 
-fn is_digest(s: str) -> bool {
+pkg fn is_digest(s: str) -> bool {
     if s.len() != 64 {
         return false
     }
@@ -180,30 +185,46 @@ impl Store {
 
     /// The stored result of action `key`, checked against the blobs it
     /// names.
-    pub fn lookup(self, key: str) -> Lookup {
+    pub fn lookup(self, key: str) -> Result[Lookup, Error] {
         assert(is_digest(key))
-        const text = match fs.read_to_string(self.action_path(key).as_str()) {
+        const path = self.action_path(key)
+        const text = match fs.read_to_string(path.as_str()) {
             Ok(t) => t,
             Err(e) => {
                 if e.code() == 2 {
-                    return Lookup.Miss
+                    return Ok(Lookup.Miss)
                 }
-                return Lookup.Damaged("cannot read the result: {e}")
+                if e.code() == EILSEQ {
+                    return Ok(Lookup.Damaged("the result is not UTF-8".to_string()))
+                }
+                return Err(Error.new(e.code(), "read {path}"))
             },
         }
         const m = match manifest_of(text.as_str()) {
             Ok(m) => m,
-            Err(why) => return Lookup.Damaged(why),
+            Err(why) => return Ok(Lookup.Damaged(why)),
         }
         for o in m.outputs {
             match metadata(self.blob_path(o.digest.as_str()).as_str()) {
                 Ok(md) => if md.len != o.size {
-                    return Lookup.Damaged("blob {o.digest} for {o.name} has {md.len} bytes, expected {o.size}")
+                    return Ok(Lookup.Damaged("blob {o.digest} for {o.name} has {md.len} bytes, expected {o.size}"))
                 },
-                Err(_) => return Lookup.Damaged("blob {o.digest} for {o.name} is missing"),
+                Err(_) => return Ok(Lookup.Damaged("blob {o.digest} for {o.name} is missing")),
             }
         }
-        Lookup.Hit(m)
+        // The result's modification time records its last use, which is
+        // the order eviction removes results in.
+        touch(path.as_str())?
+        Ok(Lookup.Hit(m))
+    }
+
+    /// Held while publishing results or linking blobs out of the store, so
+    /// that garbage collection cannot remove them midway. Short-lived: take
+    /// it after compiling, not before.
+    pub fn guard(self) -> Result[Guard, Error] {
+        var f = File.append("{self.dir}/gc.lock".as_str())?
+        f.lock_shared()?
+        Ok(Guard { file: f })
     }
 
     /// Blocks until this process is the only producer of action `key`.
@@ -248,7 +269,7 @@ fn manifest_json(m: Manifest) -> Value {
     root
 }
 
-fn manifest_of(text: str) -> Result[Manifest, String] {
+pkg fn manifest_of(text: str) -> Result[Manifest, String] {
     const v = match parse(text) {
         Ok(v) => v,
         Err(e) => return Err("result is not JSON: {e}"),

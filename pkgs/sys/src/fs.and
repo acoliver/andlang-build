@@ -23,6 +23,7 @@ extern "C" {
     fn symlink(target: *u8, path: *u8) -> i32
     fn unlink(path: *u8) -> i32
     fn rmdir(path: *u8) -> i32
+    fn utimes(path: *u8, times: *u64) -> i32
     fn rename(from: *u8, to: *u8) -> i32
 }
 
@@ -535,3 +536,12 @@ fn mode_t(mode: u32) -> u16 { (mode & 0o7777) as! u16 }
 
 @cfg(target_os = "linux")
 fn mode_t(mode: u32) -> u32 { mode & 0o7777 }
+
+/// Sets the access and modification times of `path` to now.
+pub fn touch(path: str) -> Result[(), Error] {
+    const c = cpath(path, "utimes")?
+    if unsafe { utimes(c.as_ptr(), std.ptr.null[u64]()) } != 0 {
+        return Err(last_error("utimes {path}"))
+    }
+    Ok(())
+}

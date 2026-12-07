@@ -1,0 +1,43 @@
+// Where the store lives: `--cache-dir`, then `ANDLANG_CACHE_DIR`, then
+// the user's configured directory, then the platform cache directory plus
+// `andlang` (macOS `~/Library/Caches/andlang`, Linux
+// `$XDG_CACHE_HOME/andlang` or `~/.cache/andlang`, Windows
+// `%LOCALAPPDATA%\andlang`). A relative choice is taken relative to the
+// working directory, so every process of a build agrees on one path.
+
+import std.env
+import sys.dirs.{user_cache_dir, current_dir, absolute}
+
+/// The store root from the candidates, in precedence order. Empty values
+/// count as unset. `Err` explains what to set when nothing applies.
+pub fn choose_root(flag: String?, env_value: String?, configured: String?, user_cache: String?, cwd: str) -> Result[String, String] {
+    if chosen(flag, cwd) is Some(p) {
+        return Ok(p)
+    }
+    if chosen(env_value, cwd) is Some(p) {
+        return Ok(p)
+    }
+    if chosen(configured, cwd) is Some(p) {
+        return Ok(p)
+    }
+    match user_cache {
+        Some(dir) => Ok("{dir}/andlang"),
+        None => Err("no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME".to_string()),
+    }
+}
+
+fn chosen(candidate: String?, cwd: str) -> String? {
+    match candidate {
+        Some(c) => if c.is_empty() { None } else { Some(absolute(c.as_str(), cwd)) },
+        None => None,
+    }
+}
+
+/// The store root for this process.
+pub fn default_root(flag: String?, configured: String?) -> Result[String, String] {
+    const cwd = match current_dir() {
+        Ok(d) => d,
+        Err(e) => return Err("cannot find the working directory: {e}"),
+    }
+    choose_root(flag, env.get("ANDLANG_CACHE_DIR"), configured, user_cache_dir(), cwd.as_str())
+}

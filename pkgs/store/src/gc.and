@@ -1,0 +1,279 @@
+// Bounding the store: measure it, and evict the least recently used
+// results and the blobs only they referenced until it fits the policy.
+//
+// Collection holds the store's GC lock exclusively, so no process is
+// publishing or linking out of the store meanwhile (`Store.guard`). A blob
+// or staging file younger than the grace period is never removed: it may
+// belong to a producer that has stored outputs but not yet published.
+
+import std.fs
+import sys.fs.{File, metadata, read_dir, remove_file, available_space}
+import sys.os.{Error}
+import self.lib.{Store, manifest_of}
+
+/// Limits the store is held to.
+pub copy struct Policy {
+    /// Allocated bytes of blobs above which results are evicted.
+    pub max_bytes: u64
+    /// Eviction continues down to this percentage of `max_bytes`, so that a
+    /// store near its limit is not collected on every build.
+    pub target_percent: u64
+    /// Free space to keep on the store's filesystem, whatever its size.
+    pub min_free_bytes: u64
+    /// Blobs and staging files younger than this are never removed.
+    pub grace_ns: i64
+}
+
+/// What the store holds.
+pub copy struct Usage {
+    pub results: u64
+    pub blobs: u64
+    /// Allocated bytes of all blobs, each counted once.
+    pub blob_bytes: u64
+    /// Allocated bytes of blobs also linked from outside the store (worktree
+    /// views). Removing them from the store frees nothing until those links
+    /// go too.
+    pub shared_bytes: u64
+    pub staging_files: u64
+    pub staging_bytes: u64
+}
+
+/// What a collection did, or with `dry_run`, would do.
+pub struct Report {
+    pub before: Usage
+    pub evicted_results: u64
+    pub removed_blobs: u64
+    /// Allocated bytes released, not counting blobs still linked elsewhere.
+    pub freed_bytes: u64
+    /// Bytes of removed blobs that stay allocated through outside links.
+    pub still_linked_bytes: u64
+    pub removed_staging: u64
+    /// Results removed because they could not be read as results.
+    pub damaged: List[String]
+}
+
+struct ResultInfo {
+    key: String
+    used_ns: i64
+    digests: List[String]
+    damaged: bool
+}
+
+struct BlobInfo {
+    digest: String
+    path: String
+    bytes: u64
+    shared: bool
+    modified_ns: i64
+    refs: u64
+    removed: bool
+}
+
+fn by_digest(a: BlobInfo, b: BlobInfo) -> Ordering {
+    compare_str(a.digest.as_str(), b.digest.as_str())
+}
+
+fn by_use(a: ResultInfo, b: ResultInfo) -> Ordering {
+    if a.used_ns < b.used_ns { Ordering.Less } else if a.used_ns > b.used_ns { Ordering.Greater } else { compare_str(a.key.as_str(), b.key.as_str()) }
+}
+
+fn compare_str(a: str, b: str) -> Ordering {
+    var i: usize = 0
+    while i < a.len() && i < b.len() {
+        const x = a.byte_at(i)
+        const y = b.byte_at(i)
+        if x != y {
+            return if x < y { Ordering.Less } else { Ordering.Greater }
+        }
+        i += 1
+    }
+    if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// The blob's index in `blobs`, which is sorted by digest.
+fn find(blobs: [BlobInfo], digest: str) -> usize? {
+    var lo: usize = 0
+    var hi = blobs.len()
+    while lo < hi {
+        const mid = (lo + hi) / 2
+        match compare_str(blobs[mid].digest.as_str(), digest) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+fn listing(dir: str) -> Result[List[String], Error] {
+    match read_dir(dir) {
+        Ok(names) => Ok(names),
+        Err(e) => if e.is_not_found() { Ok(List.new()) } else { Err(e) },
+    }
+}
+
+fn scan_blobs(s: Store) -> Result[List[BlobInfo], Error] {
+    var blobs = List[BlobInfo].new()
+    const root = "{s.dir}/blobs"
+    for bucket in listing(root.as_str())? {
+        for digest in listing("{root}/{bucket}".as_str())? {
+            const path = "{root}/{bucket}/{digest}"
+            const m = metadata(path.as_str())?
+            blobs.push(BlobInfo {
+                digest: digest.clone(), path, bytes: m.allocated_bytes(), shared: m.nlink > 1,
+                modified_ns: m.modified_ns, refs: 0, removed: false,
+            })
+        }
+    }
+    blobs.sort_by(by_digest)
+    Ok(blobs)
+}
+
+fn scan_results(s: Store) -> Result[List[ResultInfo], Error] {
+    var results = List[ResultInfo].new()
+    const root = "{s.dir}/actions"
+    for bucket in listing(root.as_str())? {
+        for key in listing("{root}/{bucket}".as_str())? {
+            const path = "{root}/{bucket}/{key}"
+            const m = metadata(path.as_str())?
+            var digests = List[String].new()
+            var damaged = true
+            if fs.read_to_string(path.as_str()) is Ok(text) {
+                if manifest_of(text.as_str()) is Ok(manifest) {
+                    damaged = false
+                    for o in manifest.outputs {
+                        digests.push(o.digest.clone())
+                    }
+                }
+            }
+            results.push(ResultInfo { key: key.clone(), used_ns: m.modified_ns, digests, damaged })
+        }
+    }
+    results.sort_by(by_use)
+    Ok(results)
+}
+
+fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i64)]) -> Usage {
+    var u = Usage { results: results.len() as u64, blobs: blobs.len() as u64, blob_bytes: 0, shared_bytes: 0, staging_files: staging.len() as u64, staging_bytes: 0 }
+    for b in blobs {
+        u.blob_bytes += b.bytes
+        if b.shared {
+            u.shared_bytes += b.bytes
+        }
+    }
+    for t in staging {
+        u.staging_bytes += t.1
+    }
+    u
+}
+
+fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
+    var out = List[(String, u64, i64)].new()
+    const root = "{s.dir}/tmp"
+    for name in listing(root.as_str())? {
+        const path = "{root}/{name}"
+        const m = metadata(path.as_str())?
+        out.push((path, m.allocated_bytes(), m.modified_ns))
+    }
+    Ok(out)
+}
+
+/// What the store holds now.
+pub fn usage(s: Store) -> Result[Usage, Error] {
+    const results = scan_results(s)?
+    const blobs = scan_blobs(s)?
+    const staging = scan_staging(s)?
+    Ok(usage_of(results[..], blobs[..], staging[..]))
+}
+
+fn result_path(s: Store, key: str) -> String {
+    "{s.dir}/actions/{key[0..2]}/{key}"
+}
+
+/// Brings the store within `policy` at time `now_ns`. With `dry_run`
+/// nothing is removed and the report says what would be.
+pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
+    var lock = File.append("{s.dir}/gc.lock".as_str())?
+    lock.lock_exclusive()?
+    var results = scan_results(s)?
+    var blobs = scan_blobs(s)?
+    const staging = scan_staging(s)?
+    const before = usage_of(results[..], blobs[..], staging[..])
+    var report = Report {
+        before, evicted_results: 0, removed_blobs: 0, freed_bytes: 0, still_linked_bytes: 0,
+        removed_staging: 0, damaged: List.new(),
+    }
+    for r in results {
+        for d in r.digests {
+            if find(blobs[..], d.as_str()) is Some(i) {
+                blobs[i].refs += 1
+            }
+        }
+    }
+
+    // How many bytes must go: past the cap, down to the target, and enough
+    // to restore the free-space reserve.
+    var need: u64 = 0
+    if before.blob_bytes > policy.max_bytes {
+        need = before.blob_bytes - policy.max_bytes * policy.target_percent / 100
+    }
+    const free = available_space(s.dir.as_str())?
+    if free < policy.min_free_bytes && policy.min_free_bytes - free > need {
+        need = policy.min_free_bytes - free
+    }
+
+    var k: usize = 0
+    while k < results.len() {
+        const evict = results[k].damaged || report.freed_bytes < need
+        if evict {
+            if results[k].damaged {
+                report.damaged.push(results[k].key.clone())
+            } else {
+                report.evicted_results += 1
+            }
+            if !dry_run {
+                remove_file(result_path(s, results[k].key.as_str()).as_str())?
+            }
+            for d in results[k].digests {
+                if find(blobs[..], d.as_str()) is Some(i) {
+                    blobs[i].refs -= 1
+                    if blobs[i].refs == 0 && now_ns - blobs[i].modified_ns >= policy.grace_ns {
+                        remove_blob(mut report, blobs[i], dry_run)?
+                        blobs[i].removed = true
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    // Blobs no result names: left by a producer that died before
+    // publishing, or by results removed outside the store.
+    for b in blobs {
+        if !b.removed && b.refs == 0 && now_ns - b.modified_ns >= policy.grace_ns {
+            remove_blob(mut report, b, dry_run)?
+        }
+    }
+    for t in staging {
+        if now_ns - t.2 >= policy.grace_ns {
+            report.removed_staging += 1
+            if !dry_run {
+                remove_file(t.0.as_str())?
+            }
+        }
+    }
+    lock.unlock()?
+    Ok(report)
+}
+
+fn remove_blob(mut report: Report, b: BlobInfo, dry_run: bool) -> Result[(), Error] {
+    report.removed_blobs += 1
+    if b.shared {
+        report.still_linked_bytes += b.bytes
+    } else {
+        report.freed_bytes += b.bytes
+    }
+    if !dry_run {
+        remove_file(b.path.as_str())?
+    }
+    Ok(())
+}
