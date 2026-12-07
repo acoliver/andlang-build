@@ -154,6 +154,35 @@ fn same(mut failed: u64, c: Ctx, what: str, args: [str], cwd: str, stdin: str) {
     expect(mut failed, ok, "{what}: same output and {a.status}")
 }
 
+/// The largest count in the jobserver test's wrapper log: the most
+/// compiles running at once.
+fn most_at_once(log: str) -> u64 {
+    var m: u64 = 0
+    for line in fs.read_to_string(log).unwrap_or(String.new()).as_str().split("\n") {
+        var n: u64 = 0
+        var digits = 0
+        for b in line.trim().bytes() {
+            if b >= 0x30 && b <= 0x39 {
+                n = n * 10 + (b - 0x30) as u64
+                digits += 1
+            }
+        }
+        if digits > 0 && n > m {
+            m = n
+        }
+    }
+    m
+}
+
+/// An empty store, outputs and wrapper log for the jobserver test.
+fn fresh_js(js: str) {
+    for d in ["store", "running", "ja/target", "jb/target"] {
+        const _ = remove_dir_all("{js}/{d}".as_str())
+    }
+    const _ = fs.remove_file("{js}/counts".as_str())
+    fs.create_dir_all("{js}/running".as_str()).unwrap()
+}
+
 fn main() {
     const args = env.args()
     if args.len() != 3 {
@@ -557,6 +586,77 @@ fn main() {
         const d1 = via(c, strs(["build", "--dsym"][..])[..], dbg.as_str(), null)
         expect(mut failed, d1.status == "exit status 2" && d1.err.as_str().contains("--dsym is for macOS"), "--dsym elsewhere says the debug information is already in the program")
     }
+
+    println("10. a parent's jobserver")
+    // Two packages of 11 units each, built as separate units, with a C
+    // compiler wrapper that records how many compiles run at once.
+    const js = "{s}/js"
+    for name in ["ja", "jb"] {
+        fs.create_dir_all("{js}/{name}/src".as_str()).unwrap()
+        var main_src = String.new()
+        var calls = String.new()
+        var k = 1
+        while k <= 10 {
+            write("{js}/{name}/src/m{k}.and".as_str(), "pub fn f(x: i32) -> i32 {{\n    x + {k}\n}}\n".as_str())
+            main_src.push_str("import self.m{k}\n".as_str())
+            calls.push_str("    t += m{k}.f({k})\n".as_str())
+            k += 1
+        }
+        write("{js}/{name}/andlang.toml".as_str(), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n".as_str())
+        write("{js}/{name}/src/main.and".as_str(), "{main_src}\nfn main() {{\n    var t = 0\n{calls}    println(\"{{t}}\")\n}}\n".as_str())
+    }
+    const wrapper = "{js}/cc.sh"
+    write(wrapper.as_str(), "#!/bin/sh\ncase \" $* \" in *\" -c \"*)\n  touch {js}/running/$$\n  ls {js}/running | wc -l >> {js}/counts\n  sleep 0.3\n  cc \"$@\"; s=$?\n  rm -f {js}/running/$$\n  exit $s ;;\nesac\nexec cc \"$@\"\n".as_str())
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    write("{js}/Makefile".as_str(), "all: a b\na:\n\t+cd ja && $(ANDL) build\nb:\n\t+cd jb && $(ANDL) build\n")
+    var jenv = List[(String, String)].new()
+    jenv.push(("ANDLANG_SPLIT_FUNCTIONS".to_string(), "0".to_string()))
+    jenv.push(("ANDLANG_JOBS".to_string(), "16".to_string()))
+    jenv.push(("CC".to_string(), wrapper.clone()))
+    jenv.push(("ANDLANG_CACHE_DIR".to_string(), "{js}/store"))
+    fresh_js(js.as_str())
+    const mk = run(c, "/usr/bin/make", strs(["-j3", "ANDL={c.andlang}".as_str()][..])[..], js.as_str(), "/dev/null", jenv[..])
+    const at_once = most_at_once("{js}/counts".as_str())
+    expect(mut failed, mk.status == "exit status 0" && at_once >= 2 && at_once <= 3, "two builds under make -j3 run at most 3 compiles at once, sharing make's tokens (saw {at_once})")
+    if mk.status != "exit status 0" {
+        println("    got {mk.status}: {mk.err}")
+    }
+    // With make -j2 and two builds, make holds its only token itself to
+    // run the second build, so no token ever reaches either build. Each
+    // must still finish, running one compile at a time. A watchdog turns
+    // a deadlock into a failure.
+    fresh_js(js.as_str())
+    const j2 = run(c, "/bin/sh", strs(["-c", "/usr/bin/make -j2 'ANDL={c.andlang}' & m=$!; (sleep 120; kill $m) 2>/dev/null & w=$!; wait $m; s=$?; kill $w 2>/dev/null; exit $s".as_str()][..])[..], js.as_str(), "/dev/null", jenv[..])
+    const two = most_at_once("{js}/counts".as_str())
+    expect(mut failed, j2.status == "exit status 0" && two == 2, "two builds under make -j2 finish with 2 compiles at once, one per build (saw {two})")
+    if j2.status != "exit status 0" {
+        println("    got {j2.status}: {j2.err}")
+    }
+    // A named pipe holding two tokens, as Cargo or make 4.4 provides.
+    // Two runs in a row: a token lost in the first would show in the second.
+    const fifo = "{js}/tokens"
+    const fifo_ok = run(c, "/bin/sh", strs(["-c", "mkfifo {fifo}".as_str()][..])[..], js.as_str(), "/dev/null", [][..])
+    var fifo_env = jenv.clone()
+    fifo_env.push(("CARGO_MAKEFLAGS".to_string(), "-j --jobserver-auth=fifo:{fifo}"))
+    // The shell keeps the pipe open for writing and holds the two tokens
+    // in it while the builds run.
+    fresh_js(js.as_str())
+    const script = "exec 7<>{fifo}; printf '||' >&7; for r in 1 2; do rm -rf {js}/store {js}/ja/target {js}/counts; {c.andlang} build >/dev/null 2>&1 || exit 1; cp {js}/counts {js}/counts.$r; done"
+    const fr = run(c, "/bin/sh", strs(["-c", script.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", fifo_env[..])
+    var runs = List[u64].new()
+    runs.push(most_at_once("{js}/counts.1".as_str()))
+    runs.push(most_at_once("{js}/counts.2".as_str()))
+    expect(mut failed, fifo_ok.status == "exit status 0" && fr.status == "exit status 0" && runs[0] == 3 && runs[1] == 3, "with two tokens in a named pipe, two builds in a row each run 3 compiles at once, so no token is lost (saw {runs[0]} and {runs[1]})")
+    // A jobserver named but not passed down, as make does for a recipe
+    // without `+`: one compile at a time, with a note.
+    fresh_js(js.as_str())
+    var closed_env = jenv.clone()
+    closed_env.push(("MAKEFLAGS".to_string(), "-j --jobserver-fds=40,41".to_string()))
+    const cl = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{js}/ja".as_str(), "/dev/null", closed_env[..])
+    const one = most_at_once("{js}/counts".as_str())
+    expect(mut failed, cl.status == "exit status 0" && cl.err.as_str().contains("not open here; running one tool at a time") && one == 1, "a jobserver whose descriptors are not open: one compile at a time, and a note saying why (saw {one})")
+    const helpers = run(c, "/bin/sh", strs(["-c", "pgrep -f __jobserver-take || true"][..])[..], js.as_str(), "/dev/null", [][..])
+    expect(mut failed, helpers.out.as_str().trim().is_empty(), "no jobserver helper is left running")
 
     if failed == 0 {
         println("\nall expectations met")

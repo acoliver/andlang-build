@@ -22,6 +22,7 @@ import std.fs
 import std.env
 import sys.fs.{remove_dir_all, hard_link, available_space}
 import sys.proc.{Command, Child, Exit}
+import self.jobserver.{Tokens}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sha256.{digest_str, hex}
 import json.{Value}
@@ -121,6 +122,12 @@ pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("contracts", Value.Int(p.contracts as i64))
     v.set("test", Value.Bool(p.test))
     v.set("packages", key_input(g))
+    // The one environment variable the compiler reads that changes its C:
+    // where programs are split into units. Recorded only when set, so
+    // keys without it are unchanged.
+    if env.get("ANDLANG_SPLIT_FUNCTIONS") is Some(n) {
+        v.set("split_functions", Value.str(n.as_str()))
+    }
     key_of(v)
 }
 
@@ -598,9 +605,28 @@ enum Start {
 /// job another process is producing is waited for without blocking the
 /// others. The steps come back in job order. On a failure no new job
 /// starts; the running ones finish, and the first failure is returned.
-pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant) -> Result[List[Step], Failure] {
+pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant, mut tokens: Tokens?) -> Result[List[Step], Failure] {
+    const ran = run_jobs_with(mut st, jobs, tc, parallel, pins, origin, mut tokens)
+    // Every token goes back, even after a failure.
+    if tokens is Some(_) {
+        var t = tokens.take_out().unwrap()
+        const returned = t.finish()
+        tokens = Some(take t)
+        if returned is Err(e) {
+            if ran is Ok(_) {
+                return Err(fail(e.as_str()))
+            }
+        }
+    }
+    ran
+}
+
+fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant, mut tokens: Tokens?) -> Result[List[Step], Failure] {
     const asked = origin.elapsed_ns()
     var begins = List[u64].new()
+    // The jobserver token each running job holds; the first job to run at
+    // a time needs none.
+    var held = List[u8?].new()
     var states = List[State].new()
     var locks = List[ProducerLock?].new()
     var works = List[String].new()
@@ -613,6 +639,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
         works.push(String.new())
         damages.push(None)
         begins.push(0)
+        held.push(None)
     }
     var children = List[Child].new()
     var failure: Failure? = None
@@ -631,14 +658,30 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
             // A job that would run needs one of the store's slots, shared
             // with every other build; a stored result needs none.
             var slot: Slot? = None
-            if pending && failure is None && running < parallel {
+            // Beyond the first, a job that would run also needs a token
+            // from the parent's jobserver, if there is one.
+            var token: u8? = None
+            var token_ok = true
+            if pending && failure is None && running < parallel && running > 0 && tokens is Some(_) {
+                var t = tokens.take_out().unwrap()
+                const taken = t.try_take()
+                tokens = Some(take t)
+                match take taken {
+                    Ok(b) => {
+                        token = b
+                        token_ok = b is Some(_)
+                    },
+                    Err(e) => return Err(fail(e.as_str())),
+                }
+            }
+            if pending && failure is None && running < parallel && token_ok {
                 slot = match st.try_slot(parallelism()) {
                     Ok(s) => s,
                     Err(e) => return Err(store_error(e)),
                 }
             }
             if pending && failure is None && running < parallel {
-                const next = try_start(mut st, jobs[i], tc, pins, seen, origin, asked, slot is Some(_))
+                const next = try_start(mut st, jobs[i], tc, pins, seen, origin, asked, slot is Some(_) && token_ok)
                 match take next {
                     Ok(.Found(s)) => {
                         states[i] = State.Done(take s)
@@ -649,6 +692,12 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     Ok(.Waiting) => {},
                     Ok(.Started(child, lock, work, damaged)) => {
                         slots[i] = take slot
+                        held[i] = token.take_out()
+                        if held[i] is Some(b) {
+                            var t = tokens.take_out().unwrap()
+                            t.assign(b)
+                            tokens = Some(take t)
+                        }
                         begins[i] = origin.elapsed_ns()
                         children.push(take child)
                         states[i] = State.Running(children.len() - 1)
@@ -664,6 +713,11 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                         left -= 1
                     },
                 }
+            }
+            if token is Some(b) {
+                var t = tokens.take_out().unwrap()
+                t.keep(b)
+                tokens = Some(take t)
             }
             var child_at: usize? = None
             if states[i] is .Running(k) {
@@ -682,6 +736,14 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     // Released only after the result is published.
                     locks[i] = None
                     slots[i] = None
+                    if held[i].take_out() is Some(b) {
+                        var t = tokens.take_out().unwrap()
+                        const given = t.release(b)
+                        tokens = Some(take t)
+                        if given is Err(e) {
+                            return Err(fail(e.as_str()))
+                        }
+                    }
                     const _ = remove_dir_all(works[i].as_str())
                     match take finished {
                         Ok(outputs) => {
@@ -698,6 +760,16 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                 }
             }
             i += 1
+        }
+        // Tokens taken this pass for jobs that turned out not to need
+        // them go back, so this build never sits on idle tokens.
+        if tokens is Some(_) {
+            var t = tokens.take_out().unwrap()
+            const given = t.give_free()
+            tokens = Some(take t)
+            if given is Err(e) {
+                return Err(fail(e.as_str()))
+            }
         }
         if !progress && left > 0 {
             sleep_ns(2_000_000)

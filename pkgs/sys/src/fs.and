@@ -2,7 +2,7 @@
 // directory listings, byte I/O, exclusive creation, hard links, clones,
 // durable writes, advisory locks and free space.
 
-import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, EILSEQ, ENOTSUP, EINTR}
+import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, EILSEQ, ENOTSUP, EINTR, EIO, EAGAIN}
 
 extern "C" {
     fn stat(path: *u8, out: *mut u64) -> i32
@@ -25,6 +25,20 @@ extern "C" {
     fn rmdir(path: *u8) -> i32
     fn utimes(path: *u8, times: *u64) -> i32
     fn rename(from: *u8, to: *u8) -> i32
+    fn read(fd: i32, buf: *mut u8, count: usize) -> isize
+    fn write(fd: i32, buf: *u8, count: usize) -> isize
+}
+
+// poll's descriptor count is `nfds_t`: unsigned int on macOS, unsigned
+// long on Linux.
+@cfg(target_os = "macos")
+extern "C" {
+    fn poll(fds: *mut u64, count: u32, timeout_ms: i32) -> i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn poll(fds: *mut u64, count: u64, timeout_ms: i32) -> i32
 }
 
 @cfg(target_os = "macos")
@@ -572,4 +586,65 @@ pub fn touch(path: str) -> Result[(), Error] {
         return Err(last_error("utimes {path}"))
     }
     Ok(())
+}
+
+// Single bytes on inherited descriptors, for make's jobserver protocol: a
+// pipe whose bytes are tokens, passed to child processes as two open
+// descriptors.
+
+/// Reads one byte from `fd`, waiting for it if the descriptor blocks.
+/// None if it does not block and has nothing (EAGAIN). An error at end of
+/// file: the writer has gone.
+pub fn read_byte(fd: i32) -> Result[u8?, Error] {
+    var b = [0u8; 1]
+    loop {
+        const n = unsafe { read(fd, b.as_mut_ptr(), 1) }
+        if n == 1 {
+            return Ok(Some(b[0]))
+        }
+        if n == 0 {
+            return Err(Error.new(EIO, "read descriptor {fd}: end of file"))
+        }
+        const code = errno()
+        if code == EAGAIN {
+            return Ok(None)
+        }
+        if code != EINTR {
+            return Err(last_error("read descriptor {fd}"))
+        }
+    }
+}
+
+/// Whether `fd` has something to read within `timeout_ms` milliseconds.
+pub fn readable(fd: i32, timeout_ms: i32) -> Result[bool, Error] {
+    // struct pollfd { int fd; short events; short revents; }, POLLIN = 1,
+    // read as one little-endian word: fd in the low half, events above.
+    var p = [((1u64) << 32) | ((fd as! u32) as u64); 1]
+    const n = unsafe { poll(p.as_mut_ptr(), 1, timeout_ms) }
+    if n < 0 {
+        if errno() == EINTR {
+            return Ok(false)
+        }
+        return Err(last_error("poll descriptor {fd}"))
+    }
+    Ok(n > 0)
+}
+
+/// Writes one byte to `fd`.
+pub fn write_byte(fd: i32, byte: u8) -> Result[(), Error] {
+    const b = [byte; 1]
+    loop {
+        const n = unsafe { write(fd, b.as_ptr(), 1) }
+        if n == 1 {
+            return Ok(())
+        }
+        if n < 0 && errno() != EINTR {
+            return Err(last_error("write descriptor {fd}"))
+        }
+    }
+}
+
+/// Whether `fd` is an open descriptor in this process.
+pub fn is_open(fd: i32) -> bool {
+    fd >= 0 && metadata("/dev/fd/{fd}".as_str()) is Ok(_)
 }

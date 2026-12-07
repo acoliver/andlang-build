@@ -10,5 +10,6 @@
 //   build.tests      running a test program as `andlang test` does
 //   build.workspace  workspaces and package selection
 //   build.deps       tree, inverse tree, duplicates and why
+//   build.jobserver  tokens from a parent make or Cargo
 //   build.lock       andlang.lock
 //   build.scaffold   new and init

@@ -1,0 +1,342 @@
+// A client of make's jobserver, which Cargo also provides to build
+// scripts. When andlang-build runs under `make -jN` or Cargo, the tools it
+// starts count against the parent's N, not only against the store's job
+// slots, so a build script that runs it does not oversubscribe the machine.
+//
+// The protocol: the parent offers tokens, single bytes, in a pipe or a
+// named pipe. A client may run one job without a token. For each further
+// job it runs at once it reads a token, and it writes that byte back when
+// the job ends. MAKEFLAGS (or CARGO_MAKEFLAGS, which Cargo sets for build
+// scripts) names the pipe: `--jobserver-auth=R,W` or the older
+// `--jobserver-fds=R,W` with two inherited descriptors, or
+// `--jobserver-auth=fifo:PATH` (make 4.4).
+//
+// Reading a token blocks, and the build's loop must not, since it also
+// watches its running tools. So a helper process, this program started as
+// `andlang-build __jobserver-take`, waits for each token and reports it on
+// exit. The build polls the helper like any other child. A helper is never
+// killed: one killed after its read but before it reported would lose a
+// token for the whole make.
+//
+// At the end of a pass a helper may still be waiting, and with `make -j2`
+// and two builds no token may ever come: make itself holds the one token
+// to run the second build. Waiting for it then deadlocks both builds. So a
+// finished pass, which runs nothing and so has its own implicit job free,
+// first lends a token to the pipe and then waits. Some waiting reader gets
+// it, and whatever job it runs returns a token, so the helper finishes.
+// The token the helper read repays the loan.
+
+import std.env
+import std.fs
+import sys.fs.{File, read_byte, readable, write_byte, is_open, remove_file}
+import sys.proc.{Command, Child}
+
+/// Where the parent's tokens are.
+pub enum Auth {
+    /// Read and write descriptors of a pipe this process inherited.
+    Fds(i32, i32),
+    /// A named pipe.
+    Fifo(String),
+}
+
+impl Auth {
+    /// The helper's arguments after `__jobserver-take`.
+    fn args(self) -> List[String] {
+        var out = List[String].new()
+        match self {
+            .Fds(r, _) => {
+                out.push("fd".to_string())
+                out.push("{r}")
+            },
+            .Fifo(p) => {
+                out.push("fifo".to_string())
+                out.push(p.clone())
+            },
+        }
+        out
+    }
+}
+
+/// The jobserver named by `flags`, the value of MAKEFLAGS. None if it
+/// names none; the last one named wins, as in make.
+pub fn parse_flags(flags: str) -> Result[Auth?, String] {
+    var found: Auth? = None
+    for word in flags.split(" ") {
+        var value: str? = None
+        if word.starts_with("--jobserver-auth=") {
+            value = Some(word[17..word.len()])
+        } else if word.starts_with("--jobserver-fds=") {
+            value = Some(word[16..word.len()])
+        }
+        const v = match value {
+            Some(v) => v,
+            None => continue,
+        }
+        if v.starts_with("fifo:") {
+            found = Some(Auth.Fifo(v[5..v.len()].to_string()))
+            continue
+        }
+        var parts = List[str].new()
+        for p in v.split(",") {
+            parts.push(p)
+        }
+        if parts.len() != 2 {
+            return Err("cannot read the jobserver `{v}` in MAKEFLAGS")
+        }
+        const r = parse_fd(parts[0])
+        const w = parse_fd(parts[1])
+        match (r, w) {
+            (Some(r), Some(w)) => { found = Some(Auth.Fds(r, w)) },
+            _ => return Err("cannot read the jobserver `{v}` in MAKEFLAGS"),
+        }
+    }
+    Ok(found)
+}
+
+fn parse_fd(s: str) -> i32? {
+    if s.is_empty() || s.len() > 9 {
+        return None
+    }
+    var n: i32 = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        n = n * 10 + (b - 0x30) as i32
+    }
+    Some(n)
+}
+
+/// What the environment says about a jobserver.
+pub enum Found {
+    None,
+    Usable(Auth),
+    /// One is named, but its descriptors are not open here: make passes
+    /// them only to recipes it knows run make, such as lines starting with
+    /// `+`. As make does, run one job at a time.
+    Unavailable(String),
+}
+
+/// The jobserver of CARGO_MAKEFLAGS, or else MAKEFLAGS.
+pub fn from_env() -> Result[Found, String] {
+    var source = "CARGO_MAKEFLAGS"
+    var flags = env.get("CARGO_MAKEFLAGS").unwrap_or(String.new())
+    if flags.is_empty() {
+        source = "MAKEFLAGS"
+        flags = env.get("MAKEFLAGS").unwrap_or(String.new())
+    }
+    var named = parse_flags(flags.as_str())?
+    const auth = match take named {
+        Some(a) => a,
+        None => return Ok(Found.None),
+    }
+    match auth {
+        .Fds(r, w) => {
+            if !is_open(r) || !is_open(w) {
+                return Ok(Found.Unavailable("{source} names a jobserver on descriptors {r} and {w}, which are not open here; running one tool at a time (a make recipe that runs andlang-build should start with `+`)"))
+            }
+        },
+        .Fifo(p) => {
+            if !fs.exists(p.as_str()).unwrap_or(false) {
+                return Ok(Found.Unavailable("{source} names the jobserver {p}, which does not exist; running one tool at a time"))
+            }
+        },
+    }
+    Ok(Found.Usable(auth))
+}
+
+/// The tokens this build holds and the helper waiting for the next one.
+pub struct Tokens {
+    auth: Auth
+    /// This program, run as the helper.
+    exe: String
+    /// Where a helper writes the token it read.
+    out: String
+    helper: Child?
+    /// Tokens held but not given to a running tool.
+    free: List[u8]
+    /// The last token value read, lent back in its place.
+    last: u8?
+    /// Tokens given to running tools. A pass that stops early, on an
+    /// error in the store, still returns them: a token kept would be lost
+    /// to the whole make.
+    in_use: List[u8]
+}
+
+impl Tokens {
+    pub fn new(take auth: Auth, exe: str, out: str) -> Tokens {
+        Tokens { auth, exe: exe.to_string(), out: out.to_string(), helper: None, free: List.new(), last: None, in_use: List.new() }
+    }
+
+    /// A token now, if one is held or the helper has read one; otherwise
+    /// None, with a helper started or still waiting.
+    pub fn try_take(mut self) -> Result[u8?, String] {
+        if self.free.pop() is Some(b) {
+            return Ok(Some(b))
+        }
+        if self.helper is None {
+            const _ = remove_file(self.out.as_str())
+            var cmd = Command.new(self.exe.as_str()).arg("__jobserver-take")
+            for a in self.auth.args() {
+                cmd = cmd.arg(a.as_str())
+            }
+            match cmd.stdin_from("/dev/null").stdout_to(self.out.as_str()).spawn() {
+                Ok(c) => { self.helper = Some(c) },
+                Err(e) => return Err("cannot start the jobserver helper: {e}"),
+            }
+            return Ok(None)
+        }
+        var h = self.helper.take_out().unwrap()
+        const exit = match h.try_wait() {
+            Ok(e) => e,
+            Err(e) => return Err("waiting for the jobserver helper: {e}"),
+        }
+        match exit {
+            None => {
+                self.helper = Some(take h)
+                Ok(None)
+            },
+            Some(e) => {
+                const b = self.reported(e.success())?
+                self.last = Some(b)
+                Ok(Some(b))
+            },
+        }
+    }
+
+    fn reported(self, ok: bool) -> Result[u8, String] {
+        const text = fs.read_to_string(self.out.as_str()).unwrap_or(String.new())
+        const _ = remove_file(self.out.as_str())
+        if !ok {
+            return Err("the jobserver helper failed: {text.as_str().trim()}")
+        }
+        match parse_fd(text.as_str().trim()) {
+            Some(n) => if n <= 255 { Ok(n as! u8) } else { Err("the jobserver helper reported `{text}`") },
+            None => Err("the jobserver helper reported `{text}`"),
+        }
+    }
+
+    /// Records that a running tool holds `b`.
+    pub fn assign(mut self, b: u8) {
+        self.in_use.push(b)
+    }
+
+    /// A tool holding `b` has ended: returns the token.
+    pub fn release(mut self, b: u8) -> Result[(), String] {
+        var k: usize = 0
+        while k < self.in_use.len() {
+            if self.in_use[k] == b {
+                const _ = self.in_use.remove(k)
+                return self.give(b)
+            }
+            k += 1
+        }
+        Err("jobserver: released a token that was not in use".to_string())
+    }
+
+    /// Keeps a token taken for a job that did not need it after all, for
+    /// the next job in this pass.
+    pub fn keep(mut self, b: u8) {
+        self.free.push(b)
+    }
+
+    /// Returns a token to the jobserver.
+    pub fn give(self, b: u8) -> Result[(), String] {
+        match self.auth {
+            .Fds(_, w) => match write_byte(w, b) {
+                Ok(()) => Ok(()),
+                Err(e) => Err("cannot return a jobserver token: {e}"),
+            },
+            .Fifo(p) => {
+                var f = match File.append(p.as_str()) {
+                    Ok(f) => f,
+                    Err(e) => return Err("cannot return a jobserver token: {e}"),
+                }
+                match f.write([b][..]) {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err("cannot return a jobserver token: {e}"),
+                }
+            },
+        }
+    }
+
+    /// Returns every token not in use.
+    pub fn give_free(mut self) -> Result[(), String] {
+        while self.free.pop() is Some(b) {
+            self.give(b)?
+        }
+        Ok(())
+    }
+
+    /// At the end of a pass, with nothing running: returns every token
+    /// held and settles a helper still reading. The helper is never
+    /// killed; this process lends the token it is waiting for (see the
+    /// top of this file), and the token it reads repays the loan.
+    pub fn finish(mut self) -> Result[(), String] {
+        while self.in_use.pop() is Some(b) {
+            self.free.push(b)
+        }
+        self.give_free()?
+        if self.helper is Some(_) {
+            // `+` is GNU make's token; otherwise the last one seen.
+            self.give(self.last.unwrap_or(0x2b))?
+            var h = self.helper.take_out().unwrap()
+            const e = match h.wait() {
+                Ok(e) => e,
+                Err(e) => return Err("waiting for the jobserver helper: {e}"),
+            }
+            const _ = self.reported(e.success())?
+        }
+        Ok(())
+    }
+}
+
+/// One byte from `fd`. The parent may have made the pipe non-blocking
+/// (newer makes do), so a read that would block waits until the pipe is
+/// readable and tries again.
+fn wait_for_byte(fd: i32) -> Result[u8, String] {
+    loop {
+        match read_byte(fd) {
+            Ok(Some(b)) => return Ok(b),
+            Ok(None) => {
+                match readable(fd, -1) {
+                    Ok(_) => {},
+                    Err(e) => return Err("{e}"),
+                }
+            },
+            Err(e) => return Err("{e}"),
+        }
+    }
+}
+
+/// The helper: reads one token and prints its value. Run by `Tokens` as
+/// `andlang-build __jobserver-take fd R` or `... fifo PATH`.
+pub fn take_one(args: [String]) -> i32 {
+    if args.len() != 2 {
+        eprintln("usage: andlang-build __jobserver-take fd R | fifo PATH")
+        return 2
+    }
+    const got = if args[0].as_str() == "fd" {
+        match parse_fd(args[1].as_str()) {
+            Some(fd) => wait_for_byte(fd),
+            None => Err("not a descriptor: {args[1]}"),
+        }
+    } else {
+        // A raw read of one byte: a buffered read could take several
+        // tokens and report one, losing the rest for the whole make.
+        match File.open(args[1].as_str()) {
+            Ok(f) => wait_for_byte(f.fd()),
+            Err(e) => Err("{e}"),
+        }
+    }
+    match got {
+        Ok(b) => {
+            println("{b}")
+            0
+        },
+        Err(e) => {
+            println("{e}")
+            1
+        },
+    }
+}

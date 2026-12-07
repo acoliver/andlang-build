@@ -131,6 +131,45 @@ with 16 slots, cold builds alternated with and without the fix averaged
 14.6 and 13.4 compiles at once with it, against 7.6 and 8.3 without. The
 machine was loaded, so wall times varied too much to compare.
 
+### A parent's jobserver
+
+Under `make -jN`, or as a Cargo build script, andlang-build also takes
+tokens from the parent's jobserver (`pkgs/build/src/jobserver.and`), so
+its compiles count against the parent's N as well as the store's slots.
+It reads `CARGO_MAKEFLAGS`, then `MAKEFLAGS`, and understands
+`--jobserver-auth=R,W`, the older `--jobserver-fds=R,W`, and
+`--jobserver-auth=fifo:PATH`.
+
+- **Tokens:** the first compile running needs no token. Each further one
+  holds a token, and returns it, byte for byte, when the compile ends.
+  Tokens taken for jobs that turned out not to need them go back at the end
+  of the same pass.
+- **Not blocking:** reading a token blocks, so a helper process
+  (`andlang-build __jobserver-take`) reads one byte, unbuffered, and
+  reports it on exit. The build polls it like any other child. A helper is
+  never killed, since one killed between its read and its report would
+  lose the token for the whole make.
+- **Finishing:** with `make -j2` and two builds, make holds its only token
+  itself to run the second build, so a waiting helper never gets one. A
+  pass that has finished runs nothing, so its own implicit job is free; it
+  lends one token to the pipe and then waits for its helper, whose token
+  repays the loan.
+- **Not passed down:** make passes the descriptors only to recipes it knows
+  run make, such as lines starting with `+`. If they are not open,
+  andlang-build says so and runs one tool at a time, as make itself does.
+
+`tests/cli` checks these:
+
+| Case | Result |
+|---|---|
+| Two builds under `make -j3` | at most 3 compiles at once |
+| Two builds under `make -j2` | both finish, with 2 at once |
+| Two tokens in a named pipe, two builds in a row | 3 at once both times, so no token was lost |
+| Descriptors not open | 1 at a time, with a note |
+
+The `-j2` check fails, by timing out, without the loan. The named-pipe
+check fails with a buffered read, which took both tokens and reported one.
+
 ### Memory
 
 Slots bound how many tools run, so memory is bounded by `N` times the
@@ -211,5 +250,5 @@ them then read as damaged, and the next build remakes them.
   a 1-hour grace period. The compiler's own build stores about 50 MB cold
   and about 4.9 MB per body edit, so the cap holds roughly 2,000 edits of
   it.
-- Sharing slots with Cargo's jobserver once Cargo builds go through the
-  store (#21).
+- Offering a jobserver to Cargo when andlang-build runs Cargo for Rust
+  dependencies (#21), so Cargo draws from the same slots.

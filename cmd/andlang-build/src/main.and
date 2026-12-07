@@ -20,7 +20,7 @@ import std.fs
 import std.process
 import sys.proc.{Command, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir}
-import sys.dirs.{current_dir, absolute, canonical}
+import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns}
@@ -33,6 +33,8 @@ import build.toolchain.{detect}
 import build.actions.{Profile, Step, Failure, Job, emit_c, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
+import build.jobserver.{Tokens, Found, take_one}
+import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize}
 import build.tests.{run_tests}
@@ -479,7 +481,26 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..]))
     }
     steps.push(take c)
-    const compiled = run_jobs(mut st, compiles[..], tc, parallelism(), pins, origin)?
+    // A parent make's or Cargo's jobserver limits the compiles as well as
+    // the store's slots.
+    var parallel = parallelism()
+    var tokens: Tokens? = None
+    match jobserver_from_env() {
+        Ok(.None) => {},
+        Ok(.Usable(auth)) => {
+            const exe = match current_exe() {
+                Ok(e) => e,
+                Err(e) => return Err(Failure { message: "jobserver: {e}", status: 2 }),
+            }
+            tokens = Some(Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()))
+        },
+        Ok(.Unavailable(why)) => {
+            eprintln("note: {why}")
+            parallel = 1
+        },
+        Err(e) => return Err(Failure { message: e, status: 2 }),
+    }
+    const compiled = run_jobs(mut st, compiles[..], tc, parallel, pins, origin, mut tokens)?
     show_compiles(compiled[..])
     var objects = List[(String, String)].new()
     for s in compiled {
@@ -490,7 +511,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     }
     var links = List[Job].new()
     links.push(link_job(objects[..], u.ldflags[..], tc))
-    var linked = run_jobs(mut st, links[..], tc, 1, pins, origin)?
+    var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const l = linked.pop().unwrap()
     show_step(l)
     const made = match materialize(pinned(pins, l.outputs[0].digest.as_str()).as_str(), exe) {
@@ -509,7 +530,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         }
         var dsyms = List[Job].new()
         dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str()))
-        var bundled = run_jobs(mut st, dsyms[..], tc, 1, pins, origin)?
+        var bundled = run_jobs(mut st, dsyms[..], tc, 1, pins, origin, mut tokens)?
         const d = bundled.pop().unwrap()
         show_step(d)
         const name = g.packages[0].name.clone()
@@ -1336,6 +1357,9 @@ fn cache(o: Options) -> i32 {
 
 fn main() {
     const args = env.args()
+    if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
+        process.exit(take_one(args[2..args.len()]))
+    }
     const o = match parse_options(args[..]) {
         Ok(o) => o,
         Err(e) => {
