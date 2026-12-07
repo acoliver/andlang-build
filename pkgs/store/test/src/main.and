@@ -1,0 +1,195 @@
+// Tests that need several processes start this test binary again with a
+// worker test's name as the argument (the harness runs the test it names)
+// and STORE_WORKER_ROOT set. Worker tests do nothing when it is unset.
+import std.env
+import std.fs
+import std.process
+import std.path
+import store.{Store, Manifest, Output, Lookup, ProducerLock}
+import sys.fs.{metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file}
+import sys.proc.{Command, Child}
+import sha256.{digest, digest_str, hex}
+
+fn main() {}
+
+fn scratch(name: str) -> String {
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dir = path.join(base.as_str(), "andlang-store-{name}-{process.id()}")
+    const _ = remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).unwrap()
+    dir
+}
+
+fn key(text: str) -> String {
+    hex(digest_str(text)[..])
+}
+
+fn hello() -> List[u8] {
+    var b = List[u8].new()
+    for c in "hello".bytes() {
+        b.push(c)
+    }
+    b
+}
+
+@test
+fn identical_bytes_are_stored_once_and_read_only() {
+    const root = scratch("once")
+    var s = Store.open(root.as_str()).unwrap()
+    const a = s.put_bytes(hello()[..]).unwrap()
+    const b = s.put_bytes(hello()[..]).unwrap()
+    assert_eq(a.as_str(), b.as_str())
+    const expected = key("hello")
+    assert_eq(a.as_str(), expected.as_str())
+    const m = metadata(s.blob_path(a.as_str()).as_str()).unwrap()
+    assert_eq(m.len, 5)
+    assert_eq(m.nlink, 1)
+    assert_eq(m.permissions, 0o444)
+    // Staging leaves nothing behind.
+    assert_eq(read_dir("{root}/v1/tmp".as_str()).unwrap().len(), 0)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn put_file_hashes_what_it_copies() {
+    const root = scratch("file")
+    var s = Store.open(root.as_str()).unwrap()
+    const src = "{root}/input"
+    var data = List[u8].new()
+    var i: u32 = 0
+    while i < 200000 {
+        data.push((i % 251) as! u8)
+        i += 1
+    }
+    write_bytes(src.as_str(), data[..]).unwrap()
+    const (d, size) = s.put_file(src.as_str()).unwrap()
+    assert_eq(size, 200000)
+    const expected = hex(digest(data[..])[..])
+    assert_eq(d.as_str(), expected.as_str())
+    const back = read_bytes(s.blob_path(d.as_str()).as_str()).unwrap()
+    assert_eq(back.len(), 200000)
+    assert_eq(back[199999], data[199999])
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+fn one_output(s: Store, name: str, digest: str) -> Manifest {
+    const size = metadata(s.blob_path(digest).as_str()).unwrap().len
+    var outputs = List[Output].new()
+    outputs.push(Output { name: name.to_string(), digest: digest.to_string(), size })
+    Manifest { outputs, created_ns: 1 }
+}
+
+fn describe(l: Lookup) -> String {
+    match l {
+        .Hit(m) => "hit {m.outputs.len()}",
+        .Miss => "miss".to_string(),
+        .Damaged(why) => "damaged: {why}",
+    }
+}
+
+@test
+fn results_round_trip_and_misses_are_explained() {
+    const root = scratch("results")
+    var s = Store.open(root.as_str()).unwrap()
+    const k = key("compile main.and")
+    assert_eq(describe(s.lookup(k.as_str())), "miss")
+    const d = s.put_bytes(hello()[..]).unwrap()
+    s.publish(k.as_str(), one_output(s, "main.o", d.as_str())).unwrap()
+    match s.lookup(k.as_str()) {
+        .Hit(m) => {
+            assert_eq(m.outputs[0].name.as_str(), "main.o")
+            assert_eq(m.outputs[0].digest.as_str(), d.as_str())
+            assert_eq(m.outputs[0].size, 5)
+        },
+        other => panic("expected a hit, got {describe(other)}"),
+    }
+
+    // A blob removed behind the store's back (an OS cache purge) makes the
+    // result unusable, and says which output.
+    const blob = s.blob_path(d.as_str())
+    remove_file(blob.as_str()).unwrap()
+    assert_eq(describe(s.lookup(k.as_str())), "damaged: blob {d} for main.o is missing")
+
+    // A result that is not a manifest is reported, not trusted.
+    const k2 = key("other")
+    fs.create_dir_all("{root}/v1/actions/{k2[0..2]}".as_str()).unwrap()
+    fs.write_file("{root}/v1/actions/{k2[0..2]}/{k2}".as_str(), "{{\"schema\":7}}").unwrap()
+    assert_eq(describe(s.lookup(k2.as_str())), "damaged: result has an unknown schema")
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test(should_panic)
+fn publishing_before_outputs_exist_is_a_bug() {
+    const root = scratch("early")
+    var s = Store.open(root.as_str()).unwrap()
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "a.o".to_string(), digest: key("never stored"), size: 1 })
+    const _ = s.publish(key("early").as_str(), Manifest { outputs, created_ns: 1 })
+}
+
+@test
+fn one_producer_lock_per_key() {
+    const root = scratch("lock")
+    const s = Store.open(root.as_str()).unwrap()
+    const k = key("action")
+    const held = s.lock(k.as_str()).unwrap()
+    assert(s.try_lock(k.as_str()).unwrap() is None)
+    // A different action is not blocked.
+    assert(s.try_lock(key("another").as_str()).unwrap() is Some(_))
+    release(take held)
+    assert(s.try_lock(k.as_str()).unwrap() is Some(_))
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+fn release(take l: ProducerLock) {}
+
+fn spawn_worker(test: str, root: str, n: usize) -> Child {
+    const me = env.args()[0].clone()
+    Command.new(me.as_str()).arg(test).env("STORE_WORKER_ROOT", root).env("STORE_WORKER_N", "{n}").stdout_to("/dev/null").spawn().unwrap()
+}
+
+@test
+fn worker_put_same_blob() {
+    const root = match env.get("STORE_WORKER_ROOT") {
+        Some(r) => r,
+        None => return,
+    }
+    var s = Store.open(root.as_str()).unwrap()
+    var data = List[u8].new()
+    var i: u32 = 0
+    while i < 100000 {
+        data.push((i % 7) as! u8)
+        i += 1
+    }
+    var k = 0
+    while k < 20 {
+        const _ = s.put_bytes(data[..]).unwrap()
+        k += 1
+    }
+}
+
+@test
+fn concurrent_writers_of_one_blob_agree() {
+    const root = scratch("race")
+    var children = List[Child].new()
+    var n: usize = 0
+    while n < 8 {
+        children.push(spawn_worker("worker_put_same_blob", root.as_str(), n))
+        n += 1
+    }
+    var w: usize = 0
+    while w < children.len() {
+        assert(children[w].wait().unwrap().success())
+        w += 1
+    }
+    const buckets = read_dir("{root}/v1/blobs".as_str()).unwrap()
+    assert_eq(buckets.len(), 1)
+    const blobs = read_dir("{root}/v1/blobs/{buckets[0]}".as_str()).unwrap()
+    assert_eq(blobs.len(), 1)
+    assert_eq(metadata("{root}/v1/blobs/{buckets[0]}/{blobs[0]}".as_str()).unwrap().len, 100000)
+    assert_eq(read_dir("{root}/v1/tmp".as_str()).unwrap().len(), 0)
+    remove_dir_all(root.as_str()).unwrap()
+}

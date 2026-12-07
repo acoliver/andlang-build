@@ -28,6 +28,16 @@ extern "C" {
 
 @cfg(target_os = "macos")
 extern "C" {
+    fn chmod(path: *u8, mode: u16) -> i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn chmod(path: *u8, mode: u32) -> i32
+}
+
+@cfg(target_os = "macos")
+extern "C" {
     fn clonefile(from: *u8, to: *u8, flags: u32) -> i32
     fn statfs(path: *u8, out: *mut u64) -> i32
 }
@@ -361,11 +371,24 @@ pub fn create_new(path: str, data: [u8]) -> Result[(), Error] {
 /// the same filesystem), sync it, and rename it over `path`.
 pub fn write_atomic(path: str, temp: str, data: [u8]) -> Result[(), Error] {
     var f = File.create_new(temp)?
-    const written = match f.write(data) {
-        Ok(()) => f.sync_all(),
+    const written = f.write(data)
+    finish_atomic(path, temp, take f, take written)
+}
+
+/// `write_atomic` for text.
+pub fn write_atomic_str(path: str, temp: str, text: str) -> Result[(), Error] {
+    var f = File.create_new(temp)?
+    const written = f.write_str(text)
+    finish_atomic(path, temp, take f, take written)
+}
+
+fn finish_atomic(path: str, temp: str, take f: File, take wrote: Result[(), Error]) -> Result[(), Error] {
+    var file = f
+    const written = match take wrote {
+        Ok(()) => file.sync_all(),
         Err(e) => Err(e),
     }
-    const closed = f.close()
+    const closed = file.close()
     if written is Err(_) || closed is Err(_) {
         const _ = remove_file(temp)
     }
@@ -497,3 +520,18 @@ pub fn remove_dir_all(path: str) -> Result[(), Error] {
     }
     remove_dir(path)
 }
+
+/// Sets the permission bits (`0o7777` and below) of `path`.
+pub fn set_permissions(path: str, mode: u32) -> Result[(), Error] {
+    const c = cpath(path, "chmod")?
+    if unsafe { chmod(c.as_ptr(), mode_t(mode)) } != 0 {
+        return Err(last_error("chmod {path}"))
+    }
+    Ok(())
+}
+
+@cfg(target_os = "macos")
+fn mode_t(mode: u32) -> u16 { (mode & 0o7777) as! u16 }
+
+@cfg(target_os = "linux")
+fn mode_t(mode: u32) -> u32 { mode & 0o7777 }

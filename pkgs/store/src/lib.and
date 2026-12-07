@@ -1,0 +1,304 @@
+// The shared build store (docs/design/store.md): immutable blobs named by
+// their SHA-256, action results that name those blobs, and one producer
+// lock per action key. Nothing here decides what an action is; the driver
+// computes keys and runs actions.
+
+import std.fs
+import std.process
+import sys.fs.{File, metadata, hard_link, remove_file, set_permissions, write_atomic_str}
+import sys.os.{Error}
+import sys.time.{wall_ns}
+import sha256.{Sha256, hex}
+import json.{Value, parse}
+
+const LAYOUT: str = "v1"
+const CHUNK: usize = 65536
+
+pub struct Store {
+    /// `<root>/v1`.
+    dir: String
+    /// Distinguishes this process's staging files from each other.
+    seq: u64
+}
+
+/// One file an action produced.
+pub struct Output {
+    pub name: String
+    pub digest: String
+    pub size: u64
+}
+
+/// What an action produced.
+pub struct Manifest {
+    pub outputs: List[Output]
+    pub created_ns: i64
+}
+
+/// The result of looking up an action key.
+pub enum Lookup {
+    Hit(Manifest),
+    Miss,
+    /// A result exists but cannot be used; the reason says why. The caller
+    /// rebuilds, and the next publish replaces it.
+    Damaged(String),
+}
+
+/// An exclusive claim to produce one action. Released when dropped, and by
+/// the kernel if the process dies.
+pub struct ProducerLock {
+    file: File
+}
+
+fn bucket(name: str) -> str {
+    name[0..2]
+}
+
+fn is_digest(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for b in s.bytes() {
+        if !((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)) {
+            return false
+        }
+    }
+    true
+}
+
+fn mkdirs(d: str) -> Result[(), Error] {
+    match fs.create_dir_all(d) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(Error.new(e.code(), "create {d}")),
+    }
+}
+
+impl Store {
+    /// Opens the store under `root`, creating its directories.
+    pub fn open(root: str) -> Result[Store, Error] {
+        const dir = "{root}/{LAYOUT}"
+        for sub in ["blobs", "actions", "locks", "tmp"] {
+            const d = "{dir}/{sub}"
+            mkdirs(d.as_str())?
+        }
+        Ok(Store { dir, seq: 0 })
+    }
+
+    pub fn root(self) -> str { self.dir.as_str() }
+
+    /// Where the blob with `digest` lives. It is read-only; link or clone
+    /// it, never write to it.
+    pub fn blob_path(self, digest: str) -> String {
+        "{self.dir}/blobs/{bucket(digest)}/{digest}"
+    }
+
+    fn action_path(self, key: str) -> String {
+        "{self.dir}/actions/{bucket(key)}/{key}"
+    }
+
+    fn temp_path(mut self) -> String {
+        self.seq += 1
+        "{self.dir}/tmp/{process.id()}-{wall_ns()}-{self.seq}"
+    }
+
+    pub fn has_blob(self, digest: str) -> bool {
+        metadata(self.blob_path(digest).as_str()).is_ok()
+    }
+
+    /// Stores `data` and returns its digest.
+    pub fn put_bytes(mut self, data: [u8]) -> Result[String, Error] {
+        var h = Sha256.new()
+        h.update(data)
+        const digest = hex(h.finish()[..])
+        if self.has_blob(digest.as_str()) {
+            return Ok(digest)
+        }
+        const tmp = self.temp_path()
+        var f = File.create_new(tmp.as_str())?
+        f.write(data)?
+        f.sync_all()?
+        f.close()?
+        self.install(tmp.as_str(), digest.as_str())?
+        Ok(digest)
+    }
+
+    /// Stores a copy of the file at `path`, hashing it as it is copied, and
+    /// returns its digest and size. The bytes stored are the bytes hashed,
+    /// even if the file changes during the copy.
+    pub fn put_file(mut self, path: str) -> Result[(String, u64), Error] {
+        const tmp = self.temp_path()
+        var src = File.open(path)?
+        var dst = File.create_new(tmp.as_str())?
+        var h = Sha256.new()
+        var buf = [0u8; CHUNK]
+        var size: u64 = 0
+        loop {
+            const n = src.read(mut buf[..])?
+            if n == 0 {
+                break
+            }
+            h.update(buf[0..n])
+            dst.write(buf[0..n])?
+            size += n as u64
+        }
+        dst.sync_all()?
+        dst.close()?
+        const digest = hex(h.finish()[..])
+        self.install(tmp.as_str(), digest.as_str())?
+        Ok((digest, size))
+    }
+
+    /// Moves a complete, synced staging file into place as blob `digest`.
+    /// Another process may publish the same digest first; its bytes are the
+    /// same, so that is success.
+    fn install(self, tmp: str, digest: str) -> Result[(), Error] {
+        set_permissions(tmp, 0o444)?
+        const d = "{self.dir}/blobs/{bucket(digest)}"
+        mkdirs(d.as_str())?
+        const linked = hard_link(tmp, self.blob_path(digest).as_str())
+        remove_file(tmp)?
+        match take linked {
+            Ok(()) => Ok(()),
+            Err(e) => if e.already_exists() { Ok(()) } else { Err(e) },
+        }
+    }
+
+    /// Records `manifest` as the result of action `key`. Every blob it names
+    /// must already be stored: a result is never visible before its outputs.
+    pub fn publish(mut self, key: str, manifest: Manifest) -> Result[(), Error] {
+        assert(is_digest(key))
+        for o in manifest.outputs {
+            if !self.has_blob(o.digest.as_str()) {
+                panic("publish {key}: output {o.name} names blob {o.digest}, which is not stored")
+            }
+        }
+        const d = "{self.dir}/actions/{bucket(key)}"
+        mkdirs(d.as_str())?
+        const text = manifest_json(manifest).to_json()
+        const tmp = self.temp_path()
+        write_atomic_str(self.action_path(key).as_str(), tmp.as_str(), text.as_str())
+    }
+
+    /// The stored result of action `key`, checked against the blobs it
+    /// names.
+    pub fn lookup(self, key: str) -> Lookup {
+        assert(is_digest(key))
+        const text = match fs.read_to_string(self.action_path(key).as_str()) {
+            Ok(t) => t,
+            Err(e) => {
+                if e.code() == 2 {
+                    return Lookup.Miss
+                }
+                return Lookup.Damaged("cannot read the result: {e}")
+            },
+        }
+        const m = match manifest_of(text.as_str()) {
+            Ok(m) => m,
+            Err(why) => return Lookup.Damaged(why),
+        }
+        for o in m.outputs {
+            match metadata(self.blob_path(o.digest.as_str()).as_str()) {
+                Ok(md) => if md.len != o.size {
+                    return Lookup.Damaged("blob {o.digest} for {o.name} has {md.len} bytes, expected {o.size}")
+                },
+                Err(_) => return Lookup.Damaged("blob {o.digest} for {o.name} is missing"),
+            }
+        }
+        Lookup.Hit(m)
+    }
+
+    /// Blocks until this process is the only producer of action `key`.
+    /// Check `lookup` again after this returns: another producer may have
+    /// finished while this one waited.
+    pub fn lock(self, key: str) -> Result[ProducerLock, Error] {
+        var f = self.open_lock(key)?
+        f.lock_exclusive()?
+        Ok(ProducerLock { file: f })
+    }
+
+    /// The lock for `key` if no other process holds it.
+    pub fn try_lock(self, key: str) -> Result[ProducerLock?, Error] {
+        var f = self.open_lock(key)?
+        if f.try_lock_exclusive()? {
+            return Ok(Some(ProducerLock { file: f }))
+        }
+        Ok(None)
+    }
+
+    fn open_lock(self, key: str) -> Result[File, Error] {
+        assert(is_digest(key))
+        const d = "{self.dir}/locks/{bucket(key)}"
+        mkdirs(d.as_str())?
+        File.append("{d}/{key}".as_str())
+    }
+}
+
+fn manifest_json(m: Manifest) -> Value {
+    var outputs = Value.array()
+    for o in m.outputs {
+        var v = Value.object()
+        v.set("name", Value.str(o.name.as_str()))
+        v.set("digest", Value.str(o.digest.as_str()))
+        v.set("size", Value.Int(o.size as! i64))
+        outputs.push(take v)
+    }
+    var root = Value.object()
+    root.set("schema", Value.Int(1))
+    root.set("outputs", take outputs)
+    root.set("created_ns", Value.Int(m.created_ns))
+    root
+}
+
+fn manifest_of(text: str) -> Result[Manifest, String] {
+    const v = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("result is not JSON: {e}"),
+    }
+    if !(v.get("schema") is Some(s) && s.as_i64() is Some(1)) {
+        return Err("result has an unknown schema".to_string())
+    }
+    const listed = match v.get("outputs") {
+        Some(o) => o,
+        None => return Err("result has no outputs".to_string()),
+    }
+    const items = match listed.as_array() {
+        Some(a) => a,
+        None => return Err("result outputs are not a list".to_string()),
+    }
+    var outputs = List[Output].new()
+    for item in items {
+        const name = text_field(item, "name")
+        const digest = text_field(item, "digest")
+        const size = int_field(item, "size")
+        match (take name, take digest, size) {
+            (Some(n), Some(d), Some(s)) => {
+                if !is_digest(d.as_str()) || s < 0 {
+                    return Err("result names an invalid blob".to_string())
+                }
+                outputs.push(Output { name: n, digest: d, size: s as! u64 })
+            },
+            _ => return Err("result has an incomplete output".to_string()),
+        }
+    }
+    const created_ns = int_field(v, "created_ns")
+    match created_ns {
+        Some(c) => Ok(Manifest { outputs, created_ns: c }),
+        None => Err("result has no creation time".to_string()),
+    }
+}
+
+fn text_field(item: Value, k: str) -> String? {
+    match item.get(k) {
+        Some(f) => match f.as_str() {
+            Some(s) => Some(s.to_string()),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn int_field(item: Value, k: str) -> i64? {
+    match item.get(k) {
+        Some(f) => f.as_i64(),
+        None => None,
+    }
+}

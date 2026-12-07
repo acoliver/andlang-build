@@ -1,0 +1,9 @@
+[package]
+name = "store_test"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+store = { path = ".." }
+sys = { path = "../../sys" }
+sha256 = { path = "../../sha256" }

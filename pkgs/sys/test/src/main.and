@@ -4,7 +4,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions}
 import sys.time.{Instant, wall_ns}
 import sys.dirs.{cache_dir_for}
 import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
@@ -360,4 +360,20 @@ fn resource_usage_is_reported() {
     assert(e.success())
     assert(e.user_ns + e.system_ns > 0)
     assert(e.max_rss_bytes > 100_000)
+}
+
+@test
+fn permissions_can_be_set() {
+    const d = scratch("perm")
+    const f = p(d.as_str(), "f")
+    write_bytes(f.as_str(), [1u8][..]).unwrap()
+    set_permissions(f.as_str(), 0o444).unwrap()
+    assert_eq(metadata(f.as_str()).unwrap().permissions, 0o444)
+    // A read-only file cannot be opened for writing.
+    match File.create(f.as_str()) {
+        Ok(_) => panic("opened a read-only file for writing"),
+        Err(e) => assert_eq(e.code(), 13),
+    }
+    set_permissions(f.as_str(), 0o644).unwrap()
+    remove_dir_all(d.as_str()).unwrap()
 }

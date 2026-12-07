@@ -40,6 +40,7 @@ docs/notes/   working notes: CLI baseline, standard library requests
 | `sys` | files, metadata, directories, links, clones, locks, free space, clocks, cache directory, processes with cwd, env, redirection, groups, rusage: what std lacks (#25) | fs, time, dirs, processes done |
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
 | `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
+| `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks done; eviction and views next |
 
 ## Compiler pin
 
