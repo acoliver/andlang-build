@@ -1,0 +1,73 @@
+// FIPS 180-4 example vectors, and messages that end on each side of the
+// padding boundaries (55/56 and 63/64/65 bytes, and the same one block
+// later). The boundary digests come from `shasum -a 256`.
+import sha256.{Sha256, digest, digest_str, hex}
+
+fn main() {}
+
+fn of(s: str) -> String {
+    hex(digest_str(s)[..])
+}
+
+fn repeat(c: str, n: usize) -> String {
+    var s = String.with_capacity(n)
+    var i: usize = 0
+    while i < n {
+        s.push_str(c)
+        i += 1
+    }
+    s
+}
+
+@test
+fn empty() {
+    assert_eq(of(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+@test
+fn abc() {
+    assert_eq(of("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+@test
+fn two_blocks() {
+    assert_eq(
+        of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+    )
+}
+
+@test
+fn padding_boundaries() {
+    const cases = [
+        (55, "d5e285683cd4efc02d021a5c62014694958901005d6f71e89e0989fac77e4072"),
+        (56, "04c26261370ee7541549d16dee320c723e3fd14671e66a099afe0a377c16888e"),
+        (63, "75220b47218278e656f2013bb8f0c455a25eaf01e86c64924e9d48d89776d6f2"),
+        (64, "7ce100971f64e7001e8fe5a51973ecdfe1ced42befe7ee8d5fd6219506b5393c"),
+        (65, "9537c5fdf120482f7d58d25e9ed583f52c02b4e304ea814db1633ad565aed7e9"),
+        (119, "000b48d4edf0fa7bee3c6236ecd2785baa5db4eeb8bb54341b029e0d9fa5fb0c"),
+        (120, "13f05a0b594787f5ecd315edc96141bd3243203d1b7d4f0836f37308b276ba98"),
+    ]
+    for (n, want) in cases {
+        assert_eq(of(repeat("x", n).as_str()), want)
+    }
+}
+
+@test
+fn million_a_incremental() {
+    // Fed in uneven pieces so the block buffer is crossed mid-update.
+    const piece = repeat("a", 1000)
+    var h = Sha256.new()
+    var i = 0
+    while i < 1000 {
+        h.update_str(piece.as_str())
+        i += 1
+    }
+    assert_eq(hex(h.finish()[..]), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+}
+
+@test
+fn byte_slice_matches_str() {
+    const bytes = [0x61u8, 0x62, 0x63]
+    assert_eq(hex(digest(bytes[..])[..]), of("abc"))
+}

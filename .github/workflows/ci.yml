@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Daily build against andlang main, so language changes show up early.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  pinned:
+    name: pinned compiler (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      # Only the system C compiler, git and shell tools: no Rust, Cargo or
+      # Python, as #18 requires for a pure build.
+      - run: env PATH=/usr/bin:/bin scripts/test.sh
+
+  andlang-main:
+    name: andlang main (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: git -C third_party/andlang fetch --depth 1 origin main && git -C third_party/andlang checkout FETCH_HEAD
+      - run: env PATH=/usr/bin:/bin scripts/test.sh

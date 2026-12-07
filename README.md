@@ -1,0 +1,72 @@
+# andlang-build
+
+The project toolchain for [Andlang](https://github.com/acoliver/andlang):
+the command dispatcher, package manager, build driver, shared build store
+and Cargo integration described in
+[acoliver/andlang#18](https://github.com/acoliver/andlang/issues/18) and its
+sub-issues #19 to #24. It is written in Andlang and builds with only a C
+compiler.
+
+Status: started. The compiler and its standard library live in the andlang
+repository; this repository consumes a pinned revision of it.
+
+## Build and test
+
+```sh
+git clone --recurse-submodules https://github.com/acoliver/andlang-build
+cd andlang-build
+scripts/test.sh
+```
+
+`scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
+with `cc`, uses the result to build the pinned compiler into
+`out/bin/andlang`, and checks it on hello world. No Rust, Cargo, Python or
+network access is needed once the submodule is checked out.
+`scripts/andlang` runs that compiler from any directory.
+
+## Layout
+
+```
+pkgs/         Andlang packages; each has its tests in pkgs/NAME/test
+scripts/      bootstrap, the compiler wrapper and the test runner
+third_party/
+  andlang/    pinned compiler, standard library and runtime (submodule)
+docs/notes/   working notes: CLI baseline, standard library requests
+```
+
+| Package | Purpose | State |
+|---|---|---|
+| `sha256` | digests for store keys and blobs | done, NIST vectors |
+| `sys` | libc bindings the standard library does not provide yet | planned |
+| `json`, `toml` | protocol messages, `andlang.toml` | planned |
+
+## Compiler pin
+
+`third_party/andlang` is pinned to a specific andlang commit. CI builds and
+tests against that pin on every push, and once a day against andlang `main`
+so language changes surface before the pin moves. Move the pin with:
+
+```sh
+git -C third_party/andlang fetch origin && git -C third_party/andlang checkout origin/main
+scripts/test.sh && git commit -am "Pin andlang to $(git -C third_party/andlang rev-parse --short HEAD)"
+```
+
+When this project needs a standard library change, it goes to the andlang
+repository as an issue or PR
+([#25](https://github.com/acoliver/andlang/issues/25),
+[#26](https://github.com/acoliver/andlang/issues/26)). Work does not wait for
+it: until the change lands, the `sys` package carries its own binding, and
+the pin can point at a branch containing the PR.
+
+## Build store location
+
+The shared store (#20) defaults to the platform's per-user cache directory:
+
+| Platform | Default |
+|---|---|
+| macOS | `~/Library/Caches/andlang` |
+| Linux and BSD | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
+| Windows | `%LOCALAPPDATA%\andlang\cache` |
+
+`--cache-dir`, then `ANDLANG_CACHE_DIR`, then the user configuration
+override it, in that order.

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs every package's tests: each pkgs/NAME/test is an executable package
+# whose entry module holds the @test functions (andlang test only collects
+# tests from the entry module). Replaced by `andlang test --workspace` once
+# the toolchain can run itself.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/scripts/bootstrap.sh"
+failed=0
+for t in "$root"/pkgs/*/test; do
+    [ -f "$t/andlang.toml" ] || continue
+    name=$(basename "$(dirname "$t")")
+    echo "== $name"
+    if ! "$root/scripts/andlang" test --error-format=short "$t"; then
+        failed=1
+    fi
+done
+exit $failed

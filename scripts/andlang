@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs the bootstrapped compiler with std, the runtime and the cache set, so
+# it works from any directory. Replaced by the toolchain's own dispatcher once
+# that exists.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+src="$root/third_party/andlang"
+if [ ! -x "$root/out/bin/andlang" ]; then
+    echo "andlang: not built; run scripts/bootstrap.sh" >&2
+    exit 2
+fi
+ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
+ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+ANDLANG_CACHE_DIR=${ANDLANG_CACHE_DIR:-$root/out/cache}
+export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR ANDLANG_CACHE_DIR
+exec "$root/out/bin/andlang" "$@"
