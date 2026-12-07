@@ -112,9 +112,23 @@ for a job slot was 4.2 s. A warm build took 0.126 s from start to program.
   (524 KiB against 296 KiB per change in the 20-worktree check). Keeping it
   is what lets a relink skip the compile, and it is what a debugger reads
   on macOS. Collection evicts it like any other blob.
-- On macOS the executable's debug map now names `program.o`, relative.
-  `dsymutil` or a debugger can find it only beside the executable, which
-  the view does not provide yet.
+- On macOS the executable's debug map names its objects by relative
+  path, such as `unit-0000.o`, so the executable stays byte-identical
+  across directories and stores. lldb resolves those paths against its
+  own working directory, so on its own it finds no debug information.
+  `--dsym` adds a cached `dsym` action that runs `dsymutil` beside the
+  objects and links `NAME.dSYM` next to the program, and lldb then finds
+  it from any directory.
+  - **Cost:** on the compiler (171 units, machine loaded) dsymutil took
+    1.7 s and wrote 16 MiB. Only `--dsym` builds pay it, as with Cargo's
+    default of unpacked debug information on macOS.
+  - **Stale bundles:** a build without `--dsym` removes an old bundle,
+    which would describe another program.
+  - **What a debugger sees:** the line tables name the generated C
+    (`unit-0000.c`), not the `.and` sources, because the compiler emits no
+    `#line` directives. Showing source text also needs the C, which the
+    view does not provide. Source-level debugging of Andlang belongs to
+    the compiler's debug information (D022).
 - The compiler binary's digest is remembered in the store under its path,
   device, inode, size and modification time (ccache's default
   `compiler_check` rule), so it is hashed once per installed compiler, not

@@ -13,7 +13,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit}
-import sys.fs.{set_permissions, remove_dir_all}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes}
 import json.{Value, parse}
 
 struct Ran {
@@ -522,6 +522,41 @@ fn main() {
     }
     const rm = via(c, strs(["remove", "base"][..])[..], "{ed}/app".as_str(), null)
     expect(mut failed, rm.status == "exit status 0" && fs.read_to_string(app_toml.as_str()).unwrap().as_str() == original, "remove restores the manifest exactly as it was written")
+
+    println("9. --dsym")
+    const dbg = "{made}/debugged"
+    const _ = via(c, strs(["new", "debugged"][..])[..], made.as_str(), null)
+    write("{dbg}/src/main.and".as_str(), "fn main() {{\n    println(\"debugged {s}\")\n}}\n".as_str())
+    if env.target_os().as_str() == "macos" {
+        const bundle = "{dbg}/target/andl/debug/debugged.dSYM"
+        const d1 = via(c, strs(["build", "--dsym"][..])[..], dbg.as_str(), null)
+        const dwarf = "{bundle}/Contents/Resources/DWARF/debugged"
+        expect(mut failed, d1.status == "exit status 0" && d1.err.as_str().contains("dsym       built") && fs.exists(dwarf.as_str()).unwrap() && fs.exists("{bundle}/Contents/Info.plist".as_str()).unwrap(), "build --dsym writes NAME.dSYM beside the program")
+        // A debugger started anywhere finds the debug information.
+        write("{s}/lldb.cmds".as_str(), "breakpoint set --name main\nquit\n")
+        const lldb = run(c, "/usr/bin/lldb", strs(["-b", "-s", "{s}/lldb.cmds".as_str(), "{dbg}/target/andl/debug/debugged".as_str()][..])[..], "/", "/dev/null", [][..])
+        expect(mut failed, lldb.out.as_str().contains("at unit-0000.c:"), "lldb run from / resolves main to a source line")
+        if !lldb.out.as_str().contains("at unit-0000.c:") {
+            println("    got {lldb.status}: {lldb.out}{lldb.err}")
+        }
+        // The same bundle from another directory and another store.
+        const twin_dbg = "{made}/debugged-twin"
+        Command.new("/bin/cp").arg("-R").arg(dbg.as_str()).arg(twin_dbg.as_str()).status().unwrap()
+        const _ = remove_dir_all("{twin_dbg}/target".as_str())
+        const other_store = "{s}/other-store"
+        var env2 = List[(String, String)].new()
+        env2.push(("ANDLANG_CACHE_DIR".to_string(), other_store.clone()))
+        const d2 = run(c, c.andlang.as_str(), strs(["build", "--dsym"][..])[..], twin_dbg.as_str(), "/dev/null", env2[..])
+        const same = read_bytes(dwarf.as_str()).unwrap() == read_bytes("{twin_dbg}/target/andl/debug/debugged.dSYM/Contents/Resources/DWARF/debugged".as_str()).unwrap()
+        expect(mut failed, d2.status == "exit status 0" && same, "a build in another directory with another store makes byte-identical debug information")
+        const d3 = via(c, strs(["build", "--dsym"][..])[..], dbg.as_str(), null)
+        expect(mut failed, d3.err.as_str().contains("dsym       hit"), "a second --dsym build reuses the stored bundle")
+        const d4 = via(c, strs(["build"][..])[..], dbg.as_str(), null)
+        expect(mut failed, d4.status == "exit status 0" && !fs.exists(bundle.as_str()).unwrap(), "a build without --dsym removes the old bundle, which would describe another program")
+    } else {
+        const d1 = via(c, strs(["build", "--dsym"][..])[..], dbg.as_str(), null)
+        expect(mut failed, d1.status == "exit status 2" && d1.err.as_str().contains("--dsym is for macOS"), "--dsym elsewhere says the debug information is already in the program")
+    }
 
     if failed == 0 {
         println("\nall expectations met")

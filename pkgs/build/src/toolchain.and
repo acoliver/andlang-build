@@ -174,3 +174,25 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const id = hex(digest_str(identity.to_json().as_str())[..])
     Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_family, timings })
 }
+
+/// `dsymutil`'s identity, for keying the debug-info bundles it makes on
+/// macOS: its command and what `--version` says.
+pub fn dsymutil_identity(mut st: Store) -> Result[String, String] {
+    const scratch = st.scratch_path(".dsymutil-version")
+    const status = match Command.new("dsymutil").arg("--version").stdin_from("/dev/null").stdout_to(scratch.as_str()).stderr_to("/dev/null").status() {
+        Ok(s) => s,
+        Err(e) => return Err("cannot run `dsymutil`, which --dsym needs: {e}"),
+    }
+    const text = match fs.read_to_string(scratch.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read `dsymutil --version` output: {e}"),
+    }
+    const _ = remove_file(scratch.as_str())
+    if !status.success() {
+        return Err("`dsymutil --version` failed: {status}")
+    }
+    var h = Sha256.new()
+    h.update_str("dsymutil\n")
+    h.update_str(text.as_str())
+    Ok(hex(h.finish()[..]))
+}
