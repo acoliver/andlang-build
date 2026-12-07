@@ -1,0 +1,5 @@
+import util
+
+fn main() {
+    println("app {util.twice(21)}")
+}

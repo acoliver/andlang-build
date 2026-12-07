@@ -16,9 +16,11 @@
 // errors:
 //
 //   andlang build|run|test [OPTIONS] [-- ARGS]
-//                                           no file, in a directory with
-//                                           andlang.toml: that package,
-//                                           through the shared store
+//                                           no file, in or below a directory
+//                                           with andlang.toml: that package
+//                                           or workspace, through the store
+//   andlang metadata [-p NAME]... [--workspace]
+//                                           the workspace as JSON
 //   andlang cache SUBCOMMAND ...            the shared store
 //   andlang --version                       versions of the installed tools
 //   andlang NAME ...                        PREFIX/lib/andlang/andlang-NAME,
@@ -32,7 +34,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command}
-import sys.dirs.{current_exe}
+import sys.dirs.{current_exe, current_dir}
 
 /// The version of this dispatcher and of the installed layout it reads.
 const VERSION: str = "0.1.0"
@@ -45,10 +47,11 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 1] = ["cache"]
+const OWN_COMMANDS: [str; 2] = ["cache", "metadata"]
 
-/// Compiler options that take the next argument as their value.
-const VALUE_OPTIONS: [str; 1] = ["-o"]
+/// Options that take the next argument as their value: the compiler's
+/// and the build tool's.
+const VALUE_OPTIONS: [str; 3] = ["-o", "-p", "--package"]
 
 struct Layout {
     lib: String
@@ -149,6 +152,23 @@ fn installed_tool(l: Layout, name: str) -> String? {
     if exists(p.as_str()) { Some(p) } else { None }
 }
 
+/// Whether the working directory or one above it holds andlang.toml.
+fn in_package() -> bool {
+    var dir = match current_dir() {
+        Ok(d) => d,
+        Err(_) => return false,
+    }
+    loop {
+        if exists("{dir}/andlang.toml".as_str()) {
+            return true
+        }
+        if dir.as_str() == "/" {
+            return false
+        }
+        dir = parent(dir.as_str())
+    }
+}
+
 fn version(l: Layout) -> Never {
     println("andlang {VERSION}")
     const rev = match fs.read_to_string("{l.lib}/compiler.rev".as_str()) {
@@ -175,8 +195,9 @@ fn main() {
     if args.len() == 1 && (command == "--version" || command == "version") {
         version(l)
     }
-    // Only in a package: elsewhere the compiler's own usage error stands.
-    if (command == "build" || command == "run" || command == "test") && !names_a_file(args) && exists("andlang.toml") {
+    // Only in a package or workspace, here or above: elsewhere the
+    // compiler's own usage error stands.
+    if (command == "build" || command == "run" || command == "test") && !names_a_file(args) && in_package() {
         exec(l, "{l.lib}/andlang-build".as_str(), args)
     }
     if OWN_COMMANDS[..].contains(command) {

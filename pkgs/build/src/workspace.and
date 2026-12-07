@@ -1,0 +1,418 @@
+// Workspaces and package selection (acoliver/andlang#19, part B).
+//
+// A workspace is a directory whose andlang.toml has a [workspace] table:
+//
+//   [workspace]
+//   members = ["app", "libs/*"]       # directories; `dir/*` is every
+//                                     # subdirectory holding andlang.toml
+//   exclude = ["libs/old"]            # optional
+//   default-members = ["app"]         # optional; what a bare command selects
+//                                     # at the root
+//
+// The root may not also be a package: both compilers reject a [workspace]
+// table in a manifest they read, so a root package could not be built.
+//
+// From a starting directory, the nearest andlang.toml at or above it is
+// either a package or a workspace root. From a package, the search goes on
+// upward for a workspace that lists it. A workspace above a package that
+// neither lists nor excludes it is an error, as in Cargo: the package was
+// probably meant to be a member. An excluded package stands alone.
+//
+// Selection, most specific first: `-p NAME` (repeatable), `--workspace`
+// (all members), the package the start directory is in, the default
+// members, all members. Outside a workspace the one package is the only
+// candidate.
+
+import std.fs
+import toml.{parse}
+import json.{Value}
+import sys.fs.{metadata, read_dir}
+import sys.dirs.{canonical}
+
+pub copy enum Kind { Bin, Lib }
+
+pub struct Member {
+    pub name: String
+    /// Absolute, with symbolic links resolved.
+    pub dir: String
+    pub kind: Kind
+}
+
+pub struct Workspace {
+    /// The workspace root, or None for a package on its own.
+    pub root: String?
+    /// In manifest order, globs expanded in name order.
+    pub members: List[Member]
+    /// Indexes into members.
+    pub defaults: List[usize]
+    /// The member the start directory is in, if any.
+    pub current: usize?
+}
+
+fn manifest(dir: str) -> Result[Value?, String] {
+    const path = "{dir}/andlang.toml"
+    if !is_file(path.as_str()) {
+        return Ok(None)
+    }
+    const text = match fs.read_to_string(path.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("{path}: {e}"),
+    }
+    match parse(text.as_str()) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => Err("{path}: {e}"),
+    }
+}
+
+fn is_file(p: str) -> bool {
+    match metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn is_dir(p: str) -> bool {
+    match metadata(p) {
+        Ok(m) => m.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn parent(p: str) -> str? {
+    if p == "/" {
+        return None
+    }
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == 0 { Some("/") } else { Some(p[0..cut]) }
+}
+
+fn strings(m: Value, table: str, key: str, path: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    const t = match m.get(table) {
+        Some(t) => t,
+        None => return Ok(out),
+    }
+    const v = match t.get(key) {
+        Some(v) => v,
+        None => return Ok(out),
+    }
+    const items = match v.as_array() {
+        Some(a) => a,
+        None => return Err("{path}: [{table}] {key} is not an array of strings"),
+    }
+    for item in items {
+        match item.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => return Err("{path}: [{table}] {key} is not an array of strings"),
+        }
+    }
+    Ok(out)
+}
+
+fn package_name(dir: str) -> Result[String, String] {
+    const m = match manifest(dir)? {
+        Some(m) => m,
+        None => return Err("{dir}: no andlang.toml"),
+    }
+    match m.get("package") {
+        Some(p) => match p.get("name") {
+            Some(n) => match n.as_str() {
+                Some(s) => Ok(s.to_string()),
+                None => Err("{dir}/andlang.toml: [package] name is not a string"),
+            },
+            None => Err("{dir}/andlang.toml: [package] has no name"),
+        },
+        None => Err("{dir}/andlang.toml: no [package] table"),
+    }
+}
+
+fn member(dir: str) -> Result[Member, String] {
+    const name = package_name(dir)?
+    const kind = if is_file("{dir}/src/main.and".as_str()) { Kind.Bin } else { Kind.Lib }
+    Ok(Member { name, dir: dir.to_string(), kind })
+}
+
+/// The directories a members entry names: itself, or for `dir/*` each
+/// subdirectory of dir holding andlang.toml, in name order.
+fn expand(root: str, entry: str, path: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    if entry.ends_with("/*") {
+        const base = "{root}/{entry[0..entry.len() - 2]}"
+        if base.as_str().contains("*") {
+            return Err("{path}: `{entry}`: only a trailing `/*` is supported")
+        }
+        const names = match read_dir(base.as_str()) {
+            Ok(n) => n,
+            Err(e) => return Err("{path}: `{entry}`: {e}"),
+        }
+        for n in names {
+            const d = "{base}/{n}"
+            if is_file("{d}/andlang.toml".as_str()) {
+                out.push(take d)
+            }
+        }
+        return Ok(out)
+    }
+    if entry.contains("*") || entry.contains("?") || entry.contains("[") {
+        return Err("{path}: `{entry}`: only a trailing `/*` is supported")
+    }
+    const d = "{root}/{entry}"
+    if !is_dir(d.as_str()) {
+        return Err("{path}: member `{entry}` does not exist")
+    }
+    out.push(take d)
+    Ok(out)
+}
+
+fn resolved(p: str) -> Result[String, String] {
+    match canonical(p) {
+        Ok(c) => Ok(c),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Whether `dir` is `top` or below it.
+fn within(dir: str, top: str) -> bool {
+    dir == top || dir.starts_with("{top}/".as_str())
+}
+
+/// Reads the workspace at `root`.
+fn load_root(root: str, m: Value) -> Result[Workspace, String] {
+    const path = "{root}/andlang.toml"
+    if m.get("package") is Some(_) {
+        return Err("{path}: a workspace root cannot also be a package yet: both compilers reject a [workspace] table in a package manifest. Move the package into a member directory.")
+    }
+    const ws = match m.get("workspace") {
+        Some(w) => w,
+        None => return Err("{path}: no [workspace] table"),
+    }
+    match ws.as_object() {
+        Some(entries) => {
+            for e in entries {
+                const k = e.key.as_str()
+                if k != "members" && k != "exclude" && k != "default-members" {
+                    return Err("{path}: unknown [workspace] key `{k}`")
+                }
+            }
+        },
+        None => return Err("{path}: [workspace] is not a table"),
+    }
+    var excluded = List[String].new()
+    for e in strings(m, "workspace", "exclude", path.as_str())? {
+        if is_dir("{root}/{e}".as_str()) {
+            excluded.push(resolved("{root}/{e}".as_str())?)
+        }
+    }
+    var members = List[Member].new()
+    for entry in strings(m, "workspace", "members", path.as_str())? {
+        for d in expand(root, entry.as_str(), path.as_str())? {
+            const dir = resolved(d.as_str())?
+            var skip = false
+            for x in excluded {
+                if x.as_str() == dir.as_str() {
+                    skip = true
+                }
+            }
+            if skip {
+                continue
+            }
+            var seen = false
+            for mb in members {
+                if mb.dir == dir {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            const mb = member(dir.as_str())?
+            for other in members {
+                if other.name == mb.name {
+                    return Err("{path}: two members are named `{mb.name}`: {other.dir} and {mb.dir}")
+                }
+            }
+            members.push(take mb)
+        }
+    }
+    if members.is_empty() {
+        return Err("{path}: the workspace has no members")
+    }
+    var defaults = List[usize].new()
+    for entry in strings(m, "workspace", "default-members", path.as_str())? {
+        for d in expand(root, entry.as_str(), path.as_str())? {
+            const dir = resolved(d.as_str())?
+            var found: usize? = None
+            for (k, mb) in members.enumerate() {
+                if mb.dir == dir {
+                    found = Some(k)
+                }
+            }
+            match found {
+                Some(k) => defaults.push(k),
+                None => return Err("{path}: default member `{entry}` is not a member"),
+            }
+        }
+    }
+    Ok(Workspace { root: Some(root.to_string()), members, defaults, current: None })
+}
+
+/// The workspace, or lone package, for a command started in `start`.
+pub fn discover(start: str) -> Result[Workspace, String] {
+    var dir = resolved(start)?
+    // The nearest manifest at or above the start directory.
+    loop {
+        if manifest(dir.as_str())? is Some(m) {
+            if m.get("workspace") is Some(_) {
+                return load_root(dir.as_str(), m)
+            }
+            break
+        }
+        match parent(dir.as_str()) {
+            Some(p) => { dir = p.to_string() },
+            None => return Err("{start}: no andlang.toml here or in any parent directory"),
+        }
+    }
+    const here = member(dir.as_str())?
+    // A workspace above the package.
+    var up = parent(dir.as_str())
+    while up is Some(u) {
+        if manifest(u)? is Some(m) {
+            if m.get("workspace") is Some(_) {
+                var ws = load_root(u, m)?
+                for (k, mb) in ws.members.enumerate() {
+                    if mb.dir == here.dir {
+                        ws.current = Some(k)
+                    }
+                }
+                if ws.current is Some(_) {
+                    return Ok(ws)
+                }
+                for e in strings(m, "workspace", "exclude", "{u}/andlang.toml".as_str())? {
+                    if is_dir("{u}/{e}".as_str()) {
+                        const ex = resolved("{u}/{e}".as_str())?
+                        if within(here.dir.as_str(), ex.as_str()) {
+                            return Ok(alone(take here))
+                        }
+                    }
+                }
+                return Err("{here.dir}: package `{here.name}` is below the workspace at {u} but is not a member; add it to [workspace] members or exclude")
+            }
+        }
+        up = parent(u)
+    }
+    Ok(alone(take here))
+}
+
+fn alone(take here: Member) -> Workspace {
+    var members = List[Member].new()
+    members.push(take here)
+    var defaults = List[usize].new()
+    defaults.push(0)
+    Workspace { root: None, members, defaults, current: Some(0) }
+}
+
+/// The members a command acts on: indexes into `ws.members`, in member
+/// order.
+pub fn select(ws: Workspace, packages: [String], all: bool) -> Result[List[usize], String] {
+    var out = List[usize].new()
+    if all && !packages.is_empty() {
+        return Err("`--workspace` and `-p` cannot be used together".to_string())
+    }
+    if all {
+        for k in 0..ws.members.len() {
+            out.push(k)
+        }
+        return Ok(out)
+    }
+    if !packages.is_empty() {
+        var chosen = List[bool].new()
+        for _ in ws.members {
+            chosen.push(false)
+        }
+        for p in packages {
+            var found = false
+            for (k, mb) in ws.members.enumerate() {
+                if mb.name == p {
+                    chosen[k] = true
+                    found = true
+                }
+            }
+            if !found {
+                return Err("no package `{p}` in {where_(ws)}; the packages are: {names(ws)}")
+            }
+        }
+        for (k, c) in chosen.enumerate() {
+            if c {
+                out.push(k)
+            }
+        }
+        return Ok(out)
+    }
+    if ws.current is Some(k) {
+        out.push(k)
+        return Ok(out)
+    }
+    if !ws.defaults.is_empty() {
+        for d in ws.defaults {
+            out.push(d)
+        }
+        return Ok(out)
+    }
+    for k in 0..ws.members.len() {
+        out.push(k)
+    }
+    Ok(out)
+}
+
+fn where_(ws: Workspace) -> String {
+    match ws.root {
+        Some(r) => "the workspace at {r}",
+        None => "this directory".to_string(),
+    }
+}
+
+pub fn names(ws: Workspace) -> String {
+    var out = String.new()
+    for (k, mb) in ws.members.enumerate() {
+        if k > 0 {
+            out.push_str(", ")
+        }
+        out.push_str(mb.name.as_str())
+    }
+    out
+}
+
+/// `andlang-build metadata`: the workspace and the selection, as JSON.
+pub fn metadata_json(ws: Workspace, selected: [usize]) -> Value {
+    var v = Value.object()
+    v.set("version", Value.Int(1))
+    v.set("workspace_root", match ws.root {
+        Some(r) => Value.str(r.as_str()),
+        None => Value.Null,
+    })
+    var ms = Value.array()
+    for mb in ws.members {
+        var o = Value.object()
+        o.set("name", Value.str(mb.name.as_str()))
+        o.set("dir", Value.str(mb.dir.as_str()))
+        o.set("kind", Value.str(match mb.kind {
+            .Bin => "bin",
+            .Lib => "lib",
+        }))
+        ms.push(take o)
+    }
+    v.set("members", take ms)
+    var sel = Value.array()
+    for k in selected {
+        sel.push(Value.str(ws.members[k].name.as_str()))
+    }
+    v.set("selected", take sel)
+    v
+}

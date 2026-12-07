@@ -8,3 +8,4 @@
 //   build.actions    the emit-c, cc-compile and link actions
 //   build.view       outputs linked into the worktree
 //   build.tests      running a test program as `andlang test` does
+//   build.workspace  workspaces and package selection

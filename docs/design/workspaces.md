@@ -1,0 +1,71 @@
+# Workspaces and package selection
+
+Part B of acoliver/andlang#19, first increment. The code is in
+`pkgs/build/src/workspace.and` and the tests are in section 4 of `tests/cli`.
+
+## The manifest
+
+A workspace is a directory whose `andlang.toml` has a `[workspace]`
+table and nothing else:
+
+```toml
+[workspace]
+members = ["app", "util", "tools/*"]   # directories; `dir/*` is every
+                                       # subdirectory holding andlang.toml
+exclude = ["tools/old"]                # optional
+default-members = ["app"]              # optional
+```
+
+- **Members** are listed in manifest order. A `dir/*` entry expands in byte
+  order of the names. The only glob form is a trailing `/*`; anything else
+  is an error.
+- **Errors in the manifest:** an unknown key, a member that does not
+  exist, and two members with the same package name are each an error,
+  naming the file and the cause.
+- **Package kind:** a member with `src/main.and` is a program; otherwise it
+  is a library.
+- **No package at the root yet.** Both compilers reject a `[workspace]`
+  table in a manifest they read, so a root package could not be built.
+  This is acoliver/andlang#33.
+
+## Finding the workspace
+
+1. Start from the directory given, or the current one. The nearest
+   `andlang.toml` at or above it is either a workspace root or a package.
+2. From a package, keep going up. A workspace above it that lists it
+   makes it a member. One that excludes it leaves it on its own.
+3. A workspace above it that does neither is an error, as in Cargo, since
+   the package was probably meant to be a member.
+
+## Selecting packages
+
+Most specific first:
+
+1. `-p NAME`, repeatable. Selected in member order. An unknown name lists
+   the members.
+2. `--workspace`: every member. Combining it with `-p` is an error.
+3. The member containing the starting directory, including from `src/`.
+4. `default-members`.
+5. Every member.
+
+## What each command does with the selection
+
+| Command | Selection |
+|---|---|
+| `build`, `test` | Each selected program in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. Libraries get a `skip` line citing #33. If every selected package is a library, the command fails with status 2 instead of succeeding without doing anything. |
+| `run`, `explain` | Exactly one program. Otherwise status 2, listing the programs to choose from with `-p`. |
+| `metadata` | Prints JSON on stdout: `version`, `workspace_root` (`null` for a lone package), `members` (`name`, `dir`, `kind`) and `selected`. |
+
+Through the dispatcher, `andlang build`, `run` and `test` reach the build
+tool from any directory at or below a manifest, and `andlang metadata`
+always does. `-p` and `--package` take a value, so their argument is never
+mistaken for a file.
+
+## Not yet
+
+- A root that is also a package, and checking or testing a library on
+  its own, both depend on acoliver/andlang#33.
+- `--exclude`, globs other than a trailing `/*`, and inheriting settings
+  from the workspace.
+- Dependencies in `metadata`, and `tree` and `why`.
+- A lockfile.

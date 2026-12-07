@@ -75,6 +75,18 @@ fn write(p: str, text: str) {
     fs.write_file(p, text).unwrap()
 }
 
+/// Root manifests with one fault each: the text, a phrase the error must
+/// contain, the directory to build from (relative to the workspace), and
+/// what the case is.
+const BROKEN: [(str, str, str, str); 6] = [
+    ("[workspace]\nmembers = [\"app\", \"util\"]\n", "is below the workspace at", "tools/fmt", "a package below a workspace that does not list it"),
+    ("[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[workspace]\nmembers = [\"app\"]\n", "a workspace root cannot also be a package yet", ".", "a root that is also a package"),
+    ("[workspace]\nmembers = [\"app\", \"missing\"]\n", "member `missing` does not exist", ".", "a missing member"),
+    ("[workspace]\nmembers = [\"t*/fmt\"]\n", "only a trailing `/*` is supported", ".", "an unsupported glob"),
+    ("[workspace]\nmembers = [\"app\", \"tools/fmt\", \"tools/old\", \"dup\"]\n", "two members are named", ".", "two members with one name"),
+    ("[workspace]\nmember = [\"app\"]\n", "unknown [workspace] key `member`", ".", "a misspelled key"),
+]
+
 /// A shell script that prints its path and arguments.
 const TOOL: str = "#!/bin/sh\necho \"$0 $*\"\n"
 const EVIL: str = "#!/bin/sh\necho ran evil\n"
@@ -191,6 +203,55 @@ fn main() {
     const traversal = via(c, strs(["../bin/andlang", "x"][..])[..], s.as_str(), null)
     expect(mut failed, traversal.err.as_str().contains("unknown command"), "a command with a path separator is not looked up as a tool")
     fs.remove_file("{lib}/andlang-hello".as_str()).unwrap()
+
+    println("4. Workspaces and package selection")
+    const ws = "{s}/ws"
+    const members = "[{{\"name\":\"app\",\"dir\":\"{ws}/app\",\"kind\":\"bin\"}},{{\"name\":\"util\",\"dir\":\"{ws}/util\",\"kind\":\"lib\"}},{{\"name\":\"fmt\",\"dir\":\"{ws}/tools/fmt\",\"kind\":\"bin\"}}]"
+    const meta = via(c, strs(["metadata"][..])[..], ws.as_str(), null)
+    expect(mut failed, meta.out == "{{\"version\":1,\"workspace_root\":\"{ws}\",\"members\":{members},\"selected\":[\"app\"]}}\n", "metadata at the root: members in manifest order, tools/* expanded, tools/old excluded, the default member selected")
+    if !meta.out.as_str().contains("\"members\":{members}".as_str()) {
+        println("    got {meta.out}{meta.err}")
+    }
+    const all = via(c, strs(["metadata", "--workspace"][..])[..], ws.as_str(), null)
+    expect(mut failed, all.out.as_str().contains("\"selected\":[\"app\",\"util\",\"fmt\"]"), "--workspace selects every member")
+    const two = via(c, strs(["metadata", "-p", "fmt", "-p", "util"][..])[..], ws.as_str(), null)
+    expect(mut failed, two.out.as_str().contains("\"selected\":[\"util\",\"fmt\"]"), "-p twice selects both, in member order")
+    const nested = via(c, strs(["metadata"][..])[..], "{ws}/tools/fmt/src".as_str(), null)
+    expect(mut failed, nested.out.as_str().contains("\"selected\":[\"fmt\"]"), "below a member, that member is selected")
+
+    const root_run = via(c, strs(["run"][..])[..], ws.as_str(), null)
+    expect(mut failed, root_run.status == "exit status 0" && root_run.out == "app 42\n", "run at the root runs the default member, with its path dependency")
+    const sub_run = via(c, strs(["run"][..])[..], "{ws}/tools/fmt/src".as_str(), null)
+    expect(mut failed, sub_run.out == "fmt\n", "run from a member's src directory runs that member")
+    const p_run = via(c, strs(["run", "-p", "fmt"][..])[..], ws.as_str(), null)
+    expect(mut failed, p_run.out == "fmt\n", "run -p fmt at the root")
+    const old_run = via(c, strs(["run"][..])[..], "{ws}/tools/old".as_str(), null)
+    expect(mut failed, old_run.out == "old\n", "an excluded package below the workspace builds on its own")
+    const many = via(c, strs(["run", "--workspace"][..])[..], ws.as_str(), null)
+    expect(mut failed, many.status == "exit status 2" && many.err.as_str().contains("needs one program; choose one with -p: app, fmt"), "run with two programs selected asks for -p and lists them")
+
+    const wb = via(c, strs(["build", "--workspace"][..])[..], ws.as_str(), null)
+    expect(mut failed, wb.status == "exit status 0" && wb.err.as_str().contains("skip       util: a library") && wb.err.as_str().contains("acoliver/andlang#33") && wb.err.as_str().contains("== app") && wb.err.as_str().contains("== fmt"), "build --workspace builds both programs and names the library it skips")
+    const lib_only = via(c, strs(["test", "-p", "util"][..])[..], ws.as_str(), null)
+    expect(mut failed, lib_only.status == "exit status 2" && lib_only.err.as_str().contains("nothing to test: the selected packages are libraries"), "a command with only libraries selected is an error, not a silent success")
+    const nope = via(c, strs(["build", "-p", "nope"][..])[..], ws.as_str(), null)
+    expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt".as_str()), "an unknown -p lists the members")
+    const both_flags = via(c, strs(["build", "--workspace", "-p", "app"][..])[..], ws.as_str(), null)
+    expect(mut failed, both_flags.status == "exit status 2" && both_flags.err.as_str().contains("cannot be used together"), "--workspace with -p is an error")
+
+    // Broken workspaces, each a copy of the root manifest with one fault.
+    const manifest = "{ws}/andlang.toml"
+    const good = fs.read_to_string(manifest.as_str()).unwrap()
+    for case in BROKEN {
+        fs.write_file(manifest.as_str(), case.0).unwrap()
+        const dir = if case.2 == "." { ws.clone() } else { "{ws}/{case.2}" }
+        const r2 = via(c, strs(["build"][..])[..], dir.as_str(), null)
+        expect(mut failed, r2.status == "exit status 2" && r2.err.as_str().contains(case.1), "{case.3}: `{case.1}`")
+        if !r2.err.as_str().contains(case.1) {
+            println("    got {r2.status}: {r2.err}")
+        }
+    }
+    fs.write_file(manifest.as_str(), good.as_str()).unwrap()
 
     if failed == 0 {
         println("\nall expectations met")

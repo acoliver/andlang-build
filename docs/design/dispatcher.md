@@ -25,7 +25,8 @@ from the toolchain side until the compiler finds std itself.
 | Invocation | Goes to |
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
-| `andlang build`, `run` or `test` with no file, in a directory holding `andlang.toml` | `andlang-build`, through the shared store |
+| `andlang build`, `run` or `test` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
+| `andlang metadata ...` | `andlang-build metadata ...` |
 | `andlang cache ...` | `andlang-build cache ...` |
 | `andlang --version`, `andlang version` | the dispatcher: its version, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
@@ -75,7 +76,7 @@ Indicative only.
 
 ## Not yet
 
-- Workspace selection (`-p`, `--workspace`) and the rest of #19's table.
+- The rest of #19's table beyond [workspaces](workspaces.md).
 - A versioned request and response protocol between the dispatcher and the
   tools. Today the protocol is the command line and exit status.
 - Windows (`CreateProcess` has no `exec`; the dispatcher will have to wait
