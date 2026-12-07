@@ -1,0 +1,225 @@
+// The dependency graph for people (acoliver/andlang#19): `tree`, its
+// inverse, duplicate package names, and `why`, over the packages reachable
+// from the selected roots. Packages are identified by directory, as the
+// build graph identifies them; two directories with one package name are
+// two packages, which `tree -d` reports.
+//
+// Each line names a package and its directory, relative to `base` when
+// inside it. An import under another name shows on the edge: in the
+// tree, `util as u` is util imported as `u` by the line above; inverted,
+// `fmt (tools/fmt) imports it as u` is fmt importing the line above as
+// `u`. A package already shown in full is shown again with `(*)` and
+// without its edges.
+
+import json.{Value}
+import self.graph.{Graph}
+
+/// `dir` relative to `base` when inside it, else `dir`.
+pub fn shown_dir(dir: str, base: str) -> String {
+    if dir == base {
+        return ".".to_string()
+    }
+    if dir.starts_with("{base}/".as_str()) {
+        return dir[base.len() + 1..dir.len()].to_string()
+    }
+    dir.to_string()
+}
+
+fn label(g: Graph, p: usize, base: str) -> String {
+    ref pk = g.packages[p]
+    "{pk.name} ({shown_dir(pk.dir.as_str(), base)})"
+}
+
+/// The line for package `c`, reached from `parent` by an edge with
+/// `alias`.
+fn edge_label(g: Graph, parent: usize, c: usize, alias: str, invert: bool, base: str) -> String {
+    ref pk = g.packages[c]
+    const dir = shown_dir(pk.dir.as_str(), base)
+    if invert {
+        if alias == g.packages[parent].name.as_str() {
+            return "{pk.name} ({dir})"
+        }
+        return "{pk.name} ({dir}) imports it as {alias}"
+    }
+    if alias == pk.name.as_str() {
+        return "{pk.name} ({dir})"
+    }
+    "{pk.name} as {alias} ({dir})"
+}
+
+/// Edges in the direction asked: a package's dependencies, or with
+/// `invert` its dependents. Each edge is (package, alias), sorted by
+/// package name then directory for a stable order.
+fn edges(g: Graph, invert: bool) -> List[List[(usize, String)]] {
+    var out = List[List[(usize, String)]].new()
+    for _ in g.packages {
+        out.push(List.new())
+    }
+    for (p, pk) in g.packages.enumerate() {
+        for d in pk.deps {
+            if invert {
+                out[d.package].push((p, d.alias.clone()))
+            } else {
+                out[p].push((d.package, d.alias.clone()))
+            }
+        }
+    }
+    var k: usize = 0
+    while k < out.len() {
+        sort_edges(g, mut out[k])
+        k += 1
+    }
+    out
+}
+
+fn sort_edges(g: Graph, mut list: List[(usize, String)]) {
+    // Insertion sort: dependency lists are short.
+    var i: usize = 1
+    while i < list.len() {
+        var j = i
+        while j > 0 && before(g, list[j].0, list[j - 1].0) {
+            list.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn before(g: Graph, a: usize, b: usize) -> bool {
+    ref pa = g.packages[a]
+    ref pb = g.packages[b]
+    if pa.name != pb.name {
+        return pa.name.as_str() < pb.name.as_str()
+    }
+    pa.dir.as_str() < pb.dir.as_str()
+}
+
+fn draw(g: Graph, e: [List[(usize, String)]], invert: bool, p: usize, prefix: str, mut shown: List[bool], base: str, mut out: String) {
+    ref children = e[p]
+    for (k, c) in children.enumerate() {
+        const last = k + 1 == children.len()
+        const branch = if last { "└── " } else { "├── " }
+        const repeat = shown[c.0] && !e[c.0].is_empty()
+        const mark = if repeat { " (*)" } else { "" }
+        const text = edge_label(g, p, c.0, c.1.as_str(), invert, base)
+        out.push_str("{prefix}{branch}{text}{mark}\n")
+        if !repeat {
+            shown[c.0] = true
+            const next = if last { "{prefix}    " } else { "{prefix}│   " }
+            draw(g, e, invert, c.0, next.as_str(), mut shown, base, mut out)
+        }
+    }
+}
+
+/// `tree`: each root and what it depends on; with `invert`, each root and
+/// what depends on it.
+pub fn tree(g: Graph, roots: [usize], invert: bool, base: str) -> String {
+    const e = edges(g, invert)
+    var out = String.new()
+    for (k, r) in roots.enumerate() {
+        if k > 0 {
+            out.push_str("\n")
+        }
+        var shown = List[bool].new()
+        for _ in g.packages {
+            shown.push(false)
+        }
+        shown[r] = true
+        const top = label(g, r, base)
+        out.push_str("{top}\n")
+        draw(g, e[..], invert, r, "", mut shown, base, mut out)
+    }
+    out
+}
+
+/// The packages named `name`, in graph order.
+pub fn named(g: Graph, name: str) -> List[usize] {
+    var out = List[usize].new()
+    for (p, pk) in g.packages.enumerate() {
+        if pk.name.as_str() == name {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// `tree -d`: every package name that more than one directory provides,
+/// each with what depends on it.
+pub fn duplicates(g: Graph, base: str) -> String {
+    var out = String.new()
+    var done = List[String].new()
+    for pk in g.packages {
+        var seen = false
+        for d in done {
+            if d == pk.name {
+                seen = true
+            }
+        }
+        if seen {
+            continue
+        }
+        done.push(pk.name.clone())
+        const same = named(g, pk.name.as_str())
+        if same.len() > 1 {
+            if !out.is_empty() {
+                out.push_str("\n")
+            }
+            out.push_str(tree(g, same[..], true, base).as_str())
+        }
+    }
+    out
+}
+
+/// `why NAME`: every path from a root to a package named `name`, one per
+/// line as `root -> dep -> ... -> name`, roots in the order given and
+/// dependencies in tree order.
+pub fn why(g: Graph, roots: [usize], name: str) -> List[String] {
+    const e = edges(g, false)
+    var out = List[String].new()
+    for r in roots {
+        var path = List[usize].new()
+        paths(g, e[..], r, name, mut path, mut out)
+    }
+    out
+}
+
+fn paths(g: Graph, e: [List[(usize, String)]], p: usize, name: str, mut path: List[usize], mut out: List[String]) {
+    path.push(p)
+    if g.packages[p].name.as_str() == name && path.len() > 1 {
+        var line = String.new()
+        for (k, q) in path.enumerate() {
+            if k > 0 {
+                line.push_str(" -> ")
+            }
+            line.push_str(g.packages[q].name.as_str())
+        }
+        out.push(take line)
+    } else {
+        for c in e[p] {
+            paths(g, e, c.0, name, mut path, mut out)
+        }
+    }
+    const _ = path.pop()
+}
+
+/// The graph for `metadata`: every package reachable from the roots, with
+/// its direct dependencies by directory.
+pub fn packages_json(g: Graph) -> Value {
+    var list = Value.array()
+    for pk in g.packages {
+        var o = Value.object()
+        o.set("name", Value.str(pk.name.as_str()))
+        o.set("dir", Value.str(pk.dir.as_str()))
+        var deps = Value.array()
+        for d in pk.deps {
+            var dv = Value.object()
+            dv.set("alias", Value.str(d.alias.as_str()))
+            dv.set("name", Value.str(g.packages[d.package].name.as_str()))
+            dv.set("dir", Value.str(g.packages[d.package].dir.as_str()))
+            deps.push(take dv)
+        }
+        o.set("dependencies", take deps)
+        list.push(take o)
+    }
+    list
+}

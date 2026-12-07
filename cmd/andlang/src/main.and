@@ -19,8 +19,7 @@
 //                                           no file, in or below a directory
 //                                           with andlang.toml: that package
 //                                           or workspace, through the store
-//   andlang metadata [-p NAME]... [--workspace]
-//                                           the workspace as JSON
+//   andlang metadata|tree|why ...           the workspace and its graph
 //   andlang cache SUBCOMMAND ...            the shared store
 //   andlang --version                       versions of the installed tools
 //   andlang NAME ...                        PREFIX/lib/andlang/andlang-NAME,
@@ -47,7 +46,7 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 2] = ["cache", "metadata"]
+const OWN_COMMANDS: [str; 4] = ["cache", "metadata", "tree", "why"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.

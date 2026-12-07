@@ -1,4 +1,4 @@
 [workspace]
-members = ["app", "util", "tools/*"]
+members = ["app", "util", "tools/*", "legacy"]
 exclude = ["tools/old", "dup"]
 default-members = ["app"]

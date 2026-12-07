@@ -1,6 +1,6 @@
 # Workspaces and package selection
 
-Part B of acoliver/andlang#19, first increment. The code is in
+Part B of acoliver/andlang#19. The code is in
 `pkgs/build/src/workspace.and` and the tests are in section 4 of `tests/cli`.
 
 ## The manifest
@@ -54,11 +54,15 @@ Most specific first:
 |---|---|
 | `build`, `test` | Each selected program in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. Libraries get a `skip` line citing #33. If every selected package is a library, the command fails with status 2 instead of succeeding without doing anything. |
 | `run`, `explain` | Exactly one program. Otherwise status 2, listing the programs to choose from with `-p`. |
-| `metadata` | Prints JSON on stdout: `version`, `workspace_root` (`null` for a lone package), `members` (`name`, `dir`, `kind`) and `selected`. |
+| `metadata` | Prints JSON on stdout: `version`, `workspace_root` (`null` for a lone package), `members` (`name`, `dir`, `kind`), `selected`, and `packages`: every package reachable from any member, each with `dependencies` (`alias`, `name`, `dir`). |
+| `tree` | Each selected package and its dependencies, as a drawn tree. Paths are relative to the workspace root. `util as u` means the line above imports util as `u`. A subtree already shown is marked `(*)`. |
+| `tree -i NAME` | Inverted: each package named `NAME` and what depends on it. `fmt (tools/fmt) imports it as u` puts the alias on the dependent. |
+| `tree -d` | Each package name provided by more than one directory, inverted, so you can see who pulls in which copy. |
+| `why NAME` | Every path from a selected package to a package named `NAME`, one per line (`app -> util -> base`). Exits 1 if there is none. |
 
 Through the dispatcher, `andlang build`, `run` and `test` reach the build
-tool from any directory at or below a manifest, and `andlang metadata`
-always does. `-p` and `--package` take a value, so their argument is never
+tool from any directory at or below a manifest, and `andlang metadata`,
+`tree` and `why` always do. `-p` and `--package` take a value, so their argument is never
 mistaken for a file.
 
 ## Not yet
@@ -67,5 +71,4 @@ mistaken for a file.
   its own, both depend on acoliver/andlang#33.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
-- Dependencies in `metadata`, and `tree` and `why`.
 - A lockfile.

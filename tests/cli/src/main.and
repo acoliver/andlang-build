@@ -75,6 +75,27 @@ fn write(p: str, text: str) {
     fs.write_file(p, text).unwrap()
 }
 
+struct Golden {
+    args: List[String]
+    out: String
+    what: String
+}
+
+fn golden(args: [str], out: str, what: str) -> Golden {
+    Golden { args: strs(args), out: out.to_string(), what: what.to_string() }
+}
+
+/// Graph commands at the workspace root, their exact output, and what
+/// they show.
+fn graphs() -> List[Golden] {
+    var g = List[Golden].new()
+    g.push(golden(["tree", "-p", "fmt"][..], "fmt (tools/fmt)\n├── base (shared/base)\n└── util as u (util)\n    └── base (shared/base)\n", "tree: dependencies by name, an alias on its edge, a shared package under both"))
+    g.push(golden(["tree", "-i", "base", "-p", "fmt"][..], "base (shared/base)\n├── fmt (tools/fmt)\n└── util (util)\n    └── fmt (tools/fmt) imports it as u\n", "tree -i: what depends on base, the alias shown on fmt's edge"))
+    g.push(golden(["tree", "-d", "--workspace"][..], "base (shared/base)\n├── fmt (tools/fmt)\n└── util (util)\n    ├── app (app)\n    └── fmt (tools/fmt) imports it as u\n\nbase (vendor/base)\n└── legacy (legacy)\n", "tree -d: two packages named base, each with what depends on it"))
+    g.push(golden(["why", "base", "--workspace"][..], "app -> util -> base\nutil -> base\nfmt -> base\nfmt -> util -> base\nlegacy -> base\n", "why: every path from each member to a package named base"))
+    g
+}
+
 /// Root manifests with one fault each: the text, a phrase the error must
 /// contain, the directory to build from (relative to the workspace), and
 /// what the case is.
@@ -206,14 +227,14 @@ fn main() {
 
     println("4. Workspaces and package selection")
     const ws = "{s}/ws"
-    const members = "[{{\"name\":\"app\",\"dir\":\"{ws}/app\",\"kind\":\"bin\"}},{{\"name\":\"util\",\"dir\":\"{ws}/util\",\"kind\":\"lib\"}},{{\"name\":\"fmt\",\"dir\":\"{ws}/tools/fmt\",\"kind\":\"bin\"}}]"
+    const members = "[{{\"name\":\"app\",\"dir\":\"{ws}/app\",\"kind\":\"bin\"}},{{\"name\":\"util\",\"dir\":\"{ws}/util\",\"kind\":\"lib\"}},{{\"name\":\"fmt\",\"dir\":\"{ws}/tools/fmt\",\"kind\":\"bin\"}},{{\"name\":\"legacy\",\"dir\":\"{ws}/legacy\",\"kind\":\"lib\"}}]"
     const meta = via(c, strs(["metadata"][..])[..], ws.as_str(), null)
-    expect(mut failed, meta.out == "{{\"version\":1,\"workspace_root\":\"{ws}\",\"members\":{members},\"selected\":[\"app\"]}}\n", "metadata at the root: members in manifest order, tools/* expanded, tools/old excluded, the default member selected")
+    expect(mut failed, meta.out.as_str().starts_with("{{\"version\":1,\"workspace_root\":\"{ws}\",\"members\":{members},\"selected\":[\"app\"],\"packages\":[".as_str()), "metadata at the root: members in manifest order, tools/* expanded, tools/old excluded, the default member selected")
     if !meta.out.as_str().contains("\"members\":{members}".as_str()) {
         println("    got {meta.out}{meta.err}")
     }
     const all = via(c, strs(["metadata", "--workspace"][..])[..], ws.as_str(), null)
-    expect(mut failed, all.out.as_str().contains("\"selected\":[\"app\",\"util\",\"fmt\"]"), "--workspace selects every member")
+    expect(mut failed, all.out.as_str().contains("\"selected\":[\"app\",\"util\",\"fmt\",\"legacy\"]"), "--workspace selects every member")
     const two = via(c, strs(["metadata", "-p", "fmt", "-p", "util"][..])[..], ws.as_str(), null)
     expect(mut failed, two.out.as_str().contains("\"selected\":[\"util\",\"fmt\"]"), "-p twice selects both, in member order")
     const nested = via(c, strs(["metadata"][..])[..], "{ws}/tools/fmt/src".as_str(), null)
@@ -235,9 +256,24 @@ fn main() {
     const lib_only = via(c, strs(["test", "-p", "util"][..])[..], ws.as_str(), null)
     expect(mut failed, lib_only.status == "exit status 2" && lib_only.err.as_str().contains("nothing to test: the selected packages are libraries"), "a command with only libraries selected is an error, not a silent success")
     const nope = via(c, strs(["build", "-p", "nope"][..])[..], ws.as_str(), null)
-    expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt".as_str()), "an unknown -p lists the members")
+    expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt, legacy".as_str()), "an unknown -p lists the members")
     const both_flags = via(c, strs(["build", "--workspace", "-p", "app"][..])[..], ws.as_str(), null)
     expect(mut failed, both_flags.status == "exit status 2" && both_flags.err.as_str().contains("cannot be used together"), "--workspace with -p is an error")
+
+    // The dependency graph: shared/base under util and fmt, util imported
+    // by fmt as `u`, and a second package named base under legacy.
+    expect(mut failed, meta.out.as_str().contains("{{\"name\":\"fmt\",\"dir\":\"{ws}/tools/fmt\",\"dependencies\":[{{\"alias\":\"u\",\"name\":\"util\",\"dir\":\"{ws}/util\"}},{{\"alias\":\"base\",\"name\":\"base\",\"dir\":\"{ws}/shared/base\"}}]}}".as_str()), "metadata lists each package's dependencies with alias, name and directory")
+    for g in graphs() {
+        const r = via(c, g.args[..], ws.as_str(), null)
+        if r.out != g.out {
+            println("    got {r.status}:\n{r.out}{r.err}")
+        }
+        expect(mut failed, r.out == g.out && r.status == "exit status 0", g.what.as_str())
+    }
+    const no_dep = via(c, strs(["why", "nope"][..])[..], ws.as_str(), null)
+    expect(mut failed, no_dep.status == "exit status 1" && no_dep.err.as_str().contains("no selected package depends on `nope`"), "why for a package nothing depends on exits 1")
+    const no_inv = via(c, strs(["tree", "-i", "nope"][..])[..], ws.as_str(), null)
+    expect(mut failed, no_inv.status == "exit status 2", "tree -i for a package not in the graph exits 2")
 
     // Broken workspaces, each a copy of the root manifest with one fault.
     const manifest = "{ws}/andlang.toml"

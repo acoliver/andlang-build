@@ -34,8 +34,10 @@ import build.view.{Made}
 import build.view.{materialize}
 import build.tests.{run_tests}
 import build.workspace.{Workspace, discover, select, metadata_json}
+import build.graph.{load_all}
+import build.deps.{tree, duplicates, named, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|explain|metadata [-p NAME]... [--workspace] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -53,6 +55,10 @@ struct Options {
     packages: List[String]
     /// `--workspace`: every member.
     workspace: bool
+    /// `tree -i NAME`, `why NAME`: the package asked about.
+    target: String?
+    /// `tree -d`: duplicate package names.
+    duplicates: bool
 }
 
 /// `o` acting on the package in `dir`.
@@ -64,6 +70,7 @@ fn with_package(o: Options, dir: str) -> Options {
         },
         package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
+        target: None, duplicates: false,
     }
 }
 
@@ -71,7 +78,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
-        packages: List.new(), workspace: false,
+        packages: List.new(), workspace: false, target: None, duplicates: false,
     }
     var have_package = false
     var k: usize = 1
@@ -88,6 +95,14 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 "all" => 2,
                 _ => return Err("unknown contract mode `{mode}`: expected all, safety or none"),
             })
+        } else if a == "-i" || a == "--invert" {
+            if k >= args.len() {
+                return Err("`{a}` needs a package name")
+            }
+            o.target = Some(args[k].clone())
+            k += 1
+        } else if a == "-d" || a == "--duplicates" {
+            o.duplicates = true
         } else if a == "--workspace" {
             o.workspace = true
         } else if a == "-p" || a == "--package" {
@@ -120,6 +135,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             return Err("unknown option `{a}`")
         } else if o.command.is_empty() {
             o.command = a.to_string()
+        } else if o.command.as_str() == "why" && o.target is None {
+            o.target = Some(a.to_string())
         } else if o.command.as_str() == "cache" && o.sub.is_empty() {
             o.sub = a.to_string()
         } else if !have_package {
@@ -594,7 +611,90 @@ fn metadata(o: Options) -> i32 {
         Ok(s) => s,
         Err(status) => return status,
     }
-    println("{metadata_json(ws, selected[..]).to_json()}")
+    // The graph reachable from every member, whatever is selected.
+    var dirs = List[String].new()
+    for mb in ws.members {
+        dirs.push(mb.dir.clone())
+    }
+    const (g, _) = match load_all(dirs[..]) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    var v = metadata_json(ws, selected[..])
+    v.set("packages", packages_json(g))
+    println("{v.to_json()}")
+    0
+}
+
+/// The selection's graph, its roots, and the directory paths are shown
+/// relative to.
+fn selected_graph(o: Options) -> Result[(Graph, List[usize], String), i32] {
+    const (ws, selected) = selection(o)?
+    var dirs = List[String].new()
+    for k in selected {
+        dirs.push(ws.members[k].dir.clone())
+    }
+    const base = match ws.root {
+        Some(r) => r.clone(),
+        None => ws.members[0].dir.clone(),
+    }
+    match load_all(dirs[..]) {
+        Ok((g, roots)) => Ok((g, roots, base)),
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            Err(2)
+        },
+    }
+}
+
+/// `tree`, `tree -i NAME`, `tree -d`.
+fn tree_command(o: Options) -> i32 {
+    const (g, roots, base) = match selected_graph(o) {
+        Ok(r) => r,
+        Err(s) => return s,
+    }
+    if o.duplicates {
+        print(duplicates(g, base.as_str()))
+        return 0
+    }
+    match o.target {
+        Some(name) => {
+            const found = named(g, name.as_str())
+            if found.is_empty() {
+                eprintln("andlang-build: no package `{name}` is a dependency of the selected packages")
+                return 2
+            }
+            print(tree(g, found[..], true, base.as_str()))
+        },
+        None => print(tree(g, roots[..], false, base.as_str())),
+    }
+    0
+}
+
+/// `why NAME`: each path from a selected package to NAME.
+fn why_command(o: Options) -> i32 {
+    const name = match o.target {
+        Some(n) => n.clone(),
+        None => {
+            eprintln("andlang-build: `why` needs a package name\n\n{USAGE}")
+            return 2
+        },
+    }
+    const (g, roots, _) = match selected_graph(o) {
+        Ok(r) => r,
+        Err(s) => return s,
+    }
+    const lines = why(g, roots[..], name.as_str())
+    if lines.is_empty() {
+        eprintln("andlang-build: no selected package depends on `{name}`")
+        return 1
+    }
+    for l in lines {
+        println(l)
+    }
     0
 }
 
@@ -697,6 +797,8 @@ fn main() {
         "build" | "test" => each(o),
         "run" | "explain" => one(o),
         "metadata" => metadata(o),
+        "tree" => tree_command(o),
+        "why" => why_command(o),
         "cache" => cache(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")

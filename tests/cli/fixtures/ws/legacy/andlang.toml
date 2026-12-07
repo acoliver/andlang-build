@@ -1,0 +1,7 @@
+[package]
+name = "legacy"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+base = { path = "../vendor/base" }

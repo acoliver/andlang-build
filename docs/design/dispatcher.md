@@ -26,7 +26,7 @@ from the toolchain side until the compiler finds std itself.
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
 | `andlang build`, `run` or `test` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
-| `andlang metadata ...` | `andlang-build metadata ...` |
+| `andlang metadata`, `tree`, `why` | `andlang-build`, the same command |
 | `andlang cache ...` | `andlang-build cache ...` |
 | `andlang --version`, `andlang version` | the dispatcher: its version, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
