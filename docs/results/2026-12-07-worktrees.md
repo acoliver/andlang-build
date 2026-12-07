@@ -61,6 +61,25 @@ After round 6, the check also runs two failure cases:
   executable, keeping its size. `cache verify` names the blob and removes
   it. The next build reuses the C and rebuilds only the executable.
 
+## Linux CI runner
+
+The same check ran in GitHub Actions `ubuntu-latest` CI on commit b3ee97d.
+Single run.
+
+| Round | emit-c built | cc-link built | Wall | Peak | Settled |
+|---|---:|---:|---:|---:|---:|
+| 1. Identical, shared store | 1 | 1 | 3020 ms | 808 KiB | 808 KiB |
+| 2. Identical, one store per worktree | 20 | 20 | 7332 ms | 10080 KiB | 10080 KiB |
+| 3. Warm | 0 | 0 | 44 ms | 808 KiB | |
+| 4. Divergent | 20 | 20 | 4881 ms | 9984 KiB | 9896 KiB |
+| 5. Pairwise overlapping | 10 | 10 | 2390 ms | 14404 KiB | |
+| 6. Divergent under repeated collection (453 runs) | 20 | 20 | 5383 ms | 8428 KiB | |
+
+In round 1, 7 builds started after the single producer had finished, so
+they record `hit` rather than `waited`. Each action was still built once.
+The isolated stores took 12 times the bytes of the shared store. Every
+expectation held, including the killed build and the corrupted blob.
+
 ## What the run found and changed
 
 - **A race in collection.** Collection failed with `ENOENT` when a build
