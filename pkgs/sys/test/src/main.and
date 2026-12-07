@@ -422,3 +422,20 @@ fn canonical_resolves_dot_dot_without_leaking_or_double_freeing() {
     const c = canonical("{here}/.".as_str()).unwrap()
     assert(c == canonical(here.as_str()).unwrap())
 }
+
+@test
+fn files_are_closed_in_child_processes() {
+    const dir = scratch("cloexec")
+    const p = "{dir}/held"
+    const f = File.append(p.as_str()).unwrap()
+    // The probe sees an inherited descriptor (standard input)...
+    assert(child_sees(0))
+    // ...but not a file this process opened.
+    assert(!child_sees(f.fd()))
+}
+
+/// Whether a child shell has descriptor `fd` open.
+fn child_sees(fd: i32) -> bool {
+    const e = Command.new("/bin/sh").arg("-c").arg("[ -e /dev/fd/{fd} ]".as_str()).stdin_from("/dev/null").status().unwrap()
+    e.success()
+}

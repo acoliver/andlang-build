@@ -122,6 +122,15 @@ at once.
 Builds that share a store should agree on `N`. A build with a larger `N`
 can also use the extra slot files, so the bound is the largest `N` in use.
 
+Every file the toolchain opens is close-on-exec. Before that, each tool a
+build started inherited the slot and producer-lock descriptors of the jobs
+already running, and held those locks until it exited, long after their
+owners had released them. A C compile probed mid-build held 9 slot files
+and 9 producer locks belonging to other jobs. On the compiler's 171 units
+with 16 slots, cold builds alternated with and without the fix averaged
+14.6 and 13.4 compiles at once with it, against 7.6 and 8.3 without. The
+machine was loaded, so wall times varied too much to compare.
+
 ### Memory
 
 Slots bound how many tools run, so memory is bounded by `N` times the

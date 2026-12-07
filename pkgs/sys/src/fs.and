@@ -41,7 +41,22 @@ extern "C" {
 extern "C" {
     fn clonefile(from: *u8, to: *u8, flags: u32) -> i32
     fn statfs(path: *u8, out: *mut u64) -> i32
+    // ioctl is variadic, and Apple arm64 passes variadic arguments on the
+    // stack, so only requests without an argument are declared here.
+    fn ioctl(fd: i32, request: u64) -> i32
 }
+
+@cfg(target_os = "macos")
+const FIOCLEX: u64 = 0x20006601
+@cfg(target_os = "linux")
+const FIOCLEX: u64 = 0x5451
+
+/// Marks `fd` close-on-exec.
+@cfg(target_os = "macos")
+fn close_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIOCLEX) } }
+
+@cfg(target_os = "linux")
+fn close_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIOCLEX, 0) } }
 
 @cfg(target_os = "linux")
 extern "C" {
@@ -218,10 +233,23 @@ fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
     if fp.is_null() {
         return Err(last_error("{what} {path}"))
     }
+    // Every file is closed in the programs this process starts. Otherwise
+    // a C compiler started while another job holds a job slot or producer
+    // lock inherits that lock and keeps it until the compiler exits, long
+    // after its owner released it. This process is single-threaded, so no
+    // child can start between the open and this.
+    if close_on_exec(unsafe { fileno(fp) }) != 0 {
+        const e = last_error("{what} {path}: close-on-exec")
+        unsafe { fclose(fp) }
+        return Err(e)
+    }
     Ok(File { fp, path: path.to_string() })
 }
 
 impl File {
+    /// The file descriptor.
+    pub fn fd(self) -> i32 { unsafe { fileno(self.fp) } }
+
     /// Opens `path` for reading.
     pub fn open(path: str) -> Result[File, Error] {
         open_with(path, "rb", "open")
