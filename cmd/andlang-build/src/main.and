@@ -243,6 +243,14 @@ fn build(o: Options) -> Result[String, i32] {
     trace.set("total_ns", Value.Int(start.elapsed_ns() as! i64))
     trace.set("inputs_ns", Value.Int(graph_ns as! i64))
     trace.set("tools_ns", Value.Int(tc_ns as! i64))
+    var parts = Value.object()
+    const part_names = ["compiler", "std", "runtime", "cc"]
+    var i: usize = 0
+    while i < 4 {
+        parts.set(part_names[i], Value.Int(tc.timings[i] as! i64))
+        i += 1
+    }
+    trace.set("tools_detail_ns", take parts)
     trace.set("steps", take steps)
     trace.set("view", Value.str("{made}".as_str()))
     match fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str()) {

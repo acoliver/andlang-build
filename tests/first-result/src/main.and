@@ -59,13 +59,14 @@ struct Built {
     total_ms: i64
     inputs_ms: i64
     tools_ms: i64
+    tools_detail: String
 }
 
 fn build(c: Ctx, app: str, store: str) -> Built {
     const err = "{c.work}/build.stderr"
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
         .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
-    var b = Built { status: if exit.success() { 0 } else { 1 }, outcomes: List.new(), keys: List.new(), blobs: List.new(), total_ms: 0, inputs_ms: 0, tools_ms: 0 }
+    var b = Built { status: if exit.success() { 0 } else { 1 }, outcomes: List.new(), keys: List.new(), blobs: List.new(), total_ms: 0, inputs_ms: 0, tools_ms: 0, tools_detail: String.new() }
     if !exit.success() {
         println("  build failed:\n{fs.read_to_string(err.as_str()).unwrap()}")
         return b
@@ -78,6 +79,11 @@ fn build(c: Ctx, app: str, store: str) -> Built {
     const tools = trace.get("tools_ns").unwrap()
     b.inputs_ms = inputs.as_i64().unwrap() / 1_000_000
     b.tools_ms = tools.as_i64().unwrap() / 1_000_000
+    const detail = trace.get("tools_detail_ns").unwrap()
+    for part in ["compiler", "std", "runtime", "cc"] {
+        const ns = detail.get(part).unwrap()
+        b.tools_detail.push_str(" {part} {ns.as_i64().unwrap() / 1_000_000}")
+    }
     const steps_v = trace.get("steps").unwrap()
     const steps = steps_v.as_array().unwrap()
     for s in steps {
@@ -87,7 +93,7 @@ fn build(c: Ctx, app: str, store: str) -> Built {
         const outs = outputs_v.as_array().unwrap()
         b.blobs.push(field(outs[0], "blob"))
     }
-    println("  build {app}: emit-c {b.outcomes[0]}, cc-link {b.outcomes[1]}, {b.total_ms} ms ({b.inputs_ms} ms hashing sources, {b.tools_ms} ms identifying tools)")
+    println("  build {app}: emit-c {b.outcomes[0]}, cc-link {b.outcomes[1]}, {b.total_ms} ms ({b.inputs_ms} ms hashing sources, {b.tools_ms} ms identifying tools:{b.tools_detail})")
     b
 }
 
