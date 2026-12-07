@@ -109,3 +109,21 @@ fn deep_nesting_is_rejected() {
     }
     assert(error_of(deep.as_str()).as_str().contains("nested too deeply"))
 }
+
+@test
+fn put_and_take_member_keep_position() {
+    var v = Value.object()
+    v.put("a", Value.Int(1))
+    v.put("b", Value.Int(2))
+    v.put("a", Value.Int(3))
+    assert_eq(v.to_json(), "{{\"a\":3,\"b\":2}}")
+    const taken = v.take_member("a").unwrap()
+    assert_eq(taken.as_i64().unwrap(), 3)
+    assert_eq(v.to_json(), "{{\"a\":null,\"b\":2}}")
+    v.put("a", Value.Int(4))
+    assert_eq(v.to_json(), "{{\"a\":4,\"b\":2}}")
+    assert(v.take_member("missing") is None)
+    var n = Value.Int(5)
+    assert(n.take_member("a") is None)
+    assert_eq(n.to_json(), "5")
+}

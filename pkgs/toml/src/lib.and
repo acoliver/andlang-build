@@ -1,0 +1,486 @@
+// The subset of TOML 1.0 that andlang.toml uses (spec section 9.5):
+// tables and dotted table headers, bare, quoted and dotted keys, basic and
+// literal strings, decimal integers, booleans, arrays (over several lines,
+// with comments and a trailing comma) and inline tables.
+//
+// Everything else, such as floats, dates, multi-line strings and arrays of
+// tables, is an error naming the construct. The parser never guesses at
+// text it does not understand. The result is a json.Value tree: tables are
+// objects whose members keep source order.
+
+import json.{Value}
+
+/// Where and why parsing failed. Lines and columns count from 1; columns
+/// count bytes.
+pub struct ParseError {
+    pub line: usize
+    pub column: usize
+    pub message: String
+}
+
+impl Display for ParseError {
+    fn fmt(self, mut f: Formatter) -> Result[(), FmtError] {
+        f.write_str("line {self.line}, column {self.column}: {self.message}")
+    }
+}
+
+struct Parser {
+    text: String
+    pos: usize
+    /// Headers already opened with `[...]`, joined with `.`, so a repeated
+    /// header is an error.
+    tables: List[String]
+}
+
+/// Parses a TOML document into a table.
+pub fn parse(text: str) -> Result[Value, ParseError] {
+    var p = Parser { text: text.to_string(), pos: 0, tables: List.new() }
+    var root = Value.object()
+    var current = List[String].new()
+    loop {
+        p.skip_blank_lines()
+        match p.peek() {
+            None => return Ok(root),
+            Some(b) => {
+                if b == 0x5b {
+                    current = p.header()?
+                    const joined = join_path(current[..])
+                    for t in p.tables {
+                        if t.as_str() == joined.as_str() {
+                            return Err(p.error_at(p.line_start(), "table [{joined}] is defined twice"))
+                        }
+                    }
+                    p.tables.push(take joined)
+                    p.ensure_table(mut root, current[..])?
+                } else {
+                    const at = p.pos
+                    var path = current.clone()
+                    const keys = p.key_path()?
+                    for k in keys {
+                        path.push(k.clone())
+                    }
+                    p.skip_spaces()
+                    p.expect(0x3d, "expected `=` after the key")?
+                    p.skip_spaces()
+                    const value = p.value()?
+                    p.end_of_line()?
+                    p.insert(mut root, path[..], take value, at)?
+                }
+            },
+        }
+    }
+}
+
+fn join_path(path: [String]) -> String {
+    var out = String.new()
+    for k in path {
+        if !out.is_empty() {
+            out.push('.')
+        }
+        out.push_str(k.as_str())
+    }
+    out
+}
+
+fn is_bare_key_byte(b: u8) -> bool {
+    (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) || b == 0x5f || b == 0x2d
+}
+
+impl Parser {
+    fn peek(self) -> u8? {
+        if self.pos < self.text.len() { Some(self.text.as_str().byte_at(self.pos)) } else { None }
+    }
+
+    fn rest_starts_with(self, s: str) -> bool {
+        self.text.as_str()[self.pos..self.text.len()].starts_with(s)
+    }
+
+    fn line_start(self) -> usize {
+        var i = self.pos
+        while i > 0 && self.text.as_str().byte_at(i - 1) != 0x0a {
+            i -= 1
+        }
+        i
+    }
+
+    fn error_at(self, at: usize, message: str) -> ParseError {
+        var line: usize = 1
+        var column: usize = 1
+        var i: usize = 0
+        while i < at && i < self.text.len() {
+            if self.text.as_str().byte_at(i) == 0x0a {
+                line += 1
+                column = 1
+            } else {
+                column += 1
+            }
+            i += 1
+        }
+        ParseError { line, column, message: message.to_string() }
+    }
+
+    fn error(self, message: str) -> ParseError {
+        self.error_at(self.pos, message)
+    }
+
+    fn expect(mut self, b: u8, message: str) -> Result[(), ParseError] {
+        if self.peek() is Some(c) && c == b {
+            self.pos += 1
+            Ok(())
+        } else {
+            Err(self.error(message))
+        }
+    }
+
+    fn skip_spaces(mut self) {
+        while self.peek() is Some(b) && (b == 0x20 || b == 0x09) {
+            self.pos += 1
+        }
+    }
+
+    fn skip_comment(mut self) {
+        if self.peek() is Some(0x23) {
+            while self.peek() is Some(b) && b != 0x0a {
+                self.pos += 1
+            }
+        }
+    }
+
+    fn skip_newline(mut self) -> bool {
+        if self.peek() is Some(0x0a) {
+            self.pos += 1
+            return true
+        }
+        if self.rest_starts_with("\r\n") {
+            self.pos += 2
+            return true
+        }
+        false
+    }
+
+    /// Skips spaces, comments and line ends.
+    fn skip_blank_lines(mut self) {
+        loop {
+            self.skip_spaces()
+            self.skip_comment()
+            if !self.skip_newline() {
+                return
+            }
+        }
+    }
+
+    /// After a key/value pair or header: spaces, an optional comment, then
+    /// a line end or the end of the text.
+    fn end_of_line(mut self) -> Result[(), ParseError] {
+        self.skip_spaces()
+        self.skip_comment()
+        if self.peek() is None || self.skip_newline() {
+            return Ok(())
+        }
+        Err(self.error("expected the end of the line"))
+    }
+
+    fn header(mut self) -> Result[List[String], ParseError] {
+        if self.rest_starts_with("[[") {
+            return Err(self.error("arrays of tables (`[[...]]`) are not supported"))
+        }
+        self.pos += 1
+        self.skip_spaces()
+        const path = self.key_path()?
+        self.skip_spaces()
+        self.expect(0x5d, "expected `]` to close the table header")?
+        self.end_of_line()?
+        Ok(path)
+    }
+
+    /// A key, possibly dotted: `a`, `"a b"`, `a.'b'.c`.
+    fn key_path(mut self) -> Result[List[String], ParseError] {
+        var path = List[String].new()
+        loop {
+            path.push(self.key()?)
+            self.skip_spaces()
+            if !(self.peek() is Some(0x2e)) {
+                return Ok(path)
+            }
+            self.pos += 1
+            self.skip_spaces()
+        }
+    }
+
+    fn key(mut self) -> Result[String, ParseError] {
+        match self.peek() {
+            Some(0x22) => self.basic_string(),
+            Some(0x27) => self.literal_string(),
+            _ => {
+                const start = self.pos
+                while self.peek() is Some(b) && is_bare_key_byte(b) {
+                    self.pos += 1
+                }
+                if self.pos == start {
+                    return Err(self.error("expected a key"))
+                }
+                Ok(self.text.as_str()[start..self.pos].to_string())
+            },
+        }
+    }
+
+    fn value(mut self) -> Result[Value, ParseError] {
+        const b = match self.peek() {
+            Some(b) => b,
+            None => return Err(self.error("expected a value")),
+        }
+        if b == 0x22 {
+            if self.rest_starts_with("\"\"\"") {
+                return Err(self.error("multi-line strings are not supported"))
+            }
+            return Ok(Value.Str(self.basic_string()?))
+        }
+        if b == 0x27 {
+            if self.rest_starts_with("'''") {
+                return Err(self.error("multi-line strings are not supported"))
+            }
+            return Ok(Value.Str(self.literal_string()?))
+        }
+        if b == 0x5b {
+            return self.array()
+        }
+        if b == 0x7b {
+            return self.inline_table()
+        }
+        if self.rest_starts_with("true") {
+            self.pos += 4
+            return Ok(Value.Bool(true))
+        }
+        if self.rest_starts_with("false") {
+            self.pos += 5
+            return Ok(Value.Bool(false))
+        }
+        if b == 0x2b || b == 0x2d || (b >= 0x30 && b <= 0x39) {
+            return self.integer()
+        }
+        Err(self.error("expected a value"))
+    }
+
+    fn integer(mut self) -> Result[Value, ParseError] {
+        const start = self.pos
+        var negative = false
+        if self.peek() is Some(s) && (s == 0x2b || s == 0x2d) {
+            negative = s == 0x2d
+            self.pos += 1
+        }
+        var v: i64 = 0
+        var digits = 0
+        var last_underscore = false
+        while self.peek() is Some(b) && ((b >= 0x30 && b <= 0x39) || b == 0x5f) {
+            if b == 0x5f {
+                if digits == 0 || last_underscore {
+                    return Err(self.error("`_` must sit between digits"))
+                }
+                last_underscore = true
+            } else {
+                if digits == 1 && v == 0 {
+                    return Err(self.error_at(start, "leading zeros are not allowed"))
+                }
+                const d = (b - 0x30) as i64
+                const scaled = match v.checked_mul(10) {
+                    Some(x) => x,
+                    None => return Err(self.error_at(start, "integer out of range")),
+                }
+                v = match if negative { scaled.checked_sub(d) } else { scaled.checked_add(d) } {
+                    Some(x) => x,
+                    None => return Err(self.error_at(start, "integer out of range")),
+                }
+                digits += 1
+                last_underscore = false
+            }
+            self.pos += 1
+        }
+        if digits == 0 || last_underscore {
+            return Err(self.error("expected a digit"))
+        }
+        if self.peek() is Some(b) && (b == 0x2e || b == 0x65 || b == 0x45 || b == 0x3a || b == 0x78 || b == 0x6f || b == 0x62 || (b == 0x2d && digits == 4)) {
+            return Err(self.error_at(start, "floats, dates and non-decimal integers are not supported"))
+        }
+        Ok(Value.Int(v))
+    }
+
+    fn hex_escape(mut self, count: usize) -> Result[char, ParseError] {
+        var code: u32 = 0
+        var i: usize = 0
+        while i < count {
+            const d = match self.peek() {
+                Some(b) => match (b as char).to_digit(16) {
+                    Some(d) => d,
+                    None => return Err(self.error("expected a hex digit")),
+                },
+                None => return Err(self.error("expected a hex digit")),
+            }
+            code = code * 16 + d
+            self.pos += 1
+            i += 1
+        }
+        match char.from_u32(code) {
+            Some(c) => Ok(c),
+            None => Err(self.error("escape is not a Unicode scalar value")),
+        }
+    }
+
+    fn basic_string(mut self) -> Result[String, ParseError] {
+        self.pos += 1
+        var out = String.new()
+        var run = self.pos
+        loop {
+            const b = match self.peek() {
+                Some(b) => b,
+                None => return Err(self.error("unterminated string")),
+            }
+            if b == 0x22 {
+                out.push_str(self.text.as_str()[run..self.pos])
+                self.pos += 1
+                return Ok(out)
+            }
+            if b == 0x0a || (b < 0x20 && b != 0x09) || b == 0x7f {
+                return Err(self.error("control character or line end in string"))
+            }
+            if b != 0x5c {
+                self.pos += 1
+                continue
+            }
+            out.push_str(self.text.as_str()[run..self.pos])
+            self.pos += 1
+            const e = match self.peek() {
+                Some(e) => e,
+                None => return Err(self.error("unterminated escape")),
+            }
+            self.pos += 1
+            if e == 0x22 { out.push('"') }
+            else if e == 0x5c { out.push('\\') }
+            else if e == 0x62 { out.push('\u{8}') }
+            else if e == 0x74 { out.push('\t') }
+            else if e == 0x6e { out.push('\n') }
+            else if e == 0x66 { out.push('\u{c}') }
+            else if e == 0x72 { out.push('\r') }
+            else if e == 0x75 { out.push(self.hex_escape(4)?) }
+            else if e == 0x55 { out.push(self.hex_escape(8)?) }
+            else {
+                return Err(self.error_at(self.pos - 2, "invalid escape"))
+            }
+            run = self.pos
+        }
+    }
+
+    fn literal_string(mut self) -> Result[String, ParseError] {
+        self.pos += 1
+        const start = self.pos
+        loop {
+            match self.peek() {
+                None => return Err(self.error("unterminated string")),
+                Some(0x27) => {
+                    const s = self.text.as_str()[start..self.pos].to_string()
+                    self.pos += 1
+                    return Ok(s)
+                },
+                Some(b) => {
+                    if b == 0x0a || (b < 0x20 && b != 0x09) || b == 0x7f {
+                        return Err(self.error("control character or line end in string"))
+                    }
+                    self.pos += 1
+                },
+            }
+        }
+    }
+
+    fn array(mut self) -> Result[Value, ParseError] {
+        self.pos += 1
+        var items = Value.array()
+        loop {
+            self.skip_blank_lines()
+            if self.peek() is Some(0x5d) {
+                self.pos += 1
+                return Ok(items)
+            }
+            items.push(self.value()?)
+            self.skip_blank_lines()
+            match self.peek() {
+                Some(0x2c) => { self.pos += 1 },
+                Some(0x5d) => {
+                    self.pos += 1
+                    return Ok(items)
+                },
+                _ => return Err(self.error("expected `,` or `]` in the array")),
+            }
+        }
+    }
+
+    fn inline_table(mut self) -> Result[Value, ParseError] {
+        self.pos += 1
+        var table = Value.object()
+        self.skip_spaces()
+        if self.peek() is Some(0x7d) {
+            self.pos += 1
+            return Ok(table)
+        }
+        loop {
+            self.skip_spaces()
+            const at = self.pos
+            const path = self.key_path()?
+            self.skip_spaces()
+            self.expect(0x3d, "expected `=` after the key")?
+            self.skip_spaces()
+            const value = self.value()?
+            self.insert(mut table, path[..], take value, at)?
+            self.skip_spaces()
+            match self.peek() {
+                Some(0x2c) => { self.pos += 1 },
+                Some(0x7d) => {
+                    self.pos += 1
+                    return Ok(table)
+                },
+                _ => return Err(self.error("expected `,` or `}}` in the inline table")),
+            }
+        }
+    }
+
+    /// Makes sure each table on `path` exists, creating empty ones.
+    fn ensure_table(self, mut node: Value, path: [String]) -> Result[(), ParseError] {
+        if path.is_empty() {
+            return Ok(())
+        }
+        const name = path[0].as_str()
+        var child = match node.take_member(name) {
+            Some(c) => c,
+            None => Value.object(),
+        }
+        if !(child is .Object(_)) {
+            const shown = join_path(path)
+            node.put(name, take child)
+            return Err(self.error_at(self.line_start(), "`{shown}` is already a value, not a table"))
+        }
+        const r = self.ensure_table(mut child, path[1..path.len()])
+        node.put(name, take child)
+        r
+    }
+
+    /// Sets `path` (all but the last segment are tables) to `value`.
+    fn insert(self, mut node: Value, path: [String], take value: Value, at: usize) -> Result[(), ParseError] {
+        const name = path[0].as_str()
+        if path.len() == 1 {
+            if node.get(name) is Some(_) {
+                return Err(self.error_at(at, "key `{name}` is defined twice"))
+            }
+            node.put(name, take value)
+            return Ok(())
+        }
+        var child = match node.take_member(name) {
+            Some(c) => c,
+            None => Value.object(),
+        }
+        if !(child is .Object(_)) {
+            node.put(name, take child)
+            return Err(self.error_at(at, "`{name}` is already a value, not a table"))
+        }
+        const r = self.insert(mut child, path[1..path.len()], take value, at)
+        node.put(name, take child)
+        r
+    }
+}

@@ -11,7 +11,8 @@ for t in "$root"/pkgs/*/test; do
     [ -f "$t/andlang.toml" ] || continue
     name=$(basename "$(dirname "$t")")
     echo "== $name"
-    if ! "$root/scripts/andlang" test --error-format=short "$t"; then
+    # Tests that read fixtures use paths relative to their test package.
+    if ! (cd "$t" && "$root/scripts/andlang" test --error-format=short .); then
         failed=1
     fi
 done

@@ -1,0 +1,92 @@
+import std.fs
+import toml.{parse}
+
+fn main() {}
+
+/// The document as compact JSON, or the error text.
+fn j(text: str) -> String {
+    match parse(text) {
+        Ok(v) => v.to_json(),
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn spec_manifest_example() {
+    // docs/spec/full/09-modules.md section 9.5.
+    const text = "[package]\nname = \"jsonfast\"\nversion = \"0.1.0\"\nedition = \"2027\"\nkind = [\"lib\", \"bin\"]      # optional; inferred from src/lib.and, src/main.and\n\n[dependencies]\nutf8tools = {{ git = \"https://github.com/someone/utf8tools\", rev = \"4b7d1c2\", hash = \"sha256-...\" }}\nlocal_helper = {{ path = \"../helper\" }}\n\n[c]                        # full\nheaders = [\"vendor/sqlite3.h\"]\nlibraries = [\"sqlite3\"]\n"
+    const v = parse(text).unwrap()
+    const package = v.get("package").unwrap()
+    const name = package.get("name").unwrap()
+    assert_eq(name.as_str().unwrap(), "jsonfast")
+    assert_eq(package.get("kind").unwrap().as_array().unwrap().len(), 2)
+    const deps = v.get("dependencies").unwrap()
+    const helper = deps.get("local_helper").unwrap()
+    const helper_path = helper.get("path").unwrap()
+    assert_eq(helper_path.as_str().unwrap(), "../helper")
+    const utf8 = deps.get("utf8tools").unwrap()
+    const rev = utf8.get("rev").unwrap()
+    assert_eq(rev.as_str().unwrap(), "4b7d1c2")
+    assert_eq(j(text), "{{\"package\":{{\"name\":\"jsonfast\",\"version\":\"0.1.0\",\"edition\":\"2027\",\"kind\":[\"lib\",\"bin\"]}},\"dependencies\":{{\"utf8tools\":{{\"git\":\"https://github.com/someone/utf8tools\",\"rev\":\"4b7d1c2\",\"hash\":\"sha256-...\"}},\"local_helper\":{{\"path\":\"../helper\"}}}},\"c\":{{\"headers\":[\"vendor/sqlite3.h\"],\"libraries\":[\"sqlite3\"]}}}}")
+}
+
+@test
+fn every_manifest_in_the_pinned_compiler_repo_parses() {
+    // The compiler's own manifest, as a real file.
+    const text = fs.read_to_string("../../../third_party/andlang/compiler/andlang.toml").unwrap()
+    assert_eq(j(text.as_str()), "{{\"package\":{{\"name\":\"andlang\",\"version\":\"0.1.0\",\"edition\":\"2027\"}}}}")
+}
+
+@test
+fn keys_and_tables() {
+    assert_eq(j("a.b = 1\na.c = 2"), "{{\"a\":{{\"b\":1,\"c\":2}}}}")
+    assert_eq(j("[x.y]\nz = true\n[x]\nw = false"), "{{\"x\":{{\"y\":{{\"z\":true}},\"w\":false}}}}")
+    assert_eq(j("\"quoted key\" = 1\n'lit.key' = 2\nbare-key_9 = 3"), "{{\"quoted key\":1,\"lit.key\":2,\"bare-key_9\":3}}")
+    assert_eq(j("[ a . \"b\" ]\nc = 1"), "{{\"a\":{{\"b\":{{\"c\":1}}}}}}")
+    assert_eq(j(""), "{{}}")
+    assert_eq(j("# only a comment\n\n"), "{{}}")
+}
+
+@test
+fn values() {
+    assert_eq(j("n = -42\np = +7\nbig = 1_000_000\nz = 0"), "{{\"n\":-42,\"p\":7,\"big\":1000000,\"z\":0}}")
+    assert_eq(j("s = \"tab\\there \\\"q\\\" \\u00e9 \\U0001F600\""), "{{\"s\":\"tab\\there \\\"q\\\" é 😀\"}}")
+    assert_eq(j("s = 'C:\\path\\no escapes'"), "{{\"s\":\"C:\\\\path\\\\no escapes\"}}")
+    assert_eq(j("a = [\n  1, # one\n  2,\n]\nb = []"), "{{\"a\":[1,2],\"b\":[]}}")
+    assert_eq(j("t = {{ a = 1, b.c = \"x\" }}\ne = {{}}"), "{{\"t\":{{\"a\":1,\"b\":{{\"c\":\"x\"}}}},\"e\":{{}}}}")
+    assert_eq(j("crlf = 1\r\nnext = 2\r\n"), "{{\"crlf\":1,\"next\":2}}")
+    assert_eq(j("m = -9223372036854775808"), "{{\"m\":-9223372036854775808}}")
+}
+
+@test
+fn duplicates_are_errors() {
+    assert_eq(j("a = 1\na = 2"), "error: line 2, column 1: key `a` is defined twice")
+    assert_eq(j("[t]\n[t]"), "error: line 2, column 1: table [t] is defined twice")
+    assert_eq(j("a = 1\n[a]"), "error: line 2, column 1: `a` is already a value, not a table")
+    assert_eq(j("a = 1\na.b = 2"), "error: line 2, column 1: `a` is already a value, not a table")
+    assert_eq(j("t = {{ x = 1, x = 2 }}"), "error: line 1, column 14: key `x` is defined twice")
+}
+
+@test
+fn unsupported_constructs_are_named() {
+    assert_eq(j("f = 1.5"), "error: line 1, column 5: floats, dates and non-decimal integers are not supported")
+    assert_eq(j("d = 1979-05-27"), "error: line 1, column 5: floats, dates and non-decimal integers are not supported")
+    assert_eq(j("h = 0x1f"), "error: line 1, column 5: floats, dates and non-decimal integers are not supported")
+    assert_eq(j("s = \"\"\"x\"\"\""), "error: line 1, column 5: multi-line strings are not supported")
+    assert_eq(j("[[bin]]\nname = \"x\""), "error: line 1, column 1: arrays of tables (`[[...]]`) are not supported")
+}
+
+@test
+fn syntax_errors_have_positions() {
+    assert_eq(j("a = 01"), "error: line 1, column 5: leading zeros are not allowed")
+    assert_eq(j("a = 1_"), "error: line 1, column 7: expected a digit")
+    assert_eq(j("a = 99999999999999999999"), "error: line 1, column 5: integer out of range")
+    assert_eq(j("a = \"open"), "error: line 1, column 10: unterminated string")
+    assert_eq(j("a = \"x\\q\""), "error: line 1, column 7: invalid escape")
+    assert_eq(j("a 1"), "error: line 1, column 3: expected `=` after the key")
+    assert_eq(j("a = 1 b = 2"), "error: line 1, column 7: expected the end of the line")
+    assert_eq(j("a = [1 2]"), "error: line 1, column 8: expected `,` or `]` in the array")
+    assert_eq(j("[t\nx = 1"), "error: line 1, column 3: expected `]` to close the table header")
+    assert_eq(j("= 1"), "error: line 1, column 1: expected a key")
+    assert_eq(j("a ="), "error: line 1, column 4: expected a value")
+}

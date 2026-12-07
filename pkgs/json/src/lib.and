@@ -58,6 +58,53 @@ impl Value {
         }
     }
 
+    /// Sets member `key` of an object, replacing an existing value in place
+    /// (keeping its position) or appending. Panics on a non-object.
+    pub fn put(mut self, key: str, take value: Value) {
+        const old = std.mem.replace(mut self, Value.Null)
+        match take old {
+            .Object(var members) => {
+                var i: usize = 0
+                while i < members.len() && members[i].key.as_str() != key {
+                    i += 1
+                }
+                if i < members.len() {
+                    members[i].value = value
+                } else {
+                    members.push(Member { key: key.to_string(), value })
+                }
+                self = Value.Object(members)
+            },
+            _ => panic("put `{key}` on a JSON value that is not an object"),
+        }
+    }
+
+    /// Moves member `key` out of an object, leaving `null` in its place so
+    /// that `put` can return it to the same position. `None` if absent or if
+    /// this is not an object.
+    pub fn take_member(mut self, key: str) -> Value? {
+        const old = std.mem.replace(mut self, Value.Null)
+        match take old {
+            .Object(var members) => {
+                var found: Value? = None
+                var i: usize = 0
+                while i < members.len() {
+                    if members[i].key.as_str() == key {
+                        found = Some(std.mem.replace(mut members[i].value, Value.Null))
+                        break
+                    }
+                    i += 1
+                }
+                self = Value.Object(members)
+                found
+            },
+            other => {
+                self = other
+                None
+            },
+        }
+    }
+
     /// The member `key` of an object.
     pub fn get(self, key: str) -> ref Value? {
         if self is .Object(members) {

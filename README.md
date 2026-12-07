@@ -39,7 +39,7 @@ docs/notes/   working notes: CLI baseline, standard library requests
 | `sha256` | digests for store keys and blobs | done, NIST vectors |
 | `sys` | files, metadata, directories, links, clones, locks, free space, clocks, cache directory, processes with cwd, env, redirection, groups, rusage: what std lacks (#25) | fs, time, dirs, processes done |
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
-| `toml` | `andlang.toml` | planned |
+| `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
 
 ## Compiler pin
 
