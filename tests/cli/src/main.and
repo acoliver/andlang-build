@@ -142,6 +142,26 @@ fn main() {
     const wrong = via(c, strs(["build", "-o", "x"][..])[..], package.as_str(), null)
     expect(mut failed, wrong.status == "exit status 2" && wrong.err.as_str().contains("andlang-build: unknown option `-o`"), "in a package, a compiler option without a file is the build tool's usage error")
     expect(mut failed, r.status == "exit status 0" && r.out == "pkg 2\n", "run with no file runs it, with the arguments after --")
+    // Tests through the store: the same report and status as the
+    // compiler's own `test` on the package, with and without a filter.
+    const tpkg = "{s}/tpkg"
+    for filter in [[][..], ["--", "digit"][..]] {
+        var direct_args = strs(["test", "--error-format=short", tpkg.as_str()][..])
+        var store_args = strs(["test"][..])
+        for f in filter {
+            direct_args.push(f.to_string())
+            store_args.push(f.to_string())
+        }
+        const a = direct(c, direct_args[..], s.as_str(), null)
+        const b = via(c, store_args[..], tpkg.as_str(), null)
+        const label = if filter.is_empty() { "" } else { " with a filter" }
+        if a.out != b.out || a.status != b.status {
+            println("  compiler: {a.status}\n[{a.out}]\n  store: {b.status}\n[{b.out}]\n{b.err}")
+        }
+        expect(mut failed, a.out == b.out && a.status == b.status && b.err.as_str().contains("emit-c"), "test{label} in a package runs through the store with the compiler's report and {a.status}")
+    }
+    const both = via(c, strs(["build"][..])[..], tpkg.as_str(), null)
+    expect(mut failed, both.status == "exit status 0" && fs.exists("{tpkg}/target/andl/debug/tpkg".as_str()).unwrap() && fs.exists("{tpkg}/target/andl/debug-test/tpkg".as_str()).unwrap(), "the program and its test program have separate views")
     const st = via(c, strs(["cache", "status"][..])[..], package.as_str(), null)
     expect(mut failed, st.status == "exit status 0" && st.out.as_str().contains("{s}/cache"), "cache status reports the store ANDLANG_CACHE_DIR names")
 

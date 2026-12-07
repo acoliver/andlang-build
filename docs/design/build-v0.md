@@ -13,7 +13,7 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 
 | Action | Key inputs | Output |
 |---|---|---|
-| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
+| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
 | `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT` | `unit-NNNN.o` |
 | `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags` | `program`, stored executable |
 
@@ -76,8 +76,9 @@ prints it.
   whose C changed are compiled again, and the program is relinked. The
   store and keys are ready for finer actions; the compiler does not yet
   expose interfaces or read sets.
-- `emit-c --units` is in acoliver/andlang#30, not yet merged; the
-  submodule is pinned to that branch. The tool reads the C compiler and
+- `emit-c --units` is in acoliver/andlang#30 and `emit-c --test` in #32,
+  stacked on it; neither is merged, and the submodule is pinned to #32's
+  branch. The tool reads the C compiler and
   linker flags from it (`cflags`, `ldflags`) rather than keeping its own
   copy, and refuses a units format version other than 1.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the
@@ -96,3 +97,13 @@ prints it.
   once per build. Before this, hashing it took about 6.7 s of every build on
   the Linux CI runner. A warm no-op build is now about 16 ms on an M-series
   Mac, most of it `cc --version`, which could be remembered the same way.
+
+## Tests
+
+`andlang-build test [-- FILTER]` builds the package's test program with
+`emit-c --test` (acoliver/andlang#32) through the same three actions, into
+`target/andl/PROFILE-test/`, and runs it as `andlang test` does
+(`pkgs/build/src/tests.and`, a port of the compiler's `run_tests`): list the
+tests, run each selected one in its own process, report failures with
+their output. `tests/cli` requires the same standard output and exit
+status as the compiler's own `test` on the package.

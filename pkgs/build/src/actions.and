@@ -78,6 +78,9 @@ fn key_of(v: Value) -> String {
 
 pub copy struct Profile {
     pub release: bool
+    /// The test program: `@test` functions, `cfg(test)` items, and a `main`
+    /// that lists and runs them (`emit-c --test`).
+    pub test: bool
     /// 0 none, 1 safety, 2 all; the compiler's defaults are 2 for debug and
     /// 1 for release.
     pub contracts: i32
@@ -85,6 +88,11 @@ pub copy struct Profile {
 
 impl Profile {
     pub fn name(self) -> str { if self.release { "release" } else { "debug" } }
+}
+
+/// A test build of the same configuration.
+pub fn for_test(p: Profile) -> Profile {
+    Profile { release: p.release, test: true, contracts: p.contracts }
 }
 
 /// The emit-c key: everything the compiler reads to translate the program.
@@ -95,6 +103,7 @@ pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("toolchain", Value.str(tc.compiler_identity.as_str()))
     v.set("release", Value.Bool(p.release))
     v.set("contracts", Value.Int(p.contracts as i64))
+    v.set("test", Value.Bool(p.test))
     v.set("packages", key_input(g))
     key_of(v)
 }
@@ -296,6 +305,9 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--units").arg("--error-format=short")
     if p.release {
         cmd = cmd.arg("--release")
+    }
+    if p.test {
+        cmd = cmd.arg("--test")
     }
     cmd = cmd.arg(match p.contracts {
         0 => "--contracts=none",

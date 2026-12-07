@@ -1,9 +1,10 @@
 // The build driver over today's compiler (docs/design/build-v0.md): it
-// reads the package graph, keys two coarse actions on their actual inputs,
+// reads the package graph, keys its actions on their actual inputs,
 // reuses their results from the shared store, and links the outputs into
 // the worktree.
 //
 //   build.graph      packages, path dependencies and source digests
 //   build.toolchain  the compiler, std, runtime and C compiler identities
-//   build.actions    the emit-c and cc-link actions
+//   build.actions    the emit-c, cc-compile and link actions
 //   build.view       outputs linked into the worktree
+//   build.tests      running a test program as `andlang test` does

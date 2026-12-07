@@ -2,6 +2,7 @@
 //
 //   andlang-build build [--release] [--contracts=MODE] [--cache-dir DIR] [PACKAGE]
 //   andlang-build run   [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]
+//   andlang-build test  [--release] [--cache-dir DIR] [PACKAGE] [-- FILTER]
 //   andlang-build explain [--release] [PACKAGE]
 //   andlang-build cache status [--cache-dir DIR]
 //   andlang-build cache verify [--cache-dir DIR] [--dry-run]
@@ -31,8 +32,9 @@ import build.graph.{Graph}
 import build.toolchain.{Toolchain}
 import build.view.{Made}
 import build.view.{materialize}
+import build.tests.{run_tests}
 
-const USAGE: str = "usage: andlang-build build|run|explain [--release] [--contracts=all|safety|none] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|explain [--release] [--contracts=all|safety|none] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -310,7 +312,7 @@ fn build(o: Options) -> Result[String, i32] {
         Some(c) => c,
         None => if o.release { 1 } else { 2 },
     }
-    const p = Profile { release: o.release, contracts }
+    const p = Profile { release: o.release, test: o.command.as_str() == "test", contracts }
     // A store already short of its free-space reserve is collected before
     // the build writes anything, so the build has room. This waits for the
     // GC lock, unlike the collection after a build.
@@ -322,7 +324,9 @@ fn build(o: Options) -> Result[String, i32] {
         }
     }
     const root = g.packages[0].dir.as_str()
-    const dir = "{root}/target/andl/{p.name()}"
+    // A test program is a different program: it gets its own directory,
+    // so building one never replaces the other's view or trace.
+    const dir = if p.test { "{root}/target/andl/{p.name()}-test" } else { "{root}/target/andl/{p.name()}" }
     const exe = "{dir}/{g.packages[0].name}"
     // This build's pins of the blobs it uses; see build.actions.pin.
     const pins = st.scratch_path(".pins")
@@ -434,6 +438,37 @@ fn run(o: Options) -> i32 {
     }
 }
 
+/// Builds the package's test program through the store and runs its
+/// tests, as `andlang test FILE [-- FILTER]` does: same output, same
+/// status.
+fn test(o: Options) -> i32 {
+    const exe = match build(o) {
+        Ok(e) => e,
+        Err(status) => return status,
+    }
+    const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
+    const scratch = parent_dir(exe.as_str())
+    match run_tests(exe.as_str(), filter, scratch.as_str()) {
+        Ok(status) => status,
+        Err(msg) => {
+            eprintln("andlang-build: {msg}")
+            2
+        },
+    }
+}
+
+fn parent_dir(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    p[0..cut].to_string()
+}
+
 fn explain(o: Options) -> i32 {
     const profile = if o.release { "release" } else { "debug" }
     const path = "{o.package}/target/andl/{profile}/build.json"
@@ -531,6 +566,7 @@ fn main() {
             Err(s) => s,
         },
         "run" => run(o),
+        "test" => test(o),
         "explain" => explain(o),
         "cache" => cache(o),
         _ => {

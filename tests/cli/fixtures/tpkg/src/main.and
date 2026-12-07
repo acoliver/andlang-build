@@ -1,0 +1,52 @@
+// the program's own `main` is not run.
+fn add(a: i32, b: i32) -> i32 { a + b }
+
+fn parse_digit(c: char) -> Result[i32, str] {
+    if c >= '0' && c <= '9' { Ok((c as u32 - '0' as u32) as! i32) } else { Err("not a digit") }
+}
+
+fn main() {
+    println("the program's own main {add(1, 2)}")
+}
+
+@test
+fn adds() {
+    assert_eq(add(2, 3), 5)
+}
+
+@test
+fn digits() -> Result[(), str] {
+    const d = parse_digit('7')?
+    assert_eq(d, 7)
+    Ok(())
+}
+
+@test
+fn bad_digit_is_error() -> Result[(), str] {
+    const d = parse_digit('x')?
+    assert_eq(d, 0)
+    Ok(())
+}
+
+@test(should_panic)
+fn overflow_panics() {
+    const big = 2147483647
+    println("{add(big, 1)}")
+}
+
+@test(should_panic)
+fn does_not_panic() {}
+
+@test
+fn fails() {
+    println("some output")
+    assert(add(1, 1) == 3)
+}
+
+@cfg(test)
+fn only_in_tests() -> i32 { 1 }
+
+@test
+fn uses_cfg_test_helper() {
+    assert_eq(only_in_tests(), 1)
+}

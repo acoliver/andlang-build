@@ -1,0 +1,115 @@
+// Running a test program built with `emit-c --test`, as `andlang test`
+// runs it (compiler/src/testgen.and `run_tests`): the program lists its
+// tests when run with no arguments, one per line, a `should_panic` test
+// marked; each selected test then runs in its own process. The output
+// and exit status are the compiler's, so `andlang test` reads the same
+// either way; tests/cli compares them.
+
+import std.fs
+import sys.proc.{Command, Exit}
+
+const PANIC_STATUS: i32 = 101
+const SHOULD_PANIC: str = " should_panic"
+
+struct Listed {
+    name: String
+    should_panic: bool
+}
+
+struct Ran {
+    exit: Exit
+    stdout: String
+    stderr: String
+}
+
+fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
+    const out = "{scratch}/test.stdout"
+    const err = "{scratch}/test.stderr"
+    var cmd = Command.new(exe)
+    if arg is Some(a) {
+        cmd = cmd.arg(a)
+    }
+    const exit = match cmd.stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => return Err("cannot run `{exe}`: {e}"),
+    }
+    const stdout = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+    const stderr = fs.read_to_string(err.as_str()).unwrap_or(String.new())
+    Ok(Ran { exit, stdout, stderr })
+}
+
+/// Runs the tests of `exe` whose names contain `filter`, printing as
+/// `andlang test` does; the exit status, 0 if every selected test passed
+/// and 1 otherwise. `scratch` is a directory for captured output.
+pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
+    const listing = run(exe, None, scratch)?
+    if !listing.exit.success() {
+        return Err("cannot list the tests: `{exe}` failed")
+    }
+    var selected = List[Listed].new()
+    var total: usize = 0
+    for line in listing.stdout.as_str().lines() {
+        total += 1
+        const marked = line.ends_with(SHOULD_PANIC)
+        const name = if marked { line[0..line.len() - SHOULD_PANIC.len()] } else { line }
+        if name.contains(filter) {
+            selected.push(Listed { name: name.to_string(), should_panic: marked })
+        }
+    }
+    const plural = if selected.len() == 1 { "" } else { "s" }
+    println("running {selected.len()} test{plural}")
+    var failed = List[(usize, Ran)].new()
+    var k: usize = 0
+    while k < selected.len() {
+        ref t = selected[k]
+        const r = run(exe, Some(t.name.as_str()), scratch)?
+        const passed = if t.should_panic { r.exit.code == Some(PANIC_STATUS) } else { r.exit.success() }
+        const verdict = if passed { "ok" } else { "FAILED" }
+        println("test {t.name} ... {verdict}")
+        if !passed {
+            failed.push((k, r))
+        }
+        k += 1
+    }
+    for f in failed {
+        report_failure(selected[f.0], f.1)
+    }
+    const passed = selected.len() - failed.len()
+    const verdict = if failed.is_empty() { "ok" } else { "FAILED" }
+    println("\ntest result: {verdict}. {passed} passed; {failed.len()} failed; {total - selected.len()} filtered out")
+    Ok(if failed.is_empty() { 0 } else { 1 })
+}
+
+fn report_failure(t: Listed, r: Ran) {
+    println("\n---- {t.name} ----")
+    if t.should_panic && r.exit.success() {
+        println("note: the test was expected to panic, but it returned")
+    } else if t.should_panic {
+        println("note: the test was expected to panic, but it ended with {status_text(r.exit)}")
+    }
+    print(r.stdout)
+    print(r.stderr)
+}
+
+/// An exit status as Rust's `ExitStatus` shows it on Unix, as the
+/// compiler's runner prints it.
+fn status_text(e: Exit) -> String {
+    if e.code is Some(c) {
+        return "exit status: {c}"
+    }
+    const n = match e.signal {
+        Some(s) => s,
+        None => 0,
+    }
+    const name = match n {
+        4 => " (SIGILL)",
+        5 => " (SIGTRAP)",
+        6 => " (SIGABRT)",
+        8 => " (SIGFPE)",
+        9 => " (SIGKILL)",
+        11 => " (SIGSEGV)",
+        15 => " (SIGTERM)",
+        _ => "",
+    }
+    "signal: {n}{name}"
+}

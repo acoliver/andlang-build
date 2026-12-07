@@ -15,7 +15,8 @@
 // program only takes over invocations the compiler rejects as usage
 // errors:
 //
-//   andlang build|run [OPTIONS] [-- ARGS]   no file, in a directory with
+//   andlang build|run|test [OPTIONS] [-- ARGS]
+//                                           no file, in a directory with
 //                                           andlang.toml: that package,
 //                                           through the shared store
 //   andlang cache SUBCOMMAND ...            the shared store
@@ -175,7 +176,7 @@ fn main() {
         version(l)
     }
     // Only in a package: elsewhere the compiler's own usage error stands.
-    if (command == "build" || command == "run") && !names_a_file(args) && exists("andlang.toml") {
+    if (command == "build" || command == "run" || command == "test") && !names_a_file(args) && exists("andlang.toml") {
         exec(l, "{l.lib}/andlang-build".as_str(), args)
     }
     if OWN_COMMANDS[..].contains(command) {

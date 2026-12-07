@@ -25,7 +25,7 @@ from the toolchain side until the compiler finds std itself.
 | Invocation | Goes to |
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
-| `andlang build` or `andlang run` with no file, in a directory holding `andlang.toml` | `andlang-build`, through the shared store |
+| `andlang build`, `run` or `test` with no file, in a directory holding `andlang.toml` | `andlang-build`, through the shared store |
 | `andlang cache ...` | `andlang-build cache ...` |
 | `andlang --version`, `andlang version` | the dispatcher: its version, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
@@ -60,6 +60,9 @@ same name, and a name with `/` or a leading `.` is never a tool.
 2. **New behavior.** `--version`; `build` and `run` in a package going
    through the store, with arguments after `--`; a compiler option with no
    file in a package (the build tool's usage error); `cache status`.
+   `test` in a package, with and without a filter, must print the same
+   report and exit with the same status as the compiler's own `test` on
+   that package; the program and its test program keep separate views.
 3. **Where tools come from.** An installed `andlang-hello` runs with its
    arguments. An installed `andlang-check` does not replace `check`.
    `andlang-evil` in the working directory and in `PATH` is not run, and
@@ -72,7 +75,6 @@ Indicative only.
 
 ## Not yet
 
-- `andlang test` without a file, through the store.
 - Workspace selection (`-p`, `--workspace`) and the rest of #19's table.
 - A versioned request and response protocol between the dispatcher and the
   tools. Today the protocol is the command line and exit status.
