@@ -13,9 +13,9 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 
 | Action | Key inputs | Output |
 |---|---|---|
-| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list and the `@link` library list |
-| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments | `unit-NNNN.o` |
-| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, including `-l` for each `@link` library and `-lm` | `program`, stored executable |
+| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
+| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT` | `unit-NNNN.o` |
+| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags` | `program`, stored executable |
 
 The compiler splits a program with more than 256 live functions into units
 (`compiler/src/emit_split.and`); smaller programs are one unit. Compiles
@@ -77,7 +77,9 @@ prints it.
   store and keys are ready for finer actions; the compiler does not yet
   expose interfaces or read sets.
 - `emit-c --units` is in acoliver/andlang#30, not yet merged; the
-  submodule is pinned to that branch.
+  submodule is pinned to that branch. The tool reads the C compiler and
+  linker flags from it (`cflags`, `ldflags`) rather than keeping its own
+  copy, and refuses a units format version other than 1.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the
   store yet.
 - The object is stored as well as the executable, so each distinct change

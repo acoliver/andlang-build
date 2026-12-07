@@ -1,6 +1,6 @@
 // andlang-build: builds a package through the shared store.
 //
-//   andlang-build build [--release] [--cache-dir DIR] [PACKAGE]
+//   andlang-build build [--release] [--contracts=MODE] [--cache-dir DIR] [PACKAGE]
 //   andlang-build run   [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]
 //   andlang-build explain [--release] [PACKAGE]
 //   andlang-build cache status [--cache-dir DIR]
@@ -32,7 +32,7 @@ import build.toolchain.{Toolchain}
 import build.view.{Made}
 import build.view.{materialize}
 
-const USAGE: str = "usage: andlang-build build|run|explain [--release] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|explain [--release] [--contracts=all|safety|none] [--cache-dir DIR] [PACKAGE] [-- ARGS]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -44,12 +44,14 @@ struct Options {
     grace_seconds: u64?
     dry_run: bool
     run_args: List[String]
+    /// 0 none, 1 safety, 2 all; the compiler's default for the profile if unset.
+    contracts: i32?
 }
 
 fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
-        max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(),
+        max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
     }
     var have_package = false
     var k: usize = 1
@@ -58,6 +60,14 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         k += 1
         if a == "--release" {
             o.release = true
+        } else if a.starts_with("--contracts=") {
+            const mode = a[12..a.len()]
+            o.contracts = Some(match mode {
+                "none" => 0,
+                "safety" => 1,
+                "all" => 2,
+                _ => return Err("unknown contract mode `{mode}`: expected all, safety or none"),
+            })
         } else if a == "--dry-run" {
             o.dry_run = true
         } else if a == "--cache-dir" || a == "--max-bytes" || a == "--grace-seconds" {
@@ -231,11 +241,11 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     var steps = List[Step].new()
     const c = emit_c(mut st, g, tc, p, pins)?
     show_step(c)
-    const (units, libraries) = units_of(c, pins)?
+    const u = units_of(c, pins)?
     const common = c.output("common.h").unwrap().to_string()
     var compiles = List[Job].new()
-    for u in units {
-        compiles.push(compile_job(u.as_str(), c.output(u.as_str()).unwrap(), common.as_str(), tc, p))
+    for name in u.units {
+        compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..]))
     }
     steps.push(take c)
     const compiled = run_jobs(mut st, compiles[..], tc, parallelism(), pins)?
@@ -248,7 +258,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         steps.push(take s)
     }
     var links = List[Job].new()
-    links.push(link_job(objects[..], libraries[..], tc))
+    links.push(link_job(objects[..], u.ldflags[..], tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins)?
     const l = linked.pop().unwrap()
     show_step(l)
@@ -295,7 +305,12 @@ fn build(o: Options) -> Result[String, i32] {
     }
     eprintln("inputs     {seconds(graph_ns)}  {g.packages.len()} packages, {files} source files hashed")
     eprintln("tools      {seconds(tc_ns)}  compiler, std, runtime and C compiler identified")
-    const p = Profile { release: o.release, contracts: if o.release { 1 } else { 2 } }
+    // The compiler's defaults: all contracts in debug, safety in release.
+    const contracts = match o.contracts {
+        Some(c) => c,
+        None => if o.release { 1 } else { 2 },
+    }
+    const p = Profile { release: o.release, contracts }
     const root = g.packages[0].dir.as_str()
     const dir = "{root}/target/andl/{p.name()}"
     const exe = "{dir}/{g.packages[0].name}"

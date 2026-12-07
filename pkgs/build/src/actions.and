@@ -94,25 +94,9 @@ pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("kind", Value.str("emit-c"))
     v.set("toolchain", Value.str(tc.compiler_identity.as_str()))
     v.set("release", Value.Bool(p.release))
+    v.set("contracts", Value.Int(p.contracts as i64))
     v.set("packages", key_input(g))
     key_of(v)
-}
-
-/// The C compiler flags, as the compiler itself uses them
-/// (compiler/src/driver.and `cc_flags`).
-pub fn cc_flags(p: Profile) -> List[String] {
-    var flags = List[String].new()
-    for f in ["-std=c11", "-g", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-w"] {
-        flags.push(f.to_string())
-    }
-    if p.release {
-        flags.push("-O2".to_string())
-    } else {
-        flags.push("-O1".to_string())
-        flags.push("-DAND_COUNT_ALLOCS".to_string())
-    }
-    flags.push("-DAND_CONTRACTS={p.contracts}")
-    flags
 }
 
 /// Flags that make debug information independent of the directory the
@@ -272,6 +256,11 @@ const LOW_SPACE: u64 = 1024 * 1024
 /// The names emit-c --units writes besides the units.
 const UNIT_LIST: str = "units"
 const LIBRARY_LIST: str = "libraries"
+const CFLAGS: str = "cflags"
+const LDFLAGS: str = "ldflags"
+const VERSION: str = "version"
+/// The `emit-c --units` format this tool reads.
+const UNITS_VERSION: str = "1"
 const COMMON: str = "common.h"
 
 /// The program as C, from the store or by running the compiler. The step's
@@ -308,6 +297,11 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     if p.release {
         cmd = cmd.arg("--release")
     }
+    cmd = cmd.arg(match p.contracts {
+        0 => "--contracts=none",
+        1 => "--contracts=safety",
+        _ => "--contracts=all",
+    })
     // The compiler reports paths relative to its working directory.
     cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(dir.as_str())
         .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
@@ -327,7 +321,14 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     for name in lines(list.as_str()) {
         files.push(Produced { name: name.clone(), path: "{dir}/{name}", executable: false })
     }
-    for name in [COMMON, UNIT_LIST, LIBRARY_LIST] {
+    const version = match fs.read_to_string("{dir}/{VERSION}".as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err(fail("the compiler wrote no `version` for its units: {e}")),
+    }
+    if version.as_str().trim() != UNITS_VERSION {
+        return Err(fail("the compiler writes units format `{version.as_str().trim()}`; this andlang-build reads `{UNITS_VERSION}`"))
+    }
+    for name in [COMMON, UNIT_LIST, LIBRARY_LIST, CFLAGS, LDFLAGS] {
         files.push(Produced { name: name.to_string(), path: "{dir}/{name}", executable: false })
     }
     store_and_publish(mut st, key, files[..], pins)
@@ -344,10 +345,17 @@ pub fn lines(text: str) -> List[String] {
     out
 }
 
-/// The units emit-c wrote, in link order, and the libraries to link.
-pub fn units_of(c: Step, pins: str) -> Result[(List[String], List[String]), Failure] {
+/// What emit-c wrote besides the C: the units in link order, the C
+/// compiler arguments, and the linker arguments after the objects.
+pub struct Units {
+    pub units: List[String]
+    pub cflags: List[String]
+    pub ldflags: List[String]
+}
+
+pub fn units_of(c: Step, pins: str) -> Result[Units, Failure] {
     var lists = List[List[String]].new()
-    for name in [UNIT_LIST, LIBRARY_LIST] {
+    for name in [UNIT_LIST, CFLAGS, LDFLAGS] {
         const blob = match c.output(name) {
             Some(b) => b,
             None => return Err(fail("the emit-c result has no `{name}`")),
@@ -357,9 +365,10 @@ pub fn units_of(c: Step, pins: str) -> Result[(List[String], List[String]), Fail
             Err(e) => return Err(fail("cannot read the {name} list: {e}")),
         }
     }
-    const libraries = lists.pop().unwrap()
+    const ldflags = lists.pop().unwrap()
+    const cflags = lists.pop().unwrap()
     const units = lists.pop().unwrap()
-    Ok((units, libraries))
+    Ok(Units { units, cflags, ldflags })
 }
 
 // ------------------------------------------------- C compiler and linker
@@ -405,12 +414,15 @@ pub fn object_name(unit: str) -> String {
 }
 
 /// Compiling `unit` (blob `blob`), which includes the common header.
-pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, p: Profile) -> Job {
+pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [String]) -> Job {
     var inputs = List[(String, String)].new()
     inputs.push((COMMON.to_string(), common.to_string()))
     inputs.push((unit.to_string(), blob.to_string()))
     const obj = object_name(unit)
-    var args = cc_flags(p)
+    var args = List[String].new()
+    for f in cflags {
+        args.push(f.clone())
+    }
     args.push("-c".to_string())
     args.push(unit.to_string())
     args.push("-o".to_string())
@@ -421,8 +433,9 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, p: Profile)
     Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, inputs, args, link: false, outputs }
 }
 
-/// Linking the objects, (name, blob) in link order, with the libraries.
-pub fn link_job(objects: [(String, String)], libraries: [String], tc: Toolchain) -> Job {
+/// Linking the objects, (name, blob) in link order, followed by the
+/// compiler's linker arguments.
+pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -> Job {
     var inputs = List[(String, String)].new()
     var args = List[String].new()
     for o in objects {
@@ -431,11 +444,9 @@ pub fn link_job(objects: [(String, String)], libraries: [String], tc: Toolchain)
     }
     args.push("-o".to_string())
     args.push("program".to_string())
-    for l in libraries {
-        args.push("-l{l}")
+    for f in ldflags {
+        args.push(f.clone())
     }
-    // The runtime uses <math.h>; glibc keeps it in libm.
-    args.push("-lm".to_string())
     const key = job_key("link", inputs[..], tc, args[..])
     var outputs = List[(String, bool)].new()
     outputs.push(("program".to_string(), true))
