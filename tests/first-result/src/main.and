@@ -93,7 +93,7 @@ fn build(c: Ctx, app: str, store: str) -> Built {
         const outs = outputs_v.as_array().unwrap()
         b.blobs.push(field(outs[0], "blob"))
     }
-    println("  build {app}: emit-c {b.outcomes[0]}, cc-link {b.outcomes[1]}, {b.total_ms} ms ({b.inputs_ms} ms hashing sources, {b.tools_ms} ms identifying tools:{b.tools_detail})")
+    println("  build {app}: emit-c {b.outcomes[0]}, cc-compile {b.outcomes[1]}, link {b.outcomes[2]}, {b.total_ms} ms ({b.inputs_ms} ms hashing sources, {b.tools_ms} ms identifying tools:{b.tools_detail})")
     b
 }
 
@@ -169,48 +169,45 @@ fn main() {
 
     println("1. Build checkout A into an empty store")
     const a1 = build(c, a.as_str(), store.as_str())
-    expect(mut failed, outcomes(a1) == "built,built", "both actions ran")
+    expect(mut failed, outcomes(a1) == "built,built,built", "every action ran")
     expect(mut failed, run(c, a.as_str()) == "answer 42", "A prints answer 42")
 
     println("2. Build checkout B, the same sources in another directory")
     const b1 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, outcomes(b1) == "hit,hit", "both actions reused from the store")
+    expect(mut failed, outcomes(b1) == "hit,hit,hit", "every action reused from the store")
     expect(mut failed, b1.keys.join(",") == a1.keys.join(","), "same action keys in both directories")
     const exe_a = "{a}/target/andl/debug/app"
     const exe_b = "{b}/target/andl/debug/app"
-    const blob = "{store}/v1/blobs/{b1.blobs[1].as_str()[0..2]}/{b1.blobs[1]}"
+    const blob = "{store}/v1/blobs/{b1.blobs[2].as_str()[0..2]}/{b1.blobs[2]}"
     expect(mut failed, inode(exe_a.as_str()) == inode(exe_b.as_str()) && inode(exe_b.as_str()) == inode(blob.as_str()), "one physical executable: both views link the store blob")
 
     println("3. Change a private value in B's dependency")
     write("{b}/lib/src/lib.and".as_str(), lib_source(99).as_str())
     const b2 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, outcomes(b2) == "built,built", "the edit re-ran both actions (coarse actions; #3 will narrow this)")
+    expect(mut failed, outcomes(b2) == "built,built,built", "the edit re-ran every action (coarse actions; #3 will narrow this)")
     expect(mut failed, run(c, b.as_str()) == "answer 100", "B prints answer 100: the new value was used")
     expect(mut failed, run(c, a.as_str()) == "answer 42", "A still prints answer 42")
 
     println("4. Delete B's local view and rebuild from the store")
     remove_dir_all("{b}/target".as_str()).unwrap()
     const b3 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, outcomes(b3) == "hit,hit", "nothing recompiled")
+    expect(mut failed, outcomes(b3) == "hit,hit,hit", "nothing recompiled")
     expect(mut failed, run(c, b.as_str()) == "answer 100", "B still prints answer 100")
 
     println("5. Revert the edit in B")
     write("{b}/lib/src/lib.and".as_str(), lib_source(41).as_str())
     const b4 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, outcomes(b4) == "hit,hit", "the reverted sources hit A's results")
+    expect(mut failed, outcomes(b4) == "hit,hit,hit", "the reverted sources hit A's results")
     expect(mut failed, b4.keys.join(",") == a1.keys.join(","), "and have A's keys")
     expect(mut failed, run(c, b.as_str()) == "answer 42", "B prints answer 42 again")
 
     println("6. Clean-build oracle: B again into a second, empty store")
     const fresh = "{work}/fresh-store"
     const o = build(c, b.as_str(), fresh.as_str())
-    expect(mut failed, outcomes(o) == "built,built", "everything built from scratch")
+    expect(mut failed, outcomes(o) == "built,built,built", "everything built from scratch")
     expect(mut failed, o.blobs[0] == b4.blobs[0], "the same C as the warm build")
-    if o.blobs[1] == b4.blobs[1] {
-        println("  ok    the same executable bytes as the warm build")
-    } else {
-        println("  note  executable bytes differ from the warm build (the C compiler or linker is not deterministic here)")
-    }
+    expect(mut failed, o.blobs[1] == b4.blobs[1], "the same object bytes as the warm build")
+    expect(mut failed, o.blobs[2] == b4.blobs[2], "the same executable bytes as the warm build")
     expect(mut failed, run(c, b.as_str()) == "answer 42", "and the same behavior")
 
     println("7. Physical bytes (allocated blocks; a hard-linked file counted once)")

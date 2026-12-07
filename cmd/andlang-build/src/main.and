@@ -26,7 +26,7 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify}
 import build.graph.{load}
 import build.toolchain.{detect}
-import build.actions.{Profile, Step, Failure, emit_c, cc_link, pinned}
+import build.actions.{Profile, Step, Failure, emit_c, cc_compile, link, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain}
 import build.view.{Made}
@@ -184,18 +184,30 @@ fn failed(f: Failure) -> i32 {
     f.status
 }
 
-/// The two actions and the view.
-fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str) -> Result[(Step, Step, Made), Failure] {
+/// What a build did: its actions in order, and how the view was made.
+struct Ran {
+    steps: List[Step]
+    view: Made
+}
+
+/// The actions and the view.
+fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str) -> Result[Ran, Failure] {
+    var steps = List[Step].new()
     const c = emit_c(mut st, g, tc, p, pins)?
     show_step(c)
-    const linked = cc_link(mut st, c.outputs[0].digest.as_str(), tc, p, pins)?
-    show_step(linked)
-    const made = match materialize(pinned(pins, linked.outputs[0].digest.as_str()).as_str(), exe) {
+    const o = cc_compile(mut st, c.outputs[0].digest.as_str(), tc, p, pins)?
+    show_step(o)
+    const l = link(mut st, o.outputs[0].digest.as_str(), tc, pins)?
+    show_step(l)
+    const made = match materialize(pinned(pins, l.outputs[0].digest.as_str()).as_str(), exe) {
         Ok(m) => m,
         Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
     }
     eprintln("view     {made}  {exe}")
-    Ok((c, linked, made))
+    steps.push(take c)
+    steps.push(take o)
+    steps.push(take l)
+    Ok(Ran { steps, view: made })
 }
 
 /// Builds the package; the path of its program, or the exit status.
@@ -247,13 +259,14 @@ fn build(o: Options) -> Result[String, i32] {
     }
     const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str())
     const _ = remove_dir_all(pins.as_str())
-    const (c, linked, made) = match take ran {
+    const done = match take ran {
         Ok(r) => r,
         Err(f) => return Err(failed(f)),
     }
-    var steps = Value.array()
-    steps.push(step_json(c))
-    steps.push(step_json(linked))
+    var step_values = Value.array()
+    for s in done.steps {
+        step_values.push(step_json(s))
+    }
     var trace = Value.object()
     trace.set("schema", Value.Int(1))
     trace.set("store", Value.str(st.root()))
@@ -270,8 +283,8 @@ fn build(o: Options) -> Result[String, i32] {
         i += 1
     }
     trace.set("tools_detail_ns", take parts)
-    trace.set("steps", take steps)
-    trace.set("view", Value.str("{made}".as_str()))
+    trace.set("steps", take step_values)
+    trace.set("view", Value.str("{done.view}".as_str()))
     match fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str()) {
         Ok(()) => {},
         Err(e) => {

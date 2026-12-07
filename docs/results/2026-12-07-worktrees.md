@@ -104,6 +104,26 @@ expectation held, including the killed build and the corrupted blob.
   compilers at once. A jobserver for CPU and memory fairness is not built
   yet.
 - **Disk exhaustion is not tested.** It needs a small dedicated volume.
-- **The executable is not reproducible.** On macOS a rebuilt executable
-  differs in a few bytes, so round 2's 20 executables are 20 distinct
-  files.
+- **The executable was not reproducible at the time.** On macOS a
+  rebuilt executable differed in a few bytes, so round 2's 20 executables
+  were 20 distinct files. Splitting compile from link fixed this later the
+  same day: see the next section.
+
+## After splitting compile from link (same day, same machine)
+
+With three actions (`emit-c`, `cc-compile`, `link`) and debug information
+independent of the build directory:
+
+| Round | Each action built | Wall | Settled |
+|---|---:|---:|---:|
+| 1. Identical, shared store | 1 | 460 ms | 608 KiB |
+| 2. Identical, one store per worktree | 20 | 939 ms | 10640 KiB (17x) |
+| 3. Warm | 0 | 62 ms | 604 KiB |
+| 4. Divergent | 20 | 862 ms | +524 KiB per worktree |
+| 5. Pairwise overlapping | 10 | 523 ms | |
+| 6. Divergent under repeated collection (126 runs) | 20 | 948 ms | |
+
+Round 2 now asserts that all 20 isolated stores make the same executable
+bytes as the shared store. Each change now also stores its object, which
+raises the per-change cost from 296 to 524 KiB. After the corrupted
+executable, only `link` reruns: the C and the object are reused.

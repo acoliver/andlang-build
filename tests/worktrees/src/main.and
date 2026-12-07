@@ -190,9 +190,9 @@ fn all_ok(r: Round) -> bool {
 
 fn describe(r: Round) -> String {
     var s = String.new()
-    const steps = ["emit-c", "cc-link"]
+    const steps = ["emit-c", "cc-compile", "link"]
     var i: usize = 0
-    while i < 2 {
+    while i < 3 {
         const built = count(r, i, "built")
         const waited = count(r, i, "waited")
         const hit = count(r, i, "hit")
@@ -322,7 +322,8 @@ fn expect(mut k: Checks, ok: bool, what: str) {
 fn record(mut k: Checks, name: str, r: Round, settled: u64) {
     var v = Value.object()
     v.set("emit_c_built", Value.Int(count(r, 0, "built") as! i64))
-    v.set("cc_link_built", Value.Int(count(r, 1, "built") as! i64))
+    v.set("cc_compile_built", Value.Int(count(r, 1, "built") as! i64))
+    v.set("link_built", Value.Int(count(r, 2, "built") as! i64))
     v.set("wall_ms", Value.Int(r.wall_ms as! i64))
     v.set("peak_bytes", Value.Int(r.peak_bytes as! i64))
     v.set("settled_bytes", Value.Int(settled as! i64))
@@ -389,9 +390,9 @@ fn main() {
     const r1 = round(c, dirs[..], shared[..], measured[..])
     println("  {describe(r1)}")
     expect(mut k, all_ok(r1), "every build succeeded")
-    expect(mut k, count(r1, 0, "built") == 1 && count(r1, 1, "built") == 1, "each action ran exactly once")
+    expect(mut k, count(r1, 0, "built") == 1 && count(r1, 1, "built") == 1 && count(r1, 2, "built") == 1, "each action ran exactly once")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 42")
-    expect(mut k, blobs_in(store.as_str()) == 2, "the store holds two blobs: the C and the program")
+    expect(mut k, blobs_in(store.as_str()) == 3, "the store holds three blobs: the C, the object and the program")
     const exe0 = metadata("{dirs[0]}/target/andl/debug/app".as_str()).unwrap()
     var one_inode = true
     for d in dirs {
@@ -414,7 +415,12 @@ fn main() {
     const r2 = round(c, d2[..], isolated[..], iso_measured[..])
     println("  {describe(r2)}")
     expect(mut k, all_ok(r2), "every build succeeded")
-    expect(mut k, count(r2, 0, "built") == n && count(r2, 1, "built") == n, "each worktree ran both actions itself")
+    expect(mut k, count(r2, 0, "built") == n && count(r2, 1, "built") == n && count(r2, 2, "built") == n, "each worktree ran every action itself")
+    var same_bytes = true
+    for b in r2.builds {
+        same_bytes = same_bytes && b.ok && b.blobs[2] == r1.builds[0].blobs[2]
+    }
+    expect(mut k, same_bytes, "every isolated store made the same executable bytes as the shared one")
     const settled2 = physical(iso_measured[..])
     println("  settled {settled2 / 1024} KiB, {settled2 / settled1}x the shared store")
     record(mut k, "cold_identical_isolated", r2, settled2)
@@ -429,7 +435,7 @@ fn main() {
     println("3. Warm: the same {n} worktrees again against the shared store")
     const r3 = round(c, dirs[..], shared[..], measured[..])
     println("  {describe(r3)}")
-    expect(mut k, all_ok(r3) && count(r3, 0, "hit") == n && count(r3, 1, "hit") == n, "every action hit, with the views rebuilt from the store")
+    expect(mut k, all_ok(r3) && count(r3, 0, "hit") == n && count(r3, 1, "hit") == n && count(r3, 2, "hit") == n, "every action hit, with the views rebuilt from the store")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 42")
     record(mut k, "warm_identical", r3, physical(measured[..]))
 
@@ -443,9 +449,9 @@ fn main() {
     }
     const r4 = round(c, dirs[..], shared[..], measured[..])
     println("  {describe(r4)}")
-    expect(mut k, all_ok(r4) && count(r4, 0, "built") == n && count(r4, 1, "built") == n, "each worktree built its own change")
+    expect(mut k, all_ok(r4) && count(r4, 0, "built") == n && count(r4, 1, "built") == n && count(r4, 2, "built") == n, "each worktree built its own change")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
-    expect(mut k, blobs_in(store.as_str()) == before4 + 2 * n, "two new blobs per distinct change")
+    expect(mut k, blobs_in(store.as_str()) == before4 + 3 * n, "three new blobs per distinct change")
     const settled4 = physical(measured[..])
     println("  settled {settled4 / 1024} KiB, {(settled4 - settled1) / n as u64 / 1024} KiB per divergent worktree")
     record(mut k, "divergent", r4, settled4)
@@ -462,9 +468,9 @@ fn main() {
     }
     const r5 = round(c, dirs[..], shared[..], measured[..])
     println("  {describe(r5)}")
-    expect(mut k, all_ok(r5) && count(r5, 0, "built") == half && count(r5, 1, "built") == half, "each distinct change built once")
+    expect(mut k, all_ok(r5) && count(r5, 0, "built") == half && count(r5, 1, "built") == half && count(r5, 2, "built") == half, "each distinct change built once")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
-    expect(mut k, blobs_in(store.as_str()) == before5 + 2 * half, "two new blobs per distinct change")
+    expect(mut k, blobs_in(store.as_str()) == before5 + 3 * half, "three new blobs per distinct change")
     record(mut k, "overlapping", r5, physical(measured[..]))
 
     println("6. Divergent builds while `cache gc` evicts everything it can, repeatedly")
@@ -520,7 +526,7 @@ fn main() {
     expect(mut k, read_dir("{store}/v1/tmp".as_str()).unwrap().is_empty(), "collection removed the killed build's work")
 
     println("8. Corrupt the program blob in place, keeping its size")
-    const blob_id = r7.builds[0].blobs[1].clone()
+    const blob_id = r7.builds[0].blobs[2].clone()
     const blob = "{store}/v1/blobs/{blob_id.as_str()[0..2]}/{blob_id}"
     set_permissions(blob.as_str(), 0o755).unwrap()
     var bytes = read_bytes(blob.as_str()).unwrap()
@@ -533,7 +539,7 @@ fn main() {
     remove_dir_all("{victim}/target".as_str()).unwrap()
     const r8 = round(c, one[..], one_store[..], one_measured[..])
     println("  rebuild: {describe(r8)}")
-    expect(mut k, all_ok(r8) && count(r8, 1, "built") == 1, "the program was rebuilt, not served from the damaged result")
+    expect(mut k, all_ok(r8) && count(r8, 1, "hit") == 1 && count(r8, 2, "built") == 1, "only the link reran, not served from the damaged result")
     expect(mut k, run_program(victim.as_str(), work.as_str()) == "answer 401", "and prints answer 401")
 
     if args.len() == 4 {

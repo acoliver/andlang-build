@@ -16,6 +16,8 @@ import sha256.{Sha256, digest, digest_str, hex}
 import json.{Value}
 import sys.time.{Instant}
 
+pub copy enum CcFamily { Clang, Gcc, Other }
+
 pub struct Toolchain {
     pub compiler: String
     pub std_dir: String
@@ -26,6 +28,9 @@ pub struct Toolchain {
     pub compiler_identity: String
     /// Digest of the C compiler command and its `--version` output.
     pub cc_identity: String
+    /// Which C compiler it is, from `--version`, so that its debug
+    /// information can be made independent of the directory it ran in.
+    pub cc_family: CcFamily
     /// Time spent on each identity, in nanoseconds: compiler, std,
     /// runtime, C compiler.
     pub timings: [u64; 4]
@@ -109,7 +114,7 @@ fn cc_words() -> List[String] {
 }
 
 /// The C compiler's identity: its command and what it says it is.
-fn cc_identity(cc: [String], scratch: str) -> Result[String, String] {
+fn cc_identity(cc: [String], scratch: str) -> Result[(String, CcFamily), String] {
     var cmd = Command.new(cc[0].as_str())
     var i: usize = 1
     while i < cc.len() {
@@ -134,7 +139,14 @@ fn cc_identity(cc: [String], scratch: str) -> Result[String, String] {
         h.update_str("\n")
     }
     h.update_str(text.as_str())
-    Ok(hex(h.finish()[..]))
+    const family = if text.as_str().contains("clang") {
+        CcFamily.Clang
+    } else if text.as_str().contains("Free Software Foundation") {
+        CcFamily.Gcc
+    } else {
+        CcFamily.Other
+    }
+    Ok((hex(h.finish()[..]), family))
 }
 
 /// The toolchain this process is configured with.
@@ -157,8 +169,8 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     timings[2] = clock.elapsed_ns()
     clock = Instant.now()
     const cc = cc_words()
-    const cc_id = cc_identity(cc[..], scratch.as_str())?
+    const (cc_id, cc_family) = cc_identity(cc[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_family, timings })
 }

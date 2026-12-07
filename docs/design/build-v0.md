@@ -14,7 +14,8 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 | Action | Key inputs | Output |
 |---|---|---|
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | `program.c` |
-| `cc-link` | key schema; the C blob; digest of the C compiler command and its `--version` output; the flags | `program`, stored executable |
+| `cc-compile` | key schema; the C blob; digest of the C compiler command and its `--version` output; the compile flags | `program.o` |
+| `link` | key schema; the object blob; the C compiler digest; the link flags (`-lm`) | `program`, stored executable |
 
 Keys contain no absolute paths, checkout names, times or Git state. The
 same sources in two directories give the same keys, which the first-result
@@ -34,6 +35,22 @@ look up again (another process may have finished meanwhile; reported as
 area, store the output, then publish under the store's shared GC guard.
 The tool's working directory is removed whole afterwards: `clang -g` on
 macOS leaves a `.dSYM` bundle beside the executable.
+
+`cc-compile` and `link` run in that directory on files named `program.c`,
+`program.o` and `program`, with the input hard-linked from the build's pin.
+Their debug information is made independent of the directory:
+
+- clang gets `-fdebug-compilation-dir=.`; GCC gets
+  `-fdebug-prefix-map=DIR=.`. The C compiler family is read from
+  `--version`.
+- On macOS the linker records each object's path and modification time in
+  the executable's debug map. `-Wl,-oso_prefix,DIR/` makes the path
+  relative, and `ZERO_AR_DATE=1` makes the time zero.
+
+These flags are not in the keys, since they remove differences rather than
+add them. With them, the same C gives the same object and executable bytes
+in any directory, at any time and in any store; both end-to-end checks
+assert this.
 
 A compile error is printed with the compiler's exit status and nothing is
 stored.
@@ -56,13 +73,14 @@ prints it.
   link native libraries are not supported yet.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the
   store yet.
-- On macOS the executable embeds the path of the C compiler's temporary
-  object file in its debug map, so two builds of the same C differ in a few
-  bytes. Keys are unaffected (they are computed from inputs), but the
-  clean-build oracle compares behavior and C rather than executable bytes
-  until compile and link are split with stable object paths.
-- The `.dSYM` debug bundle is discarded, so stored executables are not yet
-  debuggable on macOS.
+- The object is stored as well as the executable, so each distinct change
+  costs about 75% more store bytes than with a combined compile and link
+  (524 KiB against 296 KiB per change in the 20-worktree check). Keeping it
+  is what lets a relink skip the compile, and it is what a debugger reads
+  on macOS. Collection evicts it like any other blob.
+- On macOS the executable's debug map now names `program.o`, relative.
+  `dsymutil` or a debugger can find it only beside the executable, which
+  the view does not provide yet.
 - The compiler binary's digest is remembered in the store under its path,
   device, inode, size and modification time (ccache's default
   `compiler_check` rule), so it is hashed once per installed compiler, not

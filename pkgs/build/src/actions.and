@@ -1,8 +1,14 @@
-// The two actions a build runs over today's compiler, each keyed on its
+// The actions a build runs over today's compiler, each keyed on its
 // actual inputs and reused from the store:
 //
-//   emit-c   package graph + compiler identity + profile -> one C file
-//   cc-link  C file + C compiler identity + flags        -> executable
+//   emit-c      package graph + compiler identity + profile -> one C file
+//   cc-compile  C file + C compiler identity + flags        -> object
+//   link        object + C compiler identity + libraries    -> executable
+//
+// The C compiler and linker run in a fresh directory on files named
+// program.c, program.o and program, with debug information made
+// independent of that directory, so the same inputs give the same bytes
+// wherever and whenever they are built.
 //
 // These are coarse: any source change re-runs emit-c for the whole
 // program. Finer actions replace them as the compiler supplies interfaces
@@ -17,7 +23,8 @@ import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
 import sys.os.{Error}
 import self.graph.{Graph, key_input}
-import self.toolchain.{Toolchain}
+import self.toolchain.{Toolchain, CcFamily}
+import sys.dirs.{canonical}
 
 /// Bump when the meaning of a key's inputs changes.
 const KEY_SCHEMA: i64 = 1
@@ -89,18 +96,55 @@ pub fn cc_flags(p: Profile) -> List[String] {
     flags
 }
 
-pub fn cc_link_key(c_blob: str, tc: Toolchain, p: Profile) -> String {
-    var flags = Value.array()
-    for f in cc_flags(p) {
-        flags.push(Value.str(f.as_str()))
+fn tool_key(kind: str, input: str, tc: Toolchain, flags: [String]) -> String {
+    var fv = Value.array()
+    for f in flags {
+        fv.push(Value.str(f.as_str()))
     }
     var v = Value.object()
     v.set("schema", Value.Int(KEY_SCHEMA))
-    v.set("kind", Value.str("cc-link"))
-    v.set("c", Value.str(c_blob))
+    v.set("kind", Value.str(kind))
+    v.set("input", Value.str(input))
     v.set("cc", Value.str(tc.cc_identity.as_str()))
-    v.set("flags", take flags)
+    v.set("flags", take fv)
     key_of(v)
+}
+
+/// Linker inputs after the object. Libraries named by `@link` belong here
+/// once `emit-c` reports them.
+pub fn link_flags() -> List[String] {
+    var flags = List[String].new()
+    flags.push("-lm".to_string())
+    flags
+}
+
+/// Flags that make debug information independent of the directory the
+/// tool ran in. Not part of any key: they change no bytes across runs
+/// except the paths they remove.
+fn compile_path_flags(tc: Toolchain, work: str) -> List[String] {
+    var flags = List[String].new()
+    match tc.cc_family {
+        .Clang => flags.push("-fdebug-compilation-dir=.".to_string()),
+        .Gcc => flags.push("-fdebug-prefix-map={work}=.".to_string()),
+        .Other => {},
+    }
+    flags
+}
+
+/// The macOS linker records each object's path and modification time in
+/// the executable's debug map; strip the directory, and ZERO_AR_DATE makes
+/// it write zero for the time. Other linkers copy the debug information
+/// into the executable instead.
+@cfg(target_os = "macos")
+fn link_path_flags(work: str) -> List[String] {
+    var flags = List[String].new()
+    flags.push("-Wl,-oso_prefix,{work}/".to_string())
+    flags
+}
+
+@cfg(target_os = "linux")
+fn link_path_flags(work: str) -> List[String] {
+    List.new()
 }
 
 enum Found {
@@ -273,47 +317,79 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> 
     Ok(step("emit-c", key.as_str(), "built", take damaged, start, take outputs))
 }
 
-/// The executable from the C file `c_blob`, from the store or by running
-/// the C compiler.
-pub fn cc_link(mut st: Store, c_blob: str, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
+/// Runs the C compiler on one stored input, as `kind`: from the store, or
+/// in a fresh directory holding the pinned input as `input_name`.
+fn cc_action(mut st: Store, kind: str, input_blob: str, input_name: str, tc: Toolchain, flags: [String], output_name: str, executable: bool, pins: str) -> Result[Step, Failure] {
     const start = Instant.now()
-    const key = cc_link_key(c_blob, tc, p)
+    const key = tool_key(kind, input_blob, tc, flags)
     var lock: ProducerLock? = None
     var damaged: String? = None
     match find_or_lock(st, key.as_str(), pins)? {
-        .Hit(m) => return Ok(step("cc-link", key.as_str(), "hit", None, start, take m.outputs)),
-        .Waited(m) => return Ok(step("cc-link", key.as_str(), "waited", None, start, take m.outputs)),
+        .Hit(m) => return Ok(step(kind, key.as_str(), "hit", None, start, take m.outputs)),
+        .Waited(m) => return Ok(step(kind, key.as_str(), "waited", None, start, take m.outputs)),
         .Produce(l, why) => {
             lock = Some(l)
             damaged = why
         },
     }
     const work = work_dir(mut st)?
-    // emit-c pinned the C file for this build, so it stays readable even
-    // if collection evicts the blob. cc infers the language from `.c`.
-    const c_path = "{work}/program.c"
-    match hard_link(pinned(pins, c_blob).as_str(), c_path.as_str()) {
+    // The tools record the directory's physical path, so map that one.
+    const real = match canonical(work.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            const _ = remove_dir_all(work.as_str())
+            return Err(store_error(e))
+        },
+    }
+    // The input was pinned when it was found or made, so it stays readable
+    // even if collection evicts its blob.
+    match hard_link(pinned(pins, input_blob).as_str(), "{work}/{input_name}".as_str()) {
         Ok(()) => {},
         Err(e) => {
             const _ = remove_dir_all(work.as_str())
             return Err(store_error(e))
         },
     }
-    const exe = "{work}/program"
-    var cmd = Command.new(tc.cc[0].as_str())
+    var cmd = Command.new(tc.cc[0].as_str()).current_dir(work.as_str())
     var i: usize = 1
     while i < tc.cc.len() {
         cmd = cmd.arg(tc.cc[i].as_str())
         i += 1
     }
-    for f in cc_flags(p) {
-        cmd = cmd.arg(f.as_str())
+    if executable {
+        for f in link_path_flags(real.as_str()) {
+            cmd = cmd.arg(f.as_str())
+        }
+        cmd = cmd.arg(input_name).arg("-o").arg(output_name).env("ZERO_AR_DATE", "1")
+        for f in flags {
+            cmd = cmd.arg(f.as_str())
+        }
+    } else {
+        for f in flags {
+            cmd = cmd.arg(f.as_str())
+        }
+        for f in compile_path_flags(tc, real.as_str()) {
+            cmd = cmd.arg(f.as_str())
+        }
+        cmd = cmd.arg("-c").arg(input_name).arg("-o").arg(output_name)
     }
-    cmd = cmd.arg(c_path.as_str()).arg("-o").arg(exe.as_str()).arg("-lm")
     var files = List[Produced].new()
-    files.push(Produced { name: "program".to_string(), path: exe, executable: true })
-    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], "the C compiler", pins)?
-    Ok(step("cc-link", key.as_str(), "built", take damaged, start, take outputs))
+    files.push(Produced { name: output_name.to_string(), path: "{work}/{output_name}", executable })
+    const what = if executable { "the linker" } else { "the C compiler" }
+    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], what, pins)?
+    Ok(step(kind, key.as_str(), "built", take damaged, start, take outputs))
+}
+
+/// The object compiled from the C file `c_blob`.
+pub fn cc_compile(mut st: Store, c_blob: str, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
+    const flags = cc_flags(p)
+    cc_action(mut st, "cc-compile", c_blob, "program.c", tc, flags[..], "program.o", false, pins)
+}
+
+/// The executable linked from the object `o_blob`.
+pub fn link(mut st: Store, o_blob: str, tc: Toolchain, pins: str) -> Result[Step, Failure] {
+    const flags = link_flags()
+    cc_action(mut st, "link", o_blob, "program.o", tc, flags[..], "program", true, pins)
 }
 
 fn copy_outputs(outputs: [Output]) -> List[Output] {
