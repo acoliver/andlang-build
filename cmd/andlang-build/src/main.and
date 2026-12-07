@@ -26,7 +26,7 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify}
 import build.graph.{load}
 import build.toolchain.{detect}
-import build.actions.{Profile, Step, Failure, emit_c, cc_compile, link, pinned}
+import build.actions.{Profile, Step, Failure, Job, emit_c, units_of, compile_job, link_job, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain}
 import build.view.{Made}
@@ -137,21 +137,56 @@ fn seconds(ns: u64) -> String {
 
 fn show_step(s: Step) {
     var line = "{s.kind}"
-    while line.len() < 9 {
+    while line.len() < 11 {
         line.push(' ')
     }
     line.push_str(s.outcome.as_str())
-    while line.len() < 17 {
+    while line.len() < 19 {
         line.push(' ')
     }
     line.push_str("{seconds(s.ns)}  {s.key.as_str()[0..12]}")
-    for o in s.outputs {
-        line.push_str("  {o.name} {o.size} bytes")
+    if s.outputs.len() <= 4 {
+        for o in s.outputs {
+            line.push_str("  {o.name} {o.size} bytes")
+        }
+    } else {
+        var bytes: u64 = 0
+        for o in s.outputs {
+            bytes += o.size
+        }
+        line.push_str("  {s.outputs.len()} files, {bytes} bytes")
+    }
+    if s.damaged is Some(why) {
+        line.push_str("  (stored result unusable: {why})")
     }
     eprintln(line)
-    if s.damaged is Some(why) {
-        eprintln("         rebuilt because the stored result was damaged: {why}")
+}
+
+/// One line for many compiles: how many were built, waited for and hit,
+/// and the time until the last one finished.
+fn show_compiles(steps: [Step]) {
+    if steps.len() == 1 {
+        show_step(steps[0])
+        return
     }
+    var built = 0
+    var waited = 0
+    var hit = 0
+    var ns: u64 = 0
+    for s in steps {
+        match s.outcome.as_str() {
+            "built" => { built += 1 },
+            "waited" => { waited += 1 },
+            _ => { hit += 1 },
+        }
+        if s.ns > ns {
+            ns = s.ns
+        }
+        if s.damaged is Some(why) {
+            eprintln("cc-compile {s.label}: stored result unusable: {why}")
+        }
+    }
+    eprintln("cc-compile {steps.len()} units: {built} built, {waited} waited, {hit} hit  {seconds(ns)}")
 }
 
 fn step_json(s: Step) -> Value {
@@ -165,6 +200,7 @@ fn step_json(s: Step) -> Value {
     }
     var v = Value.object()
     v.set("kind", Value.str(s.kind.as_str()))
+    v.set("label", Value.str(s.label.as_str()))
     v.set("key", Value.str(s.key.as_str()))
     v.set("outcome", Value.str(s.outcome.as_str()))
     v.set("damaged", match s.damaged {
@@ -195,17 +231,32 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     var steps = List[Step].new()
     const c = emit_c(mut st, g, tc, p, pins)?
     show_step(c)
-    const o = cc_compile(mut st, c.outputs[0].digest.as_str(), tc, p, pins)?
-    show_step(o)
-    const l = link(mut st, o.outputs[0].digest.as_str(), tc, pins)?
+    const (units, libraries) = units_of(c, pins)?
+    const common = c.output("common.h").unwrap().to_string()
+    var compiles = List[Job].new()
+    for u in units {
+        compiles.push(compile_job(u.as_str(), c.output(u.as_str()).unwrap(), common.as_str(), tc, p))
+    }
+    steps.push(take c)
+    const compiled = run_jobs(mut st, compiles[..], tc, parallelism(), pins)?
+    show_compiles(compiled[..])
+    var objects = List[(String, String)].new()
+    for s in compiled {
+        objects.push((s.outputs[0].name.clone(), s.outputs[0].digest.clone()))
+    }
+    for s in take compiled {
+        steps.push(take s)
+    }
+    var links = List[Job].new()
+    links.push(link_job(objects[..], libraries[..], tc))
+    var linked = run_jobs(mut st, links[..], tc, 1, pins)?
+    const l = linked.pop().unwrap()
     show_step(l)
     const made = match materialize(pinned(pins, l.outputs[0].digest.as_str()).as_str(), exe) {
         Ok(m) => m,
         Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
     }
-    eprintln("view     {made}  {exe}")
-    steps.push(take c)
-    steps.push(take o)
+    eprintln("view       {made}  {exe}")
     steps.push(take l)
     Ok(Ran { steps, view: made })
 }
@@ -242,8 +293,8 @@ fn build(o: Options) -> Result[String, i32] {
     for pk in g.packages {
         files += pk.files.len()
     }
-    eprintln("inputs   {seconds(graph_ns)}  {g.packages.len()} packages, {files} source files hashed")
-    eprintln("tools    {seconds(tc_ns)}  compiler, std, runtime and C compiler identified")
+    eprintln("inputs     {seconds(graph_ns)}  {g.packages.len()} packages, {files} source files hashed")
+    eprintln("tools      {seconds(tc_ns)}  compiler, std, runtime and C compiler identified")
     const p = Profile { release: o.release, contracts: if o.release { 1 } else { 2 } }
     const root = g.packages[0].dir.as_str()
     const dir = "{root}/target/andl/{p.name()}"

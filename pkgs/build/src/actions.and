@@ -1,23 +1,28 @@
 // The actions a build runs over today's compiler, each keyed on its
 // actual inputs and reused from the store:
 //
-//   emit-c      package graph + compiler identity + profile -> one C file
-//   cc-compile  C file + C compiler identity + flags        -> object
-//   link        object + C compiler identity + libraries    -> executable
+//   emit-c      package graph + compiler identity + profile
+//                 -> the program's C as units (emit-c --units,
+//                    acoliver/andlang#29), their common header, and the
+//                    @link libraries
+//   cc-compile  one unit + the common header + C compiler + flags -> object
+//   link        every object + libraries + C compiler -> executable
 //
-// The C compiler and linker run in a fresh directory on files named
-// program.c, program.o and program, with debug information made
+// The compiles run in parallel. The C compiler and linker run in a fresh
+// directory on the files' own names, with debug information made
 // independent of that directory, so the same inputs give the same bytes
 // wherever and whenever they are built.
 //
-// These are coarse: any source change re-runs emit-c for the whole
-// program. Finer actions replace them as the compiler supplies interfaces
-// and read sets (acoliver/andlang#3, #4); the store and keys stay.
+// emit-c is still coarse: any source change re-runs it for the whole
+// program, though only units whose C changed are compiled again. Finer
+// actions replace it as the compiler supplies interfaces and read sets
+// (acoliver/andlang#3, #4); the store and keys stay.
 
 import std.fs
-import sys.fs.{remove_file, remove_dir_all, hard_link}
-import sys.proc.{Command}
-import sys.time.{Instant, wall_ns}
+import std.env
+import sys.fs.{remove_dir_all, hard_link}
+import sys.proc.{Command, Child, Exit}
+import sys.time.{Instant, wall_ns, sleep_ns}
 import sha256.{digest_str, hex}
 import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
@@ -27,19 +32,33 @@ import self.toolchain.{Toolchain, CcFamily}
 import sys.dirs.{canonical}
 
 /// Bump when the meaning of a key's inputs changes.
-const KEY_SCHEMA: i64 = 1
+const KEY_SCHEMA: i64 = 2
 
 /// What one action did, for the summary and the trace.
 pub struct Step {
     pub kind: String
+    /// What the action was about, such as the unit it compiled.
+    pub label: String
     pub key: String
     /// `hit`, `built`, or `waited` (another process built it meanwhile).
     pub outcome: String
     /// Why a stored result could not be used, if one existed.
     pub damaged: String?
     pub ns: u64
-    /// Blob ids of the outputs, in order.
+    /// The outputs, in order.
     pub outputs: List[Output]
+}
+
+impl Step {
+    /// The blob of the output named `name`.
+    pub fn output(self, name: str) -> str? {
+        for o in self.outputs {
+            if o.name.as_str() == name {
+                return Some(o.digest.as_str())
+            }
+        }
+        None
+    }
 }
 
 /// A compile error or a tool failure: the text to show and the status to
@@ -96,28 +115,6 @@ pub fn cc_flags(p: Profile) -> List[String] {
     flags
 }
 
-fn tool_key(kind: str, input: str, tc: Toolchain, flags: [String]) -> String {
-    var fv = Value.array()
-    for f in flags {
-        fv.push(Value.str(f.as_str()))
-    }
-    var v = Value.object()
-    v.set("schema", Value.Int(KEY_SCHEMA))
-    v.set("kind", Value.str(kind))
-    v.set("input", Value.str(input))
-    v.set("cc", Value.str(tc.cc_identity.as_str()))
-    v.set("flags", take fv)
-    key_of(v)
-}
-
-/// Linker inputs after the object. Libraries named by `@link` belong here
-/// once `emit-c` reports them.
-pub fn link_flags() -> List[String] {
-    var flags = List[String].new()
-    flags.push("-lm".to_string())
-    flags
-}
-
 /// Flags that make debug information independent of the directory the
 /// tool ran in. Not part of any key: they change no bytes across runs
 /// except the paths they remove.
@@ -145,12 +142,6 @@ fn link_path_flags(work: str) -> List[String] {
 @cfg(target_os = "linux")
 fn link_path_flags(work: str) -> List[String] {
     List.new()
-}
-
-enum Found {
-    Hit(Manifest),
-    Waited(Manifest),
-    Produce(ProducerLock, String?),
 }
 
 fn store_error(e: Error) -> Failure {
@@ -195,26 +186,6 @@ fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
     Ok(found)
 }
 
-/// A usable result for `key`, pinned, or the producer lock to make one.
-/// Waiting for another producer of the same key, then finding its result,
-/// is `Waited`.
-fn find_or_lock(st: Store, key: str, pins: str) -> Result[Found, Failure] {
-    var damaged: String? = None
-    match lookup_and_pin(st, key, pins)? {
-        .Hit(m) => return Ok(Found.Hit(m)),
-        .Miss => {},
-        .Damaged(why) => { damaged = Some(why) },
-    }
-    const lock = match st.lock(key) {
-        Ok(l) => l,
-        Err(e) => return Err(store_error(e)),
-    }
-    match lookup_and_pin(st, key, pins)? {
-        .Hit(m) => Ok(Found.Waited(m)),
-        _ => Ok(Found.Produce(lock, damaged)),
-    }
-}
-
 /// One file an action wrote, to be stored as its output.
 struct Produced {
     name: String
@@ -248,150 +219,6 @@ fn store_and_publish(mut st: Store, key: str, files: [Produced], pins: str) -> R
     Ok(outputs)
 }
 
-fn step(kind: str, key: str, outcome: str, take damaged: String?, start: Instant, take outputs: List[Output]) -> Step {
-    Step { kind: kind.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged, ns: start.elapsed_ns(), outputs }
-}
-
-/// Runs `cmd`, which writes `out`; on failure, its diagnostics.
-fn run_tool(take cmd: Command, errors: str, what: str) -> Result[(), Failure] {
-    const exit = match cmd.stdin_from("/dev/null").stderr_to(errors).status() {
-        Ok(e) => e,
-        Err(e) => return Err(fail("cannot run {what}: {e}")),
-    }
-    const text = match fs.read_to_string(errors) {
-        Ok(t) => t,
-        Err(_) => String.new(),
-    }
-    const _ = remove_file(errors)
-    if exit.success() {
-        return Ok(())
-    }
-    const status = match exit.code {
-        Some(c) => c,
-        None => 2,
-    }
-    Err(Failure { message: if text.is_empty() { "{what} failed: {exit}" } else { text }, status })
-}
-
-/// Runs `cmd` in `work`, then stores the files it made as the result of
-/// `key`. `work` is removed whole either way: tools may leave more than
-/// their output (clang -g on macOS writes a .dSYM bundle).
-fn produce(mut st: Store, key: str, take cmd: Command, work: str, files: [Produced], what: str, pins: str) -> Result[List[Output], Failure] {
-    const errors = "{work}/stderr"
-    const ran = run_tool(take cmd, errors.as_str(), what)
-    const stored = match take ran {
-        Ok(()) => store_and_publish(mut st, key, files, pins),
-        Err(f) => Err(f),
-    }
-    const _ = remove_dir_all(work)
-    stored
-}
-
-/// The program as C, from the store or by running the compiler.
-pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
-    const start = Instant.now()
-    const key = emit_c_key(g, tc, p)
-    var lock: ProducerLock? = None
-    var damaged: String? = None
-    match find_or_lock(st, key.as_str(), pins)? {
-        .Hit(m) => return Ok(step("emit-c", key.as_str(), "hit", None, start, take m.outputs)),
-        .Waited(m) => return Ok(step("emit-c", key.as_str(), "waited", None, start, take m.outputs)),
-        .Produce(l, why) => {
-            lock = Some(l)
-            damaged = why
-        },
-    }
-    const work = work_dir(mut st)?
-    const c_path = "{work}/program.c"
-    var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--error-format=short")
-    if p.release {
-        cmd = cmd.arg("--release")
-    }
-    // The compiler reports paths relative to its working directory.
-    cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(c_path.as_str())
-        .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
-        .current_dir(g.packages[0].dir.as_str())
-    var files = List[Produced].new()
-    files.push(Produced { name: "program.c".to_string(), path: c_path, executable: false })
-    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], "the compiler", pins)?
-    Ok(step("emit-c", key.as_str(), "built", take damaged, start, take outputs))
-}
-
-/// Runs the C compiler on one stored input, as `kind`: from the store, or
-/// in a fresh directory holding the pinned input as `input_name`.
-fn cc_action(mut st: Store, kind: str, input_blob: str, input_name: str, tc: Toolchain, flags: [String], output_name: str, executable: bool, pins: str) -> Result[Step, Failure] {
-    const start = Instant.now()
-    const key = tool_key(kind, input_blob, tc, flags)
-    var lock: ProducerLock? = None
-    var damaged: String? = None
-    match find_or_lock(st, key.as_str(), pins)? {
-        .Hit(m) => return Ok(step(kind, key.as_str(), "hit", None, start, take m.outputs)),
-        .Waited(m) => return Ok(step(kind, key.as_str(), "waited", None, start, take m.outputs)),
-        .Produce(l, why) => {
-            lock = Some(l)
-            damaged = why
-        },
-    }
-    const work = work_dir(mut st)?
-    // The tools record the directory's physical path, so map that one.
-    const real = match canonical(work.as_str()) {
-        Ok(r) => r,
-        Err(e) => {
-            const _ = remove_dir_all(work.as_str())
-            return Err(store_error(e))
-        },
-    }
-    // The input was pinned when it was found or made, so it stays readable
-    // even if collection evicts its blob.
-    match hard_link(pinned(pins, input_blob).as_str(), "{work}/{input_name}".as_str()) {
-        Ok(()) => {},
-        Err(e) => {
-            const _ = remove_dir_all(work.as_str())
-            return Err(store_error(e))
-        },
-    }
-    var cmd = Command.new(tc.cc[0].as_str()).current_dir(work.as_str())
-    var i: usize = 1
-    while i < tc.cc.len() {
-        cmd = cmd.arg(tc.cc[i].as_str())
-        i += 1
-    }
-    if executable {
-        for f in link_path_flags(real.as_str()) {
-            cmd = cmd.arg(f.as_str())
-        }
-        cmd = cmd.arg(input_name).arg("-o").arg(output_name).env("ZERO_AR_DATE", "1")
-        for f in flags {
-            cmd = cmd.arg(f.as_str())
-        }
-    } else {
-        for f in flags {
-            cmd = cmd.arg(f.as_str())
-        }
-        for f in compile_path_flags(tc, real.as_str()) {
-            cmd = cmd.arg(f.as_str())
-        }
-        cmd = cmd.arg("-c").arg(input_name).arg("-o").arg(output_name)
-    }
-    var files = List[Produced].new()
-    files.push(Produced { name: output_name.to_string(), path: "{work}/{output_name}", executable })
-    const what = if executable { "the linker" } else { "the C compiler" }
-    const outputs = produce(mut st, key.as_str(), take cmd, work.as_str(), files[..], what, pins)?
-    Ok(step(kind, key.as_str(), "built", take damaged, start, take outputs))
-}
-
-/// The object compiled from the C file `c_blob`.
-pub fn cc_compile(mut st: Store, c_blob: str, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
-    const flags = cc_flags(p)
-    cc_action(mut st, "cc-compile", c_blob, "program.c", tc, flags[..], "program.o", false, pins)
-}
-
-/// The executable linked from the object `o_blob`.
-pub fn link(mut st: Store, o_blob: str, tc: Toolchain, pins: str) -> Result[Step, Failure] {
-    const flags = link_flags()
-    cc_action(mut st, "link", o_blob, "program.o", tc, flags[..], "program", true, pins)
-}
-
 fn copy_outputs(outputs: [Output]) -> List[Output] {
     var out = List[Output].new()
     for o in outputs {
@@ -406,4 +233,407 @@ fn work_dir(mut st: Store) -> Result[String, Failure] {
         Ok(()) => Ok(dir),
         Err(e) => Err(fail("build store: create {dir}: {e}")),
     }
+}
+
+/// The failure of a tool that exited with `exit`, its diagnostics in
+/// `errors`.
+fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
+    const text = match fs.read_to_string(errors) {
+        Ok(t) => t,
+        Err(_) => String.new(),
+    }
+    const status = match exit.code {
+        Some(c) => c,
+        None => 2,
+    }
+    Failure { message: if text.is_empty() { "{what} failed: {exit}" } else { text }, status }
+}
+
+// ---------------------------------------------------------------- emit-c
+
+/// The names emit-c --units writes besides the units.
+const UNIT_LIST: str = "units"
+const LIBRARY_LIST: str = "libraries"
+const COMMON: str = "common.h"
+
+/// The program as C, from the store or by running the compiler. The step's
+/// outputs are the units in link order, then the common header, the list
+/// of units and the list of libraries.
+pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
+    const start = Instant.now()
+    const key = emit_c_key(g, tc, p)
+    var damaged: String? = None
+    match lookup_and_pin(st, key.as_str(), pins)? {
+        .Hit(m) => return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, ns: start.elapsed_ns(), outputs: m.outputs }),
+        .Miss => {},
+        .Damaged(why) => { damaged = Some(why) },
+    }
+    const lock = match st.lock(key.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, ns: start.elapsed_ns(), outputs: m.outputs })
+    }
+    const work = work_dir(mut st)?
+    const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
+    const _ = remove_dir_all(work.as_str())
+    const outputs = made?
+    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, ns: start.elapsed_ns(), outputs })
+}
+
+fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[List[Output], Failure] {
+    const dir = "{work}/c"
+    const errors = "{work}/stderr"
+    var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--units").arg("--error-format=short")
+    if p.release {
+        cmd = cmd.arg("--release")
+    }
+    // The compiler reports paths relative to its working directory.
+    cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(dir.as_str())
+        .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
+        .current_dir(g.packages[0].dir.as_str())
+    const exit = match cmd.stdin_from("/dev/null").stderr_to(errors.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => return Err(fail("cannot run the compiler: {e}")),
+    }
+    if !exit.success() {
+        return Err(tool_failure(exit, errors.as_str(), "the compiler"))
+    }
+    const list = match fs.read_to_string("{dir}/{UNIT_LIST}".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err(fail("the compiler wrote no unit list: {e}")),
+    }
+    var files = List[Produced].new()
+    for name in lines(list.as_str()) {
+        files.push(Produced { name: name.clone(), path: "{dir}/{name}", executable: false })
+    }
+    for name in [COMMON, UNIT_LIST, LIBRARY_LIST] {
+        files.push(Produced { name: name.to_string(), path: "{dir}/{name}", executable: false })
+    }
+    store_and_publish(mut st, key, files[..], pins)
+}
+
+/// The non-empty lines of `text`.
+pub fn lines(text: str) -> List[String] {
+    var out = List[String].new()
+    for l in text.split("\n") {
+        if !l.is_empty() {
+            out.push(l.to_string())
+        }
+    }
+    out
+}
+
+/// The units emit-c wrote, in link order, and the libraries to link.
+pub fn units_of(c: Step, pins: str) -> Result[(List[String], List[String]), Failure] {
+    var lists = List[List[String]].new()
+    for name in [UNIT_LIST, LIBRARY_LIST] {
+        const blob = match c.output(name) {
+            Some(b) => b,
+            None => return Err(fail("the emit-c result has no `{name}`")),
+        }
+        match fs.read_to_string(pinned(pins, blob).as_str()) {
+            Ok(t) => lists.push(lines(t.as_str())),
+            Err(e) => return Err(fail("cannot read the {name} list: {e}")),
+        }
+    }
+    const libraries = lists.pop().unwrap()
+    const units = lists.pop().unwrap()
+    Ok((units, libraries))
+}
+
+// ------------------------------------------------- C compiler and linker
+
+/// A run of the C compiler, as a store action: the stored inputs it needs
+/// under their own names, its arguments after the compiler's own words,
+/// and the files it writes.
+pub struct Job {
+    kind: String
+    label: String
+    key: String
+    /// (file name in the work directory, blob)
+    inputs: List[(String, String)]
+    args: List[String]
+    link: bool
+    outputs: List[(String, bool)]
+}
+
+fn job_key(kind: str, inputs: [(String, String)], tc: Toolchain, args: [String]) -> String {
+    var iv = Value.array()
+    for i in inputs {
+        var pair = Value.array()
+        pair.push(Value.str(i.0.as_str()))
+        pair.push(Value.str(i.1.as_str()))
+        iv.push(take pair)
+    }
+    var av = Value.array()
+    for a in args {
+        av.push(Value.str(a.as_str()))
+    }
+    var v = Value.object()
+    v.set("schema", Value.Int(KEY_SCHEMA))
+    v.set("kind", Value.str(kind))
+    v.set("inputs", take iv)
+    v.set("cc", Value.str(tc.cc_identity.as_str()))
+    v.set("args", take av)
+    key_of(v)
+}
+
+/// The object file a unit compiles to.
+pub fn object_name(unit: str) -> String {
+    if unit.ends_with(".c") { "{unit[0..unit.len() - 2]}.o" } else { "{unit}.o" }
+}
+
+/// Compiling `unit` (blob `blob`), which includes the common header.
+pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, p: Profile) -> Job {
+    var inputs = List[(String, String)].new()
+    inputs.push((COMMON.to_string(), common.to_string()))
+    inputs.push((unit.to_string(), blob.to_string()))
+    const obj = object_name(unit)
+    var args = cc_flags(p)
+    args.push("-c".to_string())
+    args.push(unit.to_string())
+    args.push("-o".to_string())
+    args.push(obj.clone())
+    const key = job_key("cc-compile", inputs[..], tc, args[..])
+    var outputs = List[(String, bool)].new()
+    outputs.push((obj, false))
+    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, inputs, args, link: false, outputs }
+}
+
+/// Linking the objects, (name, blob) in link order, with the libraries.
+pub fn link_job(objects: [(String, String)], libraries: [String], tc: Toolchain) -> Job {
+    var inputs = List[(String, String)].new()
+    var args = List[String].new()
+    for o in objects {
+        inputs.push((o.0.clone(), o.1.clone()))
+        args.push(o.0.clone())
+    }
+    args.push("-o".to_string())
+    args.push("program".to_string())
+    for l in libraries {
+        args.push("-l{l}")
+    }
+    // The runtime uses <math.h>; glibc keeps it in libm.
+    args.push("-lm".to_string())
+    const key = job_key("link", inputs[..], tc, args[..])
+    var outputs = List[(String, bool)].new()
+    outputs.push(("program".to_string(), true))
+    Job { kind: "link".to_string(), label: String.new(), key, inputs, args, link: true, outputs }
+}
+
+/// A job's C compiler, started in a fresh directory holding its pinned
+/// inputs.
+fn start_job(mut st: Store, j: Job, tc: Toolchain, pins: str) -> Result[(Child, String), Failure] {
+    const work = work_dir(mut st)?
+    const started = spawn_in(work.as_str(), j, tc, pins)
+    match take started {
+        Ok(c) => Ok((c, work)),
+        Err(f) => {
+            const _ = remove_dir_all(work.as_str())
+            Err(f)
+        },
+    }
+}
+
+fn spawn_in(work: str, j: Job, tc: Toolchain, pins: str) -> Result[Child, Failure] {
+    // The tools record the directory's physical path, so map that one.
+    const real = match canonical(work) {
+        Ok(r) => r,
+        Err(e) => return Err(store_error(e)),
+    }
+    // Inputs were pinned when they were found or made, so they stay
+    // readable even if collection evicts their blobs.
+    for i in j.inputs {
+        match hard_link(pinned(pins, i.1.as_str()).as_str(), "{work}/{i.0}".as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(store_error(e)),
+        }
+    }
+    var cmd = Command.new(tc.cc[0].as_str()).current_dir(work)
+    var k: usize = 1
+    while k < tc.cc.len() {
+        cmd = cmd.arg(tc.cc[k].as_str())
+        k += 1
+    }
+    const path_flags = if j.link { link_path_flags(real.as_str()) } else { compile_path_flags(tc, real.as_str()) }
+    for f in path_flags {
+        cmd = cmd.arg(f.as_str())
+    }
+    for a in j.args {
+        cmd = cmd.arg(a.as_str())
+    }
+    if j.link {
+        cmd = cmd.env("ZERO_AR_DATE", "1")
+    }
+    match cmd.stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("{work}/stderr".as_str()).spawn() {
+        Ok(c) => Ok(c),
+        Err(e) => Err(fail("cannot run the C compiler `{tc.cc[0]}`: {e}")),
+    }
+}
+
+/// Where a job stands while `run_jobs` works through them.
+enum State {
+    /// Not started; `true` once another process was seen producing it.
+    Pending(bool),
+    /// Started: its child is `children[slot]`.
+    Running(usize),
+    Done(Step),
+    Failed,
+}
+
+/// What `try_start` found for a pending job.
+enum Start {
+    Found(Step),
+    Busy,
+    Started(Child, ProducerLock, String, String?),
+}
+
+/// Runs the jobs, up to `parallel` at a time, reusing stored results. A
+/// job another process is producing is waited for without blocking the
+/// others. The steps come back in job order. On a failure no new job
+/// starts; the running ones finish, and the first failure is returned.
+pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str) -> Result[List[Step], Failure] {
+    const start = Instant.now()
+    var states = List[State].new()
+    var locks = List[ProducerLock?].new()
+    var works = List[String].new()
+    var damages = List[String?].new()
+    for _ in jobs {
+        states.push(State.Pending(false))
+        locks.push(None)
+        works.push(String.new())
+        damages.push(None)
+    }
+    var children = List[Child].new()
+    var failure: Failure? = None
+    var running: usize = 0
+    var left = jobs.len()
+    while left > 0 && !(failure is Some(_) && running == 0) {
+        var progress = false
+        var i: usize = 0
+        while i < jobs.len() {
+            var seen = false
+            var pending = false
+            if states[i] is .Pending(s) {
+                pending = true
+                seen = s
+            }
+            if pending && failure is None && running < parallel {
+                const next = try_start(mut st, jobs[i], tc, pins, seen, start)
+                match take next {
+                    Ok(.Found(s)) => {
+                        states[i] = State.Done(take s)
+                        left -= 1
+                        progress = true
+                    },
+                    Ok(.Busy) => { states[i] = State.Pending(true) },
+                    Ok(.Started(child, lock, work, damaged)) => {
+                        children.push(take child)
+                        states[i] = State.Running(children.len() - 1)
+                        locks[i] = Some(take lock)
+                        works[i] = take work
+                        damages[i] = take damaged
+                        running += 1
+                        progress = true
+                    },
+                    Err(f) => {
+                        failure = Some(take f)
+                        states[i] = State.Failed
+                        left -= 1
+                    },
+                }
+            }
+            var slot: usize? = None
+            if states[i] is .Running(k) {
+                slot = Some(k)
+            }
+            if slot is Some(k) {
+                const exit = match children[k].try_wait() {
+                    Ok(e) => e,
+                    Err(e) => return Err(fail("waiting for the C compiler: {e}")),
+                }
+                if exit is Some(e) {
+                    running -= 1
+                    left -= 1
+                    progress = true
+                    const finished = finish(mut st, jobs[i], e, works[i].as_str(), pins)
+                    // Released only after the result is published.
+                    locks[i] = None
+                    const _ = remove_dir_all(works[i].as_str())
+                    match take finished {
+                        Ok(outputs) => {
+                            const damaged = std.mem.replace(mut damages[i], None)
+                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, ns: start.elapsed_ns(), outputs })
+                        },
+                        Err(f) => {
+                            states[i] = State.Failed
+                            if failure is None {
+                                failure = Some(take f)
+                            }
+                        },
+                    }
+                }
+            }
+            i += 1
+        }
+        if !progress && left > 0 {
+            sleep_ns(2_000_000)
+        }
+    }
+    if failure is Some(_) {
+        return Err(failure.take_out().unwrap())
+    }
+    var steps = List[Step].new()
+    for s in take states {
+        match take s {
+            .Done(step) => steps.push(take step),
+            _ => unreachable(),
+        }
+    }
+    Ok(steps)
+}
+
+/// A pending job's result from the store, its compiler started, or `Busy`
+/// because another process holds its lock.
+fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, start: Instant) -> Result[Start, Failure] {
+    var damaged: String? = None
+    match lookup_and_pin(st, j.key.as_str(), pins)? {
+        .Hit(m) => return Ok(Start.Found(found_step(j, if seen { "waited" } else { "hit" }, take m.outputs, start))),
+        .Miss => {},
+        .Damaged(why) => { damaged = Some(why) },
+    }
+    const lock = match st.try_lock(j.key.as_str()) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(Start.Busy),
+        Err(e) => return Err(store_error(e)),
+    }
+    if lookup_and_pin(st, j.key.as_str(), pins)? is .Hit(m) {
+        return Ok(Start.Found(found_step(j, "waited", take m.outputs, start)))
+    }
+    const (child, work) = start_job(mut st, j, tc, pins)?
+    Ok(Start.Started(child, lock, work, damaged))
+}
+
+fn found_step(j: Job, outcome: str, take outputs: List[Output], start: Instant) -> Step {
+    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, ns: start.elapsed_ns(), outputs }
+}
+
+fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[Output], Failure] {
+    if !e.success() {
+        const what = if j.link { "the linker".to_string() } else { "the C compiler on {j.label}" }
+        return Err(tool_failure(e, "{work}/stderr".as_str(), what.as_str()))
+    }
+    var files = List[Produced].new()
+    for o in j.outputs {
+        files.push(Produced { name: o.0.clone(), path: "{work}/{o.0}", executable: o.1 })
+    }
+    store_and_publish(mut st, j.key.as_str(), files[..], pins)
+}
+
+/// How many C compilers to run at once.
+pub fn parallelism() -> usize {
+    const n = env.available_parallelism()
+    if n == 0 { 1 } else { n }
 }

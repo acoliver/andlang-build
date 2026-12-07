@@ -392,7 +392,7 @@ fn main() {
     expect(mut k, all_ok(r1), "every build succeeded")
     expect(mut k, count(r1, 0, "built") == 1 && count(r1, 1, "built") == 1 && count(r1, 2, "built") == 1, "each action ran exactly once")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 42")
-    expect(mut k, blobs_in(store.as_str()) == 3, "the store holds three blobs: the C, the object and the program")
+    expect(mut k, blobs_in(store.as_str()) == 5, "the store holds five blobs: the C, the empty header and library list, the unit list, the object and the program")
     const exe0 = metadata("{dirs[0]}/target/andl/debug/app".as_str()).unwrap()
     var one_inode = true
     for d in dirs {

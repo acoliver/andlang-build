@@ -127,3 +127,29 @@ Round 2 now asserts that all 20 isolated stores make the same executable
 bytes as the shared store. Each change now also stores its object, which
 raises the per-change cost from 296 to 524 KiB. After the corrupted
 executable, only `link` reruns: the C and the object are reused.
+
+## The compiler's own build through the store (same day)
+
+`andlang-build build compiler` on a copy of the pinned `compiler/` (150
+source files), with `emit-c --units` (acoliver/andlang#30) and parallel
+unit compiles. M4 Max, on a machine with a load average of 18 to 31 from
+other work, so these are indicative only.
+
+| Build | emit-c | Compiles | Link | Total |
+|---|---|---|---|---:|
+| One unit, before `--units` | 1.3 s | 1 of 15.7 MB, 22.4 s | 0.07 s | 25.3 s |
+| Cold, 169 units | 4.5 s | 169 built, 4.9 s | 0.20 s | 11.4 s |
+| Warm, nothing changed | hit | 169 hit | hit | 0.05 s in the tool |
+| Body edit in `driver.and`, four runs | 1.4 to 1.6 s | 1 built, 168 hit, 0.4 s | 0.13 to 0.15 s | 2.7 to 3.3 s |
+
+Each body edit changed one unit, and the rebuilt compiler printed the
+edited message. The store grew about 4.9 MB per edit: one unit's C, its
+object, and the 4.5 MB executable. The compiler's own driver kept about
+20 MB per version (#17).
+
+`emit-c` reruns in full on every edit and is now most of the edit time.
+That is what #3's interfaces and per-function checking address.
+
+The 20-worktree check passed with three actions per build. Its wall times
+on this run were about twice the earlier ones, at the load above, and are
+not compared.
