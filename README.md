@@ -37,7 +37,7 @@ docs/notes/   working notes: CLI baseline, standard library requests
 | Package | Purpose | State |
 |---|---|---|
 | `sha256` | digests for store keys and blobs | done, NIST vectors |
-| `sys` | files, metadata, directories, links, clones, locks, free space, clocks, cache directory: what std lacks (#25) | fs, time, dirs done; processes next |
+| `sys` | files, metadata, directories, links, clones, locks, free space, clocks, cache directory, processes with cwd, env, redirection, groups, rusage: what std lacks (#25) | fs, time, dirs, processes done |
 | `json`, `toml` | protocol messages, `andlang.toml` | planned |
 
 ## Compiler pin

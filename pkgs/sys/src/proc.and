@@ -1,0 +1,437 @@
+// Child processes with a working directory, an explicit environment,
+// standard streams redirected to files, an optional process group,
+// non-blocking waits and resource usage. std.process lacks these
+// (acoliver/andlang#25).
+//
+// Arrays of C strings (argv, envp) are passed as arrays of addresses
+// (`usize`): the self-hosted compiler cannot yet dereference a pointer to a
+// pointer, and the C ABI is the same.
+
+import std.fs
+import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL}
+
+extern "C" {
+    fn posix_spawnp(pid: *mut i32, file: *u8, actions: *u64, attr: *u64, argv: *usize, envp: *usize) -> i32
+    fn posix_spawn_file_actions_init(actions: *mut u64) -> i32
+    fn posix_spawn_file_actions_destroy(actions: *mut u64) -> i32
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut u64, path: *u8) -> i32
+    fn posix_spawnattr_init(attr: *mut u64) -> i32
+    fn posix_spawnattr_destroy(attr: *mut u64) -> i32
+    fn posix_spawnattr_setflags(attr: *mut u64, flags: i16) -> i32
+    fn posix_spawnattr_setpgroup(attr: *mut u64, group: i32) -> i32
+    fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut u64) -> i32
+    fn kill(pid: i32, signal: i32) -> i32
+}
+
+@cfg(target_os = "macos")
+extern "C" {
+    fn posix_spawn_file_actions_addopen(actions: *mut u64, fd: i32, path: *u8, flags: i32, mode: u16) -> i32
+    fn _NSGetEnviron() -> *usize
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn posix_spawn_file_actions_addopen(actions: *mut u64, fd: i32, path: *u8, flags: i32, mode: u32) -> i32
+}
+
+const O_RDONLY: i32 = 0
+const O_WRONLY: i32 = 1
+@cfg(target_os = "macos")
+const O_CREAT: i32 = 0x200
+@cfg(target_os = "macos")
+const O_TRUNC: i32 = 0x400
+@cfg(target_os = "macos")
+const O_APPEND: i32 = 0x8
+@cfg(target_os = "linux")
+const O_CREAT: i32 = 0x40
+@cfg(target_os = "linux")
+const O_TRUNC: i32 = 0x200
+@cfg(target_os = "linux")
+const O_APPEND: i32 = 0x400
+
+const POSIX_SPAWN_SETPGROUP: i16 = 2
+const WNOHANG: i32 = 1
+
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+
+// struct rusage: ru_utime @0, ru_stime @16 (timeval: seconds, then
+// microseconds in the next 8 bytes), ru_maxrss @32.
+@cfg(target_os = "macos")
+const MAXRSS_UNIT: u64 = 1
+@cfg(target_os = "linux")
+const MAXRSS_UNIT: u64 = 1024
+
+/// The environment this process started with, as `NAME=value` strings.
+@cfg(target_os = "macos")
+pub fn environment() -> List[String] {
+    var out = List[String].new()
+    unsafe {
+        const envp = *_NSGetEnviron() as *usize
+        var i: usize = 0
+        loop {
+            const entry = *envp.add(i)
+            if entry == 0 {
+                break
+            }
+            if CStr.from_ptr(entry as *u8).to_string() is Some(s) {
+                out.push(take s)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+// glibc exposes the environment only as the variable `environ`, which an
+// extern block cannot declare; the kernel's copy has the same contents.
+@cfg(target_os = "linux")
+pub fn environment() -> List[String] {
+    var out = List[String].new()
+    const text = match fs.read_to_string("/proc/self/environ") {
+        Ok(t) => t,
+        Err(_) => return out,
+    }
+    for entry in text.as_str().split("\0") {
+        if !entry.is_empty() {
+            out.push(entry.to_string())
+        }
+    }
+    out
+}
+
+/// How a process ended and what it used.
+pub copy struct Exit {
+    /// The exit status, if it exited.
+    pub code: i32?
+    /// The signal that ended it, if one did.
+    pub signal: i32?
+    pub user_ns: u64
+    pub system_ns: u64
+    /// Peak resident memory in bytes.
+    pub max_rss_bytes: u64
+}
+
+impl Exit {
+    pub fn success(self) -> bool { self.code is Some(0) }
+}
+
+impl Display for Exit {
+    fn fmt(self, mut f: Formatter) -> Result[(), FmtError] {
+        match self.code {
+            Some(c) => f.write_str("exit status {c}"),
+            None => match self.signal {
+                Some(s) => f.write_str("signal {s}"),
+                None => f.write_str("unknown status"),
+            },
+        }
+    }
+}
+
+// A timeval at `at`: seconds, then microseconds (an int on macOS, so only
+// the low 32 bits are meaningful there).
+fn timeval_ns(u: *u64, at: usize) -> u64 {
+    const sec = unsafe { read_i64(u, at) }
+    const usec = unsafe { read_i64(u, at + 8) } & 0xffff_ffff
+    (sec * 1_000_000_000 + usec * 1000) as! u64
+}
+
+fn exit_of(status: i32, usage: [u64; STRUCT_WORDS]) -> Exit {
+    const low = status & 0x7f
+    const u = usage[..].as_ptr()
+    Exit {
+        code: if low == 0 { Some((status >> 8) & 0xff) } else { None },
+        signal: if low != 0 && low != 0x7f { Some(low) } else { None },
+        user_ns: timeval_ns(u, 0),
+        system_ns: timeval_ns(u, 16),
+        max_rss_bytes: (unsafe { read_i64(u, 32) } as! u64) * MAXRSS_UNIT,
+    }
+}
+
+/// A program to run, built up like std.process.Command.
+pub struct Command {
+    program: String
+    args: List[String]
+    dir: String?
+    clear_env: bool
+    env_set: List[(String, String)]
+    env_removed: List[String]
+    stdin: String?
+    stdout: String?
+    stderr: String?
+    append: bool
+    own_group: bool
+}
+
+impl Command {
+    /// Runs `program`, found on PATH if it has no `/`.
+    pub fn new(program: str) -> Command {
+        Command {
+            program: program.to_string(), args: List.new(), dir: None, clear_env: false,
+            env_set: List.new(), env_removed: List.new(), stdin: None, stdout: None, stderr: None,
+            append: false, own_group: false,
+        }
+    }
+
+    pub fn arg(take self, a: str) -> Command {
+        var c = self
+        c.args.push(a.to_string())
+        c
+    }
+
+    pub fn args(take self, list: [String]) -> Command {
+        var c = self
+        for a in list {
+            c.args.push(a.clone())
+        }
+        c
+    }
+
+    /// The child's working directory.
+    pub fn current_dir(take self, dir: str) -> Command {
+        var c = self
+        c.dir = Some(dir.to_string())
+        c
+    }
+
+    /// Starts from an empty environment instead of this process's.
+    pub fn env_clear(take self) -> Command {
+        var c = self
+        c.clear_env = true
+        c
+    }
+
+    pub fn env(take self, name: str, value: str) -> Command {
+        var c = self
+        c.env_set.push((name.to_string(), value.to_string()))
+        c
+    }
+
+    pub fn env_remove(take self, name: str) -> Command {
+        var c = self
+        c.env_removed.push(name.to_string())
+        c
+    }
+
+    /// Reads standard input from `path` (for example `/dev/null`).
+    pub fn stdin_from(take self, path: str) -> Command {
+        var c = self
+        c.stdin = Some(path.to_string())
+        c
+    }
+
+    /// Writes standard output to `path`, replacing it.
+    pub fn stdout_to(take self, path: str) -> Command {
+        var c = self
+        c.stdout = Some(path.to_string())
+        c
+    }
+
+    /// Writes standard error to `path`, replacing it. The same path as
+    /// stdout gives one interleaved file.
+    pub fn stderr_to(take self, path: str) -> Command {
+        var c = self
+        c.stderr = Some(path.to_string())
+        c
+    }
+
+    /// Appends to the output files instead of replacing them.
+    pub fn append_output(take self) -> Command {
+        var c = self
+        c.append = true
+        c
+    }
+
+    /// Puts the child in a new process group, so `Child.kill_group` also
+    /// reaches whatever it starts (a compiler and its C compiler).
+    pub fn own_process_group(take self) -> Command {
+        var c = self
+        c.own_group = true
+        c
+    }
+
+    fn environment_for(self) -> List[String] {
+        var base = if self.clear_env { List[String].new() } else { environment() }
+        var out = List[String].new()
+        for entry in base {
+            const name = match entry.as_str().find("=") {
+                Some(i) => entry.as_str()[0..i],
+                None => entry.as_str(),
+            }
+            var keep = true
+            for r in self.env_removed {
+                if r.as_str() == name {
+                    keep = false
+                }
+            }
+            for kv in self.env_set {
+                if kv.0.as_str() == name {
+                    keep = false
+                }
+            }
+            if keep {
+                out.push(entry.clone())
+            }
+        }
+        for kv in self.env_set {
+            out.push("{kv.0}={kv.1}")
+        }
+        out
+    }
+
+    pub fn spawn(self) -> Result[Child, Error] {
+        var strings = List[CString].new()
+        strings.push(cpath(self.program.as_str(), "spawn")?)
+        for a in self.args {
+            strings.push(cpath(a.as_str(), "spawn {self.program}")?)
+        }
+        const argc = strings.len()
+        for e in self.environment_for() {
+            strings.push(cpath(e.as_str(), "spawn {self.program}")?)
+        }
+        var argv = List[usize].new()
+        var envp = List[usize].new()
+        var k: usize = 0
+        while k < strings.len() {
+            const addr = unsafe { strings[k].as_ptr() as usize }
+            if k < argc { argv.push(addr) } else { envp.push(addr) }
+            k += 1
+        }
+        argv.push(0)
+        envp.push(0)
+
+        var paths = List[CString].new()
+        var actions = [0u64; STRUCT_WORDS]
+        var attr = [0u64; STRUCT_WORDS]
+        var pid: i32 = 0
+        var code: i32 = 0
+        unsafe {
+            posix_spawn_file_actions_init(actions.as_mut_ptr())
+            posix_spawnattr_init(attr.as_mut_ptr())
+        }
+        const out_flags = O_WRONLY | O_CREAT | (if self.append { O_APPEND } else { O_TRUNC })
+        if self.stdin is Some(p) {
+            paths.push(cpath(p.as_str(), "spawn stdin")?)
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 0, paths[paths.len() - 1].as_ptr(), O_RDONLY, 0) }
+        }
+        if code == 0 && self.stdout is Some(p) {
+            paths.push(cpath(p.as_str(), "spawn stdout")?)
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 1, paths[paths.len() - 1].as_ptr(), out_flags, 0o644) }
+        }
+        if code == 0 && self.stderr is Some(p) {
+            paths.push(cpath(p.as_str(), "spawn stderr")?)
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 2, paths[paths.len() - 1].as_ptr(), out_flags, 0o644) }
+        }
+        if code == 0 && self.dir is Some(d) {
+            paths.push(cpath(d.as_str(), "spawn dir")?)
+            code = unsafe { posix_spawn_file_actions_addchdir_np(actions.as_mut_ptr(), paths[paths.len() - 1].as_ptr()) }
+        }
+        if code == 0 && self.own_group {
+            code = unsafe { posix_spawnattr_setflags(attr.as_mut_ptr(), POSIX_SPAWN_SETPGROUP) }
+            if code == 0 {
+                code = unsafe { posix_spawnattr_setpgroup(attr.as_mut_ptr(), 0) }
+            }
+        }
+        if code == 0 {
+            code = unsafe {
+                posix_spawnp(std.ptr.addr_of_mut(mut pid), strings[0].as_ptr(), actions.as_ptr(), attr.as_ptr(), argv[..].as_ptr(), envp[..].as_ptr())
+            }
+        }
+        unsafe {
+            posix_spawn_file_actions_destroy(actions.as_mut_ptr())
+            posix_spawnattr_destroy(attr.as_mut_ptr())
+        }
+        if code != 0 {
+            return Err(Error.new(code, "spawn {self.program}"))
+        }
+        Ok(Child { pid, group: self.own_group, exit: None })
+    }
+
+    /// Runs the program to completion.
+    pub fn status(self) -> Result[Exit, Error] {
+        var child = self.spawn()?
+        child.wait()
+    }
+}
+
+/// A started process. It is not killed or waited for when dropped.
+pub struct Child {
+    pid: i32
+    group: bool
+    exit: Exit?
+}
+
+impl Child {
+    pub fn id(self) -> i32 { self.pid }
+
+    /// The exit, if the process has ended; does not block.
+    pub fn try_wait(mut self) -> Result[Exit?, Error] {
+        if self.exit is Some(e) {
+            return Ok(Some(e))
+        }
+        const r = reap(self.pid, WNOHANG)?
+        if r is Some((_, e)) {
+            self.exit = Some(e)
+        }
+        Ok(self.exit)
+    }
+
+    /// Blocks until the process ends.
+    pub fn wait(mut self) -> Result[Exit, Error] {
+        if self.exit is Some(e) {
+            return Ok(e)
+        }
+        match reap(self.pid, 0)? {
+            Some((_, e)) => {
+                self.exit = Some(e)
+                Ok(e)
+            },
+            None => Err(Error.new(EINVAL, "wait {self.pid}: no status")),
+        }
+    }
+
+    /// Records the exit that `wait_any` reported for this child.
+    pub fn set_exit(mut self, e: Exit) {
+        self.exit = Some(e)
+    }
+
+    /// Sends `signal` to the process, or to its whole group if it was
+    /// started with `own_process_group`.
+    pub fn kill(self, signal: i32) -> Result[(), Error] {
+        if self.exit is Some(_) {
+            return Ok(())
+        }
+        const target = if self.group { -self.pid } else { self.pid }
+        if unsafe { kill(target, signal) } != 0 {
+            return Err(last_error("kill {self.pid}"))
+        }
+        Ok(())
+    }
+}
+
+fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
+    var status: i32 = 0
+    var usage = [0u64; STRUCT_WORDS]
+    loop {
+        const r = unsafe { wait4(pid, std.ptr.addr_of_mut(mut status), options, usage.as_mut_ptr()) }
+        if r > 0 {
+            return Ok(Some((r, exit_of(status, usage))))
+        }
+        if r == 0 {
+            return Ok(None)
+        }
+        if errno() != EINTR {
+            return Err(last_error("wait {pid}"))
+        }
+    }
+}
+
+/// Blocks until any child of this process ends, and returns its process id
+/// and exit. It reaps any child, including ones this module did not start;
+/// pass the result to that child's `set_exit`.
+pub fn wait_any() -> Result[(i32, Exit), Error] {
+    match reap(-1, 0)? {
+        Some(r) => Ok(r),
+        None => Err(Error.new(EINVAL, "wait: no status")),
+    }
+}

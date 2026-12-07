@@ -7,6 +7,7 @@ import std.path
 import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all}
 import sys.time.{Instant, wall_ns}
 import sys.dirs.{cache_dir_for}
+import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
 
 fn main() {}
 
@@ -234,4 +235,129 @@ fn remove_dir_all_removes_tree_not_link_targets() {
     assert(fs.exists(kept.as_str()).unwrap())
     remove_dir_all(d.as_str()).unwrap()
     remove_dir_all(outside.as_str()).unwrap()
+}
+
+fn sh(script: str) -> Command {
+    Command.new("/bin/sh").arg("-c").arg(script)
+}
+
+fn text_of(path: str) -> String {
+    fs.read_to_string(path).unwrap()
+}
+
+@test
+fn exit_codes_and_signals() {
+    const e = sh("exit 3").status().unwrap()
+    assert(e.code is Some(3))
+    assert(!e.success())
+    assert(sh("true").status().unwrap().success())
+    const k = sh("kill -TERM $$").status().unwrap()
+    assert(k.code is None)
+    assert(k.signal is Some(15))
+    assert_eq("{k}", "signal 15")
+}
+
+@test
+fn missing_program_is_an_error() {
+    match Command.new("/nonexistent/andlang-sys-tool").spawn() {
+        Ok(_) => panic("spawned a missing program"),
+        Err(e) => assert(e.is_not_found()),
+    }
+}
+
+@test
+fn working_directory_and_output_file() {
+    const d = scratch("cwd")
+    write_bytes(p(d.as_str(), "marker").as_str(), [0u8][..]).unwrap()
+    const out = p(d.as_str(), "out.txt")
+    const e = sh("ls; echo err >&2").current_dir(d.as_str()).stdout_to(out.as_str()).stderr_to(out.as_str()).append_output().status().unwrap()
+    assert(e.success())
+    const t = text_of(out.as_str())
+    assert(t.as_str().contains("marker"))
+    assert(t.as_str().contains("err"))
+}
+
+@test
+fn environment_is_explicit() {
+    const d = scratch("env")
+    const out = p(d.as_str(), "out")
+    sh("test -n \"$HOME\" && echo \"$A:set\" || echo \"$A:unset\"").env_clear().env("A", "1").stdout_to(out.as_str()).status().unwrap()
+    assert_eq(text_of(out.as_str()), "1:unset\n")
+    sh("test -n \"$HOME\" && echo \"set:$B\" || echo \"unset:$B\"").env_remove("HOME").env("B", "x=y").stdout_to(out.as_str()).status().unwrap()
+    assert_eq(text_of(out.as_str()), "unset:x=y\n")
+    var has_path = false
+    for e in environment() {
+        if e.as_str().starts_with("PATH=") {
+            has_path = true
+        }
+    }
+    assert(has_path)
+}
+
+@test
+fn try_wait_does_not_block_and_kill_ends_child() {
+    var c = sh("sleep 30").stdin_from("/dev/null").spawn().unwrap()
+    assert(c.try_wait().unwrap() is None)
+    c.kill(SIGKILL).unwrap()
+    const e = c.wait().unwrap()
+    assert(e.signal is Some(9))
+    assert(c.try_wait().unwrap().unwrap().signal is Some(9))
+}
+
+@test
+fn group_kill_reaches_grandchildren() {
+    const d = scratch("group")
+    const pidfile = p(d.as_str(), "pid")
+    var c = sh("sleep 30 & echo $! > \"$1\"; wait").arg("sh").arg(pidfile.as_str()).own_process_group().spawn().unwrap()
+    var tries = 0
+    while !fs.exists(pidfile.as_str()).unwrap() || text_of(pidfile.as_str()).is_empty() {
+        sh("sleep 0.05").status().unwrap()
+        tries += 1
+        assert(tries < 200)
+    }
+    const grandchild = text_of(pidfile.as_str()).as_str().trim().to_string()
+    c.kill(SIGKILL).unwrap()
+    assert(c.wait().unwrap().signal is Some(9))
+    // The orphaned sleep is reaped by init shortly after it dies.
+    var gone = false
+    var n = 0
+    while !gone && n < 100 {
+        gone = !sh("kill -0 \"$1\" 2>/dev/null").arg("sh").arg(grandchild.as_str()).status().unwrap().success()
+        if !gone {
+            sh("sleep 0.05").status().unwrap()
+        }
+        n += 1
+    }
+    assert(gone)
+}
+
+@test
+fn wait_any_reports_each_child() {
+    var a = sh("exit 1").spawn().unwrap()
+    var b = sh("exit 2").spawn().unwrap()
+    var seen = 0
+    var k = 0
+    while k < 2 {
+        const (pid, e) = wait_any().unwrap()
+        if pid == a.id() {
+            assert(e.code is Some(1))
+            a.set_exit(e)
+            seen += 1
+        } else if pid == b.id() {
+            assert(e.code is Some(2))
+            b.set_exit(e)
+            seen += 10
+        }
+        k += 1
+    }
+    assert_eq(seen, 11)
+    assert(a.wait().unwrap().code is Some(1))
+}
+
+@test
+fn resource_usage_is_reported() {
+    const e = sh("i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done").status().unwrap()
+    assert(e.success())
+    assert(e.user_ns + e.system_ns > 0)
+    assert(e.max_rss_bytes > 100_000)
 }
