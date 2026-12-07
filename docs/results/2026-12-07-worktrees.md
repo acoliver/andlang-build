@@ -153,3 +153,30 @@ That is what #3's interfaces and per-function checking address.
 The 20-worktree check passed with three actions per build. Its wall times
 on this run were about twice the earlier ones, at the load above, and are
 not compared.
+
+## Store size for the compiler's own builds
+
+Same copy of `compiler/`, one store, measured with `du -sk`. Sizes do not
+depend on machine load.
+
+| After | Store | Added |
+|---|---:|---:|
+| Debug build, cold | 47.4 MiB | |
+| Release build of the same source | 77.3 MiB | 29.9 MiB |
+| 10 body edits in `driver.and`, debug | 124.8 MiB | 4.7 MiB each |
+| 1 new function in `driver.and`, debug | 172.1 MiB | 47.3 MiB |
+
+For comparison, the compiler's own `andlang build` cache was 46.8 MiB cold
+and 94.1 MiB after the same 10 body edits, also about 4.7 MiB each. It
+keeps a linked executable per version, as this store does. The store
+adds sharing across directories, worktrees and concurrent builds, and a
+size bound.
+
+The new function cost a whole cold build because 160 of 169 units
+changed. With the instance numbers in symbol names normalized, only 1
+unit differs: generic instances are named by their index in the
+compiler's function table, so a new declaration renames every later one.
+Filed as acoliver/andlang#31.
+
+At these sizes the default 10 GiB cap holds about 2,000 body edits of the
+compiler, or about 200 declaration-adding edits until #31 is fixed.
