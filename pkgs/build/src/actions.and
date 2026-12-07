@@ -44,12 +44,24 @@ pub struct Step {
     pub outcome: String
     /// Why a stored result could not be used, if one existed.
     pub damaged: String?
-    pub ns: u64
+    /// Offsets from the start of the build: when the build asked for the
+    /// action, when its tool started (after waiting for a producer lock or
+    /// a job slot; equal to `end_ns` for a stored result), and when it
+    /// finished.
+    pub asked_ns: u64
+    pub begin_ns: u64
+    pub end_ns: u64
     /// The outputs, in order.
     pub outputs: List[Output]
 }
 
 impl Step {
+    /// How long the tool ran; zero-ish for a stored result.
+    pub fn ns(self) -> u64 { self.end_ns - self.begin_ns }
+
+    /// How long the action waited before its tool started.
+    pub fn wait_ns(self) -> u64 { self.begin_ns - self.asked_ns }
+
     /// The blob of the output named `name`.
     pub fn output(self, name: str) -> str? {
         for o in self.outputs {
@@ -275,12 +287,15 @@ const COMMON: str = "common.h"
 /// The program as C, from the store or by running the compiler. The step's
 /// outputs are the units in link order, then the common header, the list
 /// of units and the list of libraries.
-pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> Result[Step, Failure] {
-    const start = Instant.now()
+pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant) -> Result[Step, Failure] {
+    const asked = origin.elapsed_ns()
     const key = emit_c_key(g, tc, p)
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
-        .Hit(m) => return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, ns: start.elapsed_ns(), outputs: m.outputs }),
+        .Hit(m) => {
+            const now = origin.elapsed_ns()
+            return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs: m.outputs })
+        },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
     }
@@ -289,14 +304,16 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str) -> 
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
-        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, ns: start.elapsed_ns(), outputs: m.outputs })
+        const now = origin.elapsed_ns()
+        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs: m.outputs })
     }
     const slot = wait_for_slot(st)?
+    const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const outputs = made?
-    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, ns: start.elapsed_ns(), outputs })
+    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), outputs })
 }
 
 fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[List[Output], Failure] {
@@ -539,8 +556,9 @@ enum Start {
 /// job another process is producing is waited for without blocking the
 /// others. The steps come back in job order. On a failure no new job
 /// starts; the running ones finish, and the first failure is returned.
-pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str) -> Result[List[Step], Failure] {
-    const start = Instant.now()
+pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant) -> Result[List[Step], Failure] {
+    const asked = origin.elapsed_ns()
+    var begins = List[u64].new()
     var states = List[State].new()
     var locks = List[ProducerLock?].new()
     var works = List[String].new()
@@ -552,6 +570,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
         locks.push(None)
         works.push(String.new())
         damages.push(None)
+        begins.push(0)
     }
     var children = List[Child].new()
     var failure: Failure? = None
@@ -577,7 +596,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                 }
             }
             if pending && failure is None && running < parallel {
-                const next = try_start(mut st, jobs[i], tc, pins, seen, start, slot is Some(_))
+                const next = try_start(mut st, jobs[i], tc, pins, seen, origin, asked, slot is Some(_))
                 match take next {
                     Ok(.Found(s)) => {
                         states[i] = State.Done(take s)
@@ -588,6 +607,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     Ok(.Waiting) => {},
                     Ok(.Started(child, lock, work, damaged)) => {
                         slots[i] = take slot
+                        begins[i] = origin.elapsed_ns()
                         children.push(take child)
                         states[i] = State.Running(children.len() - 1)
                         locks[i] = Some(take lock)
@@ -624,7 +644,7 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
                     match take finished {
                         Ok(outputs) => {
                             const damaged = std.mem.replace(mut damages[i], None)
-                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, ns: start.elapsed_ns(), outputs })
+                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begins[i], end_ns: origin.elapsed_ns(), outputs })
                         },
                         Err(f) => {
                             states[i] = State.Failed
@@ -656,10 +676,10 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
 
 /// A pending job's result from the store, its compiler started, or `Busy`
 /// because another process holds its lock.
-fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, start: Instant, have_slot: bool) -> Result[Start, Failure] {
+fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, origin: Instant, asked: u64, have_slot: bool) -> Result[Start, Failure] {
     var damaged: String? = None
     match lookup_and_pin(st, j.key.as_str(), pins)? {
-        .Hit(m) => return Ok(Start.Found(found_step(j, if seen { "waited" } else { "hit" }, take m.outputs, start))),
+        .Hit(m) => return Ok(Start.Found(found_step(j, if seen { "waited" } else { "hit" }, take m.outputs, origin, asked))),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
     }
@@ -672,14 +692,15 @@ fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, start:
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, j.key.as_str(), pins)? is .Hit(m) {
-        return Ok(Start.Found(found_step(j, "waited", take m.outputs, start)))
+        return Ok(Start.Found(found_step(j, "waited", take m.outputs, origin, asked)))
     }
     const (child, work) = start_job(mut st, j, tc, pins)?
     Ok(Start.Started(child, lock, work, damaged))
 }
 
-fn found_step(j: Job, outcome: str, take outputs: List[Output], start: Instant) -> Step {
-    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, ns: start.elapsed_ns(), outputs }
+fn found_step(j: Job, outcome: str, take outputs: List[Output], origin: Instant, asked: u64) -> Step {
+    const now = origin.elapsed_ns()
+    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, outputs }
 }
 
 fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[Output], Failure] {

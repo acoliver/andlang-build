@@ -14,6 +14,7 @@ import std.fs
 import std.process
 import sys.proc.{Command, Exit}
 import sys.fs.{set_permissions, remove_dir_all}
+import json.{Value, parse}
 
 struct Ran {
     status: String
@@ -77,6 +78,32 @@ fn write(p: str, text: str) {
 
 /// The lock for the workspace fixture.
 const LOCK: str = "# Written by andlang-build: the package graph this workspace resolves to.\n# Commit it. It changes only when a manifest changes the graph.\nversion = 1\n\n[package.\"app\"]\nname = \"app\"\nsource = \"path\"\ndependencies = {{ \"util\" = \"util\" }}\n\n[package.\"legacy\"]\nname = \"legacy\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"vendor/base\" }}\n\n[package.\"shared/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n\n[package.\"tools/fmt\"]\nname = \"fmt\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\", \"u\" = \"util\" }}\n\n[package.\"util\"]\nname = \"util\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\" }}\n\n[package.\"vendor/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n"
+
+/// Rows of the `--timings` table whose outcome is `outcome`, or every row
+/// for "".
+fn table_rows(err: str, outcome: str) -> usize {
+    var n: usize = 0
+    var in_table = false
+    for line in err.lines() {
+        if line == "    start    wait    time  outcome  action" {
+            in_table = true
+            continue
+        }
+        if !in_table {
+            continue
+        }
+        // "  SSS.SSSs WWW.WWWs TTT.TTTs  outcome  action"
+        if line.len() < 27 || !line.starts_with("  ") || !line[2..9].trim().ends_with("s") {
+            in_table = false
+            continue
+        }
+        const word = line[27..line.len()].trim_start()
+        if outcome.is_empty() || word.starts_with("{outcome} ".as_str()) {
+            n += 1
+        }
+    }
+    n
+}
 
 struct Golden {
     args: List[String]
@@ -405,6 +432,47 @@ fn main() {
     const rel = via(c, strs(["build", "--release"][..])[..], hello.as_str(), null)
     const cr = via(c, strs(["clean", "--release"][..])[..], hello.as_str(), null)
     expect(mut failed, rel.status == "exit status 0" && cr.status == "exit status 0" && !fs.exists("{hello}/target/andl/release".as_str()).unwrap() && fs.exists("{hello}/target/andl/debug/hello".as_str()).unwrap(), "clean --release keeps the debug outputs")
+
+    println("7. --timings and the trace")
+    const timed = "{made}/timed"
+    const _ = via(c, strs(["new", "timed"][..])[..], made.as_str(), null)
+    // A body no other test builds, so the first build runs every tool.
+    write("{timed}/src/main.and".as_str(), "fn main() {{\n    println(\"timed {s}\")\n}}\n".as_str())
+    const cold = via(c, strs(["build", "--timings"][..])[..], timed.as_str(), null)
+    expect(mut failed, cold.status == "exit status 0" && cold.err.as_str().contains("timings    ") && cold.err.as_str().contains("\n  emit-c     ") && cold.err.as_str().contains("\n  cc-compile ") && cold.err.as_str().contains("\n  link       ") && cold.err.as_str().contains("    start    wait    time  outcome  action\n"), "build --timings reports inputs, tools, each phase, and a table of actions")
+    const (rows, built_rows) = (table_rows(cold.err.as_str(), ""), table_rows(cold.err.as_str(), "built"))
+    const trace_text = fs.read_to_string("{timed}/target/andl/debug/build.json".as_str()).unwrap()
+    var trace = parse(trace_text.as_str()).unwrap()
+    const steps_value = trace.take_member("steps").unwrap()
+    const steps = steps_value.as_array().unwrap()
+    expect(mut failed, rows == steps.len() && built_rows == steps.len() && steps.len() >= 3, "one row per action, all built on the first build: {rows} rows, {steps.len()} actions")
+    expect(mut failed, trace.get("schema").unwrap().as_i64() == Some(2), "build.json is schema 2")
+    const total = trace.get("total_ns").unwrap().as_i64().unwrap()
+    var ordered = true
+    var ran = true
+    for st in steps {
+        const (a, b, e) = (st.get("asked_ns").unwrap().as_i64().unwrap(), st.get("begin_ns").unwrap().as_i64().unwrap(), st.get("end_ns").unwrap().as_i64().unwrap())
+        if !(a <= b && b <= e && e <= total) {
+            ordered = false
+        }
+        if e <= b {
+            ran = false
+        }
+    }
+    expect(mut failed, ordered, "every action was asked for, started and finished in that order, within the build")
+    expect(mut failed, ran, "every built action took time between its start and end")
+    const warm = via(c, strs(["build", "--timings"][..])[..], timed.as_str(), null)
+    const warm_text = fs.read_to_string("{timed}/target/andl/debug/build.json".as_str()).unwrap()
+    var warm_trace = parse(warm_text.as_str()).unwrap()
+    const warm_value = warm_trace.take_member("steps").unwrap()
+    const warm_steps = warm_value.as_array().unwrap()
+    var instant = true
+    for st in warm_steps {
+        if st.get("outcome").unwrap().as_str() != Some("hit") || st.get("begin_ns").unwrap().as_i64() != st.get("end_ns").unwrap().as_i64() {
+            instant = false
+        }
+    }
+    expect(mut failed, table_rows(warm.err.as_str(), "hit") == rows && instant, "a warm build: every row a hit, each stored result starting and ending together")
 
     if failed == 0 {
         println("\nall expectations met")

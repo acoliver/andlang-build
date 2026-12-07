@@ -66,9 +66,33 @@ stored.
 The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,
 replacing any previous view by rename. Across filesystems it is cloned,
 then copied; a copy is reported because its bytes belong to the worktree.
-`build.json` beside it records the store, every action's key, outcome,
-time and output blobs, and how the view was made. `andlang-build explain`
+`build.json` beside it records the store, every action's key, outcome
+and output blobs, and how the view was made. `andlang-build explain`
 prints it.
+
+Each action carries three offsets from the start of the build (schema 2):
+
+- **`asked_ns`:** when the build asked for it.
+- **`begin_ns`:** when its tool started, after waiting for a producer lock
+  or a job slot. For a stored result this equals `end_ns`.
+- **`end_ns`:** when it finished.
+
+Schema 1 had a single `ns`. For parallel compiles that was the time from
+the batch's start to the unit's end, so the summary line overstated each
+unit's own time. The summary now shows `end_ns - begin_ns`.
+
+`build --timings`, `run --timings` and `test --timings` print where the
+time went:
+
+- **Totals:** inputs, tool identification, and each phase. For compiles
+  this includes how many ran at once on average and the longest wait for
+  a slot.
+- **Per action:** one row each, in start order, with start, wait and run
+  time.
+
+On the compiler itself (171 units, 6.1 s cold, machine load not
+controlled), an average of 8.4 compiles ran at once, and the longest wait
+for a job slot was 4.2 s. A warm build took 0.126 s from start to program.
 
 ## Known limits of v0
 

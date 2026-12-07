@@ -40,7 +40,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences}
 import build.deps.{tree, duplicates, named, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -66,6 +66,8 @@ struct Options {
     locked: bool
     /// `new --lib`, `init --lib`.
     lib: bool
+    /// `--timings`: after building, how the time was spent.
+    timings: bool
     /// `new --name NAME`, `init --name NAME`.
     name: String?
     /// Whether a directory was given.
@@ -81,7 +83,7 @@ fn with_package(o: Options, dir: str) -> Options {
         },
         package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
-        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true,
+        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings,
     }
 }
 
@@ -90,7 +92,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
-        lib: false, name: None, package_given: false,
+        lib: false, name: None, package_given: false, timings: false,
     }
     var have_package = false
     var k: usize = 1
@@ -113,6 +115,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             }
             o.target = Some(args[k].clone())
             k += 1
+        } else if a == "--timings" {
+            o.timings = true
         } else if a == "--lib" {
             o.lib = true
         } else if a == "--name" {
@@ -222,7 +226,7 @@ fn show_step(s: Step) {
     while line.len() < 19 {
         line.push(' ')
     }
-    line.push_str("{seconds(s.ns)}  {s.key.as_str()[0..12]}")
+    line.push_str("{seconds(s.ns())}  {s.key.as_str()[0..12]}")
     if s.outputs.len() <= 4 {
         for o in s.outputs {
             line.push_str("  {o.name} {o.size} bytes")
@@ -241,7 +245,7 @@ fn show_step(s: Step) {
 }
 
 /// One line for many compiles: how many were built, waited for and hit,
-/// and the time until the last one finished.
+/// and the time from asking for them until the last one finished.
 fn show_compiles(steps: [Step]) {
     if steps.len() == 1 {
         show_step(steps[0])
@@ -257,14 +261,110 @@ fn show_compiles(steps: [Step]) {
             "waited" => { waited += 1 },
             _ => { hit += 1 },
         }
-        if s.ns > ns {
-            ns = s.ns
+        if s.end_ns - s.asked_ns > ns {
+            ns = s.end_ns - s.asked_ns
         }
         if s.damaged is Some(why) {
             eprintln("cc-compile {s.label}: stored result unusable: {why}")
         }
     }
     eprintln("cc-compile {steps.len()} units: {built} built, {waited} waited, {hit} hit  {seconds(ns)}")
+}
+
+fn padded(s: str, width: usize) -> String {
+    var out = s.to_string()
+    while out.len() < width {
+        out.push(' ')
+    }
+    out
+}
+
+fn right(s: str, width: usize) -> String {
+    var out = String.new()
+    var n = s.len()
+    while n < width {
+        out.push(' ')
+        n += 1
+    }
+    out.push_str(s)
+    out
+}
+
+/// `--timings`: where the build's time went, then every action in the
+/// order its tool started. Times are from the start of the build; `wait`
+/// is time spent waiting for a producer lock or a job slot.
+fn show_timings(steps: [Step], total_ns: u64, inputs_ns: u64, tools_ns: u64, tool_parts: [u64]) {
+    eprintln("timings    {seconds(total_ns)} from start to program")
+    eprintln("  inputs     {seconds(inputs_ns)}")
+    const (compiler, std_ns, runtime, cc) = (seconds(tool_parts[0]), seconds(tool_parts[1]), seconds(tool_parts[2]), seconds(tool_parts[3]))
+    eprintln("  tools      {seconds(tools_ns)}  compiler {compiler}, std {std_ns}, runtime {runtime}, cc {cc}")
+    var phases = ["emit-c", "cc-compile", "link"]
+    for kind in phases {
+        var count = 0
+        var built = 0
+        var asked: u64 = 0
+        var end: u64 = 0
+        var busy: u64 = 0
+        var longest_wait: u64 = 0
+        for s in steps {
+            if s.kind.as_str() != kind {
+                continue
+            }
+            if count == 0 || s.asked_ns < asked {
+                asked = s.asked_ns
+            }
+            if s.end_ns > end {
+                end = s.end_ns
+            }
+            if s.outcome.as_str() == "built" {
+                built += 1
+                busy += s.ns()
+                if s.wait_ns() > longest_wait {
+                    longest_wait = s.wait_ns()
+                }
+            }
+            count += 1
+        }
+        if count == 0 {
+            continue
+        }
+        const span = end - asked
+        const name = padded(kind, 10)
+        var line = "  {name} {seconds(span)}  {count} actions, {built} built"
+        if built > 1 && span > 0 {
+            // Average number of tools running at once, in tenths.
+            const tenths = busy * 10 / span
+            line.push_str(", {tenths / 10}.{tenths % 10} running on average")
+        }
+        // Under a millisecond rounds to 0.000s: not worth a mention.
+        if longest_wait >= 1_000_000 {
+            line.push_str(", longest wait {seconds(longest_wait)}")
+        }
+        eprintln(line)
+    }
+    var order = List[usize].new()
+    for k in 0..steps.len() {
+        order.push(k)
+    }
+    var i: usize = 1
+    while i < order.len() {
+        var j = i
+        while j > 0 && steps[order[j]].begin_ns < steps[order[j - 1]].begin_ns {
+            order.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    eprintln("    start    wait    time  outcome  action")
+    for k in order {
+        ref s = steps[k]
+        const label = if s.label.is_empty() { s.kind.clone() } else { "{s.kind} {s.label}" }
+        const at = right(seconds(s.begin_ns).as_str(), 7)
+        const wait = right(seconds(s.wait_ns()).as_str(), 7)
+        const took = right(seconds(s.ns()).as_str(), 7)
+        const outcome = padded(s.outcome.as_str(), 7)
+        eprintln("  {at} {wait} {took}  {outcome}  {label}")
+    }
 }
 
 fn step_json(s: Step) -> Value {
@@ -285,7 +385,9 @@ fn step_json(s: Step) -> Value {
         Some(why) => Value.str(why.as_str()),
         None => Value.Null,
     })
-    v.set("ns", Value.Int(s.ns as! i64))
+    v.set("asked_ns", Value.Int(s.asked_ns as! i64))
+    v.set("begin_ns", Value.Int(s.begin_ns as! i64))
+    v.set("end_ns", Value.Int(s.end_ns as! i64))
     v.set("outputs", take outputs)
     v
 }
@@ -305,9 +407,9 @@ struct Ran {
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str) -> Result[Ran, Failure] {
+fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant) -> Result[Ran, Failure] {
     var steps = List[Step].new()
-    const c = emit_c(mut st, g, tc, p, pins)?
+    const c = emit_c(mut st, g, tc, p, pins, origin)?
     show_step(c)
     const u = units_of(c, pins)?
     const common = c.output("common.h").unwrap().to_string()
@@ -316,7 +418,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..]))
     }
     steps.push(take c)
-    const compiled = run_jobs(mut st, compiles[..], tc, parallelism(), pins)?
+    const compiled = run_jobs(mut st, compiles[..], tc, parallelism(), pins, origin)?
     show_compiles(compiled[..])
     var objects = List[(String, String)].new()
     for s in compiled {
@@ -327,7 +429,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     }
     var links = List[Job].new()
     links.push(link_job(objects[..], u.ldflags[..], tc))
-    var linked = run_jobs(mut st, links[..], tc, 1, pins)?
+    var linked = run_jobs(mut st, links[..], tc, 1, pins, origin)?
     const l = linked.pop().unwrap()
     show_step(l)
     const made = match materialize(pinned(pins, l.outputs[0].digest.as_str()).as_str(), exe) {
@@ -403,7 +505,7 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
-    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str())
+    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start)
     const _ = remove_dir_all(pins.as_str())
     const done = match take ran {
         Ok(r) => r,
@@ -414,7 +516,9 @@ fn build(o: Options) -> Result[String, i32] {
         step_values.push(step_json(s))
     }
     var trace = Value.object()
-    trace.set("schema", Value.Int(1))
+    // Schema 2: steps carry asked_ns, begin_ns and end_ns, offsets from
+    // the start of the build, in place of schema 1's ns.
+    trace.set("schema", Value.Int(2))
     trace.set("store", Value.str(st.root()))
     trace.set("profile", Value.str(p.name()))
     trace.set("finished_ns", Value.Int(wall_ns()))
@@ -437,6 +541,9 @@ fn build(o: Options) -> Result[String, i32] {
             eprintln("andlang-build: cannot write {dir}/build.json: {e}")
             return Err(2)
         },
+    }
+    if o.timings {
+        show_timings(done.steps[..], start.elapsed_ns(), graph_ns, tc_ns, tc.timings[..])
     }
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
