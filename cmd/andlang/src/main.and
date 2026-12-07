@@ -20,6 +20,7 @@
 //                                           with andlang.toml: that package
 //                                           or workspace, through the store
 //   andlang metadata|tree|why ...           the workspace and its graph
+//   andlang new|init|clean ...            packages and their local outputs
 //   andlang cache SUBCOMMAND ...            the shared store
 //   andlang --version                       versions of the installed tools
 //   andlang NAME ...                        PREFIX/lib/andlang/andlang-NAME,
@@ -46,7 +47,7 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 4] = ["cache", "metadata", "tree", "why"]
+const OWN_COMMANDS: [str; 7] = ["cache", "metadata", "tree", "why", "new", "init", "clean"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.

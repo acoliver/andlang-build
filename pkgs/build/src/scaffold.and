@@ -1,0 +1,201 @@
+// `new` and `init` (acoliver/andlang#19, part B): a package that builds,
+// runs and tests as created.
+//
+// `new DIR` makes DIR, which must not exist, by writing the package into a
+// fresh directory beside it and renaming that into place, so a failure
+// leaves nothing behind. `init DIR` adds a package to an existing
+// directory: it refuses one that already has andlang.toml, keeps an
+// existing src/main.and or src/lib.and, and writes each file only if it is
+// absent, removing what it wrote if a later file fails.
+
+import std.fs
+import std.process
+import sys.fs.{File, metadata, remove_dir_all}
+
+/// Reserved words of the language (compiler/src/token.and `keyword`) and
+/// `std`: a package is imported by its name, so the name must be an
+/// identifier that is not one of these.
+const RESERVED: [str; 41] = [
+    "as", "asm", "break", "comptime", "const", "continue", "copy", "defer", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "import", "in", "is", "loop", "match", "mut",
+    "pkg", "pub", "ref", "return", "self", "Self", "static", "struct", "take", "trait", "true",
+    "type", "unsafe", "var", "where", "while", "std", "andlang",
+]
+
+/// Whether `name` can name a package: lowercase ASCII letters, digits and
+/// `_`, starting with a letter, and not reserved.
+pub fn check_name(name: str) -> Result[(), String] {
+    if name.is_empty() {
+        return Err("a package name cannot be empty".to_string())
+    }
+    var first = true
+    for b in name.bytes() {
+        const letter = b >= 0x61 && b <= 0x7a
+        const digit = b >= 0x30 && b <= 0x39
+        if first && !letter {
+            return Err("`{name}` cannot name a package: it must start with a lowercase letter")
+        }
+        if !letter && !digit && b != 0x5f {
+            return Err("`{name}` cannot name a package: use lowercase letters, digits and `_`")
+        }
+        first = false
+    }
+    for r in RESERVED {
+        if r == name {
+            return Err("`{name}` cannot name a package: it is reserved")
+        }
+    }
+    Ok(())
+}
+
+pub fn manifest(name: str) -> String {
+    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+}
+
+const MAIN: str = "fn greeting() -> String {{\n    \"Hello, world!\".to_string()\n}}\n\nfn main() {{\n    println(\"{{greeting()}}\")\n}}\n\n@test\nfn greets_the_world() {{\n    assert_eq(greeting(), \"Hello, world!\".to_string())\n}}\n"
+
+const LIB: str = "/// The sum of `a` and `b`.\npub fn add(a: i32, b: i32) -> i32 {{\n    a + b\n}}\n\n@test\nfn adds() {{\n    assert_eq(add(2, 2), 4)\n}}\n"
+
+const GITIGNORE: str = "/target/\n"
+
+fn exists(p: str) -> bool {
+    match metadata(p) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn last_component(dir: str) -> str {
+    var start: usize = 0
+    var i: usize = 0
+    for b in dir.bytes() {
+        if b == 0x2f && i + 1 < dir.len() {
+            start = i + 1
+        }
+        i += 1
+    }
+    var end = dir.len()
+    if end > 1 && dir.ends_with("/") {
+        end -= 1
+    }
+    dir[start..end]
+}
+
+/// The package name for `dir`: `name` if given, else the directory's last
+/// component, checked either way.
+pub fn name_for(dir: str, name: str?) -> Result[String, String] {
+    const n = match name {
+        Some(n) => n.to_string(),
+        None => last_component(dir).to_string(),
+    }
+    match check_name(n.as_str()) {
+        Ok(()) => Ok(n),
+        Err(e) => if name is None {
+            Err("{e}; choose a name with --name")
+        } else {
+            Err(e)
+        },
+    }
+}
+
+fn files(name: str, lib: bool) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    out.push(("andlang.toml".to_string(), manifest(name)))
+    if lib {
+        out.push(("src/lib.and".to_string(), LIB.to_string()))
+    } else {
+        out.push(("src/main.and".to_string(), MAIN.to_string()))
+    }
+    out.push((".gitignore".to_string(), GITIGNORE.to_string()))
+    out
+}
+
+fn write_new(path: str, text: str) -> Result[(), String] {
+    var f = match File.create_new(path) {
+        Ok(f) => f,
+        Err(e) => return Err("{path}: {e}"),
+    }
+    match f.write_str(text) {
+        Ok(()) => {},
+        Err(e) => return Err("{path}: {e}"),
+    }
+    match f.close() {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{path}: {e}"),
+    }
+}
+
+/// `new`: the package `name` in `dir`, which must not exist. The files it
+/// wrote, relative to `dir`.
+pub fn create(dir: str, name: str, lib: bool) -> Result[List[String], String] {
+    if exists(dir) {
+        return Err("{dir} already exists; use `init` to add a package to an existing directory")
+    }
+    const stage = "{dir}.new{process.id()}"
+    var written = List[String].new()
+    var failure: String? = None
+    match fs.create_dir_all("{stage}/src".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot create {stage}: {e}"),
+    }
+    for f in files(name, lib) {
+        if failure is None {
+            match write_new("{stage}/{f.0}".as_str(), f.1.as_str()) {
+                Ok(()) => written.push(f.0.clone()),
+                Err(e) => { failure = Some(e) },
+            }
+        }
+    }
+    if failure is None {
+        match fs.rename(stage.as_str(), dir) {
+            Ok(()) => return Ok(written),
+            Err(e) => { failure = Some("cannot create {dir}: {e}") },
+        }
+    }
+    const _ = remove_dir_all(stage.as_str())
+    Err(failure.unwrap())
+}
+
+/// `init`: the package `name` in the existing directory `dir`. Keeps a
+/// source entry that is already there. The files it wrote, relative to
+/// `dir`.
+pub fn init(dir: str, name: str, lib: bool) -> Result[List[String], String] {
+    if !exists(dir) {
+        return Err("{dir} does not exist; use `new` to create it")
+    }
+    if exists("{dir}/andlang.toml".as_str()) {
+        return Err("{dir}/andlang.toml already exists; init does not replace a manifest")
+    }
+    const has_entry = exists("{dir}/src/main.and".as_str()) || exists("{dir}/src/lib.and".as_str())
+    const made_src = !exists("{dir}/src".as_str())
+    var written = List[String].new()
+    var failure: String? = None
+    if made_src {
+        match fs.create_dir_all("{dir}/src".as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("cannot create {dir}/src: {e}"),
+        }
+    }
+    for f in files(name, lib) {
+        const is_entry = f.0.as_str().starts_with("src/")
+        const skip = (is_entry && has_entry) || (f.0.as_str() == ".gitignore" && exists("{dir}/.gitignore".as_str()))
+        if failure is None && !skip {
+            match write_new("{dir}/{f.0}".as_str(), f.1.as_str()) {
+                Ok(()) => written.push(f.0.clone()),
+                Err(e) => { failure = Some(e) },
+            }
+        }
+    }
+    match take failure {
+        None => Ok(written),
+        Some(e) => {
+            for w in written {
+                const _ = fs.remove_file("{dir}/{w}".as_str())
+            }
+            if made_src {
+                const _ = fs.remove_dir("{dir}/src".as_str())
+            }
+            Err(e)
+        },
+    }
+}

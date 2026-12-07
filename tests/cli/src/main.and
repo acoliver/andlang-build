@@ -346,6 +346,66 @@ fn main() {
     const fixed = via(c, strs(["build"][..])[..], ws.as_str(), null)
     expect(mut failed, fixed.status == "exit status 0" && fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK, "and build rewrites it")
 
+    println("6. new, init and clean")
+    const made = "{s}/made"
+    fs.create_dir_all(made.as_str()).unwrap()
+    const n1 = via(c, strs(["new", "hello"][..])[..], made.as_str(), null)
+    const hello = "{made}/hello"
+    expect(mut failed, n1.status == "exit status 0" && fs.exists("{hello}/andlang.toml".as_str()).unwrap() && fs.exists("{hello}/src/main.and".as_str()).unwrap() && fs.exists("{hello}/.gitignore".as_str()).unwrap(), "new writes a manifest, src/main.and and .gitignore")
+    const r1 = via(c, strs(["run"][..])[..], hello.as_str(), null)
+    expect(mut failed, r1.out == "Hello, world!\n", "the new package runs")
+    const t1 = via(c, strs(["test"][..])[..], hello.as_str(), null)
+    expect(mut failed, t1.status == "exit status 0" && t1.out.as_str().contains("test result: ok. 1 passed"), "and its test passes")
+    const again = via(c, strs(["new", "hello"][..])[..], made.as_str(), null)
+    expect(mut failed, again.status == "exit status 2" && again.err.as_str().contains("already exists; use `init`"), "new refuses an existing directory")
+    var bads = List[List[String]].new()
+    bads.push(strs(["new", "Bad-Name"][..]))
+    bads.push(strs(["new", "pkg"][..]))
+    bads.push(strs(["new", "x", "--name", "9lives"][..]))
+    for bad in bads {
+        const b = via(c, bad[..], made.as_str(), null)
+        const dir = "{made}/{bad[1]}"
+        const args = bad.join(" ")
+        expect(mut failed, b.status == "exit status 2" && b.err.as_str().contains("cannot name a package") && !fs.exists(dir.as_str()).unwrap(), "{args}: refused, nothing created")
+    }
+    const named = via(c, strs(["new", "My Dir", "--name", "mine"][..])[..], made.as_str(), null)
+    expect(mut failed, named.status == "exit status 0" && fs.read_to_string("{made}/My Dir/andlang.toml".as_str()).unwrap().as_str().contains("name = \"mine\""), "--name names a package whose directory is not a valid name")
+    // init keeps a source file that is already there.
+    const old = "{made}/old"
+    fs.create_dir_all("{old}/src".as_str()).unwrap()
+    write("{old}/src/main.and".as_str(), "fn main() {{\n    println(\"kept\")\n}}\n")
+    const i1 = via(c, strs(["init"][..])[..], old.as_str(), null)
+    const r2 = via(c, strs(["run"][..])[..], old.as_str(), null)
+    expect(mut failed, i1.status == "exit status 0" && i1.err.as_str().contains("package `old`") && r2.out == "kept\n", "init names the package after its directory and keeps an existing src/main.and")
+    const i2 = via(c, strs(["init"][..])[..], old.as_str(), null)
+    expect(mut failed, i2.status == "exit status 2" && i2.err.as_str().contains("init does not replace a manifest"), "init refuses a directory that has a manifest")
+    const l1 = via(c, strs(["new", "mylib", "--lib"][..])[..], made.as_str(), null)
+    expect(mut failed, l1.status == "exit status 0" && fs.exists("{made}/mylib/src/lib.and".as_str()).unwrap() && l1.err.as_str().contains("acoliver/andlang#33"), "new --lib writes src/lib.and and says why it cannot be built alone yet")
+    // Inside the workspace: a tools/* member, and a directory not listed.
+    const w1 = via(c, strs(["new", "tools/lint"][..])[..], ws.as_str(), null)
+    expect(mut failed, w1.err.as_str().contains("note: it is a member of the workspace at {ws}".as_str()), "new under a members glob reports the membership")
+    const w2 = via(c, strs(["new", "stray"][..])[..], ws.as_str(), null)
+    expect(mut failed, w2.status == "exit status 0" && w2.err.as_str().contains("is below the workspace at") && w2.err.as_str().contains("add it to [workspace] members or exclude"), "new below a workspace that does not list it says how to fix that")
+    const _ = remove_dir_all("{ws}/tools/lint".as_str())
+    const _ = remove_dir_all("{ws}/stray".as_str())
+
+    // clean: the local outputs go, the store and other checkouts stay.
+    const twin = "{made}/twin"
+    Command.new("/bin/cp").arg("-R").arg(hello.as_str()).arg(twin.as_str()).status().unwrap()
+    const tb = via(c, strs(["build"][..])[..], twin.as_str(), null)
+    const blobs_before = via(c, strs(["cache", "verify"][..])[..], hello.as_str(), null)
+    const cl = via(c, strs(["clean"][..])[..], hello.as_str(), null)
+    expect(mut failed, tb.status == "exit status 0" && cl.status == "exit status 0" && cl.err.as_str().contains("clean      hello: removed") && !fs.exists("{hello}/target".as_str()).unwrap(), "clean removes the package's target directory and reports what it removed")
+    const blobs_after = via(c, strs(["cache", "verify"][..])[..], hello.as_str(), null)
+    expect(mut failed, blobs_before.out == blobs_after.out && blobs_after.out.as_str().contains("0 did not match"), "the shared store is unchanged: {blobs_after.out.as_str().trim()}")
+    const twin_run = run(c, "{twin}/target/andl/debug/hello".as_str(), [][..], s.as_str(), null, [][..])
+    expect(mut failed, twin_run.out == "Hello, world!\n", "another checkout's program still runs from its own view")
+    const rb = via(c, strs(["build"][..])[..], hello.as_str(), null)
+    expect(mut failed, rb.err.as_str().contains("emit-c     hit") && rb.err.as_str().contains("link       hit") && !rb.err.as_str().contains("built"), "rebuilding after clean compiles nothing")
+    const rel = via(c, strs(["build", "--release"][..])[..], hello.as_str(), null)
+    const cr = via(c, strs(["clean", "--release"][..])[..], hello.as_str(), null)
+    expect(mut failed, rel.status == "exit status 0" && cr.status == "exit status 0" && !fs.exists("{hello}/target/andl/release".as_str()).unwrap() && fs.exists("{hello}/target/andl/debug/hello".as_str()).unwrap(), "clean --release keeps the debug outputs")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

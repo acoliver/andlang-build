@@ -58,12 +58,39 @@ Most specific first:
 | `tree` | Each selected package and its dependencies, as a drawn tree. Paths are relative to the workspace root. `util as u` means the line above imports util as `u`. A subtree already shown is marked `(*)`. |
 | `tree -i NAME` | Inverted: each package named `NAME` and what depends on it. `fmt (tools/fmt) imports it as u` puts the alias on the dependent. |
 | `tree -d` | Each package name provided by more than one directory, inverted, so you can see who pulls in which copy. |
+| `clean [--release]` | Removes each selected package's `target/andl`, or only its release outputs, then `target/` if that is left empty. Reports files and bytes removed. The shared store is not touched. Another checkout's outputs are separate links to the store's blobs, so they keep working, and the next build is all hits. |
 | `why NAME` | Every path from a selected package to a package named `NAME`, one per line (`app -> util -> base`). Exits 1 if there is none. |
 
 Through the dispatcher, `andlang build`, `run` and `test` reach the build
 tool from any directory at or below a manifest, and `andlang metadata`,
 `tree` and `why` always do. `-p` and `--package` take a value, so their argument is never
 mistaken for a file.
+
+## new and init
+
+`new DIR [--lib] [--name NAME]` creates a package that builds, runs and
+passes its test as created: `andlang.toml`, `src/main.and` (a greeting and
+a test of it) or `src/lib.and`, and `.gitignore` with `/target/`
+(`pkgs/build/src/scaffold.and`).
+
+- **Atomic creation:** the files are written into a fresh directory beside
+  `DIR`, which is then renamed into place. `DIR` must not exist, and a
+  failure leaves nothing behind.
+- **`init [DIR]`:** fills in an existing directory. It refuses one that
+  has `andlang.toml`, keeps an existing `src/main.and` or `src/lib.and`,
+  writes only absent files, and removes what it wrote if a later file
+  fails.
+- **Package names:** taken from the directory unless `--name` is given.
+  Lowercase ASCII letters, digits and `_`, starting with a letter, and
+  not a keyword, `std` or `andlang`, since a package is imported by its
+  name.
+- **Inside a workspace:** a package created below a workspace is reported
+  as a member when a `members` entry already covers it. Otherwise the
+  command prints how to add it. Editing the workspace manifest is left to
+  you, because preserving its formatting needs a TOML editor that does
+  not exist yet.
+- **Libraries:** `--lib` notes that a library cannot yet be built or
+  tested on its own (acoliver/andlang#33).
 
 ## andlang.lock
 
@@ -98,6 +125,9 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 `rev` and `hash` once the compiler reads them.
 
 ## Not yet
+
+- `add` and `remove`, which edit a manifest and need formatting-preserving
+  TOML edits.
 
 - A root that is also a package, and checking or testing a library on
   its own, both depend on acoliver/andlang#33.
