@@ -27,6 +27,7 @@ fn expect(mut failed: u64, ok: bool, what: str) {
 
 struct Ran {
     ok: bool
+    exit: String
     stderr: String
 }
 
@@ -34,7 +35,7 @@ fn build(tool: str, store: str, app: str, scratch: str) -> Ran {
     const err = "{scratch}/build.stderr"
     const e = Command.new(tool).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store)
         .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
-    Ran { ok: e.success(), stderr: fs.read_to_string(err.as_str()).unwrap() }
+    Ran { ok: e.success(), exit: "{e}", stderr: fs.read_to_string(err.as_str()).unwrap() }
 }
 
 fn tool_out(tool: str, args: [str], store: str, scratch: str) -> String {
@@ -114,7 +115,10 @@ fn main() {
             println("  the build fit")
         } else {
             failures += 1
-            println("  failed: {said}")
+            println("  failed ({b.exit}): {said}")
+            if said.is_empty() {
+                println("  stderr was: [{b.stderr}]")
+            }
             expect(mut failed, b.stderr.as_str().contains("No space left") || b.stderr.as_str().contains("os error 28"), "and said the disk was full")
         }
         const v = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
