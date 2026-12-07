@@ -20,7 +20,7 @@
 
 import std.fs
 import std.env
-import sys.fs.{remove_dir_all, hard_link}
+import sys.fs.{remove_dir_all, hard_link, available_space}
 import sys.proc.{Command, Child, Exit}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sha256.{digest_str, hex}
@@ -236,7 +236,9 @@ fn work_dir(mut st: Store) -> Result[String, Failure] {
 }
 
 /// The failure of a tool that exited with `exit`, its diagnostics in
-/// `errors`.
+/// `errors`. Those are written into the store's staging area, so on a full
+/// disk they can be lost; a failure with no diagnostics says how much space
+/// is left there.
 fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
     const text = match fs.read_to_string(errors) {
         Ok(t) => t,
@@ -246,8 +248,24 @@ fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
         Some(c) => c,
         None => 2,
     }
-    Failure { message: if text.is_empty() { "{what} failed: {exit}" } else { text }, status }
+    if !text.is_empty() {
+        return Failure { message: text, status }
+    }
+    var message = "{what} failed: {exit}, with no messages"
+    // The directory holding `errors`, which exists even if `errors` does not.
+    var dir = errors
+    if errors.ends_with("/stderr") {
+        dir = errors[0..errors.len() - 7]
+    }
+    if available_space(dir) is Ok(free) && free < LOW_SPACE {
+        message.push_str("; the build store's filesystem has {free} bytes free (No space left on device), so its messages may have been lost")
+    }
+    Failure { message, status }
 }
+
+/// Below this many free bytes, a silent tool failure is reported as
+/// probably caused by a full disk.
+const LOW_SPACE: u64 = 1024 * 1024
 
 // ---------------------------------------------------------------- emit-c
 

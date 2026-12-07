@@ -120,6 +120,7 @@ fn main() {
                 println("  stderr was: [{b.stderr}]")
             }
             expect(mut failed, b.stderr.as_str().contains("No space left") || b.stderr.as_str().contains("os error 28"), "and said the disk was full")
+            expect(mut failed, !b.stderr.as_str().contains("with no messages") || b.stderr.as_str().contains("bytes free"), "a tool that failed silently was reported with the free space")
         }
         const v = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
         expect(mut failed, v.as_str().contains("0 did not match"), "every stored blob matches its digest")
