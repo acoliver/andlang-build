@@ -237,7 +237,7 @@ fn main() {
     // Tests through the store: the same report and status as the
     // compiler's own `test` on the package, with and without a filter.
     const tpkg = "{s}/tpkg"
-    for filter in [[][..], ["--", "digit"][..]] {
+    for filter in [[][..], ["--", "digit"][..], ["--", "nosuchtest"][..]] {
         var direct_args = strs(["test", "--error-format=short", tpkg.as_str()][..])
         var store_args = strs(["test"][..])
         for f in filter {
@@ -246,11 +246,16 @@ fn main() {
         }
         const a = direct(c, direct_args[..], s.as_str(), null)
         const b = via(c, store_args[..], tpkg.as_str(), null)
-        const label = if filter.is_empty() { "" } else { " with a filter" }
+        const label = if filter.is_empty() { "" } else if filter[1] == "digit" { " with a filter" } else { " with a filter that matches nothing" }
         if a.out != b.out || a.status != b.status {
             println("  compiler: {a.status}\n[{a.out}]\n  store: {b.status}\n[{b.out}]\n{b.err}")
         }
         expect(mut failed, a.out == b.out && a.status == b.status && b.err.as_str().contains("emit-c"), "test{label} in a package runs through the store with the compiler's report and {a.status}")
+        if filter.len() == 2 && filter[1] == "nosuchtest" {
+            // The build's own lines are on stderr too; the error is the
+            // compiler's, word for word.
+            expect(mut failed, a.status == "exit status 1" && a.err == "error: no test matches `nosuchtest`\n" && b.err.as_str().ends_with(a.err.as_str()) && b.out.is_empty(), "and it is an error in both: nothing on stdout, and the compiler's message")
+        }
     }
     const both = via(c, strs(["build"][..])[..], tpkg.as_str(), null)
     expect(mut failed, both.status == "exit status 0" && fs.exists("{tpkg}/target/andl/debug/tpkg".as_str()).unwrap() && fs.exists("{tpkg}/target/andl/debug-test/tpkg".as_str()).unwrap(), "the program and its test program have separate views")

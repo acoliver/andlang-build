@@ -40,7 +40,9 @@ fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
 
 /// Runs the tests of `exe` whose names contain `filter`, printing as
 /// `andlang test` does; the exit status, 0 if every selected test passed
-/// and 1 otherwise. `scratch` is a directory for captured output.
+/// and 1 otherwise. A filter that selects no test is an error, as in the
+/// compiler (acoliver/andlang#40): a misspelled name must not pass by
+/// running nothing. `scratch` is a directory for captured output.
 pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
     const listing = run(exe, None, scratch)?
     if !listing.exit.success() {
@@ -55,6 +57,10 @@ pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
         if name.contains(filter) {
             selected.push(Listed { name: name.to_string(), should_panic: marked })
         }
+    }
+    if selected.is_empty() && !filter.is_empty() {
+        eprintln("error: no test matches `{filter}`")
+        return Ok(1)
     }
     const plural = if selected.len() == 1 { "" } else { "s" }
     println("running {selected.len()} test{plural}")
