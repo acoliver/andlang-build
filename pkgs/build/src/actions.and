@@ -85,11 +85,11 @@ pub struct Failure {
     pub status: i32
 }
 
-fn fail(message: str) -> Failure {
+pkg fn fail(message: str) -> Failure {
     Failure { message: message.to_string(), status: 2 }
 }
 
-fn key_of(v: Value) -> String {
+pkg fn key_of(v: Value) -> String {
     hex(digest_str(v.to_json().as_str())[..])
 }
 
@@ -160,7 +160,7 @@ fn link_path_flags(work: str) -> List[String] {
     List.new()
 }
 
-fn store_error(e: Error) -> Failure {
+pkg fn store_error(e: Error) -> Failure {
     fail("build store: {e}")
 }
 
@@ -187,7 +187,7 @@ fn pin(st: Store, pins: str, outputs: [Output]) -> Result[(), Failure] {
 
 /// Looks `key` up and pins a hit's outputs, under the GC guard so nothing
 /// is evicted between the two.
-fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
+pkg fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
     const guard = match st.guard() {
         Ok(g) => g,
         Err(e) => return Err(store_error(e)),
@@ -203,16 +203,23 @@ fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
 }
 
 /// One file an action wrote, to be stored as its output.
-struct Produced {
-    name: String
-    path: String
-    executable: bool
+pub struct Produced {
+    pub name: String
+    pub path: String
+    pub executable: bool
 }
 
 /// Stores the files, publishes them as the result of `key`, and pins
 /// them, all under the store's GC guard, so collection cannot remove a
 /// stored output before the result that names it exists.
 fn store_and_publish(mut st: Store, key: str, files: [Produced], pins: str) -> Result[List[Output], Failure] {
+    store_outputs(mut st, Some(key), files, pins)
+}
+
+/// Stores the files and pins them for this build. With `publish_as` they
+/// become the result of that action; without it they are this build's
+/// alone, for an action whose result must not be reused.
+pkg fn store_outputs(mut st: Store, publish_as: str?, files: [Produced], pins: str) -> Result[List[Output], Failure] {
     const guard = match st.guard() {
         Ok(g) => g,
         Err(e) => return Err(store_error(e)),
@@ -226,10 +233,12 @@ fn store_and_publish(mut st: Store, key: str, files: [Produced], pins: str) -> R
         }
         outputs.push(Output { name: f.name.clone(), digest: blob, size })
     }
-    const m = Manifest { outputs: copy_outputs(outputs[..]), created_ns: wall_ns() }
-    match st.publish(key, m) {
-        Ok(()) => {},
-        Err(e) => return Err(store_error(e)),
+    if publish_as is Some(key) {
+        const m = Manifest { outputs: copy_outputs(outputs[..]), created_ns: wall_ns() }
+        match st.publish(key, m) {
+            Ok(()) => {},
+            Err(e) => return Err(store_error(e)),
+        }
     }
     pin(st, pins, outputs[..])?
     Ok(outputs)
@@ -243,7 +252,7 @@ fn copy_outputs(outputs: [Output]) -> List[Output] {
     out
 }
 
-fn work_dir(mut st: Store) -> Result[String, Failure] {
+pkg fn work_dir(mut st: Store) -> Result[String, Failure] {
     const dir = st.scratch_path(".work")
     match fs.create_dir_all(dir.as_str()) {
         Ok(()) => Ok(dir),
@@ -857,7 +866,7 @@ pub fn parallelism() -> usize {
 }
 
 /// A job slot, waiting for one to come free.
-fn wait_for_slot(st: Store) -> Result[Slot, Failure] {
+pkg fn wait_for_slot(st: Store) -> Result[Slot, Failure] {
     const count = parallelism()
     loop {
         match st.try_slot(count) {

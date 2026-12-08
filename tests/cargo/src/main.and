@@ -1,0 +1,441 @@
+// A Rust dependency built by Cargo (acoliver/andlang#21), as an executable
+// check. An Andlang program calls the Rust crate memchr through a small
+// local Cargo package, and the check asserts what was built, what was
+// reused, and which Rust tools andlang-build started. It exits 1 if any
+// expectation fails.
+//
+//   cargo_check TOOL FIXTURE
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set, and `cargo` and `rustc` on PATH
+// (scripts/cargo.sh does this). FIXTURE is tests/cargo/fixture.
+//
+// Every Rust tool andlang-build starts goes through a logging wrapper put
+// first on PATH, so "no Rust tool ran" is checked, not assumed.
+
+import std.env
+import std.fs
+import std.process
+import sys.fs.{metadata, remove_dir_all, remove_file, set_permissions, symlink_to}
+import sys.proc.{Command}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+    /// PATH with the logging wrappers first.
+    path: String
+    log: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    fs.write_file(file, text).unwrap()
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap()
+}
+
+/// `text` with its one occurrence of `from` replaced by `to`.
+fn replaced(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(i) => i,
+        None => panic("`{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
+fn edit(file: str, from: str, to: str) {
+    const text = read(file)
+    write(file, replaced(text.as_str(), from, to).as_str())
+}
+
+fn find_on_path(program: str) -> String {
+    const p = env.get("PATH").unwrap()
+    for d in p.as_str().split(":") {
+        const candidate = "{d}/{program}"
+        if !d.is_empty() && metadata(candidate.as_str()) is Ok(m) && m.is_file() {
+            return candidate
+        }
+    }
+    panic("`{program}` is not on PATH; this check needs Rust's Cargo")
+}
+
+fn copy_tree(from: str, to: str) {
+    const e = Command.new("/bin/cp").arg("-R").arg(from).arg(to).status().unwrap()
+    assert(e.success())
+}
+
+/// What one build did: each action's kind, outcome, key and first output.
+struct Built {
+    status: i32
+    stderr: String
+    kinds: List[String]
+    outcomes: List[String]
+    keys: List[String]
+    blobs: List[String]
+}
+
+fn field(v: Value, k: str) -> String {
+    const f = v.get(k).unwrap()
+    f.as_str().unwrap().to_string()
+}
+
+fn build(c: Ctx, app: str, store: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+        .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
+    if b.status != 0 {
+        return b
+    }
+    const trace_text = read("{app}/target/andl/debug/build.json".as_str())
+    const trace = parse(trace_text.as_str()).unwrap()
+    const steps_v = trace.get("steps").unwrap()
+    for s in steps_v.as_array().unwrap() {
+        b.kinds.push(field(s, "kind"))
+        b.outcomes.push(field(s, "outcome"))
+        b.keys.push(field(s, "key"))
+        const outputs_v = s.get("outputs").unwrap()
+        b.blobs.push(field(outputs_v.as_array().unwrap()[0], "blob"))
+    }
+    b
+}
+
+/// The index of the action of `kind`.
+fn at(b: Built, kind: str) -> usize {
+    var i: usize = 0
+    while i < b.kinds.len() {
+        if b.kinds[i].as_str() == kind {
+            return i
+        }
+        i += 1
+    }
+    panic("the build has no `{kind}` action: {b.stderr}")
+}
+
+/// The outcomes as `emit-c=built cargo=hit ...`.
+fn summary(b: Built) -> String {
+    if b.status != 0 {
+        return "failed with status {b.status}: {b.stderr}"
+    }
+    var out = String.new()
+    var i: usize = 0
+    while i < b.kinds.len() {
+        if i > 0 {
+            out.push(' ')
+        }
+        out.push_str("{b.kinds[i]}={b.outcomes[i]}".as_str())
+        i += 1
+    }
+    out
+}
+
+fn run(c: Ctx, app: str) -> String {
+    const out = "{c.work}/run.stdout"
+    const _ = Command.new("{app}/target/andl/debug/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).status().unwrap()
+    read(out.as_str()).as_str().trim().to_string()
+}
+
+/// What `TOOL COMMAND` prints, run in `dir`.
+fn tool_output(c: Ctx, dir: str, command: str) -> String {
+    const out = "{c.work}/tool.stdout"
+    const _ = Command.new(c.tool.as_str()).arg(command).current_dir(dir).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    read(out.as_str())
+}
+
+/// The Rust tools started since the log was last cleared, one per line.
+fn rust_tools(c: Ctx) -> String {
+    fs.read_to_string(c.log.as_str()).unwrap_or(String.new())
+}
+
+fn clear_log(c: Ctx) {
+    const _ = remove_file(c.log.as_str())
+}
+
+fn cache(c: Ctx, store: str, args: [str]) -> String {
+    const out = "{c.work}/cache.stdout"
+    var cmd = Command.new(c.tool.as_str()).arg("cache")
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    const _ = cmd.env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    read(out.as_str())
+}
+
+/// The number on the `scratch` line of `cache status`.
+fn scratch_bytes(status: str) -> u64 {
+    for line in status.lines() {
+        if line.starts_with("scratch") {
+            var n: u64 = 0
+            for b in line.bytes() {
+                if b >= 0x30 && b <= 0x39 {
+                    n = n * 10 + (b - 0x30) as u64
+                } else if n > 0 {
+                    return n
+                }
+            }
+            return n
+        }
+    }
+    0
+}
+
+const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
+const ALL_HIT: str = "emit-c=hit cargo=hit cc-compile=hit link=hit"
+
+fn main() {
+    const args = env.args()
+    if args.len() != 3 {
+        eprintln("usage: cargo_check ANDLANG_BUILD FIXTURE")
+        process.exit(2)
+    }
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-cargo-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all("{work}/bin".as_str()).unwrap()
+    fs.create_dir_all("{work}/a".as_str()).unwrap()
+    fs.create_dir_all("{work}/b".as_str()).unwrap()
+    const log = "{work}/rust-tools.log"
+    for tool in ["cargo", "rustc"] {
+        const real = find_on_path(tool)
+        const wrapper = "{work}/bin/{tool}"
+        // With the file `edit-during-build` present, naming a source file,
+        // the wrapper changes that file once, after andlang-build has
+        // hashed it and before Cargo reads it.
+        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\nexec {real} \"$@\"\n".as_str())
+        set_permissions(wrapper.as_str(), 0o755).unwrap()
+    }
+    const outer = env.get("PATH").unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone(), path: "{work}/bin:{outer}", log }
+    var failed: u64 = 0
+    const store = "{work}/store"
+    const a = "{work}/a/app"
+    const b = "{work}/b/app"
+    copy_tree("{args[2]}/app".as_str(), a.as_str())
+    copy_tree("{args[2]}/app".as_str(), b.as_str())
+    const a_main = "{a}/src/main.and"
+    const b_rust = "{b}/rust/glue/src/lib.rs"
+
+    println("1. Build checkout A into an empty store")
+    const a1 = build(c, a.as_str(), store.as_str())
+    expect(mut failed, summary(a1) == ALL_BUILT, "every action ran, Cargo among them ({summary(a1)})")
+    expect(mut failed, run(c, a.as_str()) == "commas: 3", "the program calls memchr through the Rust package: commas: 3")
+    expect(mut failed, rust_tools(c).as_str().contains("cargo rustc "), "Cargo was run")
+
+    const tree = tool_output(c, a.as_str(), "tree")
+    expect(mut failed, tree == "app (.)\n└── glue (rust/glue) [cargo]\n", "tree lists the Rust package under the program, marked [cargo]")
+    if tree != "app (.)\n└── glue (rust/glue) [cargo]\n" {
+        println("    got: {tree}")
+    }
+    const meta = tool_output(c, a.as_str(), "metadata")
+    expect(mut failed, meta.as_str().contains("\"providers\":[{{\"alias\":\"glue\",\"provider\":\"cargo\",\"dir\":\"") && meta.as_str().contains("/rust/glue\",\"features\":[]}}]"), "metadata lists it under the package's providers")
+
+    println("2. Build A again with nothing changed")
+    clear_log(c)
+    const a2 = build(c, a.as_str(), store.as_str())
+    expect(mut failed, summary(a2) == ALL_HIT, "every action reused ({summary(a2)})")
+    expect(mut failed, rust_tools(c).is_empty(), "no cargo or rustc process was started: {rust_tools(c)}")
+
+    println("3. A private Andlang edit in A")
+    clear_log(c)
+    edit(a_main.as_str(), "\"commas\"", "\"found\"")
+    const a3 = build(c, a.as_str(), store.as_str())
+    expect(mut failed, summary(a3) == "emit-c=built cargo=hit cc-compile=built link=built", "the Andlang code was rebuilt and the Rust library reused ({summary(a3)})")
+    expect(mut failed, run(c, a.as_str()) == "found: 3", "the program shows the edit: found: 3")
+    expect(mut failed, rust_tools(c).is_empty(), "no cargo or rustc process was started: {rust_tools(c)}")
+
+    println("4. Build checkout B: the original sources in another directory")
+    clear_log(c)
+    const b1 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(b1) == ALL_HIT, "every action reused from A's first build ({summary(b1)})")
+    expect(mut failed, b1.keys[at(b1, "cargo")] == a1.keys[at(a1, "cargo")] && b1.blobs[at(b1, "cargo")] == a1.blobs[at(a1, "cargo")], "the same cargo key and the same library in both directories")
+    // rustup can select a toolchain per directory, so the toolchain is
+    // remembered per directory: a first build somewhere asks what it is.
+    expect(mut failed, rust_tools(c) == "cargo -vV\nrustc -vV\nrustc --print sysroot\n", "a first build in a new directory asks the Rust tools what they are, and builds nothing: {rust_tools(c)}")
+    clear_log(c)
+    const b1b = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(b1b) == ALL_HIT && rust_tools(c).is_empty(), "the next build there starts no cargo or rustc process: {rust_tools(c)}")
+
+    println("5. A private Rust edit in B")
+    clear_log(c)
+    edit(b_rust.as_str(), "const BONUS: usize = 0;", "const BONUS: usize = 100;")
+    const b2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(b2) == "emit-c=hit cargo=built cc-compile=hit link=built", "Cargo and the link ran; no Andlang or C was compiled ({summary(b2)})")
+    expect(mut failed, run(c, b.as_str()) == "commas: 103", "B shows the Rust edit: commas: 103")
+    expect(mut failed, run(c, a.as_str()) == "found: 3", "A still prints found: 3")
+    expect(mut failed, b2.blobs[at(b2, "cargo")] != b1.blobs[at(b1, "cargo")], "a different library than before")
+
+    println("6. Revert the Rust edit in B")
+    clear_log(c)
+    edit(b_rust.as_str(), "const BONUS: usize = 100;", "const BONUS: usize = 0;")
+    const b3 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(b3) == ALL_HIT, "the reverted sources hit the first results ({summary(b3)})")
+    expect(mut failed, run(c, b.as_str()) == "commas: 3" && rust_tools(c).is_empty(), "B prints commas: 3 again, and no Rust tool was started")
+
+    println("7. Clean-build oracle: B into a second, empty store")
+    const fresh = "{work}/fresh-store"
+    const o = build(c, b.as_str(), fresh.as_str())
+    expect(mut failed, summary(o) == ALL_BUILT, "everything built from scratch ({summary(o)})")
+    expect(mut failed, o.keys[at(o, "cargo")] == b3.keys[at(b3, "cargo")], "the same cargo key")
+    expect(mut failed, o.blobs[at(o, "cargo")] == b3.blobs[at(b3, "cargo")], "the same library bytes as the warm build, from another target directory")
+    expect(mut failed, o.blobs[at(o, "link")] == b3.blobs[at(b3, "link")], "the same executable bytes")
+    expect(mut failed, run(c, b.as_str()) == "commas: 3", "and the same behavior")
+
+    println("8. The Rust package reads a file outside its directory")
+    write("{b}/rust/outside.txt".as_str(), "outside\n")
+    edit(b_rust.as_str(), "const BONUS: usize = 0;", "const BONUS: usize = include_str!(\"../../outside.txt\").len() - 8;")
+    const b4 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, b4.status == 2 && b4.stderr.as_str().contains("rust/outside.txt, which andlang-build does not track"), "refused, naming the file: a change to it would go unnoticed")
+    if b4.status != 2 {
+        println("    got {summary(b4)}")
+    }
+    const b5 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, b5.status == 2, "and refused again: the failed build stored nothing to reuse")
+    edit(b_rust.as_str(), "const BONUS: usize = include_str!(\"../../outside.txt\").len() - 8;", "const BONUS: usize = 0;")
+
+    println("8b. Other things the key cannot cover")
+    // A file under the package's own `target`, which is not hashed.
+    fs.create_dir_all("{b}/rust/glue/target".as_str()).unwrap()
+    write("{b}/rust/glue/target/extra.rs".as_str(), "pub const EXTRA: usize = 0;\n")
+    const with_extra = "{read(b_rust.as_str())}\ninclude!(\"../target/extra.rs\");\n"
+    const rust_before_extra = read(b_rust.as_str())
+    write(b_rust.as_str(), with_extra.as_str())
+    const in_target = build(c, b.as_str(), store.as_str())
+    expect(mut failed, in_target.status == 2 && in_target.stderr.as_str().contains("rust/glue/target/extra.rs, which andlang-build does not track"), "a source file under the package's `target`: refused, naming it")
+    if in_target.status != 2 {
+        println("    got {summary(in_target)}")
+    }
+    write(b_rust.as_str(), rust_before_extra.as_str())
+    remove_dir_all("{b}/rust/glue/target".as_str()).unwrap()
+    // A Cargo workspace appearing above the package changes what Cargo
+    // builds, with no file in the package changing.
+    write("{b}/rust/Cargo.toml".as_str(), "[workspace]\nmembers = [\"glue\"]\n")
+    const in_workspace = build(c, b.as_str(), store.as_str())
+    expect(mut failed, in_workspace.status == 2 && in_workspace.stderr.as_str().contains("belongs to the Cargo workspace at"), "a workspace manifest added above the package: not served the old library, and refused with the reason")
+    if in_workspace.status != 2 {
+        println("    got {summary(in_workspace)}")
+    }
+    remove_file("{b}/rust/Cargo.toml".as_str()).unwrap()
+    // A link to a directory above the package must not be followed forever.
+    symlink_to("..", "{b}/rust/glue/up".as_str()).unwrap()
+    const linked = build(c, b.as_str(), store.as_str())
+    expect(mut failed, linked.status == 0 && run(c, b.as_str()) == "commas: 3", "a link inside the package to the directory above it: built, not followed ({summary(linked)})")
+    remove_file("{b}/rust/glue/up".as_str()).unwrap()
+    // A library that records where its package is cannot be shared.
+    write(b_rust.as_str(), "{rust_before_extra}\n#[no_mangle]\npub extern \"C\" fn glue_where() -> usize {{\n    std::hint::black_box(env!(\"CARGO_MANIFEST_DIR\")).len()\n}}\n".as_str())
+    const located = build(c, b.as_str(), store.as_str())
+    expect(mut failed, located.status == 0 && located.stderr.as_str().contains("the library records the package's own directory"), "a library holding its package's directory (CARGO_MANIFEST_DIR): built, with a note that it is not kept for reuse")
+    if located.status != 0 {
+        println("    got {summary(located)}")
+    }
+    clear_log(c)
+    const located2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, located2.status == 0 && located2.outcomes[at(located2, "cargo")].as_str() == "built" && rust_tools(c).as_str().contains("cargo rustc "), "and the next build asks Cargo again, so no other checkout is given this one's path ({summary(located2)})")
+    write(b_rust.as_str(), rust_before_extra.as_str())
+
+    println("9. A build script that generates code from a file outside the package")
+    const rust_plain = read(b_rust.as_str())
+    const value = "{b}/rust/value.txt"
+    write(value.as_str(), "20\n")
+    copy_tree("{args[2]}/extras/build.rs".as_str(), "{b}/rust/glue/build.rs".as_str())
+    write(b_rust.as_str(), read("{args[2]}/extras/lib.rs".as_str()).as_str())
+    const g1 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, g1.status == 0 && g1.stderr.as_str().contains("note: Cargo runs on every build of `glue`") && g1.stderr.as_str().contains("the build script of glue"), "built, with a note that Cargo runs every time and why")
+    if g1.status != 0 {
+        println("    got {summary(g1)}")
+    }
+    expect(mut failed, g1.status == 0 && run(c, b.as_str()) == "commas: 23", "the generated constant is used: commas: 23")
+    // Nothing andlang-build hashes changes here: only Cargo, asked again,
+    // can know the build script must rerun.
+    write(value.as_str(), "30\n")
+    clear_log(c)
+    const g2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, g2.status == 0 && g2.outcomes[at(g2, "cargo")].as_str() == "built" && g2.outcomes[at(g2, "link")].as_str() == "built", "after the outside file changes, Cargo and the link run ({summary(g2)})")
+    expect(mut failed, g2.status == 0 && run(c, b.as_str()) == "commas: 33", "and the program shows the new value, not a stored library: commas: 33")
+    // Twice more with nothing changed: Cargo is still asked each time.
+    for round in ["next", "one after"] {
+        clear_log(c)
+        const again = build(c, b.as_str(), store.as_str())
+        expect(mut failed, again.status == 0 && again.outcomes[at(again, "cargo")].as_str() == "built" && rust_tools(c).as_str().contains("cargo rustc ") && again.stderr.as_str().contains("note: Cargo runs on every build of `glue`"), "the {round} build asks Cargo again, and says so ({summary(again)})")
+        expect(mut failed, again.status == 0 && again.outcomes[at(again, "link")].as_str() == "hit" && run(c, b.as_str()) == "commas: 33", "Cargo found nothing to do, so the link was reused: commas: 33")
+    }
+    remove_file("{b}/rust/glue/build.rs".as_str()).unwrap()
+    remove_file(value.as_str()).unwrap()
+    write(b_rust.as_str(), rust_plain.as_str())
+
+    println("10. A Rust source changes while Cargo runs")
+    const rust_before = read(b_rust.as_str())
+    edit(b_rust.as_str(), "const BONUS: usize = 0;", "const BONUS: usize = 7;")
+    write("{work}/edit-during-build".as_str(), b_rust.as_str())
+    const raced = build(c, b.as_str(), store.as_str())
+    expect(mut failed, raced.status == 2 && raced.stderr.as_str().contains("rust/glue/src/lib.rs changed while Cargo was building `glue`"), "refused, naming the file: the library matches neither version for certain")
+    if raced.status != 2 {
+        println("    got {summary(raced)}")
+    }
+    const settled = build(c, b.as_str(), store.as_str())
+    expect(mut failed, settled.status == 0 && settled.outcomes[at(settled, "cargo")].as_str() == "built" && run(c, b.as_str()) == "commas: 10", "the next build is of the file as it now is, stored under its own key: commas: 10 ({summary(settled)})")
+    write(b_rust.as_str(), rust_before.as_str())
+
+    println("11. Misuse is reported")
+    const lock = "{b}/rust/glue/Cargo.lock"
+    const lock_text = read(lock.as_str())
+    remove_file(lock.as_str()).unwrap()
+    const no_lock = build(c, b.as_str(), store.as_str())
+    expect(mut failed, no_lock.status == 2 && no_lock.stderr.as_str().contains("has no Cargo.lock"), "a package without Cargo.lock: refused, saying how to make one")
+    write(lock.as_str(), lock_text.as_str())
+    const manifest = "{b}/andlang.toml"
+    const manifest_text = read(manifest.as_str())
+    copy_tree("{b}/rust/glue".as_str(), "{b}/rust/other".as_str())
+    write(manifest.as_str(), "{manifest_text}other = {{ provider = \"cargo\", path = \"rust/other\" }}\n".as_str())
+    const two = build(c, b.as_str(), store.as_str())
+    expect(mut failed, two.status == 2 && two.stderr.as_str().contains("has two Rust providers, `glue`") && two.stderr.as_str().contains("Combine them in one Cargo package"), "two Rust providers in one program: refused, saying why")
+    write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "package = \"memchr\", version = \"2\"").as_str())
+    const registry = build(c, b.as_str(), store.as_str())
+    expect(mut failed, registry.status == 2 && registry.stderr.as_str().contains("builds only local Cargo packages so far"), "a registry package named directly: refused, saying what is supported")
+    write(manifest.as_str(), manifest_text.as_str())
+    remove_dir_all("{b}/rust/other".as_str()).unwrap()
+
+    println("12. A program with no Rust dependency")
+    const plain = "{work}/plain"
+    fs.create_dir_all("{plain}/src".as_str()).unwrap()
+    write("{plain}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{plain}/src/main.and".as_str(), "fn main() {{\n    println(\"plain\")\n}}\n")
+    clear_log(c)
+    const p1 = build(c, plain.as_str(), store.as_str())
+    expect(mut failed, summary(p1) == "emit-c=built cc-compile=built link=built", "has no cargo action ({summary(p1)})")
+    expect(mut failed, run(c, plain.as_str()) == "plain" && rust_tools(c).is_empty(), "and starts no cargo or rustc process, on a cold build")
+
+    println("13. Cargo's working files are counted and collected")
+    const before = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
+    expect(mut failed, before > 1024 * 1024, "cache status counts Cargo's target directory: {before} bytes of scratch")
+    const collected = cache(c, store.as_str(), ["gc", "--max-bytes", "1", "--grace-seconds", "0"][..])
+    const after = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
+    expect(mut failed, collected.as_str().contains("bytes of scratch") && after == 0, "collection over the limit removes it ({after} bytes left)")
+    const b8 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
+    expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
+
+    if failed == 0 {
+        println("\nall expectations met")
+        const _ = remove_dir_all(work.as_str())
+        process.exit(0)
+    }
+    println("\n{failed} expectations failed; the work directory is kept: {work}")
+    process.exit(1)
+}

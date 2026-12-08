@@ -20,13 +20,17 @@ scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/diskfull.sh       # a full disk under the store (#20); mounts a small volume
 scripts/cli.sh            # the installed `andlang` against the compiler (#19)
+scripts/cargo.sh          # an Andlang program linking a Rust crate (#21); needs cargo and rustc
 scripts/install.sh PREFIX # install the toolchain: PREFIX/bin/andlang and PREFIX/lib/andlang
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
 with `cc`, uses the result to build the pinned compiler into
 `out/bin/andlang`, and checks it on hello world. No Rust, Cargo, Python or
-network access is needed once the submodule is checked out.
+network access is needed once the submodule is checked out. The one
+exception is `scripts/cargo.sh`, which tests building Rust dependencies and
+so needs Rust; a program without a `provider = "cargo"` dependency never
+starts a Rust tool.
 `scripts/andlang` runs that compiler from any directory.
 
 ## Layout
@@ -50,7 +54,7 @@ docs/notes/   working notes: CLI baseline, standard library requests, compiler g
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
 | `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
 | `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, pins, LRU eviction, verify; checked with 20 concurrent worktrees |
-| `build` | the driver over today's compiler: package graph, toolchain identity, emit-c and cc-link actions, worktree views ([design](docs/design/build-v0.md)) | v0 done |
+| `build` | the driver over today's compiler: package graph, toolchain identity, emit-c, cc-compile and link actions, worktree views ([design](docs/design/build-v0.md)); Rust dependencies built by Cargo ([design](docs/design/cargo.md)) | v0 done; one local Cargo package per program |
 
 ## Compiler pin
 

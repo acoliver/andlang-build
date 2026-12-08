@@ -430,3 +430,57 @@ fn a_build_collects_at_most_once_per_interval() {
     assert(later is Some(_))
     remove_dir_all(root.as_str()).unwrap()
 }
+
+fn filler(size: usize) -> List[u8] {
+    var data = List[u8].new()
+    var i: usize = 0
+    while i < size {
+        data.push((i % 251) as! u8)
+        i += 1
+    }
+    data
+}
+
+/// A collection run while this process holds scratch area `name`.
+fn collect_holding(st: Store, name: str, max_bytes: u64) -> u64 {
+    const held = st.lock_area(name).unwrap()
+    const r = collect(st, policy(max_bytes), false, wall_ns()).unwrap()
+    r.removed_scratch_bytes
+}
+
+@test
+fn scratch_areas_are_counted_and_collected_before_results() {
+    const root = scratch("scratch-areas")
+    var st = Store.open(root.as_str()).unwrap()
+    const kept = publish_blob(mut st, "kept", 40000)
+    const a = st.scratch_area("tool-a").unwrap()
+    fs.create_dir_all("{a}/deep".as_str()).unwrap()
+    write_bytes("{a}/deep/big".as_str(), filler(300000)[..]).unwrap()
+    const b = st.scratch_area("tool-b").unwrap()
+    write_bytes("{b}/small".as_str(), filler(50000)[..]).unwrap()
+    const u = usage(st).unwrap()
+    assert(u.scratch_bytes >= 350000)
+    assert_eq(u.results, 1)
+
+    // Within the cap, counting scratch with the blobs: nothing goes.
+    const quiet = collect(st, policy(u.blob_bytes + u.scratch_bytes), false, wall_ns()).unwrap()
+    assert_eq(quiet.removed_scratch_bytes, 0)
+    assert_eq(quiet.evicted_results, 0)
+
+    // One byte over: the first area is enough, so the result survives.
+    const first = collect(st, policy(u.blob_bytes + u.scratch_bytes - 1), false, wall_ns()).unwrap()
+    assert(first.removed_scratch_bytes >= 300000)
+    assert_eq(first.evicted_results, 0)
+    assert(metadata(a.as_str()) is Err(_))
+    assert(metadata("{b}/small".as_str()) is Ok(_))
+    assert(st.lookup(key("kept").as_str()).unwrap() is .Hit(_))
+
+    // An area in use is left alone, however far over the cap the store is.
+    assert_eq(collect_holding(st, "tool-b", 1), 0)
+    assert(metadata("{b}/small".as_str()) is Ok(_))
+    // Once it is free, it goes.
+    const last = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(last.removed_scratch_bytes >= 50000)
+    assert(metadata(b.as_str()) is Err(_))
+    assert_eq(usage(st).unwrap().scratch_bytes, 0)
+}

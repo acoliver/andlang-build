@@ -98,13 +98,16 @@ ran at once. A warm build took 0.126 s from start to program.
 
 ## Known limits of v0
 
+- A Rust dependency built by Cargo adds a `cargo` action between `emit-c`
+  and the compiles. Its design and limits are in [cargo.md](cargo.md).
+
 - Any source change re-runs `emit-c` for the whole program. Only units
   whose C changed are compiled again, and the program is relinked. The
   store and keys are ready for finer actions; the compiler does not yet
   expose interfaces or read sets.
 - `emit-c --units` is in acoliver/andlang#30 and `emit-c --test` in #32,
-  stacked on it; neither is merged, and the submodule is pinned to #32's
-  branch. The tool reads the C compiler and
+  stacked on it. Provider dependencies are in #34, stacked on #32. None is
+  merged, and the submodule is pinned to #34's branch. The tool reads the C compiler and
   linker flags from it (`cflags`, `ldflags`) rather than keeping its own
   copy, and refuses a units format version other than 1.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the

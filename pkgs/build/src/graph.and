@@ -2,6 +2,10 @@
 // dependencies (spec section 9.5), each with its manifest and source files
 // hashed. Packages are numbered in depth-first manifest order from the
 // root, so the numbering is the same in every checkout.
+//
+// A provider dependency (`provider = "cargo"`, D025) is not an Andlang
+// package and is not a node here. It is recorded on the package that
+// declares it, and `build.cargo` builds it.
 
 import std.fs
 import json.{Value}
@@ -22,6 +26,16 @@ pub struct Dep {
     pub package: usize
 }
 
+/// A Cargo package this package links (`provider = "cargo"`).
+pub struct Provider {
+    pub alias: String
+    /// Canonical absolute directory holding its Cargo.toml. Not part of
+    /// any key.
+    pub dir: String
+    /// Cargo features to enable, sorted.
+    pub features: List[String]
+}
+
 pub struct Package {
     pub name: String
     /// Canonical absolute directory. Not part of any key.
@@ -29,6 +43,7 @@ pub struct Package {
     pub manifest_digest: String
     pub files: List[SourceFile]
     pub deps: List[Dep]
+    pub providers: List[Provider]
 }
 
 pub struct Graph {
@@ -104,6 +119,9 @@ fn declared_deps(m: Value, dir: str) -> Result[List[(String, String)], String] {
         None => return Err("{dir}/andlang.toml: [dependencies] is not a table"),
     }
     for member in members {
+        if member.value.get("provider") is Some(_) {
+            continue
+        }
         const path = match member.value.get("path") {
             Some(p) => match p.as_str() {
                 Some(s) => s.to_string(),
@@ -113,6 +131,65 @@ fn declared_deps(m: Value, dir: str) -> Result[List[(String, String)], String] {
         }
         const target = if path.as_str().starts_with("/") { path.clone() } else { "{dir}/{path}" }
         out.push((member.key.clone(), target))
+    }
+    Ok(out)
+}
+
+/// The provider dependencies a manifest declares. The compiler checks the
+/// entry's keys; this reads the ones a build needs.
+fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
+    var out = List[Provider].new()
+    // `declared_deps` reports a [dependencies] that is not a table.
+    const table = match m.get("dependencies") {
+        Some(t) => t,
+        None => return Ok(out),
+    }
+    const members = match table.as_object() {
+        Some(ms) => ms,
+        None => return Ok(out),
+    }
+    for member in members {
+        const provider = match member.value.get("provider") {
+            Some(v) => v,
+            None => continue,
+        }
+        const at = "{dir}/andlang.toml: dependency `{member.key}`"
+        if provider.as_str() != Some("cargo") {
+            return Err("{at}: the only provider is \"cargo\"")
+        }
+        if member.value.get("package") is Some(_) {
+            return Err("{at}: andlang-build builds only local Cargo packages so far; give it a `path` to a directory with a Cargo.toml")
+        }
+        const rel = match member.value.get("path") {
+            Some(p) => match p.as_str() {
+                Some(s) => s.to_string(),
+                None => return Err("{at}: path is not a string"),
+            },
+            None => return Err("{at}: a provider dependency needs a `path`"),
+        }
+        const joined = if rel.as_str().starts_with("/") { rel.clone() } else { "{dir}/{rel}" }
+        const target = match canonical(joined.as_str()) {
+            Ok(c) => c,
+            Err(e) => return Err("{at}: {e}"),
+        }
+        if metadata("{target}/Cargo.toml".as_str()) is Err(e) {
+            return Err("{at}: {e}")
+        }
+        var features = List[String].new()
+        if member.value.get("features") is Some(list) {
+            const items = match list.as_array() {
+                Some(a) => a,
+                None => return Err("{at}: features is not an array"),
+            }
+            for f in items {
+                match f.as_str() {
+                    Some(s) => features.push(s.to_string()),
+                    None => return Err("{at}: features is not an array of strings"),
+                }
+            }
+        }
+        features.sort()
+        out.push(Provider { alias: member.key.clone(), dir: target, features })
     }
     Ok(out)
 }
@@ -149,6 +226,7 @@ fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, Strin
     g.packages.push(Package {
         name: package_name(m, dir)?, dir: dir.to_string(),
         manifest_digest: file_digest("{dir}/andlang.toml".as_str())?, files, deps: List.new(),
+        providers: declared_providers(m, dir)?,
     })
     stack.push(dir.to_string())
     for d in declared_deps(m, dir)? {

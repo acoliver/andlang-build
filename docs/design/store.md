@@ -27,6 +27,8 @@ store lives in `<root>/v1/`.
   actions/<aa>/<key>       action results: JSON manifest naming output blobs
   locks/<aa>/<key>         producer locks, one file per action key
   tmp/                     staging; same volume as blobs, so rename is atomic
+  scratch/<name>/          a tool's own reusable working files (Cargo's
+                           target directory), with <name>.lock beside it
 ```
 
 `<aa>` is the first two hex digits, to keep directories small. Keys and
@@ -81,6 +83,13 @@ directory once, so every process in a build uses the same path.
 
 - **Recording use.** A lookup that hits sets the result's modification
   time to now. Eviction removes results in that order, oldest first.
+- **Scratch areas.** A tool that keeps working files between builds gets a
+  directory under `scratch/`, used by one process at a time under its lock.
+  Its bytes count toward the cap with the blobs. Collection removes whole
+  scratch areas first, before it evicts any result, because the tool can
+  make them again and an evicted result is finished work lost. An area in
+  use is left alone. Cargo's target directory is the one user so far
+  ([cargo.md](cargo.md)).
 - **Policy.** A byte cap on allocated blob bytes, a target percentage to
   evict down to once over the cap (so a store at its limit is not collected
   on every build), a free-space reserve for the filesystem, and a grace

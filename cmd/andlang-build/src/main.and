@@ -33,6 +33,7 @@ import build.toolchain.{detect}
 import build.actions.{Profile, Step, Failure, Job, emit_c, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
+import build.cargo.{program_provider, provide, ARCHIVE}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
@@ -348,7 +349,7 @@ fn show_timings(steps: [Step], total_ns: u64, inputs_ns: u64, tools_ns: u64, too
     eprintln("  inputs     {seconds(inputs_ns)}")
     const (compiler, std_ns, runtime, cc) = (seconds(tool_parts[0]), seconds(tool_parts[1]), seconds(tool_parts[2]), seconds(tool_parts[3]))
     eprintln("  tools      {seconds(tools_ns)}  compiler {compiler}, std {std_ns}, runtime {runtime}, cc {cc}")
-    var phases = ["emit-c", "cc-compile", "link"]
+    var phases = ["emit-c", "cargo", "cc-compile", "link"]
     for kind in phases {
         var count = 0
         var built = 0
@@ -500,6 +501,32 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         },
         Err(e) => return Err(Failure { message: e, status: 2 }),
     }
+    // A Rust dependency (`provider = "cargo"`), from the store or built by
+    // Cargo. It comes after emit-c, so an error in the Andlang code is
+    // reported before a Rust build starts. Under a parent's jobserver
+    // Cargo gets one job, the one this build may run without a token.
+    var ldflags = u.ldflags.clone()
+    var archive: (String, String)? = None
+    const provider = match program_provider(g) {
+        Ok(p) => p,
+        Err(e) => return Err(Failure { message: e, status: 2 }),
+    }
+    if provider is Some(pr) {
+        const cargo_jobs = if tokens is Some(_) { 1 } else { parallel }
+        var provided = provide(mut st, pr, p.release, cargo_jobs, pins, origin)?
+        show_step(provided.step)
+        if !provided.every_build.is_empty() {
+            const reasons = provided.every_build.join(", ")
+            eprintln("note: Cargo runs on every build of `{pr.alias}`, because its library is not safe to keep for reuse: {reasons}")
+        }
+        archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
+        // What rustc says a link with the archive needs, in its order and
+        // with its repeats, which it warns can matter on some platforms.
+        for lib in provided.native_libs {
+            ldflags.push(lib.clone())
+        }
+        steps.push(take provided.step)
+    }
     const compiled = run_jobs(mut st, compiles[..], tc, parallel, pins, origin, mut tokens)?
     show_compiles(compiled[..])
     var objects = List[(String, String)].new()
@@ -509,8 +536,12 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     for s in take compiled {
         steps.push(take s)
     }
+    // The archive is linked after the objects that call into it.
+    if archive is Some(a) {
+        objects.push((a.0.clone(), a.1.clone()))
+    }
     var links = List[Job].new()
-    links.push(link_job(objects[..], u.ldflags[..], tc))
+    links.push(link_job(objects[..], ldflags[..], tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const l = linked.pop().unwrap()
     show_step(l)
@@ -1294,6 +1325,7 @@ fn show_usage(u: Usage) {
     println("blob bytes    {u.blob_bytes} allocated")
     println("also linked   {u.shared_bytes} bytes still referenced by views")
     println("staging       {u.staging_files} files, {u.staging_bytes} bytes")
+    println("scratch       {u.scratch_bytes} bytes of tools' working files (Cargo's target directory)")
 }
 
 // Proposed defaults until measurements choose them (#20).
@@ -1333,6 +1365,9 @@ fn cache(o: Options) -> i32 {
         println("before:")
         show_usage(r.before)
         println("{verb} {r.evicted_results} results, {r.damaged.len()} damaged results, {r.removed_blobs} blobs, {r.removed_staging} staging files")
+        if r.removed_scratch_bytes > 0 {
+            println("{verb} {r.removed_scratch_bytes} bytes of scratch")
+        }
         println("freed {r.freed_bytes} bytes; {r.still_linked_bytes} more stay allocated through views")
         return 0
     }

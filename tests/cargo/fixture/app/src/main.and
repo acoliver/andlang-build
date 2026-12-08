@@ -1,0 +1,15 @@
+// Counts the commas in a string with the Rust crate memchr, through the
+// C functions rust/glue exports.
+
+extern "C" {
+    fn glue_count(data: *u8, len: usize, needle: u8) -> usize
+}
+
+// A private value: changing it changes nothing the Rust side sees.
+fn label() -> str { "commas" }
+
+fn main() {
+    const text = "a,b,,c"
+    const n = unsafe { glue_count(text.as_ptr(), text.len(), 0x2c) }
+    println("{label()}: {n}")
+}

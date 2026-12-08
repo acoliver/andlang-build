@@ -10,6 +10,10 @@
 // `fmt (tools/fmt) imports it as u` is fmt importing the line above as
 // `u`. A package already shown in full is shown again with `(*)` and
 // without its edges.
+//
+// A Rust dependency (`provider = "cargo"`) is not a package of this graph.
+// `tree` lists it after the package's own dependencies, marked `[cargo]`,
+// and `metadata` lists it under `providers`.
 
 import json.{Value}
 import self.graph.{Graph}
@@ -96,8 +100,17 @@ fn before(g: Graph, a: usize, b: usize) -> bool {
 
 fn draw(g: Graph, e: [List[(usize, String)]], invert: bool, p: usize, prefix: str, mut shown: List[bool], base: str, mut out: String) {
     ref children = e[p]
+    // What a package links from Cargo, after its Andlang dependencies.
+    // The inverted tree asks what depends on a package, which no Cargo
+    // package answers.
+    var providers = List[String].new()
+    if !invert {
+        for pr in g.packages[p].providers {
+            providers.push("{pr.alias} ({shown_dir(pr.dir.as_str(), base)}) [cargo]")
+        }
+    }
     for (k, c) in children.enumerate() {
-        const last = k + 1 == children.len()
+        const last = k + 1 == children.len() && providers.is_empty()
         const branch = if last { "└── " } else { "├── " }
         const repeat = shown[c.0] && !e[c.0].is_empty()
         const mark = if repeat { " (*)" } else { "" }
@@ -108,6 +121,10 @@ fn draw(g: Graph, e: [List[(usize, String)]], invert: bool, p: usize, prefix: st
             const next = if last { "{prefix}    " } else { "{prefix}│   " }
             draw(g, e, invert, c.0, next.as_str(), mut shown, base, mut out)
         }
+    }
+    for (k, line) in providers.enumerate() {
+        const branch = if k + 1 == providers.len() { "└── " } else { "├── " }
+        out.push_str("{prefix}{branch}{line}\n")
     }
 }
 
@@ -219,6 +236,23 @@ pub fn packages_json(g: Graph) -> Value {
             deps.push(take dv)
         }
         o.set("dependencies", take deps)
+        // Only where there are some, so output without them is unchanged.
+        if !pk.providers.is_empty() {
+            var providers = Value.array()
+            for pr in pk.providers {
+                var pv = Value.object()
+                pv.set("alias", Value.str(pr.alias.as_str()))
+                pv.set("provider", Value.str("cargo"))
+                pv.set("dir", Value.str(pr.dir.as_str()))
+                var features = Value.array()
+                for f in pr.features {
+                    features.push(Value.str(f.as_str()))
+                }
+                pv.set("features", take features)
+                providers.push(take pv)
+            }
+            o.set("providers", take providers)
+        }
         list.push(take o)
     }
     list

@@ -1,0 +1,904 @@
+// A Rust dependency built by Cargo (acoliver/andlang#21, D025): a package
+// declares `alias = { provider = "cargo", path = "dir" }`, and its program
+// links the static library Cargo builds from that directory. Andlang code
+// calls it through `extern "C"` declarations until D025's projected
+// declarations exist.
+//
+// The `cargo` action is keyed like the others, on what it reads and on no
+// paths:
+//
+//   the Rust toolchain   what `cargo -vV` and `rustc -vV` say
+//   the profile          debug or release, and the Cargo features
+//   the package          every file in its directory (Cargo.lock included,
+//                        which pins registry crates by checksum), except
+//                        `target` and `.git`
+//   what is above it     Cargo config files in the directories above and
+//                        in Cargo's home, and any Cargo.toml above, which
+//                        could make it a member of a workspace
+//
+// A stored result is reused without running Cargo or rustc at all: the
+// toolchain is remembered by the identity of its files, so a warm build
+// starts no Rust tool. Cargo runs only when the key is new.
+//
+// What a key cannot see is refused or never reused, not guessed at:
+//
+//   - A package whose graph has build scripts or proc macros runs host
+//     code this tool cannot see into. Its result is never stored for
+//     reuse: Cargo runs on every build, and the build says so. Cargo's own
+//     freshness rules decide what it redoes, as in a plain `cargo build`.
+//   - A library that contains the package's own directory, as
+//     `env!("CARGO_MANIFEST_DIR")` puts it there, differs between
+//     checkouts. It is not stored either, for the same reason.
+//   - Otherwise the result is stored, and these fail the build instead:
+//     a file Cargo read that the key does not cover (outside the package
+//     directory, or under its `target` or `.git`), named from Cargo's
+//     dep-info; a package that belongs to a workspace above it; and a
+//     file that changes while Cargo runs.
+//
+// Cargo runs with a cleared environment (`PASSED` below, and
+// CARGO_INCREMENTAL=0), so nothing else in the caller's environment can
+// change the result, and the same inputs give the same archive bytes. The
+// package directory is mapped to `.` in what rustc records, so two
+// checkouts of the same source share one result.
+//
+// Cargo's target directory is a scratch area of the store, shared by every
+// checkout and used by one Cargo at a time. Registry crates are compiled
+// once there for all of them. It counts against the store's limit and is
+// the first thing collection removes.
+//
+// Limits of this first version: one provider per program, local packages
+// only, the host target only. See docs/design/cargo.md.
+
+import std.env
+import std.fs
+import json.{Value, parse}
+import sha256.{Sha256, digest, digest_str, hex}
+import store.{Store, Output, Lookup, Slot}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, remove_file, remove_dir_all, write_atomic_str}
+import sys.dirs.{canonical}
+import sys.proc.{Command, Exit}
+import sys.time.{Instant}
+import self.graph.{Graph, Provider}
+import self.actions.{Step, Failure, Produced, fail, key_of, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
+
+/// Bump when the meaning of the cargo key's inputs or Cargo's command line
+/// changes.
+const CARGO_SCHEMA: i64 = 1
+
+/// The outputs of the cargo action.
+pub const ARCHIVE: str = "provider.a"
+const NATIVE_LIBS: str = "native-libs"
+
+/// The environment Cargo runs with, taken from the caller's: where the
+/// tools and their homes are, which toolchain rustup selects, how to reach
+/// a registry, and where temporary files go. None of these change what a
+/// locked build produces, except the toolchain, which is in the key.
+const PASSED: [str; 14] = [
+    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR",
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+]
+
+fn with_env(take cmd: Command) -> Command {
+    var c = cmd.env_clear()
+    for name in PASSED {
+        if env.get(name) is Some(v) {
+            c = c.env(name, v.as_str())
+        }
+    }
+    c
+}
+
+// ------------------------------------------------------------ the program
+
+/// The one Cargo package the program of `g` links, if any. Each Rust
+/// static library carries its own copy of Rust's standard library, so two
+/// in one program collide; they must be one Cargo package.
+pub fn program_provider(g: Graph) -> Result[Provider?, String] {
+    var found: Provider? = None
+    for pk in g.packages {
+        for pr in pk.providers {
+            var same = false
+            var conflict: String? = None
+            if found is Some(f) {
+                if f.dir.as_str() != pr.dir.as_str() {
+                    conflict = Some("this program has two Rust providers, `{f.alias}` ({f.dir}) and `{pr.alias}` ({pr.dir}); andlang-build links one per program so far, because each brings its own copy of Rust's standard library. Combine them in one Cargo package")
+                } else if f.features.join(",") != pr.features.join(",") {
+                    const (one, other) = (f.features.join(", "), pr.features.join(", "))
+                    conflict = Some("the Cargo package {pr.dir} is used with features [{one}] and [{other}]; give every use the same features")
+                } else {
+                    same = true
+                }
+            }
+            if conflict is Some(c) {
+                return Err(c.clone())
+            }
+            if !same {
+                found = Some(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone() })
+            }
+        }
+    }
+    Ok(found)
+}
+
+// ----------------------------------------------------------------- inputs
+
+/// Every file under `base`, as (path relative to it, digest), in sorted
+/// order. `target` and `.git` at the top are not Cargo's inputs: this tool
+/// gives Cargo its own target directory.
+fn crate_files(base: str, rel: str, mut out: List[(String, String)]) -> Result[(), String] {
+    const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
+    const names = match read_dir(dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        if rel.is_empty() && (name.as_str() == "target" || name.as_str() == ".git") {
+            continue
+        }
+        const child_rel = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        const child = "{base}/{child_rel}"
+        const link = match symlink_metadata(child.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        const m = match metadata(child.as_str()) {
+            Ok(m) => m,
+            Err(e) => {
+                // A link to nothing: recorded, so that fixing it is a change.
+                if e.is_not_found() {
+                    out.push((child_rel, "link to nothing".to_string()))
+                    continue
+                }
+                return Err("{e}")
+            },
+        }
+        if link.is_symlink() && m.is_dir() {
+            // Not followed, so a link to a directory above cannot loop. A
+            // file Cargo reads through it is judged by where it really is.
+            out.push((child_rel, "link to a directory".to_string()))
+            continue
+        }
+        if m.is_dir() {
+            crate_files(base, child_rel.as_str(), mut out)?
+        } else if m.is_file() {
+            match read_bytes(child.as_str()) {
+                Ok(b) => out.push((child_rel, hex(digest(b[..])[..]))),
+                Err(e) => return Err("{e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The directory holding `p`, or None for the root.
+fn parent_of(p: str) -> str? {
+    if p.len() <= 1 {
+        return None
+    }
+    var i = p.len() - 1
+    while i > 0 && p.byte_at(i) != 0x2f {
+        i -= 1
+    }
+    if i == 0 { Some(p[0..1]) } else { Some(p[0..i]) }
+}
+
+/// The digests of the files named `names` in each directory from `dir`
+/// (or from its parent) up to the root, nearest first.
+fn files_up(dir: str, names: [str], include_dir: bool) -> List[String] {
+    var out = List[String].new()
+    var at = dir.to_string()
+    var first = true
+    loop {
+        if !first || include_dir {
+            for name in names {
+                const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
+                if read_bytes(file.as_str()) is Ok(b) {
+                    out.push(hex(digest(b[..])[..]))
+                }
+            }
+        }
+        first = false
+        const up = match parent_of(at.as_str()) {
+            Some(u) => u.to_string(),
+            None => break,
+        }
+        at = up
+    }
+    out
+}
+
+/// Cargo's home: `CARGO_HOME`, or `.cargo` in the user's home.
+fn cargo_home() -> String? {
+    if env.get("CARGO_HOME") is Some(h) && !h.is_empty() {
+        return Some(h)
+    }
+    match env.get("HOME") {
+        Some(h) => Some("{h}/.cargo"),
+        None => None,
+    }
+}
+
+/// What the cargo action reads besides the toolchain.
+struct Inputs {
+    files: List[(String, String)]
+    /// What Cargo reads outside the package, each as its kind and digest:
+    /// config files in the directories above it, nearest first, the one
+    /// in Cargo's home, and any Cargo.toml above it. Cargo looks upward
+    /// for a workspace, so a manifest appearing there changes the build.
+    above: List[String]
+}
+
+fn inputs_of(dir: str) -> Result[Inputs, String] {
+    var files = List[(String, String)].new()
+    crate_files(dir, "", mut files)?
+    var above = List[String].new()
+    for d in files_up(dir, [".cargo/config.toml", ".cargo/config"][..], false) {
+        above.push("config {d}")
+    }
+    if cargo_home() is Some(home) {
+        for name in ["config.toml", "config"] {
+            if read_bytes("{home}/{name}".as_str()) is Ok(b) {
+                const d = hex(digest(b[..])[..])
+                above.push("home config {d}")
+            }
+        }
+    }
+    for d in files_up(dir, ["Cargo.toml"][..], false) {
+        above.push("manifest {d}")
+    }
+    Ok(Inputs { files, above })
+}
+
+/// The first path that differs between two listings of one directory.
+fn first_difference(a: [(String, String)], b: [(String, String)]) -> String? {
+    var i: usize = 0
+    while i < a.len() && i < b.len() {
+        if a[i].0.as_str() != b[i].0.as_str() {
+            return Some(if a[i].0.as_str() < b[i].0.as_str() { a[i].0.clone() } else { b[i].0.clone() })
+        }
+        if a[i].1.as_str() != b[i].1.as_str() {
+            return Some(a[i].0.clone())
+        }
+        i += 1
+    }
+    if i < a.len() {
+        return Some(a[i].0.clone())
+    }
+    if i < b.len() {
+        return Some(b[i].0.clone())
+    }
+    None
+}
+
+fn cargo_key(toolchain: str, release: bool, features: [String], inputs: Inputs) -> String {
+    var files = Value.array()
+    for f in inputs.files {
+        var pair = Value.array()
+        pair.push(Value.str(f.0.as_str()))
+        pair.push(Value.str(f.1.as_str()))
+        files.push(take pair)
+    }
+    var above = Value.array()
+    for a in inputs.above {
+        above.push(Value.str(a.as_str()))
+    }
+    var fv = Value.array()
+    for f in features {
+        fv.push(Value.str(f.as_str()))
+    }
+    var v = Value.object()
+    v.set("schema", Value.Int(CARGO_SCHEMA))
+    v.set("kind", Value.str("cargo"))
+    v.set("toolchain", Value.str(toolchain))
+    v.set("release", Value.Bool(release))
+    v.set("features", take fv)
+    v.set("files", take files)
+    v.set("above", take above)
+    key_of(v)
+}
+
+// -------------------------------------------------------------- toolchain
+
+fn find_on_path(program: str) -> String? {
+    const p = env.get("PATH")?
+    for d in p.as_str().split(":") {
+        if d.is_empty() {
+            continue
+        }
+        const candidate = "{d}/{program}"
+        if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
+            return Some(candidate)
+        }
+    }
+    None
+}
+
+/// A file's identity: a file with the same path, device, inode, size and
+/// modification time is taken to have the same contents, as for the other
+/// tools (`toolchain.tool_digest`).
+fn stat_id(file: str) -> String {
+    match metadata(file) {
+        Ok(m) => "{file} {m.dev} {m.ino} {m.len} {m.modified_ns}",
+        Err(_) => "{file} absent",
+    }
+}
+
+/// Names the remembered toolchain for `dir`: everything that decides
+/// which Cargo and rustc run there, short of running them. With rustup
+/// that is the proxy on PATH, its settings file (the default toolchain and
+/// per-directory overrides), RUSTUP_TOOLCHAIN and rust-toolchain files.
+fn toolchain_memo_id(dir: str) -> Result[String, String] {
+    const cargo = match find_on_path("cargo") {
+        Some(c) => c,
+        None => return Err("cannot find `cargo` on PATH: a `provider = \"cargo\"` dependency needs Rust's Cargo".to_string()),
+    }
+    var h = Sha256.new()
+    h.update_str("rust toolchain memo 1\n")
+    h.update_str("{dir}\n".as_str())
+    for name in PASSED {
+        const value = env.get(name).unwrap_or(String.new())
+        h.update_str("{name}={value}\n".as_str())
+    }
+    h.update_str("{stat_id(cargo.as_str())}\n".as_str())
+    const rustc = find_on_path("rustc").unwrap_or("rustc".to_string())
+    h.update_str("{stat_id(rustc.as_str())}\n".as_str())
+    var rustup_home = env.get("RUSTUP_HOME").unwrap_or(String.new())
+    if rustup_home.is_empty() {
+        const home = env.get("HOME").unwrap_or(String.new())
+        rustup_home = "{home}/.rustup"
+    }
+    const settings = "{rustup_home}/settings.toml"
+    h.update_str("{stat_id(settings.as_str())}\n".as_str())
+    for d in files_up(dir, ["rust-toolchain.toml", "rust-toolchain"][..], true) {
+        h.update_str("{d}\n".as_str())
+    }
+    Ok(hex(h.finish()[..]))
+}
+
+/// The remembered identity, if the toolchain's own files are unchanged.
+fn remembered(memo: str) -> String? {
+    const text = match fs.read_to_string(memo) {
+        Ok(t) => t,
+        Err(_) => return None,
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    const checks_value = v.get("checks")?
+    const checks = checks_value.as_array()?
+    for c in checks {
+        const pair = c.as_array()?
+        if pair.len() != 2 {
+            return None
+        }
+        const file = pair[0].as_str()?
+        const id = pair[1].as_str()?
+        if stat_id(file).as_str() != id {
+            return None
+        }
+    }
+    const identity = v.get("identity")?
+    const text = identity.as_str()?
+    Some(text.to_string())
+}
+
+/// What `program ARGS` prints, run in `dir` as Cargo is run.
+fn capture(mut st: Store, dir: str, program: str, args: [str]) -> Result[String, String] {
+    const out = st.scratch_path(".probe")
+    const err = st.scratch_path(".probe-err")
+    var cmd = with_env(Command.new(program).current_dir(dir))
+    var shown = program.to_string()
+    for a in args {
+        cmd = cmd.arg(a)
+        shown.push_str(" {a}".as_str())
+    }
+    const ran = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status()
+    const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+    const errors = fs.read_to_string(err.as_str()).unwrap_or(String.new())
+    const _ = remove_file(out.as_str())
+    const _ = remove_file(err.as_str())
+    match take ran {
+        Ok(e) => if e.success() { Ok(text) } else { Err("`{shown}` failed in {dir}: {e}\n{errors}") },
+        Err(e) => Err("cannot run `{shown}`: {e}"),
+    }
+}
+
+/// Asks the tools what they are, and remembers the answer under `memo`.
+fn probe(mut st: Store, dir: str, memo: str) -> Result[String, String] {
+    const cargo = capture(mut st, dir, "cargo", ["-vV"][..])?
+    const rustc = capture(mut st, dir, "rustc", ["-vV"][..])?
+    const sysroot = capture(mut st, dir, "rustc", ["--print", "sysroot"][..])?
+    // Cargo's version also reports the operating system and the libraries
+    // it fetches with, which do not change what it builds.
+    var text = String.new()
+    for l in cargo.as_str().lines() {
+        if l.starts_with("cargo ") || l.starts_with("release:") || l.starts_with("commit-hash:") || l.starts_with("host:") {
+            text.push_str("cargo {l}\n".as_str())
+        }
+    }
+    text.push_str(rustc.as_str())
+    const identity = hex(digest_str(text.as_str())[..])
+    var checks = Value.array()
+    for tool in ["rustc", "cargo"] {
+        const file = "{sysroot.as_str().trim()}/bin/{tool}"
+        var pair = Value.array()
+        pair.push(Value.str(file.as_str()))
+        pair.push(Value.str(stat_id(file.as_str()).as_str()))
+        checks.push(take pair)
+    }
+    var v = Value.object()
+    v.set("identity", Value.str(identity.as_str()))
+    v.set("checks", take checks)
+    match fs.create_dir_all("{st.root()}/memo".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {st.root()}/memo: {e}"),
+    }
+    const tmp = st.scratch_path(".memo")
+    match write_atomic_str(memo, tmp.as_str(), v.to_json().as_str()) {
+        Ok(()) => Ok(identity),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The identity of the Rust toolchain that builds `dir`. With `ask` false
+/// it is the remembered one when the toolchain's files are unchanged, and
+/// no Rust tool runs.
+fn rust_toolchain(mut st: Store, dir: str, ask: bool) -> Result[String, String] {
+    const id = toolchain_memo_id(dir)?
+    const memo = "{st.root()}/memo/{id}"
+    if !ask {
+        if remembered(memo.as_str()) is Some(identity) {
+            return Ok(identity)
+        }
+    }
+    probe(mut st, dir, memo.as_str())
+}
+
+// --------------------------------------------------------- Cargo's output
+
+/// What Cargo reported about one build (`--message-format=json`).
+struct Messages {
+    /// The static library it built.
+    archive: String?
+    /// What rustc says a link with that library needs.
+    native_libs: List[String]
+    /// Build scripts and proc macros in the graph.
+    opaque: List[String]
+    /// Its errors and warnings, as rustc renders them.
+    rendered: String
+}
+
+/// The string member `key` of the JSON object `v`, or the empty string.
+fn text_of(v: Value, key: str) -> String {
+    if v.get(key) is Some(member) && member.as_str() is Some(s) {
+        return s.to_string()
+    }
+    String.new()
+}
+
+fn push_once(mut list: List[String], item: str) {
+    for have in list {
+        if have.as_str() == item {
+            return
+        }
+    }
+    list.push(item.to_string())
+}
+
+/// The directory name of a path such as `.../libc-0.2.191/Cargo.toml`.
+fn package_dir_name(manifest: str) -> String {
+    const dir = match parent_of(manifest) {
+        Some(d) => d,
+        None => return manifest.to_string(),
+    }
+    var start: usize = 0
+    var i: usize = 0
+    for b in dir.bytes() {
+        i += 1
+        if b == 0x2f {
+            start = i
+        }
+    }
+    dir[start..dir.len()].to_string()
+}
+
+fn read_artifact(mut m: Messages, v: Value) {
+    const target = match v.get("target") {
+        Some(t) => t,
+        None => return,
+    }
+    const kind_list = match target.get("kind") {
+        Some(k) => k,
+        None => return,
+    }
+    const kinds = match kind_list.as_array() {
+        Some(a) => a,
+        None => return,
+    }
+    for kind in kinds {
+        const k = kind.as_str().unwrap_or("")
+        if k == "staticlib" {
+            if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
+                for f in list {
+                    if f.as_str() is Some(file) && file.ends_with(".a") {
+                        m.archive = Some(file.to_string())
+                    }
+                }
+            }
+        } else if k == "custom-build" {
+            const manifest = text_of(v, "manifest_path")
+            push_once(mut m.opaque, "the build script of {package_dir_name(manifest.as_str())}".as_str())
+        } else if k == "proc-macro" {
+            const name = text_of(target, "name")
+            push_once(mut m.opaque, "the proc macro {name}".as_str())
+        }
+    }
+}
+
+fn read_diagnostic(mut m: Messages, v: Value) {
+    const message = match v.get("message") {
+        Some(x) => x,
+        None => return,
+    }
+    const said = text_of(message, "message")
+    const text = said.as_str()
+    const prefix = "native-static-libs: "
+    if text.starts_with(prefix) {
+        m.native_libs = List.new()
+        for word in text[prefix.len()..text.len()].split(" ") {
+            if !word.is_empty() {
+                m.native_libs.push(word.to_string())
+            }
+        }
+        return
+    }
+    const level = text_of(message, "level")
+    if level.as_str() == "error" || level.as_str() == "warning" {
+        if message.get("rendered") is Some(r) && r.as_str() is Some(shown) {
+            m.rendered.push_str(shown)
+        }
+    }
+}
+
+fn messages_of(text: str) -> Messages {
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new() }
+    for line in text.split("\n") {
+        if !line.starts_with("{{") {
+            continue
+        }
+        const v = match parse(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        }
+        const reason = text_of(v, "reason")
+        if reason.as_str() == "compiler-artifact" {
+            read_artifact(mut m, v)
+        } else if reason.as_str() == "compiler-message" {
+            read_diagnostic(mut m, v)
+        }
+    }
+    // Cargo reports artifacts in the order they finish.
+    m.opaque.sort()
+    m
+}
+
+/// The files a dep-info file lists after its target: `target: a b\ c`,
+/// where `\ ` is a space in a name.
+fn dep_info_files(text: str) -> List[String] {
+    var out = List[String].new()
+    for line in text.split("\n") {
+        const colon = match line.find(": ") {
+            Some(i) => i,
+            None => continue,
+        }
+        var word = String.new()
+        var escaped = false
+        for c in line[colon + 2..line.len()].chars() {
+            if escaped {
+                word.push(c)
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == ' ' {
+                if !word.is_empty() {
+                    out.push(std.mem.replace(mut word, String.new()))
+                }
+            } else {
+                word.push(c)
+            }
+        }
+        if !word.is_empty() {
+            out.push(take word)
+        }
+    }
+    out
+}
+
+/// A file Cargo read that the key does not cover: one outside `dir`, or
+/// under its `target` or `.git`, which are not hashed.
+fn untracked_file(dep_info: str, dir: str) -> Result[String?, String] {
+    const text = match fs.read_to_string(dep_info) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read Cargo's dep-info {dep_info}: {e}"),
+    }
+    const inside = "{dir}/"
+    for f in dep_info_files(text.as_str()) {
+        if !f.as_str().starts_with("/") {
+            return Err("Cargo's dep-info {dep_info} lists the relative path {f}; a `build.dep-info-basedir` setting is not supported")
+        }
+        const real = match canonical(f.as_str()) {
+            Ok(r) => r,
+            Err(e) => return Err("{e}"),
+        }
+        if !real.as_str().starts_with(inside.as_str()) {
+            return Ok(Some(real))
+        }
+        const rest = real.as_str()[inside.len()..real.len()]
+        if rest.starts_with("target/") || rest.starts_with(".git/") {
+            return Ok(Some(real))
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `needle` occurs in `hay`.
+fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    const first = needle[0]
+    const last = hay.len() - needle.len()
+    var i: usize = 0
+    while i <= last {
+        if hay[i] == first {
+            var k: usize = 1
+            while k < needle.len() && hay[i + k] == needle[k] {
+                k += 1
+            }
+            if k == needle.len() {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// ------------------------------------------------------------- the action
+
+/// What a program gets from its provider.
+pub struct Provided {
+    pub step: Step
+    /// Arguments rustc says a link with the archive needs, in its order.
+    pub native_libs: List[String]
+    /// Why Cargo runs on every build of this provider, if it does.
+    pub every_build: List[String]
+}
+
+fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
+    const blob = match step.output(NATIVE_LIBS) {
+        Some(b) => b,
+        None => return Err(fail("the cargo result has no `{NATIVE_LIBS}`")),
+    }
+    match fs.read_to_string(pinned(pins, blob).as_str()) {
+        Ok(t) => Ok(lines(t.as_str())),
+        Err(e) => Err(fail("cannot read the cargo result's {NATIVE_LIBS}: {e}")),
+    }
+}
+
+fn stored(pr: Provider, key: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
+    const now = origin.elapsed_ns()
+    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
+    const native_libs = native_libs_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build: List.new() })
+}
+
+fn usage(take message: String) -> Failure {
+    Failure { message, status: 2 }
+}
+
+/// The package must be the root of its own Cargo workspace. One that is a
+/// member of a workspace above it is built with that workspace's manifest
+/// and lock, which are outside the directory the key covers.
+fn check_self_contained(mut st: Store, pr: Provider) -> Result[(), String] {
+    const text = capture(mut st, pr.dir.as_str(), "cargo", ["metadata", "--no-deps", "--format-version", "1"][..])?
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("cannot read `cargo metadata` for {pr.dir}: {e}"),
+    }
+    const root = text_of(v, "workspace_root")
+    const real = match canonical(root.as_str()) {
+        Ok(r) => r,
+        Err(e) => return Err("{e}"),
+    }
+    if real.as_str() != pr.dir.as_str() {
+        return Err("the Cargo package {pr.dir} (`{pr.alias}`) belongs to the Cargo workspace at {real}; andlang-build builds only a package that is its own workspace so far, because the workspace's manifest and lock are outside the directory it tracks")
+    }
+    Ok(())
+}
+
+/// The provider's static library: from the store, or by running Cargo.
+/// `max_jobs` bounds Cargo's `-j`; that many job slots are held while it
+/// runs, as many as are free.
+pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins: str, origin: Instant) -> Result[Provided, Failure] {
+    const asked = origin.elapsed_ns()
+    if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
+        const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
+        return Err(usage(take why))
+    }
+    const inputs = match inputs_of(pr.dir.as_str()) {
+        Ok(i) => i,
+        Err(e) => return Err(usage(take e)),
+    }
+    const remembered_toolchain = match rust_toolchain(mut st, pr.dir.as_str(), false) {
+        Ok(t) => t,
+        Err(e) => return Err(usage(take e)),
+    }
+    var toolchain = remembered_toolchain.clone()
+    var key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+    var damaged: String? = None
+    match lookup_and_pin(st, key.as_str(), pins)? {
+        .Hit(m) => return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked),
+        .Miss => {},
+        .Damaged(why) => { damaged = Some(why) },
+    }
+    // Cargo is about to run, so ask the tools what they are now. If the
+    // remembered answer was out of date, the key is too.
+    const asked_toolchain = match rust_toolchain(mut st, pr.dir.as_str(), true) {
+        Ok(t) => t,
+        Err(e) => return Err(usage(take e)),
+    }
+    if asked_toolchain.as_str() != toolchain.as_str() {
+        toolchain = asked_toolchain
+        key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+        damaged = None
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
+    }
+    const lock = match st.lock(key.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        return stored(pr, key.as_str(), "waited", take m.outputs, pins, origin, asked)
+    }
+    match check_self_contained(mut st, pr) {
+        Ok(()) => {},
+        Err(e) => return Err(usage(take e)),
+    }
+    // One Cargo at a time in the shared target directory. The area is
+    // taken before any job slot, so a build waiting for it holds none.
+    const area_name = "cargo-{toolchain.as_str()[0..12]}"
+    const area_lock = match st.lock_area(area_name.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    const area = match st.scratch_area(area_name.as_str()) {
+        Ok(a) => a,
+        Err(e) => return Err(store_error(e)),
+    }
+    var slots = List[Slot].new()
+    slots.push(wait_for_slot(st)?)
+    while slots.len() < max_jobs {
+        match st.try_slot(parallelism()) {
+            Ok(Some(s)) => slots.push(take s),
+            Ok(None) => break,
+            Err(e) => return Err(store_error(e)),
+        }
+    }
+    const begin = origin.elapsed_ns()
+    const work = work_dir(mut st)?
+    const made = run_cargo(mut st, pr, release, slots.len(), key.as_str(), inputs, area.as_str(), work.as_str(), pins)
+    const _ = remove_dir_all(work.as_str())
+    const (outputs, used, every_build) = made?
+    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
+    const native_libs = native_libs_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build })
+}
+
+fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, inputs: Inputs, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
+    const dir = pr.dir.as_str()
+    const out = "{work}/messages"
+    const errors = "{work}/stderr"
+    var cmd = with_env(Command.new("cargo").current_dir(dir))
+        // Incremental compilation would make the archive depend on the
+        // edits that came before, and grows the target directory.
+        .env("CARGO_INCREMENTAL", "0")
+        .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
+        .arg("--message-format=json").arg("--target-dir").arg("{area}/target".as_str())
+        .arg("-j").arg("{jobs}".as_str())
+    if release {
+        cmd = cmd.arg("--release")
+    }
+    if !pr.features.is_empty() {
+        cmd = cmd.arg("--features").arg(pr.features.join(",").as_str())
+    }
+    // For the package's own crate: say what a link needs, and record its
+    // directory as `.`, so the archive is the same from every checkout.
+    cmd = cmd.arg("--").arg("--print=native-static-libs").arg("--remap-path-prefix={dir}=.".as_str())
+    const exit = match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(errors.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => return Err(fail("cannot run `cargo`: {e}")),
+    }
+    const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+    const m = messages_of(text.as_str())
+    if !exit.success() {
+        var message = m.rendered.clone()
+        message.push_str(fs.read_to_string(errors.as_str()).unwrap_or(String.new()).as_str())
+        if message.is_empty() {
+            message = "`cargo rustc` failed in {dir}: {exit}, with no messages"
+        }
+        // A Rust compile error is the program's, like an Andlang one.
+        return Err(Failure { message, status: if m.rendered.is_empty() { 2 } else { 1 } })
+    }
+    const archive = match m.archive {
+        Some(a) => a.clone(),
+        None => return Err(fail("Cargo built {dir} but reported no static library")),
+    }
+    if !archive.as_str().ends_with(".a") {
+        return Err(fail("Cargo's static library has an unexpected name: {archive}"))
+    }
+    // Why this result cannot be kept for reuse, if it cannot: host code
+    // in the graph, or a library that holds this checkout's directory and
+    // so is not the one another checkout would build.
+    var reasons = m.opaque.clone()
+    const built = match read_bytes(archive.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
+    }
+    var needle = List[u8].new()
+    for b in dir.bytes() {
+        needle.push(b)
+    }
+    if contains_bytes(built[..], needle[..]) {
+        reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
+    }
+    // A result that will be stored must depend on nothing the key leaves
+    // out. One that is not stored is Cargo's to keep fresh, as in any
+    // Cargo build, so these checks do not apply to it.
+    if reasons.is_empty() {
+        const dep_info = "{archive.as_str()[0..archive.len() - 2]}.d"
+        match untracked_file(dep_info.as_str(), dir) {
+            Ok(None) => {},
+            Ok(Some(file)) => {
+                const why = "the Cargo package {dir} (`{pr.alias}`) reads {file}, which andlang-build does not track: only files in the package's directory, outside its `target` and `.git`, are part of the build's key, so a change to that file would go unnoticed. Move it into the package"
+                return Err(usage(take why))
+            },
+            Err(e) => return Err(fail(e.as_str())),
+        }
+        const after = match inputs_of(dir) {
+            Ok(i) => i,
+            Err(e) => return Err(usage(take e)),
+        }
+        if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
+            const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
+            return Err(usage(take why))
+        }
+    }
+    const libs = "{work}/{NATIVE_LIBS}"
+    var listed = String.new()
+    for l in m.native_libs {
+        listed.push_str("{l}\n".as_str())
+    }
+    match fs.write_file(libs.as_str(), listed.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {libs}: {e}")),
+    }
+    var files = List[Produced].new()
+    files.push(Produced { name: ARCHIVE.to_string(), path: archive, executable: false })
+    files.push(Produced { name: NATIVE_LIBS.to_string(), path: libs, executable: false })
+    var publish_as: str? = None
+    if reasons.is_empty() {
+        publish_as = Some(key)
+    }
+    const outputs = store_outputs(mut st, publish_as, files[..], pins)?
+    Ok((outputs, exit, reasons))
+}

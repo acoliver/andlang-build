@@ -38,6 +38,9 @@ pub copy struct Usage {
     pub shared_bytes: u64
     pub staging_files: u64
     pub staging_bytes: u64
+    /// Allocated bytes of scratch areas: tools' own working files, such as
+    /// Cargo's target directory.
+    pub scratch_bytes: u64
 }
 
 /// What a collection did, or with `dry_run`, would do.
@@ -50,6 +53,8 @@ pub struct Report {
     /// Bytes of removed blobs that stay allocated through outside links.
     pub still_linked_bytes: u64
     pub removed_staging: u64
+    /// Allocated bytes of scratch areas removed.
+    pub removed_scratch_bytes: u64
     /// Results removed because they could not be read as results.
     pub damaged: List[String]
 }
@@ -155,8 +160,11 @@ fn scan_results(s: Store) -> Result[List[ResultInfo], Error] {
     Ok(results)
 }
 
-fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i64)]) -> Usage {
-    var u = Usage { results: results.len() as u64, blobs: blobs.len() as u64, blob_bytes: 0, shared_bytes: 0, staging_files: staging.len() as u64, staging_bytes: 0 }
+fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i64)], scratch: [(String, u64)]) -> Usage {
+    var u = Usage { results: results.len() as u64, blobs: blobs.len() as u64, blob_bytes: 0, shared_bytes: 0, staging_files: staging.len() as u64, staging_bytes: 0, scratch_bytes: 0 }
+    for a in scratch {
+        u.scratch_bytes += a.1
+    }
     for b in blobs {
         u.blob_bytes += b.bytes
         if b.shared {
@@ -183,6 +191,24 @@ fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
         }
         const bytes = allocated_under(path.as_str())?
         out.push((path, bytes, m.modified_ns))
+    }
+    Ok(out)
+}
+
+/// The scratch areas: each one's name and allocated bytes. Lock files beside
+/// them are not areas.
+fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
+    var out = List[(String, u64)].new()
+    const root = "{s.dir}/scratch"
+    for name in listing(root.as_str())? {
+        const path = "{root}/{name}"
+        const m = match present(symlink_metadata(path.as_str()))? {
+            Some(m) => m,
+            None => continue,
+        }
+        if m.is_dir() {
+            out.push((name.clone(), allocated_under(path.as_str())?))
+        }
     }
     Ok(out)
 }
@@ -214,7 +240,8 @@ pub fn usage(s: Store) -> Result[Usage, Error] {
     const results = scan_results(s)?
     const blobs = scan_blobs(s)?
     const staging = scan_staging(s)?
-    Ok(usage_of(results[..], blobs[..], staging[..]))
+    const scratch = scan_scratch(s)?
+    Ok(usage_of(results[..], blobs[..], staging[..], scratch[..]))
 }
 
 fn result_path(s: Store, key: str) -> String {
@@ -260,10 +287,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
     const staging = scan_staging(s)?
-    const before = usage_of(results[..], blobs[..], staging[..])
+    const scratch = scan_scratch(s)?
+    const before = usage_of(results[..], blobs[..], staging[..], scratch[..])
     var report = Report {
         before, evicted_results: 0, removed_blobs: 0, freed_bytes: 0, still_linked_bytes: 0,
-        removed_staging: 0, damaged: List.new(),
+        removed_staging: 0, removed_scratch_bytes: 0, damaged: List.new(),
     }
     for r in results {
         for d in r.digests {
@@ -275,13 +303,39 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
 
     // How many bytes must go: past the cap, down to the target, and enough
     // to restore the free-space reserve.
+    // Scratch areas count toward the cap with the blobs.
     var need: u64 = 0
-    if before.blob_bytes > policy.max_bytes {
-        need = before.blob_bytes - policy.max_bytes * policy.target_percent / 100
+    const held = before.blob_bytes + before.scratch_bytes
+    if held > policy.max_bytes {
+        need = held - policy.max_bytes * policy.target_percent / 100
     }
     const free = available_space(s.dir.as_str())?
     if free < policy.min_free_bytes && policy.min_free_bytes - free > need {
         need = policy.min_free_bytes - free
+    }
+
+    // Scratch goes first, whole: its tool can make it again, where an
+    // evicted result costs a rebuild of something that was finished. An
+    // area in use is left alone.
+    for a in scratch {
+        if report.freed_bytes >= need {
+            break
+        }
+        var lock = File.append("{s.dir}/scratch/{a.0}.lock".as_str())?
+        if !lock.try_lock_exclusive()? {
+            continue
+        }
+        report.removed_scratch_bytes += a.1
+        report.freed_bytes += a.1
+        if !dry_run {
+            match remove_dir_all("{s.dir}/scratch/{a.0}".as_str()) {
+                Ok(()) => {},
+                Err(e) => if !e.is_not_found() {
+                    return Err(e)
+                },
+            }
+        }
+        lock.unlock()?
     }
 
     var k: usize = 0

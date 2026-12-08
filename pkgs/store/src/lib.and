@@ -54,6 +54,11 @@ pub struct ProducerLock {
     file: File
 }
 
+/// An exclusive claim to one scratch area; see `Store.scratch_area`.
+pub struct AreaLock {
+    file: File
+}
+
 /// Writes `data` to the new file `tmp` and syncs it.
 fn write_staged(tmp: str, data: [u8]) -> Result[(), Error] {
     var f = File.create_new(tmp)?
@@ -127,7 +132,7 @@ impl Store {
     /// Opens the store under `root`, creating its directories.
     pub fn open(root: str) -> Result[Store, Error] {
         const dir = "{root}/{LAYOUT}"
-        for sub in ["blobs", "actions", "locks", "tmp"] {
+        for sub in ["blobs", "actions", "locks", "tmp", "scratch"] {
             const d = "{dir}/{sub}"
             mkdirs(d.as_str())?
         }
@@ -269,6 +274,24 @@ impl Store {
         // the order eviction removes results in.
         touch(path.as_str())?
         Ok(Lookup.Hit(m))
+    }
+
+    /// A directory a tool keeps its own reusable working files in, such as
+    /// Cargo's target directory. Unlike staging it outlives a build, and
+    /// unlike blobs its files are the tool's to change. It is counted
+    /// against the store's limit and is the first thing collection removes,
+    /// since the tool can make it again. Hold `lock_area` while using it.
+    pub fn scratch_area(self, name: str) -> Result[String, Error] {
+        const d = "{self.dir}/scratch/{name}"
+        mkdirs(d.as_str())?
+        Ok(d)
+    }
+
+    /// Blocks until this process is the only user of scratch area `name`.
+    pub fn lock_area(self, name: str) -> Result[AreaLock, Error] {
+        var f = File.append("{self.dir}/scratch/{name}.lock".as_str())?
+        f.lock_exclusive()?
+        Ok(AreaLock { file: f })
     }
 
     /// Held while publishing results or linking blobs out of the store, so

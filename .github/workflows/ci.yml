@@ -29,6 +29,24 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
 
+  # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
+  # above, this one needs Rust, which the runner images provide, and
+  # crates.io for the memchr crate. It uses the pinned compiler only: andlang
+  # main does not accept `provider = "cargo"` until acoliver/andlang#34 merges.
+  cargo:
+    name: cargo provider (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: cargo -vV && rustc -vV
+      - run: scripts/cargo.sh
+
   andlang-main:
     name: andlang main (${{ matrix.os }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
