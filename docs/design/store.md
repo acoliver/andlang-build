@@ -44,9 +44,9 @@ before they are linked, and nothing in the store writes to a blob again.
 
 ## Action results
 
-An action key is the SHA-256 of a canonical JSON description of the action:
-kind, tool identities, target, flags and the digests of its declared
-inputs. The driver computes it; the store treats it as opaque.
+An action key is the SHA-256 of a JSON description of the action, written
+the same way every time: kind, tool identities, target, flags and the
+digests of its declared inputs. The driver computes it; the store treats it as opaque.
 
 A result is a JSON manifest:
 

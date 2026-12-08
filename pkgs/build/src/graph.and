@@ -29,8 +29,8 @@ pub struct Dep {
 /// A Cargo package this package links (`provider = "cargo"`).
 pub struct Provider {
     pub alias: String
-    /// Canonical absolute directory holding its Cargo.toml. Not part of
-    /// any key.
+    /// The directory holding its Cargo.toml, absolute and with links
+    /// resolved. Not part of any key.
     pub dir: String
     /// Cargo features to enable, sorted.
     pub features: List[String]
@@ -38,7 +38,7 @@ pub struct Provider {
 
 pub struct Package {
     pub name: String
-    /// Canonical absolute directory. Not part of any key.
+    /// Its directory, absolute and with links resolved. Not part of any key.
     pub dir: String
     pub manifest_digest: String
     pub files: List[SourceFile]
