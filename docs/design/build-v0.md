@@ -61,6 +61,16 @@ assert this.
 A compile error is printed with the compiler's exit status and nothing is
 stored.
 
+`emit-c` reads the sources from the checkout, not from the store, so they
+can change after the build hashed them. When the compiler exits, the build
+reads the packages again. If a source or manifest differs, the build fails,
+names the file and stores nothing, because the C may match neither version.
+Before this check, an edit made while the compiler ran was stored under the
+key of the old sources, and every later build of the old sources was handed
+the new program. `tests/first-result` reproduces that with a compiler
+wrapper that edits a source, and fails without the check. `cc-compile` and
+`link` take their inputs from pinned store blobs, which cannot change.
+
 ## Views and traces
 
 The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,

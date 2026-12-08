@@ -14,7 +14,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{metadata, symlink_metadata, read_dir, remove_dir_all}
+import sys.fs.{metadata, symlink_metadata, read_dir, remove_dir_all, set_permissions}
 import sys.proc.{Command}
 import json.{Value, parse}
 
@@ -110,6 +110,16 @@ fn run(c: Ctx, app: str) -> String {
     const out = "{c.work}/run.stdout"
     Command.new("{app}/target/andl/debug/app".as_str()).stdout_to(out.as_str()).status().unwrap()
     fs.read_to_string(out.as_str()).unwrap().as_str().trim().to_string()
+}
+
+/// A build with `compiler` standing in for the compiler: its exit status
+/// and what it printed on standard error.
+fn build_with(c: Ctx, app: str, store: str, compiler: str) -> (i32, String) {
+    const err = "{c.work}/build-with.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+        .env("ANDLANG_CACHE_DIR", store).env("ANDLANG_COMPILER", compiler)
+        .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    (exit.code.unwrap_or(-1), fs.read_to_string(err.as_str()).unwrap())
 }
 
 fn inode(path: str) -> (u64, u64) {
@@ -221,6 +231,34 @@ fn main() {
     const sv = physical(with_views[..])
     println("  shared store                       {s} bytes")
     println("  added by the two worktree views    {sv - s} bytes (directories and build.json; the executables are links)")
+
+    println("8. A source changes while the compiler runs")
+    // A wrapper stands in for the compiler. When `edit-now` exists it
+    // replaces the library source, then runs the real compiler: the edit
+    // lands after the build hashed its inputs and before the compiler
+    // reads them.
+    const r = "{work}/r/app"
+    make_app(r.as_str())
+    const race_store = "{work}/race-store"
+    const marker = "{work}/edit-now"
+    const edited = "{work}/lib-99.and"
+    write(edited.as_str(), lib_source(99).as_str())
+    const real = env.get("ANDLANG_COMPILER").unwrap()
+    const wrapper = "{work}/compiler-wrapper"
+    write(wrapper.as_str(), "#!/bin/sh\nif [ -f {marker} ]; then\n  rm {marker}\n  cp {edited} {r}/lib/src/lib.and\nfi\nexec {real} \"$@\"\n".as_str())
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    write(marker.as_str(), "")
+    const (raced, raced_err) = build_with(c, r.as_str(), race_store.as_str(), wrapper.as_str())
+    expect(mut failed, raced == 2 && raced_err.as_str().contains("lib/src/lib.and changed while the compiler was running"), "the build fails and names the file, instead of storing C that matches neither version")
+    if raced != 2 {
+        println("    exit {raced}: {raced_err}")
+    }
+    // The source is back as it was hashed. Nothing may be stored under
+    // that key from the build that raced.
+    write("{r}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const (again, again_err) = build_with(c, r.as_str(), race_store.as_str(), wrapper.as_str())
+    expect(mut failed, again == 0 && again_err.as_str().contains("emit-c     built"), "with the source back as it was, the compiler runs: the failed build stored no result")
+    expect(mut failed, again == 0 && run(c, r.as_str()) == "answer 42", "and the program is of that source: answer 42")
 
     if failed == 0 {
         println("\nall expectations met")

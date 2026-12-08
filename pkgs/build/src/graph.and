@@ -15,7 +15,7 @@ import sys.dirs.{canonical}
 import sha256.{digest, hex}
 
 pub struct SourceFile {
-    /// Relative to the package directory, `/`-separated.
+    /// Relative to the package's `src` directory, `/`-separated.
     pub path: String
     pub digest: String
 }
@@ -268,6 +268,48 @@ pub fn key_input(g: Graph) -> Value {
         packages.push(take v)
     }
     packages
+}
+
+/// What differs between two readings of one build's packages, as a file
+/// to name in a message: a source or manifest whose contents changed, a
+/// source added or removed, or a package that came or went.
+pub fn first_change(before: Graph, after: Graph) -> String? {
+    var i: usize = 0
+    while i < before.packages.len() && i < after.packages.len() {
+        ref a = before.packages[i]
+        ref b = after.packages[i]
+        if a.dir != b.dir {
+            return Some("{a.dir}/andlang.toml")
+        }
+        if a.manifest_digest != b.manifest_digest {
+            return Some("{a.dir}/andlang.toml")
+        }
+        var k: usize = 0
+        while k < a.files.len() && k < b.files.len() {
+            if a.files[k].path != b.files[k].path {
+                const first = if a.files[k].path.as_str() < b.files[k].path.as_str() { a.files[k].path.as_str() } else { b.files[k].path.as_str() }
+                return Some("{a.dir}/src/{first}")
+            }
+            if a.files[k].digest != b.files[k].digest {
+                return Some("{a.dir}/src/{a.files[k].path}")
+            }
+            k += 1
+        }
+        if k < a.files.len() {
+            return Some("{a.dir}/src/{a.files[k].path}")
+        }
+        if k < b.files.len() {
+            return Some("{a.dir}/src/{b.files[k].path}")
+        }
+        i += 1
+    }
+    if i < before.packages.len() {
+        return Some("{before.packages[i].dir}/andlang.toml")
+    }
+    if i < after.packages.len() {
+        return Some("{after.packages[i].dir}/andlang.toml")
+    }
+    None
 }
 
 /// One graph holding the packages of every root in `dirs`, each package

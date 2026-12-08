@@ -28,7 +28,7 @@ import sha256.{digest_str, hex}
 import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
-import self.graph.{Graph, key_input}
+import self.graph.{Graph, key_input, load, first_change}
 import self.toolchain.{Toolchain, CcFamily}
 import sys.dirs.{canonical}
 
@@ -361,6 +361,16 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     }
     if !exit.success() {
         return Err(tool_failure(exit, errors.as_str(), "the compiler"))
+    }
+    // The key was made from the sources as they were hashed before the
+    // compiler ran. If one changed since, the compiler may have read the
+    // new text, and its C must not be stored under the old key.
+    const now = match load(g.packages[0].dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err(fail("the packages changed while the compiler was running: {e}; build again")),
+    }
+    if first_change(g, now) is Some(file) {
+        return Err(fail("{file} changed while the compiler was running, so its output may match neither version; build again"))
     }
     const list = match fs.read_to_string("{dir}/{UNIT_LIST}".as_str()) {
         Ok(t) => t,
