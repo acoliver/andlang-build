@@ -19,6 +19,8 @@ functions. D025's projected declarations, which would make
 
 Both compilers accept the entry and leave it to the build tool
 (acoliver/andlang#34, not merged; the submodule is pinned to its branch).
+The keys may be in any order. An entry the compiler rejects, such as a
+`version` beside a `path`, fails the build before any Rust tool starts.
 `features = [...]` is passed to Cargo. `tree` lists the package marked
 `[cargo]`, and `metadata` lists it under `providers`.
 

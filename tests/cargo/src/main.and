@@ -408,6 +408,18 @@ fn main() {
     write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "package = \"memchr\", version = \"2\"").as_str())
     const registry = build(c, b.as_str(), store.as_str())
     expect(mut failed, registry.status == 2 && registry.stderr.as_str().contains("builds only local Cargo packages so far"), "a registry package named directly: refused, saying what is supported")
+    // The compiler and this tool must agree on what a provider entry is.
+    // An entry the compiler's rules reject (a `version` with a `path`) is
+    // the program's error, with the compiler's status, and is not built.
+    clear_log(c)
+    write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "path = \"rust/glue\", version = \"1\"").as_str())
+    const rejected = build(c, b.as_str(), store.as_str())
+    expect(mut failed, rejected.status == 3 && rejected.stderr.as_str().contains("this manifest entry") && rust_tools(c).is_empty(), "a provider entry the compiler rejects (version with path): not built, and no Rust tool was started (status {rejected.status})")
+    // `provider` written after `path` is the same dependency.
+    write(manifest.as_str(), replaced(manifest_text.as_str(), "provider = \"cargo\", path = \"rust/glue\"", "path = \"rust/glue\", provider = \"cargo\"").as_str())
+    const reordered = build(c, b.as_str(), store.as_str())
+    expect(mut failed, reordered.status == 0 && run(c, b.as_str()) == "commas: 3", "`provider` written after `path`: built and linked like the other order ({summary(reordered)})")
+    expect(mut failed, reordered.status == 0 && reordered.keys[at(reordered, "cargo")] == b1.keys[at(b1, "cargo")] && reordered.outcomes[at(reordered, "cargo")].as_str() == "hit", "and it is the same Rust library, reused from the store")
     write(manifest.as_str(), manifest_text.as_str())
     remove_dir_all("{b}/rust/other".as_str()).unwrap()
 
