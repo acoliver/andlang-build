@@ -2,14 +2,12 @@
 // directory listings, byte I/O, exclusive creation, hard links, clones,
 // durable writes, advisory locks and free space.
 
-import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, EILSEQ, ENOTSUP, EINTR, EIO, EAGAIN}
+import std.fs as std_fs
+import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EIO, EAGAIN}
 
 extern "C" {
     fn stat(path: *u8, out: *mut u64) -> i32
     fn lstat(path: *u8, out: *mut u64) -> i32
-    fn opendir(path: *u8) -> *mut u8
-    fn readdir(dir: *mut u8) -> *u8
-    fn closedir(dir: *mut u8) -> i32
     fn fopen(path: *u8, mode: *u8) -> *mut u8
     fn fread(buf: *mut u8, size: usize, count: usize, fp: *mut u8) -> usize
     fn fwrite(buf: *u8, size: usize, count: usize, fp: *mut u8) -> usize
@@ -183,47 +181,16 @@ pub fn symlink_metadata(path: str) -> Result[Metadata, Error] {
     }
 }
 
-// Offset of d_name in struct dirent.
-@cfg(target_os = "macos")
-const DIRENT_NAME: usize = 21
-@cfg(target_os = "linux")
-const DIRENT_NAME: usize = 19
-
 /// The names in directory `path`, sorted by bytes, without `.` and `..`.
 /// A name that is not UTF-8 is an error (EILSEQ), not skipped.
+///
+/// This is std's `fs.read_dir` (acoliver/andlang#28). std's error carries
+/// only the code; this one also says which directory.
 pub fn read_dir(path: str) -> Result[List[String], Error] {
-    const c = cpath(path, "opendir")?
-    var names = List[String].new()
-    unsafe {
-        const dir = opendir(c.as_ptr())
-        if dir.is_null() {
-            return Err(last_error("opendir {path}"))
-        }
-        loop {
-            clear_errno()
-            const entry = readdir(dir)
-            if entry.is_null() {
-                const code = errno()
-                closedir(dir)
-                if code != 0 {
-                    return Err(Error.new(code, "readdir {path}"))
-                }
-                break
-            }
-            const name = match CStr.from_ptr((entry as *u8).add(DIRENT_NAME)).to_string() {
-                Some(n) => n,
-                None => {
-                    closedir(dir)
-                    return Err(Error.new(EILSEQ, "readdir {path}: name is not UTF-8"))
-                },
-            }
-            if name != "." && name != ".." {
-                names.push(take name)
-            }
-        }
+    match std_fs.read_dir(path) {
+        Ok(names) => Ok(names),
+        Err(e) => Err(Error.new(e.code(), "read directory {path}")),
     }
-    names.sort()
-    Ok(names)
 }
 
 /// An open file. Closed when dropped; use `close` to see close errors.
@@ -370,25 +337,15 @@ impl File {
     }
 }
 
-const CHUNK: usize = 65536
-
 /// The bytes of the file at `path`.
+///
+/// This is std's `fs.read` (acoliver/andlang#28). std's error carries only
+/// the code; this one also says which file.
 pub fn read_bytes(path: str) -> Result[List[u8], Error] {
-    var f = File.open(path)?
-    var out = List[u8].new()
-    var buf = [0u8; CHUNK]
-    loop {
-        const n = f.read(mut buf[..])?
-        if n == 0 {
-            break
-        }
-        var i: usize = 0
-        while i < n {
-            out.push(buf[i])
-            i += 1
-        }
+    match std_fs.read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(Error.new(e.code(), "read {path}")),
     }
-    Ok(out)
 }
 
 /// Writes `data` to `path`, creating or replacing it.
