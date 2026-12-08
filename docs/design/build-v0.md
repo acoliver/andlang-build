@@ -105,11 +105,12 @@ ran at once. A warm build took 0.126 s from start to program.
   whose C changed are compiled again, and the program is relinked. The
   store and keys are ready for finer actions; the compiler does not yet
   expose interfaces or read sets.
-- `emit-c --units` is in acoliver/andlang#30 and `emit-c --test` in #32,
-  stacked on it. Provider dependencies are in #34, stacked on #32. None is
-  merged, and the submodule is pinned to #34's branch. The tool reads the C compiler and
-  linker flags from it (`cflags`, `ldflags`) rather than keeping its own
-  copy, and refuses a units format version other than 1.
+- The build depends on three compiler features added for it: `emit-c
+  --units` (acoliver/andlang#30), `emit-c --test` (#32) and provider
+  dependencies (#34). All three are merged, and the submodule is pinned to
+  a commit on andlang `main`. The tool reads the C compiler and linker
+  flags from `emit-c --units` (`cflags`, `ldflags`) rather than keeping
+  its own copy, and refuses a units format version other than 1.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the
   store yet.
 - The object is stored as well as the executable, so each distinct change
