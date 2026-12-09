@@ -62,7 +62,7 @@ same source then produce byte-identical archives and share one stored
 result. `tests/cargo` builds the same package from two directories and into
 two stores, and compares the bytes.
 
-## A warm build starts no Rust tool
+## Identifying the tools on a cache hit
 
 A stored result is used without running Cargo or rustc at all. That needs
 the toolchain's identity without asking the toolchain, so the answer is
@@ -84,18 +84,99 @@ checkout asks once (three short commands) and builds nothing.
 and asserts the log is empty after a no-change build and after a private
 Andlang edit.
 
-## What is never reused
+## Reuse after reviewing host code
+
+For a fixed provider, a developer or CI owner can approve reuse across
+Andlang edits and checkouts. This requires reviewing the build scripts,
+proc macros and their transitive dependencies. Leave approval unset for
+code whose inputs you cannot account for. The default policy below then
+delegates freshness to Cargo.
+
+For example, suppose a generator reads `../value.txt` relative to the
+Rust package. From the Andlang application, run
+
+```sh
+export ANDLANG_CARGO_INPUTS=../value.txt
+ANDLANG_CARGO_REVIEW=show andlang build
+```
+
+The driver prints the review digest and stops with a usage error before
+invoking Cargo. Leave the inputs variable unset for a self-contained
+provider such as the serde fixture. For multiple files, separate their
+relative names with newlines. Review the code, pin the printed digest
+outside the checkout, and supply it to subsequent builds.
+
+```sh
+export ANDLANG_CARGO_REVIEW='<reviewed digest>'
+andlang build
+```
+
+Keep the approval fixed in CI. Automatically approving whatever digest a
+checkout prints would give new host code the same authority. The digest
+covers package contents including Cargo.lock, the tracked Cargo settings
+and ancestor manifests, profile, requested features and declared input
+names. A mismatch reports the new digest and uses ordinary policy.
+The archive key also covers the Rust toolchain identity, the contents of
+the declared files and hashes of the environment passed to Cargo. A data
+edit therefore causes a miss under the same review. An Andlang-only edit
+can reuse the archive and native link arguments with zero Rust processes
+once that checkout's toolchain is known.
+
+### What the reviewer promises
+
+The digest identifies a decision. The reviewer must establish that the
+locked graph produces interchangeable results across directories given
+these inputs. This includes generated code, link arguments, and all host
+code run by Cargo. Treat extra files as data. Include executable inputs
+in the reviewed package. Assume immutable registry sources, trusted
+tools and stable platform libraries. Revoke approval when those assumptions
+change. Keep host code that reads undeclared files, time, network,
+machine state, mutable external tools or path-dependent configuration
+on ordinary policy. The driver has no sandbox or complete read trace.
+Cargo's own fallback also relies on correct dependency declarations.
+
+On a reviewed miss the driver starts with an empty Cargo target. This
+costs a full Rust build but prevents an old generated file from surviving
+a declared input change that Cargo missed. The store retains the archive
+and link metadata, then discards the temporary target. Concurrent callers
+share the existing per-key producer lock. A waiting caller checks inputs
+again before accepting the result.
+
+The driver rejects missing declared files, directory links, dangling
+links and dep-info paths outside the package, named inputs and fresh
+target. It checks package and declared inputs again before publication.
+Changes reverted between samples can escape detection. Literal package
+or temporary paths in the archive prevent publication. Matching native
+link arguments fail the reviewed build. Encoded paths, parent directories
+and unreported reads still require review. A detected path in a reviewed
+archive can therefore cost a fresh Cargo build each time. Remove approval
+to recover ordinary incremental Cargo behavior.
+
+See the [measurements](../results/cargo-review.md) for costs and coverage.
+
+## Ordinary fallback
 
 A key can only cover what the tool can see. Where it cannot see, the result
 is not stored, and Cargo runs on every build. Cargo's own freshness rules
-then decide what it redoes, as in a plain `cargo build`. The build prints a
-note naming each reason.
+then decide what it redoes, as in a plain `cargo build`. The build reports the scripts and macros Cargo identified. If either is
+present, the driver skips the extra archive read and checkout-path scan.
+It still hashes the archive for linking. For a graph without host code,
+the path scan remains necessary before sharing a result.
 
 | Case | Why |
 |---|---|
 | A build script anywhere in the Cargo graph | It is host code that can read any file or variable |
 | A proc macro anywhere in the graph | The same |
 | A library that contains its own package directory, as `env!("CARGO_MANIFEST_DIR")` puts it there | Another checkout would be handed this one's path |
+
+The driver compares tracked package files before and after Cargo runs,
+even on this fallback path. A difference stops the build before linking.
+This comparison cannot detect a change that is reverted between samples.
+Files outside the package still depend on Cargo learning about them.
+The proc macro fixture reads an external number and emits an
+`include_str!` for the same file so rustc records the dependency. The
+test changes only that number and compares the result with a clean build.
+A macro that reads an undeclared file can fool Cargo itself.
 
 When Cargo finds nothing to do, the archive it reports is the same bytes as
 before, so the link is still reused.
@@ -133,7 +214,7 @@ removal makes at least one check fail.
 
 ## Cargo's working files
 
-Cargo's target directory is a scratch area of the store,
+Under ordinary policy Cargo's target directory is a scratch area of the store,
 `scratch/cargo-<toolchain>/target`.
 
 - **Shared:** every checkout uses the same one, so a registry crate is

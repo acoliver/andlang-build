@@ -12,6 +12,7 @@
 //   the package          every file in its directory (Cargo.lock included,
 //                        which pins registry crates by checksum), except
 //                        `target` and `.git`
+//   reviewed builds     declared data files and the passed environment
 //   what is above it     Cargo config files in the directories above and
 //                        in Cargo's home, and any Cargo.toml above, which
 //                        could make it a member of a workspace
@@ -23,9 +24,9 @@
 // What a key cannot see is refused or never reused, not guessed at:
 //
 //   - A package whose graph has build scripts or proc macros runs host
-//     code this tool cannot see into. Its result is never stored for
-//     reuse: Cargo runs on every build, and the build says so. Cargo's own
-//     freshness rules decide what it redoes, as in a plain `cargo build`.
+//     code. By default Cargo checks freshness on every build. An explicit
+//     operator review can cover a fixed graph and named data inputs.
+//     See docs/design/cargo.md for the trust assumptions.
 //   - A library that contains the package's own directory, as
 //     `env!("CARGO_MANIFEST_DIR")` puts it there, differs between
 //     checkouts. It is not stored either, for the same reason.
@@ -41,7 +42,7 @@
 // package directory is mapped to `.` in what rustc records, so two
 // checkouts of the same source share one result.
 //
-// Cargo's target directory is a scratch area of the store, shared by every
+// By default Cargo's target directory is a scratch area shared by every
 // checkout and used by one Cargo at a time. Registry crates are compiled
 // once there for all of them. It counts against the store's limit and is
 // the first thing collection removes.
@@ -227,9 +228,11 @@ struct Inputs {
     /// in Cargo's home, and any Cargo.toml above it. Cargo looks upward
     /// for a workspace, so a manifest appearing there changes the build.
     above: List[String]
+    reviewed: bool
+    external: List[String]
 }
 
-fn inputs_of(dir: str) -> Result[Inputs, String] {
+fn package_inputs(dir: str) -> Result[Inputs, String] {
     var files = List[(String, String)].new()
     crate_files(dir, "", mut files)?
     var above = List[String].new()
@@ -247,7 +250,67 @@ fn inputs_of(dir: str) -> Result[Inputs, String] {
     for d in files_up(dir, ["Cargo.toml"][..], false) {
         above.push("manifest {d}")
     }
-    Ok(Inputs { files, above })
+    Ok(Inputs { files, above, reviewed: false, external: List.new() })
+}
+
+// The operator reviews host code and declares additional data files.
+// Bind approval to the exact code, configuration, feature selection and
+// input names. Data contents can change without changing the approval.
+fn inputs_of(pr: Provider, release: bool, report: bool) -> Result[Inputs, String] {
+    const dir = pr.dir.as_str()
+    var inputs = package_inputs(dir)?
+    const approval = env.get("ANDLANG_CARGO_REVIEW").unwrap_or(String.new())
+    if approval.is_empty() {
+        return Ok(take inputs)
+    }
+    const extra = env.get("ANDLANG_CARGO_INPUTS").unwrap_or(String.new())
+    // Reuse the action encoding with a separate domain in place of
+    // toolchain identity. The actual toolchain still keys the artifact.
+    const declaration = "host review v1\n{extra}"
+    const review = cargo_key(declaration.as_str(), release, pr.features[..], inputs)
+    if approval.as_str() != review.as_str() {
+        if report {
+            eprintln("Cargo review digest for {pr.alias}: {review}")
+            if approval.as_str() == "show" {
+                return Err("review requested, stopping before Cargo runs".to_string())
+            }
+            eprintln("using ordinary Cargo policy until the host code and declared inputs are reviewed")
+        }
+        return Ok(take inputs)
+    }
+    for file in inputs.files {
+        if file.1.as_str() == "link to a directory" || file.1.as_str() == "link to nothing" {
+            return Err("cannot review {file.0}: the provider does not hash through directory or dangling links")
+        }
+    }
+    inputs.reviewed = true
+    inputs.above.push("reviewed host inputs v1 {review}")
+    for name in PASSED {
+        if env.get(name) is Some(value) {
+            const hash = hex(digest_str(value.as_str())[..])
+            inputs.above.push("env {name} {hash}")
+        }
+    }
+    for path in extra.as_str().lines() {
+        if path.is_empty() {
+            continue
+        }
+        if path.starts_with("/") {
+            return Err("ANDLANG_CARGO_INPUTS expects package-relative files: {path}")
+        }
+        const file = "{dir}/{path}"
+        const real = match canonical(file.as_str()) {
+            Ok(r) => r,
+            Err(e) => return Err("Cargo input {file}: {e}"),
+        }
+        const bytes = match read_bytes(real.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err("Cargo input {file}: {e}"),
+        }
+        inputs.files.push((path.to_string(), hex(digest(bytes[..])[..])))
+        inputs.external.push(take real)
+    }
+    Ok(take inputs)
 }
 
 /// The first path that differs between two listings of one directory.
@@ -616,9 +679,8 @@ fn dep_info_files(text: str) -> List[String] {
     out
 }
 
-/// A file Cargo read that the key does not cover: one outside `dir`, or
-/// under its `target` or `.git`, which are not hashed.
-fn untracked_file(dep_info: str, dir: str) -> Result[String?, String] {
+/// Find a dependency outside the package, declared inputs and fresh target.
+fn untracked_file(dep_info: str, dir: str, inputs: Inputs, generated: str) -> Result[String?, String] {
     const text = match fs.read_to_string(dep_info) {
         Ok(t) => t,
         Err(e) => return Err("cannot read Cargo's dep-info {dep_info}: {e}"),
@@ -631,6 +693,22 @@ fn untracked_file(dep_info: str, dir: str) -> Result[String?, String] {
         const real = match canonical(f.as_str()) {
             Ok(r) => r,
             Err(e) => return Err("{e}"),
+        }
+        if inputs.reviewed {
+            // This target was empty at entry. Generated inputs belong to
+            // this build and disappear with it.
+            if real.as_str().starts_with(generated) {
+                continue
+            }
+            var declared = false
+            for path in inputs.external {
+                if path.as_str() == real.as_str() {
+                    declared = true
+                }
+            }
+            if declared {
+                continue
+            }
         }
         if !real.as_str().starts_with(inside.as_str()) {
             return Ok(Some(real))
@@ -722,6 +800,22 @@ fn check_self_contained(mut st: Store, pr: Provider) -> Result[(), String] {
     Ok(())
 }
 
+fn validate_inputs(pr: Provider, release: bool, inputs: Inputs) -> Result[(), Failure] {
+    const dir = pr.dir.as_str()
+    const after = match inputs_of(pr, release, false) {
+        Ok(i) => i,
+        Err(e) => return Err(usage(take e)),
+    }
+    if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
+        const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
+        return Err(usage(take why))
+    }
+    if inputs.reviewed != after.reviewed || inputs.above != after.above || inputs.external != after.external {
+        return Err(usage("Cargo configuration changed during the build".to_string()))
+    }
+    Ok(())
+}
+
 /// The provider's static library: from the store, or by running Cargo.
 /// `max_jobs` bounds Cargo's `-j`; that many job slots are held while it
 /// runs, as many as are free.
@@ -731,7 +825,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
         return Err(usage(take why))
     }
-    const inputs = match inputs_of(pr.dir.as_str()) {
+    const inputs = match inputs_of(pr, release, true) {
         Ok(i) => i,
         Err(e) => return Err(usage(take e)),
     }
@@ -743,7 +837,10 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     var key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
-        .Hit(m) => return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked),
+        .Hit(m) => {
+            if inputs.reviewed { validate_inputs(pr, release, inputs)? }
+            return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked)
+        },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
     }
@@ -758,7 +855,10 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
         key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
         damaged = None
         match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Hit(m) => {
+                if inputs.reviewed { validate_inputs(pr, release, inputs)? }
+                return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked)
+            },
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
         }
@@ -768,6 +868,8 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        // Another builder may have held this lock through a full Rust build.
+        if inputs.reviewed { validate_inputs(pr, release, inputs)? }
         return stored(pr, key.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     match check_self_contained(mut st, pr) {
@@ -808,12 +910,19 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
     const dir = pr.dir.as_str()
     const out = "{work}/messages"
     const errors = "{work}/stderr"
+    // Cargo may miss an input that the review declares. On a changed
+    // key build from scratch so Cargo cannot supply an older archive.
+    const build_root = match canonical(work) {
+        Ok(path) => path,
+        Err(e) => return Err(fail("Cargo work directory: {e}")),
+    }
+    const target = if inputs.reviewed { "{build_root}/target" } else { "{area}/target" }
     var cmd = with_env(Command.new("cargo").current_dir(dir))
         // Incremental compilation would make the archive depend on the
         // edits that came before, and grows the target directory.
         .env("CARGO_INCREMENTAL", "0")
         .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
-        .arg("--message-format=json").arg("--target-dir").arg("{area}/target".as_str())
+        .arg("--message-format=json").arg("--target-dir").arg(target.as_str())
         .arg("-j").arg("{jobs}".as_str())
     if release {
         cmd = cmd.arg("--release")
@@ -849,40 +958,57 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
     // Why this result cannot be kept for reuse, if it cannot: host code
     // in the graph, or a library that holds this checkout's directory and
     // so is not the one another checkout would build.
-    var reasons = m.opaque.clone()
-    const built = match read_bytes(archive.as_str()) {
-        Ok(b) => b,
-        Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
+    var reasons = if inputs.reviewed { List[String].new() } else { m.opaque.clone() }
+    // A build script or proc macro already requires Cargo on the next
+    // build. Only scan for checkout paths if reuse is still possible.
+    if reasons.is_empty() {
+        const built = match read_bytes(archive.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
+        }
+        var needle = List[u8].new()
+        for b in dir.bytes() {
+            needle.push(b)
+        }
+        if inputs.reviewed {
+            var scratch = List[u8].new()
+            for b in build_root.as_str().bytes() {
+                scratch.push(b)
+            }
+            if contains_bytes(built[..], scratch[..]) {
+                reasons.push("the library records its temporary build directory".to_string())
+            }
+            for lib in m.native_libs {
+                if lib.as_str().contains(build_root.as_str()) || lib.as_str().contains(dir) {
+                    return Err(usage("Cargo reported a checkout-specific or temporary link argument: {lib}"))
+                }
+            }
+        }
+        if contains_bytes(built[..], needle[..]) {
+            reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
+        }
     }
-    var needle = List[u8].new()
-    for b in dir.bytes() {
-        needle.push(b)
-    }
-    if contains_bytes(built[..], needle[..]) {
-        reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
-    }
-    // A result that will be stored must depend on nothing the key leaves
-    // out. One that is not stored is Cargo's to keep fresh, as in any
-    // Cargo build, so these checks do not apply to it.
     if reasons.is_empty() {
         const dep_info = "{archive.as_str()[0..archive.len() - 2]}.d"
-        match untracked_file(dep_info.as_str(), dir) {
+        const generated = match canonical(target.as_str()) {
+            Ok(t) => "{t}/",
+            Err(e) => return Err(fail("Cargo target: {e}")),
+        }
+        match untracked_file(dep_info.as_str(), dir, inputs, generated.as_str()) {
             Ok(None) => {},
             Ok(Some(file)) => {
+                if inputs.reviewed {
+                    return Err(usage("Cargo reads {file} outside the reviewed inputs. Declare it in ANDLANG_CARGO_INPUTS and review again"))
+                }
                 const why = "the Cargo package {dir} (`{pr.alias}`) reads {file}, which andlang-build does not track: only files in the package's directory, outside its `target` and `.git`, are part of the build's key, so a change to that file would go unnoticed. Move it into the package"
                 return Err(usage(take why))
             },
             Err(e) => return Err(fail(e.as_str())),
         }
-        const after = match inputs_of(dir) {
-            Ok(i) => i,
-            Err(e) => return Err(usage(take e)),
-        }
-        if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
-            const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
-            return Err(usage(take why))
-        }
     }
+    // Even an uncached archive is about to be linked. Reject a change
+    // to a tracked package file while Cargo was running in either case.
+    validate_inputs(pr, release, inputs)?
     const libs = "{work}/{NATIVE_LIBS}"
     var listed = String.new()
     for l in m.native_libs {

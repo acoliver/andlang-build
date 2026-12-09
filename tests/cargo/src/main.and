@@ -91,8 +91,23 @@ fn field(v: Value, k: str) -> String {
 }
 
 fn build(c: Ctx, app: str, store: str) -> Built {
+    configured(c, app, store, "", "")
+}
+
+fn review_digest(b: Built) -> String {
+    const prefix = "Cargo review digest for glue: "
+    for line in b.stderr.as_str().lines() {
+        if line.starts_with(prefix) {
+            return line[prefix.len()..line.len()].to_string()
+        }
+    }
+    panic("no review digest: {b.stderr}")
+}
+
+fn configured(c: Ctx, app: str, store: str, review: str, extra: str) -> Built {
     const err = "{c.work}/build.stderr"
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+        .env("ANDLANG_CARGO_REVIEW", review).env("ANDLANG_CARGO_INPUTS", extra)
         .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
     var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
@@ -347,6 +362,11 @@ fn main() {
     clear_log(c)
     const located2 = build(c, b.as_str(), store.as_str())
     expect(mut failed, located2.status == 0 && located2.outcomes[at(located2, "cargo")].as_str() == "built" && rust_tools(c).as_str().contains("cargo rustc "), "and the next build asks Cargo again, so no other checkout is given this one's path ({summary(located2)})")
+    const path_review = review_digest(configured(c, b.as_str(), store.as_str(), "show", ""))
+    const located3 = configured(c, b.as_str(), store.as_str(), path_review.as_str(), "")
+    clear_log(c)
+    const located4 = configured(c, b.as_str(), store.as_str(), path_review.as_str(), "")
+    expect(mut failed, located3.status == 0 && located4.status == 0 && located4.stderr.as_str().contains("the library records the package's own directory") && rust_tools(c).as_str().contains("cargo rustc "), "review cannot override a detected checkout path")
     write(b_rust.as_str(), rust_before_extra.as_str())
 
     println("9. A build script that generates code from a file outside the package")
@@ -375,6 +395,16 @@ fn main() {
         expect(mut failed, again.status == 0 && again.outcomes[at(again, "cargo")].as_str() == "built" && rust_tools(c).as_str().contains("cargo rustc ") && again.stderr.as_str().contains("note: Cargo runs on every build of `glue`"), "the {round} build asks Cargo again, and says so ({summary(again)})")
         expect(mut failed, again.status == 0 && again.outcomes[at(again, "link")].as_str() == "hit" && run(c, b.as_str()) == "commas: 33", "Cargo found nothing to do, so the link was reused: commas: 33")
     }
+    const script_input = "../value.txt"
+    const script_review = review_digest(configured(c, b.as_str(), store.as_str(), "show", script_input))
+    const generated = configured(c, b.as_str(), store.as_str(), script_review.as_str(), script_input)
+    expect(mut failed, generated.status == 0 && run(c, b.as_str()) == "commas: 33", "reviewed build script produces the expected value")
+    clear_log(c)
+    const reused = configured(c, b.as_str(), store.as_str(), script_review.as_str(), script_input)
+    expect(mut failed, reused.status == 0 && rust_tools(c).is_empty(), "generated code is reused without starting Rust tools")
+    write(value.as_str(), "40\n")
+    const updated = configured(c, b.as_str(), store.as_str(), script_review.as_str(), script_input)
+    expect(mut failed, updated.status == 0 && run(c, b.as_str()) == "commas: 43", "a changed generator input rebuilds the archive")
     remove_file("{b}/rust/glue/build.rs".as_str()).unwrap()
     remove_file(value.as_str()).unwrap()
     write(b_rust.as_str(), rust_plain.as_str())
@@ -443,6 +473,76 @@ fn main() {
     const b8 = build(c, b.as_str(), store.as_str())
     expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
     expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
+
+    println("14. A proc macro reads a tracked file outside the Rust package")
+    const app = "{work}/macro-app"
+    copy_tree("{args[2]}/app".as_str(), app.as_str())
+    const glue = "{app}/rust/glue"
+    remove_dir_all(glue.as_str()).unwrap()
+    copy_tree("{args[2]}/macro".as_str(), glue.as_str())
+    const bonus = "{app}/rust/bonus.txt"
+    write(bonus.as_str(), "4\n")
+    const first = build(c, app.as_str(), store.as_str())
+    expect(mut failed, first.status == 0 && first.stderr.as_str().contains("the proc macro read_bonus") && run(c, app.as_str()) == "commas: 7", "the macro runs and the driver explains the fallback")
+    edit("{app}/src/main.and".as_str(), "\"commas\"", "\"count\"")
+    clear_log(c)
+    const warm = build(c, app.as_str(), store.as_str())
+    expect(mut failed, warm.status == 0 && rust_tools(c).as_str().contains("cargo rustc ") && run(c, app.as_str()) == "count: 7", "an Andlang edit still asks Cargo about the macro")
+    write(bonus.as_str(), "15\n")
+    const changed = build(c, app.as_str(), store.as_str())
+    expect(mut failed, changed.status == 0 && run(c, app.as_str()) == "count: 18", "an external input change reaches the linked program")
+    const clean = build(c, app.as_str(), "{work}/clean-store".as_str())
+    expect(mut failed, clean.status == 0 && run(c, app.as_str()) == "count: 18", "a clean build agrees")
+    write("{work}/edit-during-build".as_str(), "{glue}/src/lib.rs".as_str())
+    const interrupted = build(c, app.as_str(), store.as_str())
+    expect(mut failed, interrupted.status == 2 && interrupted.stderr.as_str().contains("src/lib.rs changed while Cargo was building"), "reject a mid-build edit even when Cargo runs every time")
+
+    println("15. Review the macro and name its external input")
+    const extra = "../bonus.txt"
+    const review = review_digest(configured(c, app.as_str(), store.as_str(), "show", extra))
+    const approved = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, approved.status == 0 && run(c, app.as_str()) == "count: 18", "reviewed macro produces the clean result")
+    edit("{app}/src/main.and".as_str(), "\"count\"", "\"total\"")
+    clear_log(c)
+    const hit = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, hit.status == 0 && hit.outcomes[at(hit, "cargo")] == "hit" && rust_tools(c).is_empty() && run(c, app.as_str()) == "total: 18", "private Andlang edit starts neither Cargo nor rustc")
+    write(bonus.as_str(), "25\n")
+    const revised = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, revised.status == 0 && run(c, app.as_str()) == "total: 28", "a new input digest forces a fresh macro expansion")
+    const oracle = build(c, app.as_str(), "{work}/oracle".as_str())
+    expect(mut failed, oracle.status == 0 && run(c, app.as_str()) == "total: 28", "ordinary clean build agrees")
+    const other = "{work}/macro-copy"
+    copy_tree(app.as_str(), other.as_str())
+    remove_dir_all("{other}/target".as_str()).unwrap()
+    clear_log(c)
+    const shared = configured(c, other.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, shared.status == 0 && shared.outcomes[at(shared, "cargo")] == "hit" && !rust_tools(c).as_str().contains("cargo rustc ") && run(c, other.as_str()) == "total: 28", "another checkout reuses the reviewed result")
+    const original_lock = read("{glue}/Cargo.lock".as_str())
+    write("{glue}/Cargo.lock".as_str(), "{original_lock}\n# changed lock\n".as_str())
+    const relocked = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, relocked.status == 0 && relocked.stderr.as_str().contains("the proc macro read_bonus"), "changed lock bytes expire approval")
+    write("{glue}/Cargo.lock".as_str(), original_lock.as_str())
+    const app_manifest = "{app}/andlang.toml"
+    const original_manifest = read(app_manifest.as_str())
+    edit(app_manifest.as_str(), "path = \"rust/glue\"", "path = \"rust/glue\", features = [\"alternate\"]")
+    const feature_build = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, feature_build.status == 0 && feature_build.stderr.as_str().contains("the proc macro read_bonus") && review_digest(feature_build) != review, "changing features expires approval and runs Cargo")
+    write(app_manifest.as_str(), original_manifest.as_str())
+    // Force a miss, then change the macro source while the build runs.
+    const macro_file = "{glue}/read_bonus/src/lib.rs"
+    const macro_source = read(macro_file.as_str())
+    write(bonus.as_str(), "26\n")
+    write("{work}/edit-during-build".as_str(), macro_file.as_str())
+    const racing = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, racing.status == 2 && racing.stderr.as_str().contains("changed while Cargo was building"), "a mid-build macro source edit prevents publication")
+    write(macro_file.as_str(), macro_source.as_str())
+    write(bonus.as_str(), "25\n")
+    const omitted = review_digest(configured(c, app.as_str(), store.as_str(), "show", ""))
+    const refused = configured(c, app.as_str(), store.as_str(), omitted.as_str(), "")
+    expect(mut failed, refused.status != 0 && refused.stderr.as_str().contains("bonus.txt"), "dep-info catches an omitted macro input")
+    edit("{glue}/src/lib.rs".as_str(), "read_bonus::bonus!()", "1 + read_bonus::bonus!()")
+    const expired = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, expired.status == 0 && expired.stderr.as_str().contains("the proc macro read_bonus") && run(c, app.as_str()) == "total: 29", "a source edit expires the review and restores the ordinary fallback")
 
     if failed == 0 {
         println("\nall expectations met")

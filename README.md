@@ -56,6 +56,12 @@ docs/notes/   working notes: CLI baseline, standard library requests, compiler g
 | `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, pins, LRU eviction, verify; checked with 20 concurrent worktrees |
 | `build` | the driver over today's compiler: package graph, toolchain identity, emit-c, cc-compile and link actions, worktree views ([design](docs/design/build-v0.md)); Rust dependencies built by Cargo ([design](docs/design/cargo.md)) | v0 done; one local Cargo package per program |
 
+For a fixed Rust graph with build scripts or proc macros, the default
+asks Cargo to check freshness on each build. Developers who have reviewed
+the host code can [declare inputs and approve reuse](docs/design/cargo.md#reuse-after-reviewing-host-code).
+The [measurements](docs/results/cargo-review.md) cover warm builds,
+Andlang edits and the cost of a fresh Rust target on a miss.
+
 ## Compiler pin
 
 `third_party/andlang` is pinned to a specific andlang commit. CI builds and
