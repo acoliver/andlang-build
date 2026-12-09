@@ -444,6 +444,29 @@ fn main() {
     expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
     expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
 
+    println("14. A proc macro reads a tracked file outside the Rust package")
+    const app = "{work}/macro-app"
+    copy_tree("{args[2]}/app".as_str(), app.as_str())
+    const glue = "{app}/rust/glue"
+    remove_dir_all(glue.as_str()).unwrap()
+    copy_tree("{args[2]}/macro".as_str(), glue.as_str())
+    const bonus = "{app}/rust/bonus.txt"
+    write(bonus.as_str(), "4\n")
+    const first = build(c, app.as_str(), store.as_str())
+    expect(mut failed, first.status == 0 && first.stderr.as_str().contains("the proc macro read_bonus") && run(c, app.as_str()) == "commas: 7", "the macro runs and the driver explains the fallback")
+    edit("{app}/src/main.and".as_str(), "\"commas\"", "\"count\"")
+    clear_log(c)
+    const warm = build(c, app.as_str(), store.as_str())
+    expect(mut failed, warm.status == 0 && rust_tools(c).as_str().contains("cargo rustc ") && run(c, app.as_str()) == "count: 7", "an Andlang edit still asks Cargo about the macro")
+    write(bonus.as_str(), "15\n")
+    const changed = build(c, app.as_str(), store.as_str())
+    expect(mut failed, changed.status == 0 && run(c, app.as_str()) == "count: 18", "an external input change reaches the linked program")
+    const clean = build(c, app.as_str(), "{work}/clean-store".as_str())
+    expect(mut failed, clean.status == 0 && run(c, app.as_str()) == "count: 18", "a clean build agrees")
+    write("{work}/edit-during-build".as_str(), "{glue}/src/lib.rs".as_str())
+    const interrupted = build(c, app.as_str(), store.as_str())
+    expect(mut failed, interrupted.status == 2 && interrupted.stderr.as_str().contains("src/lib.rs changed while Cargo was building"), "reject a mid-build edit even when Cargo runs every time")
+
     if failed == 0 {
         println("\nall expectations met")
         const _ = remove_dir_all(work.as_str())

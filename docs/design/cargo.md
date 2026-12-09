@@ -88,14 +88,25 @@ Andlang edit.
 
 A key can only cover what the tool can see. Where it cannot see, the result
 is not stored, and Cargo runs on every build. Cargo's own freshness rules
-then decide what it redoes, as in a plain `cargo build`. The build prints a
-note naming each reason.
+then decide what it redoes, as in a plain `cargo build`. The build reports the scripts and macros Cargo identified. If either is
+present, the driver skips the extra archive read and checkout-path scan.
+It still hashes the archive for linking. For a graph without host code,
+the path scan remains necessary before sharing a result.
 
 | Case | Why |
 |---|---|
 | A build script anywhere in the Cargo graph | It is host code that can read any file or variable |
 | A proc macro anywhere in the graph | The same |
 | A library that contains its own package directory, as `env!("CARGO_MANIFEST_DIR")` puts it there | Another checkout would be handed this one's path |
+
+The driver compares tracked package files before and after Cargo runs,
+even on this fallback path. A difference stops the build before linking.
+This comparison cannot detect a change that is reverted between samples.
+Files outside the package still depend on Cargo learning about them.
+The proc macro fixture reads an external number and emits an
+`include_str!` for the same file so rustc records the dependency. The
+test changes only that number and compares the result with a clean build.
+A macro that reads an undeclared file can fool Cargo itself.
 
 When Cargo finds nothing to do, the archive it reports is the same bytes as
 before, so the link is still reused.

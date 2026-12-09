@@ -850,20 +850,21 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
     // in the graph, or a library that holds this checkout's directory and
     // so is not the one another checkout would build.
     var reasons = m.opaque.clone()
-    const built = match read_bytes(archive.as_str()) {
-        Ok(b) => b,
-        Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
+    // A build script or proc macro already requires Cargo on the next
+    // build. Only scan for checkout paths if reuse is still possible.
+    if reasons.is_empty() {
+        const built = match read_bytes(archive.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
+        }
+        var needle = List[u8].new()
+        for b in dir.bytes() {
+            needle.push(b)
+        }
+        if contains_bytes(built[..], needle[..]) {
+            reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
+        }
     }
-    var needle = List[u8].new()
-    for b in dir.bytes() {
-        needle.push(b)
-    }
-    if contains_bytes(built[..], needle[..]) {
-        reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
-    }
-    // A result that will be stored must depend on nothing the key leaves
-    // out. One that is not stored is Cargo's to keep fresh, as in any
-    // Cargo build, so these checks do not apply to it.
     if reasons.is_empty() {
         const dep_info = "{archive.as_str()[0..archive.len() - 2]}.d"
         match untracked_file(dep_info.as_str(), dir) {
@@ -874,14 +875,16 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
             },
             Err(e) => return Err(fail(e.as_str())),
         }
-        const after = match inputs_of(dir) {
-            Ok(i) => i,
-            Err(e) => return Err(usage(take e)),
-        }
-        if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
-            const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
-            return Err(usage(take why))
-        }
+    }
+    // Even an uncached archive is about to be linked. Reject a change
+    // to a tracked package file while Cargo was running in either case.
+    const after = match inputs_of(dir) {
+        Ok(i) => i,
+        Err(e) => return Err(usage(take e)),
+    }
+    if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
+        const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
+        return Err(usage(take why))
     }
     const libs = "{work}/{NATIVE_LIBS}"
     var listed = String.new()
