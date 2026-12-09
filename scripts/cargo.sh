@@ -13,4 +13,5 @@ ANDLANG_COMPILER="$root/out/bin/andlang"
 ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
 ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
-exec "$root/out/bin/cargo-check" "$root/out/bin/andlang-build" "$root/tests/cargo/fixture"
+"$root/out/bin/cargo-check" "$root/out/bin/andlang-build" "$root/tests/cargo/fixture"
+sh "$root/tests/cargo/shared.sh" "$root/out/bin/andlang-build" "$root/tests/cargo/fixture"

@@ -5,3 +5,6 @@ edition = "2021"
 
 [dependencies]
 read_bonus = { path = "read_bonus" }
+
+[features]
+alternate = []
