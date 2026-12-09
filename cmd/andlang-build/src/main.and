@@ -30,7 +30,7 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
 import build.toolchain.{detect}
-import build.actions.{Profile, Step, Failure, Job, emit_c, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
+import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_provider, provide, ARCHIVE}
@@ -44,7 +44,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -135,6 +135,11 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 o.rename = Some(args[k].clone())
             }
             k += 1
+        } else if a == "--error-format=short" {
+            // The only format there is: the self-hosted compiler has no
+            // other yet, and this tool always asks it for this one.
+        } else if a.starts_with("--error-format=") {
+            return Err("`{a}`: only --error-format=short is available; the compiler has not ported its other formats")
         } else if a == "--dsym" {
             o.dsym = true
         } else if a == "--timings" {
@@ -860,9 +865,79 @@ fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
     }
 }
 
-/// `build` and `test` on each selected package, in member order,
-/// stopping at the first that fails. A library has tests to run and no
-/// program to build: `test` runs its tests, and `build` names it and
+/// `check`: the compiler's front end on one package and its
+/// dependencies, with no C written. A result is kept in the store, so a
+/// package checked before, with nothing it reads changed, is answered
+/// without running the compiler, and its warnings are shown again.
+fn check(o: Options) -> i32 {
+    const start = Instant.now()
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const g = match load(o.package.as_str()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const contracts = match o.contracts {
+        Some(c) => c,
+        None => if o.release { 1 } else { 2 },
+    }
+    const p = Profile { release: o.release, test: false, contracts }
+    const pins = st.scratch_path(".pins")
+    match fs.create_dir_all(pins.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: build store: create {pins}: {e}")
+            return 2
+        },
+    }
+    const ran = check_package(mut st, g, tc, p, pins.as_str(), start)
+    var status = 0
+    match ran {
+        Ok(step) => {
+            // The warnings, whether the compiler just printed them or the
+            // store kept them.
+            const said = match fs.read_to_string(pinned(pins.as_str(), step.output(DIAGNOSTICS).unwrap()).as_str()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln("andlang-build: build store: cannot read the check's diagnostics: {e}")
+                    status = 2
+                    String.new()
+                },
+            }
+            eprint(said)
+            show_step(step)
+        },
+        Err(f) => { status = failed(f) },
+    }
+    const _ = remove_dir_all(pins.as_str())
+    match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
+        Ok(Some(r)) => if r.freed_bytes > 0 || r.removed_staging > 0 {
+            eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+        },
+        Ok(None) => {},
+        Err(e) => eprintln("gc         skipped: {e}"),
+    }
+    status
+}
+
+/// `build`, `test` and `check` on each selected package, in member
+/// order, stopping at the first that fails. A library can be checked and
+/// has tests to run, and has no program to build: `build` names it and
 /// skips it.
 fn each(o: Options) -> i32 {
     const (ws, selected) = match selection(o) {
@@ -873,11 +948,11 @@ fn each(o: Options) -> i32 {
         Ok(()) => {},
         Err(s) => return s,
     }
-    const testing = o.command.as_str() == "test"
+    const building = o.command.as_str() == "build"
     var programs = List[usize].new()
     for k in selected {
         ref mb = ws.members[k]
-        if testing || mb.kind is .Bin {
+        if !building || mb.kind is .Bin {
             programs.push(k)
         } else {
             eprintln("skip       {mb.name}: a library has no program to build; `test` runs its tests")
@@ -895,6 +970,8 @@ fn each(o: Options) -> i32 {
         const po = with_package(o, mb.dir.as_str())
         const status = if o.command.as_str() == "test" {
             test(po)
+        } else if o.command.as_str() == "check" {
+            check(po)
         } else {
             match build(po) {
                 Ok(_) => 0,
@@ -1409,7 +1486,7 @@ fn main() {
         process.exit(2)
     }
     const status = match o.command.as_str() {
-        "build" | "test" => each(o),
+        "build" | "test" | "check" => each(o),
         "run" | "explain" => one(o),
         "metadata" => metadata(o),
         "tree" => tree_command(o),

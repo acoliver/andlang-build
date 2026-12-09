@@ -220,6 +220,8 @@ fn main() {
     same(mut failed, c, "interp", ["interp", "hello.and"][..], s.as_str(), null)
     same(mut failed, c, "build -o", ["build", "hello.and", "-o", "{s}/built".as_str()][..], s.as_str(), null)
     same(mut failed, c, "build without a file, outside a package", ["build", "--release", "-o", "x"][..], s.as_str(), null)
+    same(mut failed, c, "check without a file, outside a package", ["check"][..], s.as_str(), null)
+    same(mut failed, c, "check on a file inside a package", ["check", "--error-format=short", "src/main.and"][..], "{s}/pkg".as_str(), null)
     same(mut failed, c, "--lib on run", ["run", "--lib", "hello.and"][..], s.as_str(), null)
     same(mut failed, c, "a file that does not exist", ["run", "missing.and"][..], s.as_str(), null)
 
@@ -323,7 +325,7 @@ fn main() {
     expect(mut failed, lib_run.status == "exit status 2" && lib_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries"), "run on a library says it needs a program")
     const lib_test = via(c, strs(["test", "-p", "legacy"][..])[..], ws.as_str(), null)
     expect(mut failed, lib_test.status == "exit status 0" && lib_test.out.as_str().contains("test old_is_zero ... ok") && lib_test.out.as_str().contains("1 passed; 0 failed"), "test -p on a library runs the library's tests")
-    if lib_test.status != "exit status 0" {
+    if lib_test.status != "exit status 0" || !lib_test.out.as_str().contains("test old_is_zero ... ok") {
         println("    got {lib_test.status}: {lib_test.out}{lib_test.err}")
     }
     const all_tests = via(c, strs(["test", "--workspace"][..])[..], ws.as_str(), null)
@@ -332,7 +334,7 @@ fn main() {
         headers = headers && all_tests.err.as_str().contains(name)
     }
     expect(mut failed, all_tests.status == "exit status 0" && headers && all_tests.out.as_str().contains("test old_is_zero ... ok"), "test --workspace tests every member, libraries included")
-    if all_tests.status != "exit status 0" || !headers {
+    if all_tests.status != "exit status 0" || !headers || !all_tests.out.as_str().contains("test old_is_zero ... ok") {
         println("    got {all_tests.status}: {all_tests.out}{all_tests.err}")
     }
     // The kind is the compiler's rule: `kind` in the manifest decides
@@ -344,7 +346,12 @@ fn main() {
     write("{kl}/src/main.and".as_str(), "fn main() {{\n    println(\"not run\")\n}}\n")
     const kind_run = via(c, strs(["run"][..])[..], kl.as_str(), null)
     const kind_test = via(c, strs(["test"][..])[..], kl.as_str(), null)
-    expect(mut failed, kind_run.status == "exit status 2" && kind_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries") && kind_test.status == "exit status 0" && kind_test.out.as_str().contains("test is_one ... ok"), "a package with kind = [\"lib\"] is a library even beside a src/main.and")
+    const kind_ok = kind_run.status == "exit status 2" && kind_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries") && kind_test.status == "exit status 0" && kind_test.out.as_str().contains("test is_one ... ok")
+    expect(mut failed, kind_ok, "a package with kind = [\"lib\"] is a library even beside a src/main.and")
+    if !kind_ok {
+        println("    run: {kind_run.status}: {kind_run.out}{kind_run.err}")
+        println("    test: {kind_test.status}: {kind_test.out}{kind_test.err}")
+    }
     const nope = via(c, strs(["build", "-p", "nope"][..])[..], ws.as_str(), null)
     expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt, legacy".as_str()), "an unknown -p lists the members")
     const both_flags = via(c, strs(["build", "--workspace", "-p", "app"][..])[..], ws.as_str(), null)
@@ -470,6 +477,9 @@ fn main() {
     expect(mut failed, l1.status == "exit status 0" && fs.exists("{made}/mylib/src/lib.and".as_str()).unwrap() && l1.err.as_str().contains("a library has no program to build or run; `test` runs its tests"), "new --lib writes src/lib.and and says what can be done with a library")
     const l2 = via(c, strs(["test"][..])[..], "{made}/mylib".as_str(), null)
     expect(mut failed, l2.status == "exit status 0" && l2.out.as_str().contains("test adds ... ok"), "and the new library's own test runs")
+    if l2.status != "exit status 0" || !l2.out.as_str().contains("test adds ... ok") {
+        println("    got {l2.status}: {l2.out}{l2.err}")
+    }
     // Inside the workspace: a tools/* member, and a directory not listed.
     const w1 = via(c, strs(["new", "tools/lint"][..])[..], ws.as_str(), null)
     expect(mut failed, w1.err.as_str().contains("note: it is a member of the workspace at {ws}".as_str()), "new under a members glob reports the membership")
@@ -694,6 +704,64 @@ fn main() {
     if !helpers.out.as_str().trim().is_empty() {
         println("    found: {helpers.out}")
     }
+
+    println("11. check")
+    // A workspace of its own: section 8 edits manifests in the other.
+    const cw = "{s}/ws-check"
+    Command.new("/bin/cp").arg("-R").arg(ws.as_str()).arg(cw.as_str()).status().unwrap()
+    remove_dir_all("{cw}/app/target".as_str()).unwrap()
+    const k1 = via(c, strs(["check"][..])[..], cw.as_str(), null)
+    expect(mut failed, k1.status == "exit status 0" && k1.out.is_empty() && k1.err.as_str().contains("check      built"), "check with no file, at a workspace root, checks the default member")
+    if k1.status != "exit status 0" {
+        println("    got {k1.status}: {k1.err}")
+    }
+    expect(mut failed, !fs.exists("{cw}/app/target".as_str()).unwrap(), "and writes nothing into the package: no target directory")
+    const k2 = via(c, strs(["check"][..])[..], "{cw}/app/src".as_str(), null)
+    expect(mut failed, k2.status == "exit status 0" && k2.err.as_str().contains("check      hit"), "a second check, from the member's src directory, is answered from the store")
+    const k3 = via(c, strs(["check", "-p", "util"][..])[..], cw.as_str(), null)
+    expect(mut failed, k3.status == "exit status 0" && k3.err.as_str().contains("check      built"), "check -p on a library checks it: a library needs no main")
+    // The profile and the contract level are each in the key. The profile
+    // changes what is checked (`cfg(debug_assertions)` items); the contract
+    // level is there because the compiler is given it, which is the safe
+    // side. `--contracts=all` is the debug default, so the first pair
+    // differs from the debug check above in the profile alone, and the
+    // second pair from the first in the contract level alone.
+    const k3r = via(c, strs(["check", "--release", "--contracts=all", "-p", "util"][..])[..], cw.as_str(), null)
+    const k3s = via(c, strs(["check", "--release", "--contracts=all", "-p", "util"][..])[..], cw.as_str(), null)
+    expect(mut failed, k3r.status == "exit status 0" && k3r.err.as_str().contains("check      built") && k3s.err.as_str().contains("check      hit"), "check --release is its own result: the compiler runs once for it, then the store answers")
+    const k3c = via(c, strs(["check", "--release", "--contracts=none", "-p", "util"][..])[..], cw.as_str(), null)
+    expect(mut failed, k3c.status == "exit status 0" && k3c.err.as_str().contains("check      built"), "and so is another contract level")
+    const k4 = via(c, strs(["check", "--workspace"][..])[..], cw.as_str(), null)
+    var all_checked = k4.status == "exit status 0"
+    for name in ["== app", "== util", "== fmt", "== legacy"] {
+        all_checked = all_checked && k4.err.as_str().contains(name)
+    }
+    expect(mut failed, all_checked, "check --workspace checks every member, libraries included")
+    // The compiler's own diagnostics and status, for the same package.
+    write("{cw}/tools/fmt/src/main.and".as_str(), "fn main() {{\n    const x: i32 = \"two\"\n}}\n")
+    const bad_direct = direct(c, strs(["check", "--error-format=short", "."][..])[..], "{cw}/tools/fmt".as_str(), null)
+    const bad1 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
+    expect(mut failed, bad1.status == "exit status 1" && bad1.err == bad_direct.err && bad_direct.err.as_str().contains("src/main.and:2:20: error[E0401]"), "a type error: the compiler's diagnostics and status 1, unchanged")
+    if bad1.err != bad_direct.err {
+        println("    compiler: {bad_direct.status} {bad_direct.err}    via check: {bad1.status} {bad1.err}")
+    }
+    const bad2 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
+    expect(mut failed, bad2.status == "exit status 1" && bad2.err == bad1.err, "and again: a rejected package is not remembered as checked")
+    const stop = via(c, strs(["check", "--workspace"][..])[..], cw.as_str(), null)
+    expect(mut failed, stop.status == "exit status 1" && stop.err.as_str().contains("== fmt") && !stop.err.as_str().contains("== legacy"), "check --workspace stops at the first member with an error")
+    // Warnings of an accepted package are shown on every check, not only
+    // the one that ran the compiler.
+    write("{cw}/tools/fmt/src/main.and".as_str(), "fn pick(n: i32) -> i32 {{\n    match n {{\n        _ => 1,\n        2 => 2,\n    }}\n}}\n\nfn main() {{\n    println(\"{{pick(1)}}\")\n}}\n")
+    const warned = "src/main.and:4:9: warning[W0801]: unreachable match arm\n"
+    const w1 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
+    const w2 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
+    expect(mut failed, w1.status == "exit status 0" && w1.err.as_str().starts_with(warned) && w1.err.as_str().contains("check      built"), "a warning is shown and the check succeeds")
+    expect(mut failed, w2.status == "exit status 0" && w2.err.as_str().starts_with(warned) && w2.err.as_str().contains("check      hit"), "and is shown again when the result comes from the store")
+    if !w2.err.as_str().starts_with(warned) {
+        println("    first: {w1.err}    second: {w2.err}")
+    }
+    const fmt_json = via(c, strs(["check", "--error-format=json"][..])[..], cw.as_str(), null)
+    expect(mut failed, fmt_json.status == "exit status 2" && fmt_json.err.as_str().contains("only --error-format=short is available"), "a diagnostic format the compiler has not ported is refused, saying which one there is")
 
     if failed == 0 {
         println("\nall expectations met")

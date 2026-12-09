@@ -7,6 +7,9 @@
 //                    @link libraries
 //   cc-compile  one unit + the common header + C compiler + flags -> object
 //   link        every object + libraries + C compiler -> executable
+//   check       package graph + compiler identity + profile
+//                 -> the compiler's warnings, for `check`, which stops
+//                    before any C
 //
 // The compiles run in parallel. The C compiler and linker run in a fresh
 // directory on the files' own names, with debug information made
@@ -128,6 +131,18 @@ pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     if env.get("ANDLANG_SPLIT_FUNCTIONS") is Some(n) {
         v.set("split_functions", Value.str(n.as_str()))
     }
+    key_of(v)
+}
+
+/// The check key: everything the compiler reads to check the package.
+pub fn check_key(g: Graph, tc: Toolchain, p: Profile) -> String {
+    var v = Value.object()
+    v.set("schema", Value.Int(KEY_SCHEMA))
+    v.set("kind", Value.str("check"))
+    v.set("toolchain", Value.str(tc.compiler_identity.as_str()))
+    v.set("release", Value.Bool(p.release))
+    v.set("contracts", Value.Int(p.contracts as i64))
+    v.set("packages", key_input(g))
     key_of(v)
 }
 
@@ -390,6 +405,87 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     for name in [COMMON, UNIT_LIST, LIBRARY_LIST, CFLAGS, LDFLAGS] {
         files.push(Produced { name: name.to_string(), path: "{dir}/{name}", executable: false })
     }
+    Ok((store_and_publish(mut st, key, files[..], pins)?, exit))
+}
+
+/// The one output of the check action: what the compiler printed for a
+/// package it accepted, which is its warnings, or nothing.
+pub const DIAGNOSTICS: str = "diagnostics"
+
+/// The root package of `g` and its dependencies checked: from the store,
+/// or by running the compiler's `check`. A package the compiler rejects is
+/// a `Failure` carrying its diagnostics, and nothing is stored for it, so
+/// it is checked again next time. The compiler names files relative to
+/// their package, so the stored text is the same in every checkout.
+pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant) -> Result[Step, Failure] {
+    const asked = origin.elapsed_ns()
+    const key = check_key(g, tc, p)
+    var damaged: String? = None
+    match lookup_and_pin(st, key.as_str(), pins)? {
+        .Hit(m) => {
+            const now = origin.elapsed_ns()
+            return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+        },
+        .Miss => {},
+        .Damaged(why) => { damaged = Some(why) },
+    }
+    const lock = match st.lock(key.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        const now = origin.elapsed_ns()
+        return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+    }
+    const slot = wait_for_slot(st)?
+    const begin = origin.elapsed_ns()
+    const work = work_dir(mut st)?
+    const made = run_check(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
+    const _ = remove_dir_all(work.as_str())
+    const (outputs, used) = made?
+    Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs })
+}
+
+fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
+    const said = "{work}/{DIAGNOSTICS}"
+    var cmd = Command.new(tc.compiler.as_str()).arg("check").arg("--error-format=short")
+    if p.release {
+        cmd = cmd.arg("--release")
+    }
+    cmd = cmd.arg(match p.contracts {
+        0 => "--contracts=none",
+        1 => "--contracts=safety",
+        _ => "--contracts=all",
+    })
+    // The compiler reports paths relative to its working directory.
+    cmd = cmd.arg(g.packages[0].dir.as_str())
+        .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
+        .current_dir(g.packages[0].dir.as_str())
+    const exit = match cmd.stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(said.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => return Err(fail("cannot run the compiler: {e}")),
+    }
+    if !exit.success() {
+        // `tool_failure` reads a file named `stderr` beside the outputs.
+        const errors = "{work}/stderr"
+        const text = fs.read_to_string(said.as_str()).unwrap_or(String.new())
+        match fs.write_file(errors.as_str(), text.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("build store: write {errors}: {e}")),
+        }
+        return Err(tool_failure(exit, errors.as_str(), "the compiler"))
+    }
+    // As for emit-c: a source that changed while the compiler ran may have
+    // been read in either state, so its result is not stored under this key.
+    const now = match load(g.packages[0].dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err(fail("the packages changed while the compiler was running: {e}; check again")),
+    }
+    if first_change(g, now) is Some(file) {
+        return Err(fail("{file} changed while the compiler was running, so its result may match neither version; check again"))
+    }
+    var files = List[Produced].new()
+    files.push(Produced { name: DIAGNOSTICS.to_string(), path: said, executable: false })
     Ok((store_and_publish(mut st, key, files[..], pins)?, exit))
 }
 

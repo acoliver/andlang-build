@@ -16,6 +16,24 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
 | `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT` | `unit-NNNN.o` |
 | `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags` | `program`, stored executable |
+| `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
+
+`check` runs the compiler's `check` and nothing else: no C, no C compiler,
+no view, no trace file, and nothing written into the package.
+
+- **A package the compiler accepts** is remembered. Checking it again with
+  nothing it reads changed does not run the compiler, and prints the stored
+  warnings again, so a warning does not disappear after the first run.
+- **A package it rejects** is not remembered. Its diagnostics and exit
+  status are the compiler's, unchanged, every time.
+- **Paths in diagnostics** are relative to the package, so the stored text
+  is the same in every checkout.
+- **A build does not reuse a check, or the reverse.** `emit-c` runs the
+  same front end again. Sharing it needs the compiler to expose that
+  result (acoliver/andlang#3).
+- **Diagnostic format.** The tool always asks the compiler for
+  `--error-format=short`, the only format the self-hosted compiler has.
+  `check --error-format=short` is accepted and any other value is refused.
 
 The compiler splits a program with more than 256 live functions into units
 (`compiler/src/emit_split.and`); smaller programs are one unit. Compiles
@@ -65,6 +83,8 @@ stored.
 can change after the build hashed them. When the compiler exits, the build
 reads the packages again. If a source or manifest differs, the build fails,
 names the file and stores nothing, because the C may match neither version.
+`check` has the same guard, with its own test (section 9 of first-result).
+
 Before this check, an edit made while the compiler ran was stored under the
 key of the old sources, and every later build of the old sources was handed
 the new program. `tests/first-result` reproduces that with a compiler

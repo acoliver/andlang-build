@@ -115,8 +115,13 @@ fn run(c: Ctx, app: str) -> String {
 /// A build with `compiler` standing in for the compiler: its exit status
 /// and what it printed on standard error.
 fn build_with(c: Ctx, app: str, store: str, compiler: str) -> (i32, String) {
+    command_with(c, "build", app, store, compiler)
+}
+
+/// `command` on `app` with `compiler` standing in for the compiler.
+fn command_with(c: Ctx, command: str, app: str, store: str, compiler: str) -> (i32, String) {
     const err = "{c.work}/build-with.stderr"
-    const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+    const exit = Command.new(c.tool.as_str()).arg(command).arg(app)
         .env("ANDLANG_CACHE_DIR", store).env("ANDLANG_COMPILER", compiler)
         .stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
     (exit.code.unwrap_or(-1), fs.read_to_string(err.as_str()).unwrap())
@@ -259,6 +264,29 @@ fn main() {
     const (again, again_err) = build_with(c, r.as_str(), race_store.as_str(), wrapper.as_str())
     expect(mut failed, again == 0 && again_err.as_str().contains("emit-c     built"), "with the source back as it was, the compiler runs: the failed build stored no result")
     expect(mut failed, again == 0 && run(c, r.as_str()) == "answer 42", "and the program is of that source: answer 42")
+
+    println("9. A source changes while the compiler checks")
+    // The same wrapper and the same edit. The new text is valid, so the
+    // compiler accepts it: what must not happen is that its answer is
+    // stored under the key of the text that was hashed.
+    const k = "{work}/k/app"
+    make_app(k.as_str())
+    const check_store = "{work}/check-store"
+    const check_marker = "{work}/edit-check-now"
+    const check_wrapper = "{work}/check-wrapper"
+    write(check_wrapper.as_str(), "#!/bin/sh\nif [ -f {check_marker} ]; then\n  rm {check_marker}\n  cp {edited} {k}/lib/src/lib.and\nfi\nexec {real} \"$@\"\n".as_str())
+    set_permissions(check_wrapper.as_str(), 0o755).unwrap()
+    write(check_marker.as_str(), "")
+    const (kraced, kraced_err) = command_with(c, "check", k.as_str(), check_store.as_str(), check_wrapper.as_str())
+    expect(mut failed, kraced == 2 && kraced_err.as_str().contains("lib/src/lib.and changed while the compiler was running"), "the check fails and names the file, instead of recording a result that matches neither version")
+    if kraced != 2 {
+        println("    exit {kraced}: {kraced_err}")
+    }
+    write("{k}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const (kagain, kagain_err) = command_with(c, "check", k.as_str(), check_store.as_str(), check_wrapper.as_str())
+    expect(mut failed, kagain == 0 && kagain_err.as_str().contains("check      built"), "with the source back as it was, the compiler runs: the failed check stored no result")
+    const (kthird, kthird_err) = command_with(c, "check", k.as_str(), check_store.as_str(), check_wrapper.as_str())
+    expect(mut failed, kthird == 0 && kthird_err.as_str().contains("check      hit"), "and a third check is answered from the store")
 
     if failed == 0 {
         println("\nall expectations met")

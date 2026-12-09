@@ -53,7 +53,7 @@ Most specific first:
 
 | Command | Selection |
 |---|---|
-| `build`, `test` | Each selected package in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. `test` runs a library's tests as it runs a program's. `build` has nothing to build from a library: it prints a `skip` line, and if every selected package is a library it fails with status 2. |
+| `build`, `test`, `check` | Each selected package in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. `test` runs a library's tests and `check` checks a library, as they do for a program. `build` has nothing to build from a library: it prints a `skip` line, and if every selected package is a library it fails with status 2. |
 | `run`, `explain` | Exactly one program. Otherwise status 2, listing the programs to choose from with `-p`. |
 | `metadata` | Prints JSON on stdout: `version`, `workspace_root` (`null` for a lone package), `members` (`name`, `dir`, `kind`), `selected`, and `packages`: every package reachable from any member, each with `dependencies` (`alias`, `name`, `dir`). |
 | `tree` | Each selected package and its dependencies, as a drawn tree. Paths are relative to the workspace root. `util as u` means the line above imports util as `u`. A subtree already shown is marked `(*)`. |
@@ -152,8 +152,6 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 
 
 - A root that is also a package.
-- `check`. The dispatcher still sends it to the compiler, which checks
-  one package and knows nothing of members.
 - Testing a program whose library has tests. The compiler refuses a
   `@test` outside the package's root module even when it is in a
   dependency, so a library with tests stops `test` for every package that

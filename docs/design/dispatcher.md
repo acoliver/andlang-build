@@ -25,7 +25,7 @@ from the toolchain side until the compiler finds std itself.
 | Invocation | Goes to |
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
-| `andlang build`, `run` or `test` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
+| `andlang build`, `run`, `test` or `check` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
 | `andlang metadata`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove` | `andlang-build`, the same command |
 | `andlang cache ...` | `andlang-build cache ...` |
 | `andlang --version`, `andlang version` | the dispatcher: its version, the compiler's path and revision, the build tool's path |
@@ -34,8 +34,10 @@ from the toolchain side until the compiler finds std itself.
 Every route ends in `execve`, so the process id, arguments, environment,
 working directory, standard streams, signals and exit status are those of
 the tool. The dispatcher only takes over invocations the compiler rejects:
-`build` and `run` without a file were usage errors, and a directory
-without `andlang.toml` still gets the compiler's own error.
+`build`, `run` and `check` without a file were usage errors, and a
+directory without `andlang.toml` still gets the compiler's own error. A
+command that names a file or a directory goes to the compiler as before,
+so `andlang check .` and `andlang check src/main.and` are unchanged.
 
 Tools are looked up only in `PREFIX/lib/andlang`. Never in `PATH`, never in
 the working directory, so a checkout cannot put a program behind a
@@ -64,6 +66,8 @@ same name, and a name with `/` or a leading `.` is never a tool.
    `test` in a package, with and without a filter, must print the same
    report and exit with the same status as the compiler's own `test` on
    that package; the program and its test program keep separate views.
+   `check` in a package must give the compiler's own diagnostics and
+   status for an error, and writes nothing into the package.
 3. **Where tools come from.** An installed `andlang-hello` runs with its
    arguments. An installed `andlang-check` does not replace `check`.
    `andlang-evil` in the working directory and in `PATH` is not run, and

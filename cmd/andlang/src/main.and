@@ -198,7 +198,7 @@ fn main() {
     }
     // Only in a package or workspace, here or above: elsewhere the
     // compiler's own usage error stands.
-    if (command == "build" || command == "run" || command == "test") && !names_a_file(args) && in_package() {
+    if (command == "build" || command == "run" || command == "test" || command == "check") && !names_a_file(args) && in_package() {
         exec(l, "{l.lib}/andlang-build".as_str(), args)
     }
     if OWN_COMMANDS[..].contains(command) {
