@@ -46,7 +46,8 @@ fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
 pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
     const listing = run(exe, None, scratch)?
     if !listing.exit.success() {
-        return Err("cannot list the tests: `{exe}` failed")
+        // Its status and what it printed: without them the cause is lost.
+        return Err("cannot list the tests: `{exe}` ended with {status_text(listing.exit)}\n{listing.stdout}{listing.stderr}")
     }
     var selected = List[Listed].new()
     var total: usize = 0
