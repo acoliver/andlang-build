@@ -316,9 +316,35 @@ fn main() {
     expect(mut failed, many.status == "exit status 2" && many.err.as_str().contains("needs one program; choose one with -p: app, fmt"), "run with two programs selected asks for -p and lists them")
 
     const wb = via(c, strs(["build", "--workspace"][..])[..], ws.as_str(), null)
-    expect(mut failed, wb.status == "exit status 0" && wb.err.as_str().contains("skip       util: a library") && wb.err.as_str().contains("acoliver/andlang#33") && wb.err.as_str().contains("== app") && wb.err.as_str().contains("== fmt"), "build --workspace builds both programs and names the library it skips")
-    const lib_only = via(c, strs(["test", "-p", "util"][..])[..], ws.as_str(), null)
-    expect(mut failed, lib_only.status == "exit status 2" && lib_only.err.as_str().contains("nothing to test: the selected packages are libraries"), "a command with only libraries selected is an error, not a silent success")
+    expect(mut failed, wb.status == "exit status 0" && wb.err.as_str().contains("skip       util: a library has no program to build") && wb.err.as_str().contains("skip       legacy: a library") && wb.err.as_str().contains("== app") && wb.err.as_str().contains("== fmt"), "build --workspace builds both programs and names the libraries it skips")
+    const lib_only = via(c, strs(["build", "-p", "util"][..])[..], ws.as_str(), null)
+    expect(mut failed, lib_only.status == "exit status 2" && lib_only.err.as_str().contains("nothing to build: the selected packages are libraries"), "build with only libraries selected is an error, not a silent success")
+    const lib_run = via(c, strs(["run", "-p", "legacy"][..])[..], ws.as_str(), null)
+    expect(mut failed, lib_run.status == "exit status 2" && lib_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries"), "run on a library says it needs a program")
+    const lib_test = via(c, strs(["test", "-p", "legacy"][..])[..], ws.as_str(), null)
+    expect(mut failed, lib_test.status == "exit status 0" && lib_test.out.as_str().contains("test old_is_zero ... ok") && lib_test.out.as_str().contains("1 passed; 0 failed"), "test -p on a library runs the library's tests")
+    if lib_test.status != "exit status 0" {
+        println("    got {lib_test.status}: {lib_test.out}{lib_test.err}")
+    }
+    const all_tests = via(c, strs(["test", "--workspace"][..])[..], ws.as_str(), null)
+    var headers = true
+    for name in ["== app", "== util", "== fmt", "== legacy"] {
+        headers = headers && all_tests.err.as_str().contains(name)
+    }
+    expect(mut failed, all_tests.status == "exit status 0" && headers && all_tests.out.as_str().contains("test old_is_zero ... ok"), "test --workspace tests every member, libraries included")
+    if all_tests.status != "exit status 0" || !headers {
+        println("    got {all_tests.status}: {all_tests.out}{all_tests.err}")
+    }
+    // The kind is the compiler's rule: `kind` in the manifest decides
+    // before the files do.
+    const kl = "{s}/kindlib"
+    fs.create_dir_all("{kl}/src".as_str()).unwrap()
+    write("{kl}/andlang.toml".as_str(), "[package]\nname = \"kindlib\"\nversion = \"0.1.0\"\nedition = \"2027\"\nkind = [\"lib\"]\n")
+    write("{kl}/src/lib.and".as_str(), "pub fn one() -> i32 {{ 1 }}\n\n@test\nfn is_one() {{\n    assert_eq(one(), 1)\n}}\n")
+    write("{kl}/src/main.and".as_str(), "fn main() {{\n    println(\"not run\")\n}}\n")
+    const kind_run = via(c, strs(["run"][..])[..], kl.as_str(), null)
+    const kind_test = via(c, strs(["test"][..])[..], kl.as_str(), null)
+    expect(mut failed, kind_run.status == "exit status 2" && kind_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries") && kind_test.status == "exit status 0" && kind_test.out.as_str().contains("test is_one ... ok"), "a package with kind = [\"lib\"] is a library even beside a src/main.and")
     const nope = via(c, strs(["build", "-p", "nope"][..])[..], ws.as_str(), null)
     expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt, legacy".as_str()), "an unknown -p lists the members")
     const both_flags = via(c, strs(["build", "--workspace", "-p", "app"][..])[..], ws.as_str(), null)
@@ -441,7 +467,9 @@ fn main() {
     const i2 = via(c, strs(["init"][..])[..], old.as_str(), null)
     expect(mut failed, i2.status == "exit status 2" && i2.err.as_str().contains("init does not replace a manifest"), "init refuses a directory that has a manifest")
     const l1 = via(c, strs(["new", "mylib", "--lib"][..])[..], made.as_str(), null)
-    expect(mut failed, l1.status == "exit status 0" && fs.exists("{made}/mylib/src/lib.and".as_str()).unwrap() && l1.err.as_str().contains("acoliver/andlang#33"), "new --lib writes src/lib.and and says why it cannot be built alone yet")
+    expect(mut failed, l1.status == "exit status 0" && fs.exists("{made}/mylib/src/lib.and".as_str()).unwrap() && l1.err.as_str().contains("a library has no program to build or run; `test` runs its tests"), "new --lib writes src/lib.and and says what can be done with a library")
+    const l2 = via(c, strs(["test"][..])[..], "{made}/mylib".as_str(), null)
+    expect(mut failed, l2.status == "exit status 0" && l2.out.as_str().contains("test adds ... ok"), "and the new library's own test runs")
     // Inside the workspace: a tools/* member, and a directory not listed.
     const w1 = via(c, strs(["new", "tools/lint"][..])[..], ws.as_str(), null)
     expect(mut failed, w1.err.as_str().contains("note: it is a member of the workspace at {ws}".as_str()), "new under a members glob reports the membership")

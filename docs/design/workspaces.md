@@ -22,11 +22,12 @@ default-members = ["app"]              # optional
 - **Errors in the manifest:** an unknown key, a member that does not
   exist, and two members with the same package name are each an error,
   naming the file and the cause.
-- **Package kind:** a member with `src/main.and` is a program; otherwise it
-  is a library.
-- **No package at the root yet.** Both compilers reject a `[workspace]`
-  table in a manifest they read, so a root package could not be built.
-  This is acoliver/andlang#33.
+- **Package kind** is decided as the compiler decides it. A member is a
+  library if its `[package] kind` lists no `bin`, or if it gives no `kind`
+  and has `src/lib.and` and no `src/main.and`. Anything else is a program.
+- **No package at the root yet.** The compilers read past a `[workspace]`
+  table now, so this is a limit of this tool: selection does not know a
+  root package.
 
 ## Finding the workspace
 
@@ -52,7 +53,7 @@ Most specific first:
 
 | Command | Selection |
 |---|---|
-| `build`, `test` | Each selected program in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. Libraries get a `skip` line citing #33. If every selected package is a library, the command fails with status 2 instead of succeeding without doing anything. |
+| `build`, `test` | Each selected package in member order, stopping at the first failure. A `== NAME` header goes to stderr when more than one package is selected. `test` runs a library's tests as it runs a program's. `build` has nothing to build from a library: it prints a `skip` line, and if every selected package is a library it fails with status 2. |
 | `run`, `explain` | Exactly one program. Otherwise status 2, listing the programs to choose from with `-p`. |
 | `metadata` | Prints JSON on stdout: `version`, `workspace_root` (`null` for a lone package), `members` (`name`, `dir`, `kind`), `selected`, and `packages`: every package reachable from any member, each with `dependencies` (`alias`, `name`, `dir`). |
 | `tree` | Each selected package and its dependencies, as a drawn tree. Paths are relative to the workspace root. `util as u` means the line above imports util as `u`. A subtree already shown is marked `(*)`. |
@@ -89,8 +90,8 @@ a test of it) or `src/lib.and`, and `.gitignore` with `/target/`
   command prints how to add it. Editing the workspace manifest is left to
   you, because preserving its formatting needs a TOML editor that does
   not exist yet.
-- **Libraries:** `--lib` notes that a library cannot yet be built or
-  tested on its own (acoliver/andlang#33).
+- **Libraries:** `--lib` notes that a library has no program to build or
+  run, and that `test` runs its tests.
 
 ## add and remove
 
@@ -150,8 +151,14 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 ## Not yet
 
 
-- A root that is also a package, and checking or testing a library on
-  its own, both depend on acoliver/andlang#33.
+- A root that is also a package.
+- `check`. The dispatcher still sends it to the compiler, which checks
+  one package and knows nothing of members.
+- Testing a program whose library has tests. The compiler refuses a
+  `@test` outside the package's root module even when it is in a
+  dependency, so a library with tests stops `test` for every package that
+  depends on it (acoliver/andlang#64). `emit-c --test` gives the same
+  error, so this tool cannot work around it.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
 - Git dependencies, `--offline`, `update`, `fetch` and `vendor`.

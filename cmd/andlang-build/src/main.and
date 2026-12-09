@@ -860,10 +860,10 @@ fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
     }
 }
 
-/// `build` and `test` on each selected program, in member order,
-/// stopping at the first that fails. Libraries are named and skipped:
-/// the compiler builds a library only as part of a program
-/// (acoliver/andlang#33).
+/// `build` and `test` on each selected package, in member order,
+/// stopping at the first that fails. A library has tests to run and no
+/// program to build: `test` runs its tests, and `build` names it and
+/// skips it.
 fn each(o: Options) -> i32 {
     const (ws, selected) = match selection(o) {
         Ok(s) => s,
@@ -873,16 +873,18 @@ fn each(o: Options) -> i32 {
         Ok(()) => {},
         Err(s) => return s,
     }
+    const testing = o.command.as_str() == "test"
     var programs = List[usize].new()
     for k in selected {
         ref mb = ws.members[k]
-        match mb.kind {
-            .Bin => programs.push(k),
-            .Lib => eprintln("skip       {mb.name}: a library; the compiler builds one only as a dependency of a program (acoliver/andlang#33)"),
+        if testing || mb.kind is .Bin {
+            programs.push(k)
+        } else {
+            eprintln("skip       {mb.name}: a library has no program to build; `test` runs its tests")
         }
     }
     if programs.is_empty() {
-        eprintln("andlang-build: nothing to {o.command}: the selected packages are libraries")
+        eprintln("andlang-build: nothing to build: the selected packages are libraries, which have no program; `test` runs their tests")
         return 2
     }
     for k in programs {
@@ -1065,7 +1067,7 @@ fn scaffold_command(o: Options) -> i32 {
     const list = written.join(", ")
     eprintln("created    {kind} package `{name}` in {dir}: {list}")
     if o.lib {
-        eprintln("note: a library is compiled when a program depends on it; it cannot be built or tested on its own yet (acoliver/andlang#33)")
+        eprintln("note: a library has no program to build or run; `test` runs its tests, and a program uses it as a dependency")
     }
     match discover(dir.as_str()) {
         Ok(ws) => if ws.root is Some(r) {

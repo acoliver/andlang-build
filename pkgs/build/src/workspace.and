@@ -9,8 +9,9 @@
 //   default-members = ["app"]         # optional; what a bare command selects
 //                                     # at the root
 //
-// The root may not also be a package: both compilers reject a [workspace]
-// table in a manifest they read, so a root package could not be built.
+// The root may not also be a package yet. The compilers read past a
+// [workspace] table now, so this is a limit of this tool: selection does
+// not know a root package.
 //
 // From a starting directory, the nearest andlang.toml at or above it is
 // either a package or a workspace root. From a package, the search goes on
@@ -133,10 +134,52 @@ pub fn package_name(dir: str) -> Result[String, String] {
     }
 }
 
+/// Whether the manifest's `[package] kind` is given and lists `bin`:
+/// None if there is no `kind`, or it is not an array of strings (which
+/// the compiler reports).
+fn kind_lists_bin(dir: str) -> Result[bool?, String] {
+    const m = match manifest(dir)? {
+        Some(m) => m,
+        None => return Ok(None),
+    }
+    const package = match m.get("package") {
+        Some(p) => p,
+        None => return Ok(None),
+    }
+    const kind = match package.get("kind") {
+        Some(k) => k,
+        None => return Ok(None),
+    }
+    const items = match kind.as_array() {
+        Some(a) => a,
+        None => return Ok(None),
+    }
+    var bin = false
+    for item in items {
+        match item.as_str() {
+            Some(s) => if s == "bin" {
+                bin = true
+            },
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(bin))
+}
+
+/// The kind of the package in `dir`, decided as the compiler decides it
+/// (spec section 9.5): a library if its `kind` lists no `bin`, or if it
+/// gives no `kind` and has `src/lib.and` and no `src/main.and`.
+fn kind_of(dir: str) -> Result[Kind, String] {
+    const library = match kind_lists_bin(dir)? {
+        Some(bin) => !bin,
+        None => !is_file("{dir}/src/main.and".as_str()) && is_file("{dir}/src/lib.and".as_str()),
+    }
+    Ok(if library { Kind.Lib } else { Kind.Bin })
+}
+
 fn member(dir: str) -> Result[Member, String] {
     const name = package_name(dir)?
-    const kind = if is_file("{dir}/src/main.and".as_str()) { Kind.Bin } else { Kind.Lib }
-    Ok(Member { name, dir: dir.to_string(), kind })
+    Ok(Member { name, dir: dir.to_string(), kind: kind_of(dir)? })
 }
 
 /// The directories a members entry names: itself, or for `dir/*` each
@@ -187,7 +230,7 @@ fn within(dir: str, top: str) -> bool {
 fn load_root(root: str, m: Value) -> Result[Workspace, String] {
     const path = "{root}/andlang.toml"
     if m.get("package") is Some(_) {
-        return Err("{path}: a workspace root cannot also be a package yet: both compilers reject a [workspace] table in a package manifest. Move the package into a member directory.")
+        return Err("{path}: a workspace root cannot also be a package yet: andlang-build does not select a root package. Move the package into a member directory.")
     }
     const ws = match m.get("workspace") {
         Some(w) => w,
