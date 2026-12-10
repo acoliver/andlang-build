@@ -3,3 +3,8 @@ import util
 fn main() {
     println("app {util.twice(21)}")
 }
+
+@test
+fn uses_util() {
+    assert_eq(util.twice(4), 8)
+}

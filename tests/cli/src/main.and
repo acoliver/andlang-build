@@ -323,18 +323,21 @@ fn main() {
     expect(mut failed, lib_only.status == "exit status 2" && lib_only.err.as_str().contains("nothing to build: the selected packages are libraries"), "build with only libraries selected is an error, not a silent success")
     const lib_run = via(c, strs(["run", "-p", "legacy"][..])[..], ws.as_str(), null)
     expect(mut failed, lib_run.status == "exit status 2" && lib_run.err.as_str().contains("`run` needs a program, and the selected packages are libraries"), "run on a library says it needs a program")
-    const lib_test = via(c, strs(["test", "-p", "legacy"][..])[..], ws.as_str(), null)
-    expect(mut failed, lib_test.status == "exit status 0" && lib_test.out.as_str().contains("test old_is_zero ... ok") && lib_test.out.as_str().contains("1 passed; 0 failed"), "test -p on a library runs the library's tests")
-    if lib_test.status != "exit status 0" || !lib_test.out.as_str().contains("test old_is_zero ... ok") {
-        println("    got {lib_test.status}: {lib_test.out}{lib_test.err}")
+    for (member, own_test) in [("util", "twice_doubles"), ("app", "uses_util"), ("fmt", "uses_util_alias")] {
+        const result = via(c, strs(["test", "-p", member][..])[..], ws.as_str(), null)
+        const ok = result.status == "exit status 0" && result.out.as_str().contains("test {own_test} ... ok".as_str()) && result.out.as_str().contains("1 passed; 0 failed; 0 filtered out")
+        expect(mut failed, ok, "test -p {member} runs only its own test".as_str())
+        if !ok {
+            println("    got {result.status}: {result.out}{result.err}")
+        }
     }
     const all_tests = via(c, strs(["test", "--workspace"][..])[..], ws.as_str(), null)
     var headers = true
     for name in ["== app", "== util", "== fmt", "== legacy"] {
         headers = headers && all_tests.err.as_str().contains(name)
     }
-    expect(mut failed, all_tests.status == "exit status 0" && headers && all_tests.out.as_str().contains("test old_is_zero ... ok"), "test --workspace tests every member, libraries included")
-    if all_tests.status != "exit status 0" || !headers || !all_tests.out.as_str().contains("test old_is_zero ... ok") {
+    expect(mut failed, all_tests.status == "exit status 0" && headers && all_tests.out.as_str().contains("test twice_doubles ... ok"), "test --workspace tests every member, libraries included")
+    if all_tests.status != "exit status 0" || !headers || !all_tests.out.as_str().contains("test twice_doubles ... ok") {
         println("    got {all_tests.status}: {all_tests.out}{all_tests.err}")
     }
     // The kind is the compiler's rule: `kind` in the manifest decides

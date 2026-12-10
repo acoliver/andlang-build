@@ -92,6 +92,9 @@ a test of it) or `src/lib.and`, and `.gitignore` with `/target/`
   not exist yet.
 - **Libraries:** `--lib` notes that a library has no program to build or
   run, and that `test` runs its tests.
+  When testing a member, only its own entry-module tests run. A library
+  it imports is compiled without its tests, including when the member
+  imports it under an alias.
 
 ## add and remove
 
@@ -152,11 +155,6 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 
 
 - A root that is also a package.
-- Testing a program whose library has tests. The compiler refuses a
-  `@test` outside the package's root module even when it is in a
-  dependency, so a library with tests stops `test` for every package that
-  depends on it (acoliver/andlang#64). `emit-c --test` gives the same
-  error, so this tool cannot work around it.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
 - Git dependencies, `--offline`, `update`, `fetch` and `vendor`.
