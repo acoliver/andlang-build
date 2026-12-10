@@ -46,5 +46,11 @@ control directory-link-followed \
 control recorded-directory-not-checked \
     'if contains_bytes(built[..], needle[..]) {' \
     'if false {'
+control warnings-not-collected \
+    'm.warnings.push_str(shown)' \
+    'const _ = shown'
+control warnings-not-replayed \
+    'every_build: List.new(), warnings })' \
+    'every_build: List.new(), warnings: String.new() })'
 
 cmp "$good" "$f" && echo "cargo.and restored"

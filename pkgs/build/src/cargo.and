@@ -63,11 +63,14 @@ import self.actions.{Step, Failure, Produced, fail, key_of, store_error, lookup_
 
 /// Bump when the meaning of the cargo key's inputs or Cargo's command line
 /// changes.
-const CARGO_SCHEMA: i64 = 1
+// 2: a result also stores rustc's warnings, so a build that reuses it shows
+// them again.
+const CARGO_SCHEMA: i64 = 2
 
 /// The outputs of the cargo action.
 pub const ARCHIVE: str = "provider.a"
 const NATIVE_LIBS: str = "native-libs"
+const WARNINGS: str = "warnings"
 
 /// The environment Cargo runs with, taken from the caller's: where the
 /// tools and their homes are, which toolchain rustup selects, how to reach
@@ -468,6 +471,8 @@ struct Messages {
     opaque: List[String]
     /// Its errors and warnings, as rustc renders them.
     rendered: String
+    /// Its warnings alone, shown on a successful build and stored with it.
+    warnings: String
 }
 
 /// The string member `key` of the JSON object `v`, or the empty string.
@@ -558,12 +563,15 @@ fn read_diagnostic(mut m: Messages, v: Value) {
     if level.as_str() == "error" || level.as_str() == "warning" {
         if message.get("rendered") is Some(r) && r.as_str() is Some(shown) {
             m.rendered.push_str(shown)
+            if level.as_str() == "warning" {
+                m.warnings.push_str(shown)
+            }
         }
     }
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new() }
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -678,6 +686,8 @@ pub struct Provided {
     pub native_libs: List[String]
     /// Why Cargo runs on every build of this provider, if it does.
     pub every_build: List[String]
+    /// rustc's warnings from the build that made the library, as rendered.
+    pub warnings: String
 }
 
 fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
@@ -691,11 +701,23 @@ fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
     }
 }
 
+fn warnings_of(step: Step, pins: str) -> Result[String, Failure] {
+    const blob = match step.output(WARNINGS) {
+        Some(b) => b,
+        None => return Err(fail("the cargo result has no `{WARNINGS}`")),
+    }
+    match fs.read_to_string(pinned(pins, blob).as_str()) {
+        Ok(t) => Ok(t),
+        Err(e) => Err(fail("cannot read the cargo result's {WARNINGS}: {e}")),
+    }
+}
+
 fn stored(pr: Provider, key: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
     const now = origin.elapsed_ns()
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
     const native_libs = native_libs_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build: List.new() })
+    const warnings = warnings_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build: List.new(), warnings })
 }
 
 fn usage(take message: String) -> Failure {
@@ -801,7 +823,8 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
     const native_libs = native_libs_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build })
+    const warnings = warnings_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build, warnings })
 }
 
 fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, inputs: Inputs, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
@@ -892,9 +915,15 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
         Ok(()) => {},
         Err(e) => return Err(fail("build store: write {libs}: {e}")),
     }
+    const warned = "{work}/{WARNINGS}"
+    match fs.write_file(warned.as_str(), m.warnings.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {warned}: {e}")),
+    }
     var files = List[Produced].new()
     files.push(Produced { name: ARCHIVE.to_string(), path: archive, executable: false })
     files.push(Produced { name: NATIVE_LIBS.to_string(), path: libs, executable: false })
+    files.push(Produced { name: WARNINGS.to_string(), path: warned, executable: false })
     var publish_as: str? = None
     if reasons.is_empty() {
         publish_as = Some(key)

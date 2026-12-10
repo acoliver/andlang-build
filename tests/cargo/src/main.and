@@ -297,6 +297,28 @@ fn main() {
     expect(mut failed, o.blobs[at(o, "link")] == b3.blobs[at(b3, "link")], "the same executable bytes")
     expect(mut failed, run(c, b.as_str()) == "commas: 3", "and the same behavior")
 
+    println("7b. rustc's warnings are shown, and shown again from the store")
+    const rust_clean = read(b_rust.as_str())
+    write(b_rust.as_str(), "{rust_clean}\nfn glue_never_called() {{}}\n".as_str())
+    const warning = "function `glue_never_called` is never used"
+    clear_log(c)
+    const w1 = build(c, b.as_str(), store.as_str())
+    // An unused private function is not compiled, so the library and the
+    // link may well be the same as before; only Cargo running is asserted.
+    expect(mut failed, w1.status == 0 && w1.outcomes[at(w1, "cargo")] == "built" && w1.stderr.as_str().contains(warning), "a successful build that runs Cargo shows rustc's warning ({summary(w1)})")
+    if !w1.stderr.as_str().contains(warning) {
+        println("    got: {w1.stderr}")
+    }
+    clear_log(c)
+    const w2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(w2) == ALL_HIT && rust_tools(c).is_empty() && w2.stderr.as_str().contains(warning), "reusing that library starts no Rust tool and shows the same warning ({summary(w2)})")
+    if !w2.stderr.as_str().contains(warning) {
+        println("    got: {w2.stderr}")
+    }
+    write(b_rust.as_str(), rust_clean.as_str())
+    const w3 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(w3) == ALL_HIT && !w3.stderr.as_str().contains(warning), "the library without the warning is reused, and does not show it ({summary(w3)})")
+
     println("8. The Rust package reads a file outside its directory")
     write("{b}/rust/outside.txt".as_str(), "outside\n")
     edit(b_rust.as_str(), "const BONUS: usize = 0;", "const BONUS: usize = include_str!(\"../../outside.txt\").len() - 8;")

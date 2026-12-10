@@ -520,6 +520,8 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const cargo_jobs = if tokens is Some(_) { 1 } else { parallel }
         var provided = provide(mut st, pr, p.release, cargo_jobs, pins, origin)?
         show_step(provided.step)
+        // Stored with the library, so a build that reuses it shows them too.
+        eprint(provided.warnings)
         if !provided.every_build.is_empty() {
             const reasons = provided.every_build.join(", ")
             eprintln("note: Cargo runs on every build of `{pr.alias}`, because its library is not safe to keep for reuse: {reasons}")

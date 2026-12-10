@@ -33,9 +33,15 @@ emit-c -> cargo -> cc-compile (each unit) -> link
 ```
 
 `cargo` runs `cargo rustc --lib --locked --crate-type staticlib` in the
-package directory. Its outputs are the archive and the list of native
-libraries rustc says a link with it needs. The link takes the archive after
-the program's objects, then those libraries.
+package directory. Its outputs are the archive, the list of native
+libraries rustc says a link with it needs, and rustc's warnings as it
+rendered them. The link takes the archive after the program's objects, then
+those libraries.
+
+The warnings are printed after the step, on a successful build as on a
+failed one. They are stored with the library, so a build that reuses it
+prints them again without starting Cargo, as `check` does with the
+compiler's warnings. Cargo's own warnings about its manifest are not shown.
 
 It comes after `emit-c` so that an error in the Andlang code is reported
 before a Rust build starts.
@@ -127,7 +133,7 @@ error, not a guess:
 - **A registry package named directly** (`package = "memchr"`). Not built
   yet; see below.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes seven
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes nine
 of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
@@ -179,7 +185,6 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   contents.
 - **No jobserver offered to Cargo.** Cargo is given `-j`, not a shared pool,
   so rustc's own threads are not counted against the slots.
-- **Rust warnings are not shown** on a successful build.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.
 - **`andlang.lock` does not record providers.** The Cargo package's own
