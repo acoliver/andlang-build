@@ -82,7 +82,12 @@ directory once, so every process in a build uses the same path.
 ## Eviction (`store.gc`)
 
 - **Recording use.** A lookup that hits sets the result's modification
-  time to now. Eviction removes results in that order, oldest first.
+  time to now, and a build that succeeds sets it again for every result it
+  used. Eviction removes results in that order, oldest first. Without the
+  second, a result a build looked up at its start counts as older than
+  everything stored during the build. Under pressure with 20 checkouts
+  waiting on one Cargo, that evicted the shared Andlang result while the C
+  objects looked up after Cargo survived (`tests/cargo` section 14d).
 - **Scratch areas.** A tool that keeps working files between builds gets a
   directory under `scratch/`, used by one process at a time under its lock.
   Its bytes count toward the cap with the blobs. Collection removes whole

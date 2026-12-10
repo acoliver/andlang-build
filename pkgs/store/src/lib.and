@@ -276,6 +276,21 @@ impl Store {
         Ok(Lookup.Hit(m))
     }
 
+    /// Marks the result of action `key` as used now. A build calls this for
+    /// each result it used once it has succeeded, so that eviction, which
+    /// takes the least recently used first, sees when that build ended and
+    /// not only when it looked each result up. Otherwise a long step in the
+    /// middle of a build, such as Cargo's, makes the results the build began
+    /// with look older than everything stored after them. A result collected
+    /// meanwhile stays collected.
+    pub fn refresh(self, key: str) -> Result[(), Error] {
+        assert(is_digest(key))
+        match touch(self.action_path(key).as_str()) {
+            Ok(()) => Ok(()),
+            Err(e) => if e.code() == 2 { Ok(()) } else { Err(e) },
+        }
+    }
+
     /// A directory a tool keeps its own reusable working files in, such as
     /// Cargo's target directory. Unlike staging it outlives a build, and
     /// unlike blobs its files are the tool's to change. It is counted

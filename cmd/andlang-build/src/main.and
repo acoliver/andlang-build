@@ -695,6 +695,16 @@ fn build(o: Options) -> Result[String, i32] {
     if o.timings {
         show_timings(done.steps[..], start.elapsed_ns(), graph_ns, tc_ns, tc.timings[..])
     }
+    // Every result this build used counts as used when it finished, so
+    // that eviction does not treat the ones it began with as the oldest
+    // (`Store.refresh`). Like collection, this cannot fail a build that
+    // succeeded.
+    for s in done.steps {
+        match st.refresh(s.key.as_str()) {
+            Ok(()) => {},
+            Err(e) => eprintln("store      cannot mark a result as used: {e}"),
+        }
+    }
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
     match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
