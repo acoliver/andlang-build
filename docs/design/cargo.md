@@ -157,7 +157,10 @@ Cargo's target directory is a scratch area of the store,
 - **Counted and collected:** `cache status` reports scratch bytes. They
   count toward the store's limit, and collection removes scratch areas
   before it evicts any result, since Cargo can make them again. An area in
-  use is left alone.
+  use is left alone, so while Cargo runs its target directory (about 40 MB
+  for the test fixture) takes its share of the cap and results are evicted
+  to make room. A cap not much larger than that leaves room for little
+  else.
 
 ## Measured costs
 

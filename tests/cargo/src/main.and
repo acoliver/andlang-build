@@ -17,7 +17,8 @@ import std.env
 import std.fs
 import std.process
 import sys.fs.{metadata, remove_dir_all, remove_file, set_permissions, symlink_to}
-import sys.proc.{Command}
+import sys.proc.{Command, Child}
+import sys.time.{sleep_ns}
 import json.{Value, parse}
 
 struct Ctx {
@@ -95,7 +96,12 @@ fn build(c: Ctx, app: str, store: str) -> Built {
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
         .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
-    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
+    read_built(app, exit.code.unwrap_or(-1), read(err.as_str()).as_str())
+}
+
+/// The build of `app` that ended with `status`, from its trace.
+fn read_built(app: str, status: i32, stderr: str) -> Built {
+    var b = Built { status, stderr: stderr.to_string(), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
     if b.status != 0 {
         return b
     }
@@ -204,6 +210,139 @@ fn scratch_bytes(status: str) -> u64 {
     0
 }
 
+/// One build in each of `dirs`, all released at once against `store`.
+/// Each build's stderr is kept beside its directory.
+fn together(c: Ctx, dirs: [String], store: str) -> List[Built] {
+    const barrier = "{c.work}/barrier"
+    const _ = remove_file(barrier.as_str())
+    const script = "while [ ! -e \"$1\" ]; do sleep 0.01; done; exec \"$2\" build \"$3\""
+    var children = List[Child].new()
+    for d in dirs {
+        children.push(Command.new("/bin/sh").arg("-c").arg(script).arg("sh").arg(barrier.as_str()).arg(c.tool.as_str()).arg(d.as_str())
+            .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+            .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("{d}.stderr".as_str()).spawn().unwrap())
+    }
+    sleep_ns(200_000_000)
+    write(barrier.as_str(), "")
+    var out = List[Built].new()
+    var k: usize = 0
+    while k < children.len() {
+        const e = children[k].wait().unwrap()
+        const err = read("{dirs[k]}.stderr".as_str())
+        out.push(read_built(dirs[k].as_str(), e.code.unwrap_or(-1), err.as_str()))
+        k += 1
+    }
+    out
+}
+
+/// How many actions of `kind` across `bs` had `outcome`.
+fn outcomes_of(bs: [Built], kind: str, outcome: str) -> usize {
+    var n: usize = 0
+    for b in bs {
+        var i: usize = 0
+        while i < b.kinds.len() {
+            if b.kinds[i].as_str() == kind && b.outcomes[i].as_str() == outcome {
+                n += 1
+            }
+            i += 1
+        }
+    }
+    n
+}
+
+/// Whether the build compiled Andlang or C instead of reusing it.
+fn compiled_native(b: Built) -> bool {
+    var i: usize = 0
+    while i < b.kinds.len() {
+        const k = b.kinds[i].as_str()
+        if (k == "emit-c" || k == "cc-compile") && b.outcomes[i].as_str() != "hit" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether any build in `bs` compiled Andlang or C instead of reusing it.
+fn native_rebuilt(bs: [Built]) -> bool {
+    for b in bs {
+        if compiled_native(b) {
+            return true
+        }
+    }
+    false
+}
+
+/// The distinct cargo outputs across `bs`.
+fn distinct_libraries(bs: [Built]) -> usize {
+    var seen = List[String].new()
+    for b in bs {
+        const blob = b.blobs[at(b, "cargo")].clone()
+        var have = false
+        for s in seen {
+            if s == blob {
+                have = true
+            }
+        }
+        if !have {
+            seen.push(take blob)
+        }
+    }
+    seen.len()
+}
+
+/// How many `cargo rustc` builds the log shows.
+fn cargo_builds(c: Ctx) -> usize {
+    var n: usize = 0
+    for line in rust_tools(c).as_str().lines() {
+        if line.starts_with("cargo rustc ") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether every build succeeded and each program prints `commas: N`
+/// with N from `expected`.
+fn all_print(c: Ctx, dirs: [String], bs: [Built], expected: [usize]) -> String {
+    var k: usize = 0
+    while k < dirs.len() {
+        if bs[k].status != 0 {
+            return "{dirs[k]}: {summary(bs[k])}"
+        }
+        const got = run(c, dirs[k].as_str())
+        if got != "commas: {expected[k]}" {
+            return "{dirs[k]} printed `{got}`, expected commas: {expected[k]}"
+        }
+        k += 1
+    }
+    String.new()
+}
+
+/// The sum of the first number on each line of `text` containing `marker`.
+fn summed(text: str, marker: str) -> u64 {
+    var total: u64 = 0
+    for line in text.lines() {
+        if !line.contains(marker) {
+            continue
+        }
+        var n: u64 = 0
+        var digits = false
+        for b in line.bytes() {
+            if b >= 0x30 && b <= 0x39 {
+                n = n * 10 + (b - 0x30) as u64
+                digits = true
+            } else if digits {
+                break
+            }
+        }
+        total += n
+    }
+    total
+}
+
+const MANY: usize = 20
+
 const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
 const ALL_HIT: str = "emit-c=hit cargo=hit cc-compile=hit link=hit"
 
@@ -229,7 +368,11 @@ fn main() {
         // With the file `edit-during-build` present, naming a source file,
         // the wrapper changes that file once, after andlang-build has
         // hashed it and before Cargo reads it.
-        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\nexec {real} \"$@\"\n".as_str())
+        // `cargo rustc` holds the directory `cargo-running` while it runs,
+        // so two at once in the shared target directory leave a line
+        // `cargo overlap` in the log.
+        const hold = if tool == "cargo" { "if [ \"$1\" = rustc ]; then\n  mkdir {work}/cargo-running 2>/dev/null || echo 'cargo overlap' >> {log}\n  {real} \"$@\"\n  rc=$?\n  rmdir {work}/cargo-running 2>/dev/null\n  exit $rc\nfi\n" } else { String.new() }
+        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\n{hold}exec {real} \"$@\"\n".as_str())
         set_permissions(wrapper.as_str(), 0o755).unwrap()
     }
     const outer = env.get("PATH").unwrap()
@@ -510,6 +653,94 @@ fn main() {
     const b8 = build(c, b.as_str(), store.as_str())
     expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
     expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
+
+    println("14. {MANY} checkouts with the Rust dependency, built together against one store")
+    const many_store = "{work}/many-store"
+    fs.create_dir_all("{work}/many".as_str()).unwrap()
+    var dirs = List[String].new()
+    var i: usize = 0
+    while i < MANY {
+        const d = "{work}/many/wt{i}"
+        copy_tree("{args[2]}/app".as_str(), d.as_str())
+        dirs.push(take d)
+        i += 1
+    }
+    var expected = List[usize].new()
+    for _ in dirs {
+        expected.push(3)
+    }
+    clear_log(c)
+    const same = together(c, dirs[..], many_store.as_str())
+    const same_bad = all_print(c, dirs[..], same[..], expected[..])
+    expect(mut failed, same_bad.is_empty(), "all {MANY} builds succeed and print commas: 3 {same_bad}".as_str())
+    const same_built = outcomes_of(same[..], "cargo", "built")
+    const same_waited = outcomes_of(same[..], "cargo", "waited")
+    expect(mut failed, same_built == 1 && cargo_builds(c) == 1, "Cargo built the library once for all {MANY}: {same_built} built, {same_waited} waited for it, {MANY - same_built - same_waited} found it stored".as_str())
+    expect(mut failed, distinct_libraries(same[..]) == 1, "every checkout links the same library bytes")
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once in the shared target directory")
+
+    println("14b. Each of the {MANY} changes the Rust library differently")
+    i = 0
+    while i < MANY {
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = 0;", "const BONUS: usize = {i + 1};".as_str())
+        expected[i] = 3 + i + 1
+        i += 1
+    }
+    clear_log(c)
+    const div = together(c, dirs[..], many_store.as_str())
+    const div_bad = all_print(c, dirs[..], div[..], expected[..])
+    expect(mut failed, div_bad.is_empty(), "each prints its own result {div_bad}".as_str())
+    expect(mut failed, outcomes_of(div[..], "cargo", "built") == MANY && cargo_builds(c) == MANY && distinct_libraries(div[..]) == MANY, "Cargo built {MANY} different libraries, one per checkout ({cargo_builds(c)} cargo builds)".as_str())
+    expect(mut failed, !native_rebuilt(div[..]), "no Andlang or C was compiled again: the Rust changes touched no native result")
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "and no two Cargo builds ran at once")
+
+    println("14c. Checkouts i and i+{MANY / 2} make the same change")
+    i = 0
+    while i < MANY {
+        const bonus = 100 + i % (MANY / 2)
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = {i + 1};".as_str(), "const BONUS: usize = {bonus};".as_str())
+        expected[i] = 3 + bonus
+        i += 1
+    }
+    clear_log(c)
+    const half = together(c, dirs[..], many_store.as_str())
+    const half_bad = all_print(c, dirs[..], half[..], expected[..])
+    expect(mut failed, half_bad.is_empty(), "each prints its own result {half_bad}".as_str())
+    const half_built = outcomes_of(half[..], "cargo", "built")
+    expect(mut failed, half_built == MANY / 2 && cargo_builds(c) == MANY / 2 && distinct_libraries(half[..]) == MANY / 2, "Cargo built {MANY / 2} libraries, and the other {MANY / 2} checkouts used them ({half_built} built, {cargo_builds(c)} cargo builds)".as_str())
+    expect(mut failed, !native_rebuilt(half[..]) && !rust_tools(c).as_str().contains("cargo overlap"), "no native work was redone, and no two Cargo builds ran at once")
+
+    // Cargo's target directory counts toward the cap and cannot be removed
+    // while Cargo uses it, so the cap leaves room beside it for a few
+    // libraries (19 MB each). Under a cap close to the target directory's
+    // size, collection has to evict nearly every result while Cargo runs.
+    println("14d. All {MANY} change again while `cache gc` evicts to 160 MB, repeatedly")
+    i = 0
+    while i < MANY {
+        const before_bonus = 100 + i % (MANY / 2)
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = {before_bonus};".as_str(), "const BONUS: usize = {200 + i};".as_str())
+        expected[i] = 203 + i
+        i += 1
+    }
+    const stop = "{work}/gc-stop"
+    const gc_log = "{work}/gc.log"
+    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --max-bytes 167772160 --grace-seconds 0 >> \"$3\" 2>&1; sleep 0.05; done"
+    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(c.tool.as_str()).arg(gc_log.as_str())
+        .env("ANDLANG_CACHE_DIR", many_store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
+    clear_log(c)
+    const pressed = together(c, dirs[..], many_store.as_str())
+    write(stop.as_str(), "")
+    const gc_exit = gc.wait().unwrap()
+    const collected = read(gc_log.as_str())
+    const pressed_bad = all_print(c, dirs[..], pressed[..], expected[..])
+    expect(mut failed, gc_exit.success() && pressed_bad.is_empty(), "every build succeeds and prints its own result {pressed_bad}".as_str())
+    const evicted = summed(collected.as_str(), "staging files")
+    const scratch_removed = summed(collected.as_str(), "bytes of scratch")
+    expect(mut failed, evicted > 0 && scratch_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch removed".as_str())
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once")
+    const after = build(c, dirs[0].as_str(), many_store.as_str())
+    expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())
 
     if failed == 0 {
         println("\nall expectations met")
