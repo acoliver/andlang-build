@@ -25,9 +25,10 @@ default-members = ["app"]              # optional
 - **Package kind** is decided as the compiler decides it. A member is a
   library if its `[package] kind` lists no `bin`, or if it gives no `kind`
   and has `src/lib.and` and no `src/main.and`. Anything else is a program.
-- **No package at the root yet.** The compilers read past a `[workspace]`
-  table now, so this is a limit of this tool: selection does not know a
-  root package.
+- **A package at the root.** The root manifest may also have a
+  `[package]` table, as in Cargo. That package is the first member, and
+  is keyed `.` in the lock and in `tree`. Listing `.` in `members` as well
+  adds nothing.
 
 ## Finding the workspace
 
@@ -46,8 +47,16 @@ Most specific first:
    the members.
 2. `--workspace`: every member. Combining it with `-p` is an error.
 3. The member containing the starting directory, including from `src/`.
-4. `default-members`.
+   A root package does not count here: where the root manifest is the
+   nearest one (the root, or below it in no other member), selection goes
+   on to the next rule, as in Cargo.
+4. `default-members`, or the root package if there is one and no
+   `default-members`.
 5. Every member.
+
+Without rule 3's exception, `default-members` could never apply in a
+workspace whose root is a package, since the root package contains every
+directory below it.
 
 ## What each command does with the selection
 
@@ -154,7 +163,6 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 ## Not yet
 
 
-- A root that is also a package.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
 - Git dependencies, `--offline`, `update`, `fetch` and `vendor`.

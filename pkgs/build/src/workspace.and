@@ -9,9 +9,12 @@
 //   default-members = ["app"]         # optional; what a bare command selects
 //                                     # at the root
 //
-// The root may not also be a package yet. The compilers read past a
-// [workspace] table now, so this is a limit of this tool: selection does
-// not know a root package.
+// The root may also be a package, as in Cargo: its [package] table and
+// the [workspace] table share one manifest, and the root package is the
+// first member. Listing `.` in `members` as well adds nothing. Where the
+// root manifest is the nearest one (the root, or a directory below it
+// that is in no other member), a bare command selects `default-members`
+// if there are any and otherwise the root package, as Cargo does.
 //
 // From a starting directory, the nearest andlang.toml at or above it is
 // either a package or a workspace root. From a package, the search goes on
@@ -229,9 +232,6 @@ fn within(dir: str, top: str) -> bool {
 /// Reads the workspace at `root`.
 fn load_root(root: str, m: Value) -> Result[Workspace, String] {
     const path = "{root}/andlang.toml"
-    if m.get("package") is Some(_) {
-        return Err("{path}: a workspace root cannot also be a package yet: andlang-build does not select a root package. Move the package into a member directory.")
-    }
     const ws = match m.get("workspace") {
         Some(w) => w,
         None => return Err("{path}: no [workspace] table"),
@@ -253,7 +253,12 @@ fn load_root(root: str, m: Value) -> Result[Workspace, String] {
             excluded.push(resolved("{root}/{e}".as_str())?)
         }
     }
+    // A root that is also a package is the first member.
+    const root_package = m.get("package") is Some(_)
     var members = List[Member].new()
+    if root_package {
+        members.push(member(root)?)
+    }
     for entry in strings(m, "workspace", "members", path.as_str())? {
         for d in expand(root, entry.as_str(), path.as_str())? {
             const dir = resolved(d.as_str())?
@@ -302,6 +307,11 @@ fn load_root(root: str, m: Value) -> Result[Workspace, String] {
                 None => return Err("{path}: default member `{entry}` is not a member"),
             }
         }
+    }
+    // With no default members, a bare command at a root package selects
+    // that package, as Cargo does, not every member.
+    if root_package && defaults.is_empty() {
+        defaults.push(0)
     }
     Ok(Workspace { root: Some(root.to_string()), members, defaults, current: None })
 }

@@ -79,6 +79,10 @@ fn write(p: str, text: str) {
 /// The lock for the workspace fixture.
 const LOCK: str = "# Written by andlang-build: the package graph this workspace resolves to.\n# Commit it. It changes only when a manifest changes the graph.\nversion = 1\n\n[package.\"app\"]\nname = \"app\"\nsource = \"path\"\ndependencies = {{ \"util\" = \"util\" }}\n\n[package.\"legacy\"]\nname = \"legacy\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"vendor/base\" }}\n\n[package.\"shared/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n\n[package.\"tools/fmt\"]\nname = \"fmt\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\", \"u\" = \"util\" }}\n\n[package.\"util\"]\nname = \"util\"\nsource = \"path\"\ndependencies = {{ \"base\" = \"shared/base\" }}\n\n[package.\"vendor/base\"]\nname = \"base\"\nsource = \"path\"\ndependencies = {{}}\n"
 
+/// The lock of the root-package workspace fixture: the root package is
+/// keyed by `.`.
+const ROOTWS_LOCK: str = "# Written by andlang-build: the package graph this workspace resolves to.\n# Commit it. It changes only when a manifest changes the graph.\nversion = 1\n\n[package.\".\"]\nname = \"rootapp\"\nsource = \"path\"\ndependencies = {{ \"app\" = \"app\" }}\n\n[package.\"app\"]\nname = \"app\"\nsource = \"path\"\ndependencies = {{}}\n\n[package.\"tools/fmt\"]\nname = \"fmt\"\nsource = \"path\"\ndependencies = {{ \"app\" = \"app\" }}\n"
+
 /// Rows of the `--timings` table whose outcome is `outcome`, or every row
 /// for "".
 fn table_rows(err: str, outcome: str) -> usize {
@@ -129,9 +133,8 @@ fn graphs() -> List[Golden] {
 /// Root manifests with one fault each: the text, a phrase the error must
 /// contain, the directory to build from (relative to the workspace), and
 /// what the case is.
-const BROKEN: [(str, str, str, str); 6] = [
+const BROKEN: [(str, str, str, str); 5] = [
     ("[workspace]\nmembers = [\"app\", \"util\"]\n", "is below the workspace at", "tools/fmt", "a package below a workspace that does not list it"),
-    ("[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[workspace]\nmembers = [\"app\"]\n", "a workspace root cannot also be a package yet", ".", "a root that is also a package"),
     ("[workspace]\nmembers = [\"app\", \"missing\"]\n", "member `missing` does not exist", ".", "a missing member"),
     ("[workspace]\nmembers = [\"t*/fmt\"]\n", "only a trailing `/*` is supported", ".", "an unsupported glob"),
     ("[workspace]\nmembers = [\"app\", \"tools/fmt\", \"tools/old\", \"dup\"]\n", "two members are named", ".", "two members with one name"),
@@ -359,6 +362,83 @@ fn main() {
     expect(mut failed, nope.status == "exit status 2" && nope.err.as_str().contains("no package `nope` in the workspace at {ws}; the packages are: app, util, fmt, legacy".as_str()), "an unknown -p lists the members")
     const both_flags = via(c, strs(["build", "--workspace", "-p", "app"][..])[..], ws.as_str(), null)
     expect(mut failed, both_flags.status == "exit status 2" && both_flags.err.as_str().contains("cannot be used together"), "--workspace with -p is an error")
+
+    // A root that is also a package, as in Cargo: it is the first member.
+    // Where the root manifest is the nearest one, a bare command selects
+    // default-members if there are any, and otherwise the root package.
+    const rootws = "{s}/ws-root"
+    fs.create_dir_all("{rootws}/src".as_str()).unwrap()
+    fs.create_dir_all("{rootws}/app/src".as_str()).unwrap()
+    fs.create_dir_all("{rootws}/tools/fmt/src".as_str()).unwrap()
+    write("{rootws}/app/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{rootws}/app/src/lib.and".as_str(), "pub fn answer() -> String {{\n    \"42\".to_string()\n}}\n")
+    write("{rootws}/tools/fmt/andlang.toml".as_str(), "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\napp = {{ path = \"../../app\" }}\n")
+    write("{rootws}/tools/fmt/src/main.and".as_str(), "import app\n\nfn main() {{\n    println(\"fmt {{app.answer()}}\")\n}}\n")
+    const root_package = "[package]\nname = \"rootapp\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\napp = {{ path = \"app\" }}\n\n[workspace]\nmembers = [\"app\", \"tools/*\"]\n"
+    write("{rootws}/andlang.toml".as_str(), "{root_package}default-members = [\"tools/fmt\"]\n".as_str())
+    write("{rootws}/src/main.and".as_str(), "import app\n\nfn main() {{\n    println(\"root {{app.answer()}}\")\n}}\n")
+    const root_meta = via(c, strs(["metadata"][..])[..], rootws.as_str(), null)
+    const root_members = "[{{\"name\":\"rootapp\",\"dir\":\"{rootws}\",\"kind\":\"bin\"}},{{\"name\":\"app\",\"dir\":\"{rootws}/app\",\"kind\":\"lib\"}},{{\"name\":\"fmt\",\"dir\":\"{rootws}/tools/fmt\",\"kind\":\"bin\"}}]"
+    const root_head = "{{\"version\":1,\"workspace_root\":\"{rootws}\",\"members\":{root_members},\"selected\":[\"fmt\"]"
+    expect(mut failed, root_meta.out.as_str().starts_with(root_head.as_str()), "a root package is the first member, and default-members is what a bare command selects at the root")
+    if !root_meta.out.as_str().starts_with(root_head.as_str()) {
+        println("    got {root_meta.out}{root_meta.err}")
+    }
+    const root_run = via(c, strs(["run"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_run.status == "exit status 0" && root_run.out == "fmt 42\n", "run at a root package with default-members runs the default member")
+    const root_src_run = via(c, strs(["run"][..])[..], "{rootws}/src".as_str(), null)
+    expect(mut failed, root_src_run.status == "exit status 0" && root_src_run.out == "fmt 42\n", "and so does run from the root package's src directory, where the root manifest is the nearest")
+    const in_app = via(c, strs(["metadata"][..])[..], "{rootws}/app/src".as_str(), null)
+    expect(mut failed, in_app.out.as_str().contains("\"selected\":[\"app\"]"), "in another member's directory that member is selected, not the defaults")
+    const root_p_run = via(c, strs(["run", "-p", "rootapp"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_p_run.status == "exit status 0" && root_p_run.out == "root 42\n", "run -p rootapp runs the root package, with its path dependency")
+    const root_all = via(c, strs(["metadata", "--workspace"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_all.out.as_str().contains("\"selected\":[\"rootapp\",\"app\",\"fmt\"]"), "--workspace selects the root package and every member")
+    const root_nope = via(c, strs(["build", "-p", "nope"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_nope.status == "exit status 2" && root_nope.err.as_str().contains("no package `nope` in the workspace at {rootws}; the packages are: rootapp, app, fmt".as_str()), "an unknown -p lists the root package among the members")
+    const root_build = via(c, strs(["build", "--workspace"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_build.status == "exit status 0" && root_build.err.as_str().contains("== rootapp") && root_build.err.as_str().contains("== fmt") && root_build.err.as_str().contains("skip       app: a library has no program to build"), "build --workspace builds the root package and the other program, and skips the library")
+    if root_build.status != "exit status 0" {
+        println("    got {root_build.status}: {root_build.err}")
+    }
+    const root_tree = via(c, strs(["tree", "-p", "rootapp"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_tree.out == "rootapp (.)\n└── app (app)\n", "tree shows the root package as `.`")
+    if root_tree.out != "rootapp (.)\n└── app (app)\n" {
+        println("    got {root_tree.status}: {root_tree.out}{root_tree.err}")
+    }
+    const root_lock = fs.read_to_string("{rootws}/andlang.lock".as_str()).unwrap()
+    expect(mut failed, root_lock.as_str() == ROOTWS_LOCK, "the lock keys the root package by `.`")
+    if root_lock.as_str() != ROOTWS_LOCK {
+        println("    got:\n{root_lock}")
+    }
+    const root_again = via(c, strs(["build", "--locked"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_again.status == "exit status 0" && !root_again.err.as_str().contains("lock "), "a second build accepts that lock under --locked")
+    // Without default-members, the root package alone, as in Cargo: not
+    // every member, which is what a root that is only a workspace selects.
+    write("{rootws}/andlang.toml".as_str(), root_package)
+    const bare = via(c, strs(["metadata"][..])[..], rootws.as_str(), null)
+    expect(mut failed, bare.out.as_str().contains("\"selected\":[\"rootapp\"]"), "without default-members a bare command at the root selects the root package")
+    const bare_src = via(c, strs(["run"][..])[..], "{rootws}/src".as_str(), null)
+    expect(mut failed, bare_src.status == "exit status 0" && bare_src.out == "root 42\n", "and run from its src directory runs it")
+    // A package below the root that the workspace does not list is still
+    // an error: the root package does not take its place.
+    fs.create_dir_all("{rootws}/extra/src".as_str()).unwrap()
+    write("{rootws}/extra/andlang.toml".as_str(), "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{rootws}/extra/src/main.and".as_str(), "fn main() {{\n    println(\"extra\")\n}}\n")
+    const unlisted = via(c, strs(["run"][..])[..], "{rootws}/extra".as_str(), null)
+    expect(mut failed, unlisted.status == "exit status 2" && unlisted.err.as_str().contains("is below the workspace at {rootws} but is not a member".as_str()), "a package below a root package that the workspace does not list is an error")
+    if unlisted.status != "exit status 2" {
+        println("    got {unlisted.status}: {unlisted.out}{unlisted.err}")
+    }
+    remove_dir_all("{rootws}/extra".as_str()).unwrap()
+    // Listing `.` as well adds no second member.
+    write("{rootws}/andlang.toml".as_str(), "[package]\nname = \"rootapp\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\napp = {{ path = \"app\" }}\n\n[workspace]\nmembers = [\"app\", \".\"]\n")
+    const dot = via(c, strs(["metadata", "--workspace"][..])[..], rootws.as_str(), null)
+    expect(mut failed, dot.out.as_str().contains("\"selected\":[\"rootapp\",\"app\"]"), "a root package that also lists `.` is one member")
+    // Its name is checked against the members' names.
+    write("{rootws}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[workspace]\nmembers = [\"app\"]\n")
+    const root_dup = via(c, strs(["build"][..])[..], rootws.as_str(), null)
+    expect(mut failed, root_dup.status == "exit status 2" && root_dup.err.as_str().contains("two members are named `app`"), "a root package named like a member is an error")
 
     // The dependency graph: shared/base under util and fmt, util imported
     // by fmt as `u`, and a second package named base under legacy.
