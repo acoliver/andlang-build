@@ -42,7 +42,7 @@ import build.tests.{run_tests}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
-import build.deps.{tree, duplicates, named, why, packages_json}
+import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
 const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
@@ -1350,11 +1350,19 @@ fn tree_command(o: Options) -> i32 {
     match o.target {
         Some(name) => {
             const found = named(g, name.as_str())
-            if found.is_empty() {
+            const cargo = named_providers(g, name.as_str())
+            if found.is_empty() && cargo.is_empty() {
                 eprintln("andlang-build: no package `{name}` is a dependency of the selected packages")
                 return 2
             }
-            print(tree(g, found[..], true, base.as_str()))
+            var shown = if found.is_empty() { String.new() } else { tree(g, found[..], true, base.as_str()) }
+            for dir in cargo {
+                if !shown.is_empty() {
+                    shown.push_str("\n")
+                }
+                shown.push_str(provider_tree(g, dir.as_str(), name.as_str(), base.as_str()).as_str())
+            }
+            print(shown)
         },
         None => print(tree(g, roots[..], false, base.as_str())),
     }

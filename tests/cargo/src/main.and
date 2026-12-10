@@ -155,6 +155,17 @@ fn tool_output(c: Ctx, dir: str, command: str) -> String {
     read(out.as_str())
 }
 
+/// What `TOOL ARGS...` prints, run in `dir`.
+fn tool_lines(c: Ctx, dir: str, args: [str]) -> String {
+    const out = "{c.work}/tool.stdout"
+    var cmd = Command.new(c.tool.as_str()).current_dir(dir).env("PATH", c.path.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    const _ = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    read(out.as_str())
+}
+
 /// The Rust tools started since the log was last cleared, one per line.
 fn rust_tools(c: Ctx) -> String {
     fs.read_to_string(c.log.as_str()).unwrap_or(String.new())
@@ -245,6 +256,40 @@ fn main() {
     }
     const meta = tool_output(c, a.as_str(), "metadata")
     expect(mut failed, meta.as_str().contains("\"providers\":[{{\"alias\":\"glue\",\"provider\":\"cargo\",\"dir\":\"") && meta.as_str().contains("/rust/glue\",\"features\":[]}}]"), "metadata lists it under the package's providers")
+
+    clear_log(c)
+    const inverted = tool_lines(c, a.as_str(), ["tree", "-i", "glue"][..])
+    expect(mut failed, inverted == "glue (rust/glue) [cargo]\n└── app (.)\n", "tree -i names the Rust package by its alias and shows what imports it")
+    if inverted != "glue (rust/glue) [cargo]\n└── app (.)\n" {
+        println("    got: {inverted}")
+    }
+    expect(mut failed, tool_lines(c, a.as_str(), ["why", "glue"][..]) == "app -> glue\n", "why finds the path to the Rust package")
+    // One Cargo package imported under two aliases, one of them through a
+    // library: tree -i and why follow Andlang dependents past it. Neither
+    // command builds anything.
+    const deep = "{work}/deep/app"
+    fs.create_dir_all("{work}/deep".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), deep.as_str())
+    fs.create_dir_all("{deep}/mid/src".as_str()).unwrap()
+    write("{deep}/mid/andlang.toml".as_str(), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ng = {{ provider = \"cargo\", path = \"../rust/glue\" }}\n")
+    write("{deep}/mid/src/lib.and".as_str(), "pub fn one() -> i32 {{ 1 }}\n")
+    const deep_manifest = "{deep}/andlang.toml"
+    const app_manifest = read(deep_manifest.as_str())
+    write(deep_manifest.as_str(), "{app_manifest}mid = {{ path = \"mid\" }}\n".as_str())
+    const both_aliases = "glue (rust/glue) [cargo]\n├── app (.)\n└── mid (mid) imports it as g\n    └── app (.)\n"
+    const deep_inverted = tool_lines(c, deep.as_str(), ["tree", "-i", "glue"][..])
+    expect(mut failed, deep_inverted == both_aliases, "tree -i: one Cargo package under two aliases, then what depends on the library importing it")
+    if deep_inverted != both_aliases {
+        println("    got: {deep_inverted}")
+    }
+    const by_other = "g (rust/glue) [cargo]\n├── app (.) imports it as glue\n└── mid (mid)\n    └── app (.)\n"
+    const deep_g = tool_lines(c, deep.as_str(), ["tree", "-i", "g"][..])
+    expect(mut failed, deep_g == by_other, "tree -i by the other alias finds the same package")
+    if deep_g != by_other {
+        println("    got: {deep_g}")
+    }
+    expect(mut failed, tool_lines(c, deep.as_str(), ["why", "glue"][..]) == "app -> glue\n" && tool_lines(c, deep.as_str(), ["why", "g"][..]) == "app -> mid -> g\n", "why follows Andlang dependencies to a Rust package under each alias")
+    expect(mut failed, rust_tools(c).is_empty(), "tree -i and why start no Rust tool: {rust_tools(c)}")
 
     println("2. Build A again with nothing changed")
     clear_log(c)

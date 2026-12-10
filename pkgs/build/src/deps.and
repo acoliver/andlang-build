@@ -13,7 +13,10 @@
 //
 // A Rust dependency (`provider = "cargo"`) is not a package of this graph.
 // `tree` lists it after the package's own dependencies, marked `[cargo]`,
-// and `metadata` lists it under `providers`.
+// and `metadata` lists it under `providers`. `tree -i` and `why` name it
+// by its alias, as `tree` shows it, and identify it by its directory: one
+// Cargo package under two aliases is one package, and the other alias
+// shows on the edge as for an Andlang import.
 
 import json.{Value}
 import self.graph.{Graph}
@@ -149,6 +152,64 @@ pub fn tree(g: Graph, roots: [usize], invert: bool, base: str) -> String {
     out
 }
 
+/// The directories of the Cargo packages any package imports as `name`,
+/// in graph order, each once.
+pub fn named_providers(g: Graph, name: str) -> List[String] {
+    var out = List[String].new()
+    for pk in g.packages {
+        for pr in pk.providers {
+            if pr.alias.as_str() == name {
+                var seen = false
+                for d in out {
+                    if d == pr.dir {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    out.push(pr.dir.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `tree -i` for the Cargo package in `dir`, called `name`: the packages
+/// that import it, then what depends on each of them.
+pub fn provider_tree(g: Graph, dir: str, name: str, base: str) -> String {
+    const e = edges(g, true)
+    var users = List[(usize, String)].new()
+    for (p, pk) in g.packages.enumerate() {
+        for pr in pk.providers {
+            if pr.dir.as_str() == dir {
+                users.push((p, pr.alias.clone()))
+            }
+        }
+    }
+    sort_edges(g, mut users)
+    var shown = List[bool].new()
+    for _ in g.packages {
+        shown.push(false)
+    }
+    var out = "{name} ({shown_dir(dir, base)}) [cargo]\n"
+    for (k, u) in users.enumerate() {
+        const last = k + 1 == users.len()
+        const branch = if last { "└── " } else { "├── " }
+        const repeat = shown[u.0] && !e[u.0].is_empty()
+        const mark = if repeat { " (*)" } else { "" }
+        ref pk = g.packages[u.0]
+        const at = shown_dir(pk.dir.as_str(), base)
+        const text = if u.1.as_str() == name { "{pk.name} ({at})" } else { "{pk.name} ({at}) imports it as {u.1}" }
+        out.push_str("{branch}{text}{mark}\n")
+        if !repeat {
+            shown[u.0] = true
+            const next = if last { "    " } else { "│   " }
+            draw(g, e[..], true, u.0, next, mut shown, base, mut out)
+        }
+    }
+    out
+}
+
 /// The packages named `name`, in graph order.
 pub fn named(g: Graph, name: str) -> List[usize] {
     var out = List[usize].new()
@@ -189,7 +250,9 @@ pub fn duplicates(g: Graph, base: str) -> String {
 
 /// `why NAME`: every path from a root to a package named `name`, one per
 /// line as `root -> dep -> ... -> name`, roots in the order given and
-/// dependencies in tree order.
+/// dependencies in tree order. A path may end at a Cargo package imported
+/// as `name`, which comes after the package's Andlang dependencies, as in
+/// `tree`.
 pub fn why(g: Graph, roots: [usize], name: str) -> List[String] {
     const e = edges(g, false)
     var out = List[String].new()
@@ -214,6 +277,16 @@ fn paths(g: Graph, e: [List[(usize, String)]], p: usize, name: str, mut path: Li
     } else {
         for c in e[p] {
             paths(g, e, c.0, name, mut path, mut out)
+        }
+        for pr in g.packages[p].providers {
+            if pr.alias.as_str() == name {
+                var line = String.new()
+                for q in path {
+                    line.push_str("{g.packages[q].name} -> ".as_str())
+                }
+                line.push_str(name)
+                out.push(take line)
+            }
         }
     }
     const _ = path.pop()

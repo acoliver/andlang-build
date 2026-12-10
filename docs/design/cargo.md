@@ -22,7 +22,12 @@ Both compilers accept the entry and leave it to the build tool
 The keys may be in any order. An entry the compiler rejects, such as a
 `version` beside a `path`, fails the build before any Rust tool starts.
 `features = [...]` is passed to Cargo. `tree` lists the package marked
-`[cargo]`, and `metadata` lists it under `providers`.
+`[cargo]`, and `metadata` lists it under `providers`. `tree -i ALIAS`
+shows what imports it and what depends on those packages, and `why ALIAS`
+lists the paths to it. Both name it by its alias and identify it by its
+directory, so one Cargo package imported under two aliases is found by
+either, with the other alias shown on its edge. Neither starts a Rust
+tool.
 
 ## The cargo action
 
@@ -189,4 +194,3 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   store's accounting.
 - **`andlang.lock` does not record providers.** The Cargo package's own
   `Cargo.lock` pins its crates, and `--locked` is always passed to Cargo.
-- **`tree -i` and `why` do not answer for Cargo packages.**
