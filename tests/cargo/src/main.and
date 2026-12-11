@@ -659,9 +659,9 @@ fn main() {
     write(manifest.as_str(), "{manifest_text}other = {{ provider = \"cargo\", path = \"rust/other\" }}\n".as_str())
     const two = build(c, b.as_str(), store.as_str())
     expect(mut failed, two.status == 2 && two.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue, other`"), "two Rust packages that export one function: refused, naming it ({summary(two)})")
-    write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "package = \"memchr\", version = \"2\"").as_str())
-    const registry = build(c, b.as_str(), store.as_str())
-    expect(mut failed, registry.status == 2 && registry.stderr.as_str().contains("builds only local Cargo packages so far"), "a registry package named directly: refused, saying what is supported")
+    write(manifest.as_str(), replaced(manifest_text.as_str(), ", path = \"rust/glue\"", ", package = \"memchr\"").as_str())
+    const no_version = build(c, b.as_str(), store.as_str())
+    expect(mut failed, no_version.status == 2 && no_version.stderr.as_str().contains("a Cargo package named from the registry needs a `version`"), "a registry package without a version: refused, saying what is needed ({summary(no_version)})")
     // The compiler and this tool must agree on what a provider entry is.
     // An entry the compiler's rules reject (a `version` with a `path`) is
     // the program's error, with the compiler's message and status, and is
@@ -788,6 +788,58 @@ fn main() {
     write(same_manifest.as_str(), "{same_text}same = {{ provider = \"cargo\", path = \"rust/same\" }}\n".as_str())
     const t7 = build(c, two_d.as_str(), store.as_str())
     expect(mut failed, t7.status == 0 && run(c, two_d.as_str()) == "commas: 3", "two aliases for identical packages: built once, as one ({summary(t7)})")
+
+    println("11d. A Cargo package named from the registry")
+    // libz-sys, a C library through Cargo: its `crc32` is called from
+    // Andlang. It has a build script, so Cargo runs on every build.
+    const reg = "{work}/reg/a"
+    fs.create_dir_all("{work}/reg".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), reg.as_str())
+    const reg_manifest = "{reg}/andlang.toml"
+    const reg_text = read(reg_manifest.as_str())
+    write(reg_manifest.as_str(), "{reg_text}zlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\", features = [\"static\"] }}\n".as_str())
+    const reg_main = "{reg}/src/main.and"
+    edit(reg_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn crc32(crc: u64, buf: *u8, len: u32) -> u64\n")
+    edit(reg_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const crc = unsafe {{ crc32(0, text.as_ptr(), text.len() as! u32) }}\n    println(\"{{label()}}: {{n}}, crc {{crc}}\")")
+    const program_lock = "{reg}/andlang.cargo.lock"
+    const r1 = build(c, reg.as_str(), store.as_str())
+    // zlib.crc32(b"a,b,,c") in Python.
+    expect(mut failed, r1.status == 0 && run(c, reg.as_str()) == "commas: 3, crc 1000956953", "the program calls zlib from crates.io, built with glue as one library ({summary(r1)})")
+    const pins1 = read(program_lock.as_str())
+    expect(mut failed, r1.stderr.as_str().contains("lock       wrote ") && r1.stderr.as_str().contains("reg/a/andlang.cargo.lock\n") && pins1.as_str().contains("\nname = \"libz-sys\"\n") && pins1.as_str().contains("\nname = \"memchr\"\n"), "andlang.cargo.lock is written beside the manifest, pinning libz-sys and glue's memchr")
+    expect(mut failed, read("{reg}/andlang.lock".as_str()).as_str().contains("\"zlib\" = {{ package = \"libz-sys\", version = \"1\", features = [\"static\"] }}"), "andlang.lock records the registry dependency")
+    expect(mut failed, tool_output(c, reg.as_str(), "tree").as_str().contains("zlib (crates.io libz-sys 1) [cargo]"), "tree shows it")
+    const r2 = build(c, reg.as_str(), store.as_str())
+    expect(mut failed, r2.status == 0 && read(program_lock.as_str()) == pins1 && !r2.stderr.as_str().contains("andlang.cargo.lock"), "the next build keeps andlang.cargo.lock as it is ({summary(r2)})")
+    // An entry Cargo would drop: --locked refuses, a plain build rewrites.
+    write(program_lock.as_str(), "{pins1}\n[[package]]\nname = \"unused-crate\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n".as_str())
+    const stale_err = "{work}/stale.stderr"
+    const stale = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(reg.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(stale_err.as_str()).status().unwrap()
+    expect(mut failed, stale.code == Some(2) && read(stale_err.as_str()).as_str().contains("does not match what Cargo resolves for glue, zlib, and --locked forbids updating it"), "an andlang.cargo.lock Cargo would change: --locked refuses")
+    const r3 = build(c, reg.as_str(), store.as_str())
+    expect(mut failed, r3.status == 0 && r3.stderr.as_str().contains("lock       updated ") && r3.stderr.as_str().contains("reg/a/andlang.cargo.lock\n") && read(program_lock.as_str()) == pins1, "without --locked it is rewritten to what Cargo resolves ({summary(r3)})")
+    remove_file(program_lock.as_str()).unwrap()
+    const missing_err = "{work}/missing.stderr"
+    const missing = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(reg.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(missing_err.as_str()).status().unwrap()
+    expect(mut failed, missing.code == Some(2) && read(missing_err.as_str()).as_str().contains("andlang.cargo.lock does not exist, and --locked forbids writing it"), "no andlang.cargo.lock: --locked refuses to write one")
+    // memchr from the registry beside glue: no build script anywhere, so
+    // the library is stored, and another checkout reuses it.
+    const reg_b = "{work}/reg/b"
+    copy_tree("{args[2]}/app".as_str(), reg_b.as_str())
+    const reg_b_manifest = "{reg_b}/andlang.toml"
+    const reg_b_text = read(reg_b_manifest.as_str())
+    write(reg_b_manifest.as_str(), "{reg_b_text}m = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n".as_str())
+    const m1 = build(c, reg_b.as_str(), store.as_str())
+    expect(mut failed, m1.status == 0 && m1.outcomes[at(m1, "cargo")].as_str() == "built" && run(c, reg_b.as_str()) == "commas: 3" && !m1.stderr.as_str().contains("note: Cargo runs on every build"), "memchr named from the registry: built, and kept for reuse ({summary(m1)})")
+    const reg_c = "{work}/reg/c"
+    copy_tree(reg_b.as_str(), reg_c.as_str())
+    remove_dir_all("{reg_c}/target".as_str()).unwrap()
+    const m2 = build(c, reg_c.as_str(), store.as_str())
+    expect(mut failed, m2.status == 0 && m2.outcomes[at(m2, "cargo")].as_str() == "hit" && m2.keys[at(m2, "cargo")] == m1.keys[at(m1, "cargo")], "another checkout with the same andlang.cargo.lock: Cargo does not run ({summary(m2)})")
 
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"

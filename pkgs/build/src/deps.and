@@ -316,7 +316,12 @@ pub fn packages_json(g: Graph) -> Value {
                 var pv = Value.object()
                 pv.set("alias", Value.str(pr.alias.as_str()))
                 pv.set("provider", Value.str("cargo"))
-                pv.set("dir", Value.str(pr.dir.as_str()))
+                if pr.is_registry() {
+                    pv.set("package", Value.str(pr.package.as_str()))
+                    pv.set("version", Value.str(pr.version.as_str()))
+                } else {
+                    pv.set("dir", Value.str(pr.dir.as_str()))
+                }
                 var features = Value.array()
                 for f in pr.features {
                     features.push(Value.str(f.as_str()))

@@ -503,7 +503,7 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool) -> Result[Ran, Failure] {
+fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool) -> Result[Ran, Failure] {
     var steps = List[Step].new()
     const c = emit_c(mut st, g, tc, p, pins, origin)?
     show_step(c)
@@ -547,10 +547,13 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     }
     if !providers.is_empty() {
         const cargo_jobs = if tokens is Some(_) { 1 } else { parallel }
-        var provided = if providers.len() == 1 {
+        // A registry crate is always built through a generated package,
+        // whose resolved crates the program's andlang.cargo.lock pins.
+        var provided = if providers.len() == 1 && !providers[0].is_registry() {
             provide(mut st, providers[0], p.release, cargo_jobs, pins, origin)?
         } else {
-            provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin)?
+            const program_lock = "{g.packages[0].dir}/andlang.cargo.lock"
+            provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin, program_lock.as_str(), locked)?
         }
         const label = provided.step.label.clone()
         show_step(provided.step)
@@ -690,7 +693,7 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
-    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym)
+    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked)
     const _ = remove_dir_all(pins.as_str())
     const done = match take ran {
         Ok(r) => r,

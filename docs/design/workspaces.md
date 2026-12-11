@@ -154,6 +154,9 @@ dependencies = { "base" = "shared/base", "u" = "util" }
   does, so `--locked` refuses a changed `Cargo.lock`, and an ordinary Rust
   edit leaves `andlang.lock` alone. A missing `Cargo.lock` stops the build
   here, saying how to make one ([cargo.md](cargo.md)).
+  A package named from crates.io is recorded as `{ package, version,
+  features }`; the crates it resolves to are pinned per program in
+  `andlang.cargo.lock`, beside that program's manifest.
 - **Contents:** no absolute paths and no source digests. Moving or copying
   the checkout, or editing code, leaves the lock unchanged. Only a
   manifest that changes the graph changes it.

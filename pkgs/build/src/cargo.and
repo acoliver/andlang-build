@@ -53,9 +53,10 @@
 
 import std.env
 import std.fs
+import std.process
 import json.{Value, parse}
 import sha256.{Sha256, digest, digest_str, hex}
-import store.{Store, Output, Lookup, Slot}
+import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote}
 import sys.dirs.{canonical}
@@ -116,7 +117,7 @@ pub fn program_providers(g: Graph) -> Result[List[Provider], String] {
                 }
             }
             if !same {
-                found.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone() })
+                found.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
             }
         }
     }
@@ -1016,12 +1017,23 @@ fn member_digest(pr: Provider, inputs: Inputs) -> String {
     key_of(v)
 }
 
-fn together_key(toolchain: str, release: bool, members: [Member]) -> String {
+fn together_key(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String]) -> String {
     var ds = Value.array()
     for m in members {
         ds.push(Value.str(m.digest.as_str()))
     }
+    var rs = Value.array()
+    for r in registry {
+        const features = r.features.join(",")
+        rs.push(Value.str("{r.package} {r.version} [{features}]".as_str()))
+    }
+    var ps = Value.array()
+    for e in pinned {
+        ps.push(Value.str(e.as_str()))
+    }
     var v = Value.object()
+    v.set("registry", take rs)
+    v.set("pinned", take ps)
     v.set("schema", Value.Int(CARGO_SCHEMA))
     v.set("kind", Value.str("cargo-together"))
     v.set("toolchain", Value.str(toolchain))
@@ -1044,6 +1056,9 @@ fn combinable(pr: Provider, inputs: Inputs) -> Result[(), String] {
     for f in inputs.files {
         if f.0.as_str() == ".cargo/config.toml" || f.0.as_str() == ".cargo/config" {
             return Err("{whose} has its own {f.0}; {together}, where Cargo reads only the configuration above the package it builds. Move the setting into Cargo's home, or link one Cargo package")
+        }
+        if f.0.as_str() == "rust-toolchain.toml" || f.0.as_str() == "rust-toolchain" {
+            return Err("{whose} has its own {f.0}; {together}, where rustup does not see it. Select the toolchain with RUSTUP_TOOLCHAIN or rustup's default, or link one Cargo package")
         }
     }
     const manifest = match fs.read_to_string("{pr.dir}/Cargo.toml".as_str()) {
@@ -1166,11 +1181,27 @@ fn registry_pins(entries: [String]) -> List[String] {
 
 /// Writes the generated package for `members` under `src` and resolves its
 /// lock: the directory Cargo runs in.
-fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], key: str, label: str) -> Result[String, String] {
+/// The generated package's directory, and the registry entries of its
+/// resolved Cargo.lock, sorted: what the program's andlang.cargo.lock holds.
+struct Prepared {
+    dir: String
+    registry_entries: List[String]
+}
+
+fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], key: str, label: str) -> Result[Prepared, String] {
     var deps = String.new()
     var lib = String.new()
     var header = String.new()
     var pinned_entries = List[String].new()
+    for (k, r) in registry.enumerate() {
+        var features = String.new()
+        for (i, f) in r.features.enumerate() {
+            features.push_str(if i == 0 { "" } else { ", " })
+            features.push_str(quote(f.as_str()).as_str())
+        }
+        deps.push_str("r{k} = {{ package = {quote(r.package.as_str())}, version = {quote(r.version.as_str())}, features = [{features}] }}\n".as_str())
+        lib.push_str("extern crate r{k};\n".as_str())
+    }
     for (k, m) in members.enumerate() {
         const copied = "{src}/{m.digest.as_str()[0..16]}"
         place_copy(m, copied.as_str())?
@@ -1215,8 +1246,21 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         return Err("a Cargo configuration file in a directory above the build store ({src}) would apply to the Cargo packages built together, without being part of their key; move it, or the store")
     }
     const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}\n[workspace]\n"
-    var seeded = header.clone()
+    // The program's own pins seed the lock too, but only the local
+    // packages' pins must be kept: the program's lock is rewritten to
+    // whatever Cargo resolves, unless --locked forbids it.
+    var seeds = List[String].new()
     for e in pinned_entries {
+        seeds.push(e.clone())
+    }
+    for e in program_lock {
+        push_once(mut seeds, e.as_str())
+    }
+    if header.is_empty() {
+        header = "version = 4".to_string()
+    }
+    var seeded = header.clone()
+    for e in seeds {
         seeded.push_str("\n\n")
         seeded.push_str(e.as_str())
     }
@@ -1239,35 +1283,74 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
     if said is Err(e) {
         return Err("Cargo cannot resolve {label} as one Cargo graph, which is how several Cargo packages in one program are built:\n{e}")
     }
+    // Every crate a local package locked must still be there. Registry
+    // packages named directly add crates of their own, which is expected.
     const wanted = registry_pins(pinned_entries[..])
     const got = registry_pins(lock_entries(resolved.as_str()).1[..])
-    if wanted.join("\n") != got.join("\n") {
-        var differ = List[String].new()
-        for w in wanted {
-            var kept = false
-            for g in got {
-                if g == w {
-                    kept = true
-                }
-            }
-            if !kept {
-                differ.push(w.clone())
+    var dropped = List[String].new()
+    for w in wanted {
+        var kept = false
+        for g in got {
+            if g == w {
+                kept = true
             }
         }
-        const which = if differ.is_empty() { "the crates they lock".to_string() } else { differ.join("; ") }
+        if !kept {
+            dropped.push(w.clone())
+        }
+    }
+    if !dropped.is_empty() {
+        const which = dropped.join("; ")
         return Err("the Cargo.lock files of {label} do not make one Cargo graph: Cargo could not keep {which}. Several Cargo packages in one program are built together, with one version of each compatible crate; give them the same versions (`cargo update -p NAME --precise VERSION` in each)")
     }
-    Ok(dir)
+    Ok(Prepared { dir, registry_entries: sourced(lock_entries(resolved.as_str()).1[..]) })
+}
+
+/// The entries that come from a registry or another source, not a local
+/// path, sorted.
+fn sourced(entries: [String]) -> List[String] {
+    var out = List[String].new()
+    for e in entries {
+        if e.as_str().contains("\nsource = ") {
+            out.push(e.clone())
+        }
+    }
+    var i: usize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 && out[j].as_str() < out[j - 1].as_str() {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// The text of a program's andlang.cargo.lock holding `entries`.
+fn program_lock_text(entries: [String]) -> String {
+    var out = "# Written by andlang-build: the registry crates this program's Cargo\n# packages resolve to. Commit it beside andlang.toml.\nversion = 4\n".to_string()
+    for e in entries {
+        out.push_str("\n")
+        out.push_str(e.as_str())
+        out.push_str("\n")
+    }
+    out
 }
 
 /// Several Cargo packages, built together as one static library: from the
 /// store, or by running Cargo. As `provide` for one.
-pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs: usize, pins: str, origin: Instant) -> Result[Provided, Failure] {
+pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs: usize, pins: str, origin: Instant, program_lock: str, locked: bool) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     var aliases = List[String].new()
     var members = List[Member].new()
+    var registry = List[Provider].new()
     for pr in prs {
         aliases.push(pr.alias.clone())
+        if pr.is_registry() {
+            registry.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
+            continue
+        }
         if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
             const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
             return Err(usage(take why))
@@ -1290,10 +1373,10 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
             }
         }
         if !known {
-            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone() }, inputs, digest: d })
+            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new() }, inputs, digest: d })
         }
     }
-    if members.len() == 1 {
+    if members.len() == 1 && registry.is_empty() {
         return provide(mut st, members[0].pr, release, max_jobs, pins, origin)
     }
     // In the order of their digests, so the key and the generated package
@@ -1307,31 +1390,66 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
         }
         i += 1
     }
+    var r: usize = 1
+    while r < registry.len() {
+        var j = r
+        while j > 0 && registry[j].dir.as_str() < registry[j - 1].dir.as_str() {
+            registry.swap(j, j - 1)
+            j -= 1
+        }
+        r += 1
+    }
+    // The program's pins for registry crates. Without the file there is
+    // nothing to key on yet: Cargo resolves first, and the file is written.
+    var have_lock = false
+    var pinned = List[String].new()
+    if registry.len() > 0 {
+        match fs.read_to_string(program_lock) {
+            Ok(t) => {
+                have_lock = true
+                pinned = sourced(lock_entries(t.as_str()).1[..])
+            },
+            Err(_) => if locked {
+                const why = "{program_lock} does not exist, and --locked forbids writing it; build once without --locked and commit the file"
+                return Err(usage(take why))
+            },
+        }
+    }
     const label = aliases.join(", ")
-    const remembered_toolchain = match rust_toolchain(mut st, prs[0].dir.as_str(), false) {
+    // Cargo runs in the build store, so that is where rustup chooses the
+    // toolchain.
+    const probe_dir = match st.scratch_area("") {
+        Ok(d) => d,
+        Err(e) => return Err(store_error(e)),
+    }
+    const remembered_toolchain = match rust_toolchain(mut st, probe_dir.as_str(), false) {
         Ok(t) => t,
         Err(e) => return Err(usage(take e)),
     }
     var toolchain = remembered_toolchain.clone()
-    var key = together_key(toolchain.as_str(), release, members[..])
+    var key = together_key(toolchain.as_str(), release, members[..], registry[..], pinned[..])
     var damaged: String? = None
-    match lookup_and_pin(st, key.as_str(), pins)? {
-        .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
-        .Miss => {},
-        .Damaged(why) => { damaged = Some(why) },
+    if have_lock || registry.is_empty() {
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
     }
-    const asked_toolchain = match rust_toolchain(mut st, prs[0].dir.as_str(), true) {
+    const asked_toolchain = match rust_toolchain(mut st, probe_dir.as_str(), true) {
         Ok(t) => t,
         Err(e) => return Err(usage(take e)),
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        key = together_key(toolchain.as_str(), release, members[..])
+        key = together_key(toolchain.as_str(), release, members[..], registry[..], pinned[..])
         damaged = None
-        match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
-            .Miss => {},
-            .Damaged(why) => { damaged = Some(why) },
+        if have_lock || registry.is_empty() {
+            match lookup_and_pin(st, key.as_str(), pins)? {
+                .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+                .Miss => {},
+                .Damaged(why) => { damaged = Some(why) },
+            }
         }
     }
     const lock = match st.lock(key.as_str()) {
@@ -1365,9 +1483,38 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
         Ok(()) => {},
         Err(e) => return Err(fail("create {src}: {e}")),
     }
-    const dir = match prepare_together(mut st, src.as_str(), members[..], names[..], key.as_str(), label.as_str()) {
+    const prepared = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], key.as_str(), label.as_str()) {
         Ok(d) => d,
         Err(e) => return Err(usage(take e)),
+    }
+    const dir = prepared.dir.clone()
+    // The program's registry pins are what Cargo resolved. If they moved,
+    // the file is rewritten, unless --locked forbids it, and the key with
+    // them.
+    var key_lock: ProducerLock? = None
+    if !registry.is_empty() && (!have_lock || prepared.registry_entries.join("\n") != pinned.join("\n")) {
+        if locked {
+            const why = "{program_lock} does not match what Cargo resolves for {label}, and --locked forbids updating it"
+            return Err(usage(take why))
+        }
+        const temp = "{program_lock}.tmp{process.id()}"
+        match write_atomic_str(program_lock, temp.as_str(), program_lock_text(prepared.registry_entries[..]).as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("cannot write {program_lock}: {e}")),
+        }
+        const verb = if have_lock { "updated" } else { "wrote" }
+        eprintln("lock       {verb} {program_lock}")
+        key = together_key(toolchain.as_str(), release, members[..], registry[..], prepared.registry_entries[..])
+        damaged = None
+        key_lock = Some(match st.lock(key.as_str()) {
+            Ok(l) => l,
+            Err(e) => return Err(store_error(e)),
+        })
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => return stored(label.as_str(), key.as_str(), "waited", take m.outputs, pins, origin, asked),
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
     }
     var slots = List[Slot].new()
     slots.push(wait_for_slot(st)?)

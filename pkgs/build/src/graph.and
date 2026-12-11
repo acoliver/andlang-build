@@ -30,10 +30,39 @@ pub struct Dep {
 pub struct Provider {
     pub alias: String
     /// The directory holding its Cargo.toml, absolute and with links
-    /// resolved. Not part of any key.
+    /// resolved. Not part of any key. For a package named directly from the
+    /// registry, `crates.io NAME VERSION`, which identifies it.
     pub dir: String
     /// Cargo features to enable, sorted.
     pub features: List[String]
+    /// For a package named directly from the registry: its name and version
+    /// requirement. Empty for a local package.
+    pub package: String
+    pub version: String
+}
+
+impl Provider {
+    /// Whether it is named directly from the registry, not by a path.
+    pub fn is_registry(self) -> bool { !self.package.is_empty() }
+}
+
+/// The `features` of a provider entry, sorted.
+fn provider_features(entry: Value, at: str) -> Result[List[String], String] {
+    var features = List[String].new()
+    if entry.get("features") is Some(list) {
+        const items = match list.as_array() {
+            Some(a) => a,
+            None => return Err("{at}: features is not an array"),
+        }
+        for f in items {
+            match f.as_str() {
+                Some(s) => features.push(s.to_string()),
+                None => return Err("{at}: features is not an array of strings"),
+            }
+        }
+    }
+    features.sort()
+    Ok(features)
 }
 
 pub struct Package {
@@ -157,8 +186,21 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
         if provider.as_str() != Some("cargo") {
             return Err("{at}: the only provider is \"cargo\"")
         }
-        if member.value.get("package") is Some(_) {
-            return Err("{at}: andlang-build builds only local Cargo packages so far; give it a `path` to a directory with a Cargo.toml")
+        if member.value.get("package") is Some(pv) {
+            const package = match pv.as_str() {
+                Some(s) => s.to_string(),
+                None => return Err("{at}: package is not a string"),
+            }
+            const version = match member.value.get("version") {
+                Some(v) => match v.as_str() {
+                    Some(s) => s.to_string(),
+                    None => return Err("{at}: version is not a string"),
+                },
+                None => return Err("{at}: a Cargo package named from the registry needs a `version`, such as \"1\""),
+            }
+            const features = provider_features(member.value, at.as_str())?
+            out.push(Provider { alias: member.key.clone(), dir: "crates.io {package} {version}", features, package, version })
+            continue
         }
         const rel = match member.value.get("path") {
             Some(p) => match p.as_str() {
@@ -175,21 +217,8 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
         if metadata("{target}/Cargo.toml".as_str()) is Err(e) {
             return Err("{at}: {e}")
         }
-        var features = List[String].new()
-        if member.value.get("features") is Some(list) {
-            const items = match list.as_array() {
-                Some(a) => a,
-                None => return Err("{at}: features is not an array"),
-            }
-            for f in items {
-                match f.as_str() {
-                    Some(s) => features.push(s.to_string()),
-                    None => return Err("{at}: features is not an array of strings"),
-                }
-            }
-        }
-        features.sort()
-        out.push(Provider { alias: member.key.clone(), dir: target, features })
+        const features = provider_features(member.value, at.as_str())?
+        out.push(Provider { alias: member.key.clone(), dir: target, features, package: String.new(), version: String.new() })
     }
     Ok(out)
 }

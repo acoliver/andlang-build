@@ -108,6 +108,9 @@ fn cargo_entries(g: Graph, at: str) -> Result[List[Entry], String] {
     var out = List[Entry].new()
     for pk in g.packages {
         for pr in pk.providers {
+            if pr.is_registry() {
+                continue
+            }
             const key = relative(at, pr.dir.as_str())
             var seen = false
             for e in out {
@@ -169,7 +172,11 @@ pub fn render(g: Graph, at: str) -> Result[String, String] {
                 features.push_str(if k == 0 { "" } else { ", " })
                 features.push_str(quote(f.as_str()).as_str())
             }
-            prs.push((pr.alias.clone(), "{{ path = {quote(relative(at, pr.dir.as_str()).as_str())}, features = [{features}] }}"))
+            if pr.is_registry() {
+                prs.push((pr.alias.clone(), "{{ package = {quote(pr.package.as_str())}, version = {quote(pr.version.as_str())}, features = [{features}] }}"))
+            } else {
+                prs.push((pr.alias.clone(), "{{ path = {quote(relative(at, pr.dir.as_str()).as_str())}, features = [{features}] }}"))
+            }
         }
         if !prs.is_empty() {
             var k: usize = 1

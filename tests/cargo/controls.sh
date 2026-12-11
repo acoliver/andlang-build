@@ -71,7 +71,7 @@ control_in pkgs/build/src/archive.and second-member-not-counted \
     '        if offsets.len() > 1 {' \
     '        if offsets.len() > 2 {'
 control pins-not-compared \
-    'if wanted.join("\n") != got.join("\n") {' \
+    'if !dropped.is_empty() {' \
     'if false {'
 control together-remap-dropped \
     'rustflags: "--remap-path-prefix={src}=/andlang-src",' \
@@ -85,6 +85,20 @@ control profile-section-not-refused \
 control identical-members-not-merged \
     'if m.digest == d {' \
     'if false {'
+control registry-dependency-not-generated \
+    'deps.push_str("r{k} = {{ package = {quote(r.package.as_str())}, version = {quote(r.version.as_str())}, features = [{features}] }}\n".as_str())' \
+    'const _ = k'
+control program-lock-not-refused \
+    'if locked {
+            const why = "{program_lock} does not match' \
+    'if false {
+            const why = "{program_lock} does not match'
+control program-lock-not-compared \
+    'if !registry.is_empty() && (!have_lock || prepared.registry_entries.join("\n") != pinned.join("\n")) {' \
+    'if !registry.is_empty() && !have_lock {'
+control missing-program-lock-not-refused \
+    'Err(_) => if locked {' \
+    'Err(_) => if false {'
 
 for rel in $files; do
     cmp "/tmp/control-$(basename "$rel").good" "$root/$rel" && echo "$rel restored"

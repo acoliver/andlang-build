@@ -1,7 +1,7 @@
 # Rust dependencies built by Cargo
 
-Status: first version, for acoliver/andlang#21. Local Cargo packages, any
-number per program, on the host target. The code is `pkgs/build/src/cargo.and`, and
+Status: first version, for acoliver/andlang#21. Local Cargo packages and
+packages named from crates.io, any number per program, on the host target. The code is `pkgs/build/src/cargo.and`, and
 `tests/cargo` checks everything this page claims.
 
 ## What a package writes
@@ -132,8 +132,8 @@ error, not a guess:
   Cargo exits. A difference fails the build, since the library may match
   neither version.
 - **No `Cargo.lock`.** Refused, with the command that makes one.
-- **A registry package named directly** (`package = "memchr"`). Not built
-  yet; see below.
+- **A registry package without a `version`.** Refused, naming what is
+  needed.
 - **A function defined twice.** If a function the program calls through
   `extern "C"` is defined by more than one member of the Rust library, for
   example by two crates in the Cargo graph that export one name, the build
@@ -145,7 +145,7 @@ error, not a guess:
   called functions are checked, because weak definitions, such as inline C
   compiled into several objects, are legitimately duplicated.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes sixteen
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes twenty
 of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
@@ -197,6 +197,37 @@ changes; reverting the edit is a hit again. Two locks pinning different
 `memchr` versions are refused, as is a `[profile]` section. Two aliases for
 identical packages build as one.
 
+## Packages named from crates.io
+
+```toml
+[dependencies]
+zlib = { provider = "cargo", package = "libz-sys", version = "1", features = ["static"] }
+```
+
+A package named from the registry is built like several packages together,
+even when it is the only one, since there is no directory to build in. The
+generated package depends on it as `r0 = { package = "libz-sys", version =
+"1", features = [...] }`. Without projected declarations, Andlang code calls
+it through `extern "C"`, so this is for crates that export C functions,
+such as `-sys` crates. `tests/cargo` calls zlib's `crc32` this way.
+
+The crates it resolves to are pinned in `andlang.cargo.lock`, beside the
+program's `andlang.toml`, in Cargo.lock format, holding only the entries
+from a registry. Commit it, as with `andlang.lock`.
+
+- **Written** after Cargo resolves the first time, with `lock wrote`.
+- **Seeds the next resolution**, so the program keeps the crates it pinned.
+  Cargo may drop an entry or add one, for example when a version
+  requirement changes; the file is then rewritten, with `lock updated`.
+- **`--locked`** refuses a missing file, and a file Cargo would change.
+- **In the key:** the registry packages with their versions and features,
+  and the pinned entries, so a build that reuses a stored library is of the
+  crates in the file. Without the file there is no key until Cargo has
+  resolved.
+
+The local packages' own `Cargo.lock` pins must still all be kept, as
+above; a registry package may add crates but not move theirs.
+
 ## Cargo's working files
 
 Cargo's target directory is a scratch area of the store,
@@ -238,8 +269,12 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
 
 - **`extern "C"` only.** No Rust API is projected into Andlang, so the
   boundary is hand-written on both sides.
-- **Local packages only.** `package = "name", version = "..."` needs a
-  generated Cargo package and lock, which is not built.
+- **crates.io only.** A package named from another registry, or from git, is
+  not supported.
+- **One `andlang.cargo.lock` per program.** Programs in one workspace can pin
+  different versions of a crate. Cargo would unify them across a workspace.
+- **Most `-sys` crates have build scripts**, so their library is not stored
+  for reuse and Cargo runs on every build, as with any build script.
 - **Copies of packages built together are kept** in the scratch area, one
   per distinct version of each package, until collection removes the area.
 - **Host target only.**
