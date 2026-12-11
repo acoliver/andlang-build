@@ -163,6 +163,9 @@ fn main() {
         }
     }
     println("  {gc_line}")
+    if !d.ok {
+        println("  the build failed ({d.exit}):\n{d.stderr}")
+    }
     expect(mut failed, gc_line.contains("under the 1048576-byte reserve"), "the build collected before starting")
     expect(mut failed, d.ok, "and then succeeded")
     const out9 = "{scratch}/run.stdout"
