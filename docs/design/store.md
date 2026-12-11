@@ -79,6 +79,33 @@ the whole store.
 `--cache-dir` or `ANDLANG_CACHE_DIR` is made absolute against the working
 directory once, so every process in a build uses the same path.
 
+The user setting is one key:
+
+```toml
+# ~/.config/andlang/config.toml
+[store]
+dir = "/Volumes/fast/andlang-store"
+```
+
+- **The file** is `andlang/config.toml` in the user's configuration
+  directory: `$XDG_CONFIG_HOME` if it is absolute, otherwise `~/.config`,
+  on macOS as on Linux, where git and gh also look; `%APPDATA%` on Windows
+  (`sys.dirs.config_dir_for`).
+- **A relative `dir`** is taken relative to the file's directory, so it
+  names the same store from every working directory. Like the other
+  choices it is kept as written, with any `..`, because resolving `..`
+  without the file system can be wrong across a symbolic link.
+- **It is read only when it decides**, that is when neither `--cache-dir`
+  nor `ANDLANG_CACHE_DIR` is set, so a broken file does not stop a build
+  that names its store.
+- **Mistakes fail the build.** An unknown table or key, a `dir` that is not
+  a string or is empty, and a TOML error are reported with the file's path,
+  so that a misspelled setting does not quietly leave the store where it
+  was.
+- **`cache status`** prints what chose the store: `--cache-dir`,
+  `ANDLANG_CACHE_DIR`, the setting and its file, or the default for this
+  user.
+
 ## Eviction (`store.gc`)
 
 - **Recording use.** A lookup that hits sets the result's modification

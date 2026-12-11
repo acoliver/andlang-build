@@ -7,7 +7,8 @@ import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
 import store.gc.{Policy, usage, collect, verify, collect_if_due}
-import store.location.{choose_root}
+import store.location.{choose_root, setting_in, Setting, Choice}
+import sys.dirs.{config_dir_for}
 import sys.time.{wall_ns}
 import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
@@ -199,23 +200,70 @@ fn concurrent_writers_of_one_blob_agree() {
 
 fn s(v: str) -> String? { Some(v.to_string()) }
 
-fn root_of(take r: Result[String, String]) -> String {
+fn root_of(take r: Result[Choice, String]) -> String {
     match take r {
-        Ok(p) => p,
+        Ok(c) => "{c.root} ({c.from})",
         Err(e) => "error: {e}",
     }
+}
+
+fn cfg() -> Setting? {
+    Some(Setting { dir: "/cfg".to_string(), file: "/home/a/.config/andlang/config.toml".to_string() })
 }
 
 @test
 fn store_location_precedence() {
     const cwd = "/work/tree"
-    assert_eq(root_of(choose_root(s("/flag"), s("/env"), s("/cfg"), s("/cache"), cwd)), "/flag")
-    assert_eq(root_of(choose_root(None, s("/env"), s("/cfg"), s("/cache"), cwd)), "/env")
-    assert_eq(root_of(choose_root(s(""), s(""), s("/cfg"), s("/cache"), cwd)), "/cfg")
-    assert_eq(root_of(choose_root(None, None, None, s("/home/a/.cache"), cwd)), "/home/a/.cache/andlang")
+    assert_eq(root_of(choose_root(s("/flag"), s("/env"), cfg(), s("/cache"), cwd)), "/flag (--cache-dir)")
+    assert_eq(root_of(choose_root(None, s("/env"), cfg(), s("/cache"), cwd)), "/env (ANDLANG_CACHE_DIR)")
+    assert_eq(root_of(choose_root(s(""), s(""), cfg(), s("/cache"), cwd)), "/cfg (`dir` in the [store] table of /home/a/.config/andlang/config.toml)")
+    assert_eq(root_of(choose_root(None, None, None, s("/home/a/.cache"), cwd)), "/home/a/.cache/andlang (the default for this user)")
     // Relative choices are fixed against the working directory once.
-    assert_eq(root_of(choose_root(None, s(".andlang-cache"), None, None, cwd)), "/work/tree/.andlang-cache")
+    assert_eq(root_of(choose_root(None, s(".andlang-cache"), None, None, cwd)), "/work/tree/.andlang-cache (ANDLANG_CACHE_DIR)")
     assert_eq(root_of(choose_root(None, None, None, None, cwd)), "error: no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME")
+}
+
+fn setting_of(text: str) -> String {
+    match setting_in(text, "/home/a/.config/andlang/config.toml") {
+        Ok(Some(st)) => st.dir.clone(),
+        Ok(None) => "none".to_string(),
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn store_setting_is_read() {
+    assert_eq(setting_of("[store]\ndir = \"/Volumes/fast/andlang\"\n"), "/Volumes/fast/andlang")
+    // Relative to the file's directory, whatever the working directory.
+    assert_eq(setting_of("[store]\ndir = \"store\"\n"), "/home/a/.config/andlang/store")
+    assert_eq(setting_of(""), "none")
+    assert_eq(setting_of("[store]\n"), "none")
+}
+
+@test
+fn store_setting_mistakes_are_errors() {
+    assert_eq(setting_of("[store]\npath = \"/x\"\n"), "error: /home/a/.config/andlang/config.toml: unknown setting `store.path`; the settings are `dir` in the [store] table")
+    assert_eq(setting_of("[stor]\ndir = \"/x\"\n"), "error: /home/a/.config/andlang/config.toml: unknown setting `stor`; the settings are `dir` in the [store] table")
+    assert_eq(setting_of("[store]\ndir = 3\n"), "error: /home/a/.config/andlang/config.toml: `store.dir` must be a string")
+    assert_eq(setting_of("[store]\ndir = \"\"\n"), "error: /home/a/.config/andlang/config.toml: `store.dir` is empty; give a directory, or remove it")
+    assert(setting_of("[store\n").starts_with("error: /home/a/.config/andlang/config.toml:1:"))
+}
+
+fn config_of(os: str, home: String?, xdg: String?, app_data: String?) -> String {
+    match config_dir_for(os, home, xdg, app_data) {
+        Some(d) => d,
+        None => "none".to_string(),
+    }
+}
+
+@test
+fn configuration_directory() {
+    assert_eq(config_of("macos", s("/Users/a"), None, None), "/Users/a/.config")
+    assert_eq(config_of("linux", s("/home/a"), s("/xdg"), None), "/xdg")
+    // The XDG spec says to ignore a relative value.
+    assert_eq(config_of("linux", s("/home/a"), s("rel"), None), "/home/a/.config")
+    assert_eq(config_of("windows", s("/home/a"), None, s("C:\\Users\\a\\AppData\\Roaming")), "C:\\Users\\a\\AppData\\Roaming")
+    assert_eq(config_of("linux", None, None, None), "none")
 }
 
 fn publish_blob(mut st: Store, name: str, size: usize) -> String {

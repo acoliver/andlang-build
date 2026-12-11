@@ -239,7 +239,8 @@ fn open_store(o: Options) -> Result[Store, String] {
         Some(d) => Some(d.clone()),
         None => None,
     }
-    const root = default_root(take flag, None)?
+    const choice = default_root(take flag)?
+    const root = choice.root.clone()
     match Store.open(root.as_str()) {
         Ok(s) => Ok(s),
         Err(e) => Err("build store: {e}"),
@@ -1580,6 +1581,13 @@ fn cache(o: Options) -> i32 {
     }
     if o.sub.as_str() == "status" {
         println("store         {st.root()}")
+        // The same choice open_store made, which has already succeeded.
+        const flag = match o.cache_dir {
+            Some(d) => Some(d.clone()),
+            None => None,
+        }
+        const choice = default_root(take flag).unwrap()
+        println("chosen by     {choice.from}")
         match usage(st) {
             Ok(u) => show_usage(u),
             Err(e) => {

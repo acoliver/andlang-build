@@ -273,7 +273,28 @@ fn main() {
     const both = via(c, strs(["build"][..])[..], tpkg.as_str(), null)
     expect(mut failed, both.status == "exit status 0" && fs.exists("{tpkg}/target/andl/debug/tpkg".as_str()).unwrap() && fs.exists("{tpkg}/target/andl/debug-test/tpkg".as_str()).unwrap(), "the program and its test program have separate views")
     const st = via(c, strs(["cache", "status"][..])[..], package.as_str(), null)
-    expect(mut failed, st.status == "exit status 0" && st.out.as_str().contains("{s}/cache"), "cache status reports the store ANDLANG_CACHE_DIR names")
+    expect(mut failed, st.status == "exit status 0" && st.out.as_str().contains("{s}/cache") && st.out.as_str().contains("chosen by     ANDLANG_CACHE_DIR\n"), "cache status reports the store ANDLANG_CACHE_DIR names, and that the variable chose it")
+    // The user's setting: `dir` in [store] of andlang/config.toml in the
+    // configuration directory, relative to that file. An empty
+    // ANDLANG_CACHE_DIR counts as unset.
+    const config = "{s}/config"
+    fs.create_dir_all("{config}/andlang".as_str()).unwrap()
+    const settings = "{config}/andlang/config.toml"
+    write(settings.as_str(), "[store]\ndir = \"../set-store\"\n")
+    var unset = List[(String, String)].new()
+    unset.push(("ANDLANG_CACHE_DIR".to_string(), String.new()))
+    unset.push(("XDG_CONFIG_HOME".to_string(), config.clone()))
+    const by_setting = run(c, c.andlang.as_str(), strs(["build"][..])[..], package.as_str(), null, unset[..])
+    const set_status = run(c, c.andlang.as_str(), strs(["cache", "status"][..])[..], package.as_str(), null, unset[..])
+    expect(mut failed, by_setting.status == "exit status 0" && fs.exists("{config}/set-store/v1/blobs".as_str()).unwrap() && set_status.out.as_str().contains("store         {config}/andlang/../set-store/v1\n") && set_status.out.as_str().contains("chosen by     `dir` in the [store] table of {settings}\n"), "with no flag or variable, the user's setting chooses the store, relative to its file ({set_status.out})")
+    var both_set = List[(String, String)].new()
+    both_set.push(("XDG_CONFIG_HOME".to_string(), config.clone()))
+    const by_variable = run(c, c.andlang.as_str(), strs(["cache", "status"][..])[..], package.as_str(), null, both_set[..])
+    expect(mut failed, by_variable.out.as_str().contains("store         {s}/cache/v1\n"), "ANDLANG_CACHE_DIR still wins over the setting")
+    write(settings.as_str(), "[store]\npath = \"/elsewhere\"\n")
+    const misspelled = run(c, c.andlang.as_str(), strs(["build"][..])[..], package.as_str(), null, unset[..])
+    const named = run(c, c.andlang.as_str(), strs(["build"][..])[..], package.as_str(), null, both_set[..])
+    expect(mut failed, misspelled.status == "exit status 2" && misspelled.err.as_str().contains("{settings}: unknown setting `store.path`; the settings are `dir` in the [store] table") && named.status == "exit status 0", "a misspelled setting fails the build that relies on it, naming it, and does not stop a build that names its store ({misspelled.err})")
 
     println("3. Where tools come from")
     const lib = "{prefix}/lib/andlang"

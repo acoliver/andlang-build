@@ -84,5 +84,6 @@ The shared store (#20) defaults to the platform's per-user cache directory:
 | Linux and BSD | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
 | Windows | `%LOCALAPPDATA%\andlang\cache` |
 
-`--cache-dir`, then `ANDLANG_CACHE_DIR`, then the user configuration
-override it, in that order.
+`--cache-dir`, then `ANDLANG_CACHE_DIR`, then `dir` in the `[store]` table
+of `~/.config/andlang/config.toml` override it, in that order.
+`andlang-build cache status` says which one chose the store.
