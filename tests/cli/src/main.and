@@ -364,9 +364,18 @@ fn main() {
     const cc_runs_it = fs.exists("{ld_dir}/ran".as_str()).unwrap()
     const e9 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, other_ld[..])
     const relinked = e9.err.as_str().contains("link       built")
-    // The linker the link key recorded, to show when this fails.
-    const recorded = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
-    expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it}); {recorded.out}{e9.err}")
+    // What cc names as its linker there, and what the link key recorded,
+    // to show when this fails.
+    const named = "{ld_dir}/named"
+    const _ = Command.new("cc").arg("-print-prog-name=ld").env("PATH", "{ld_dir}:{outer_path}".as_str()).stdout_to(named.as_str()).stderr_to("/dev/null").status().unwrap()
+    const cc_names = fs.read_to_string(named.as_str()).unwrap().as_str().trim().to_string()
+    const trace = fs.read_to_string("{ex}/target/andl/debug/build.json".as_str()).unwrap()
+    var key_ld = String.new()
+    if trace.as_str().find("\"ld\":\"") is Some(at) {
+        const rest = trace.as_str()[at + 6..trace.len()]
+        key_ld = rest[0..rest.find("\"").unwrap_or(0)].to_string()
+    }
+    expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it}); cc names `{cc_names}`, the key has `{key_ld}`")
 
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
