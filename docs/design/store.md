@@ -340,3 +340,44 @@ program. It is fixed in [The C tools' environment](build-v0.md). The
 explanations for CPU and another compiler come from the `CC` command,
 which compile and link keys now record whenever it is not plain `cc`.
 
+## Incremental against clean (`tests/incremental`)
+
+Acceptance test 2 of #20, run in CI (`scripts/incremental.sh`). A program
+and its library are edited step by step and built through one store,
+with every function its own C unit (`ANDLANG_SPLIT_FUNCTIONS=0`). After
+each edit the same tree is copied and built from nothing in an empty
+store. The two must agree on exit status, the program's output, the
+compiler's diagnostics, and the bytes of every output. Each step also
+bounds how many units were compiled and whether the program was linked.
+
+| Edit | Incremental build |
+|---|---|
+| cold | emit-c built, 4 of 4 units compiled, link built |
+| one function's body in the library | emit-c built, 1 of 4, link built |
+| that edit reverted | emit-c hit, 0 of 4, link hit |
+| a comment at the end of the library | emit-c built, 0 of 4, link hit |
+| a comment at the top of the library | emit-c built, 1 of 4, link built |
+| a call to a function not defined yet | fails, status 1, `error[E0305]: unknown name` |
+| the function added | emit-c built, 4 of 4, link built |
+| an import the library does not have yet | fails, status 3 |
+| the name added to the library | emit-c built, 4 of 4, link built |
+| the name removed again | fails, status 3; no stored result answers |
+| back to the first program | emit-c hit, 0 of 4, link hit |
+| a signature change | emit-c built, 4 of 4, link built |
+
+- **Comment at the top:** the lines below it move, and the C records
+  source lines for panics, so the library's unit is compiled again.
+- **Adding or removing a function** compiles every unit again, because
+  every unit includes one header with every prototype. That is the
+  compiler's unit design (`emit_split.and`), and narrowing it is #3/#4
+  work.
+- **Not measured:** checks and specializations happen inside the
+  compiler's one emit-c action, so they need the compiler's own counts.
+- **An import the library lacks** gets the compiler's `not yet ported:
+  E0305, E0306 or E0200 for an imported name`, incrementally and from
+  nothing alike.
+
+With the packages left out of the emit-c key, as a negative control, 23
+checks fail: the incremental build reuses C that the clean build does
+not produce, and passes where the clean build fails.
+

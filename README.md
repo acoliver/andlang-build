@@ -19,6 +19,7 @@ scripts/test.sh
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/variants.sh       # the variant matrix: repositories, versions, flags, CPU, toolchain, environment (#20)
+scripts/incremental.sh    # each edit built incrementally and from nothing, compared (#20)
 scripts/diskfull.sh       # a full disk under the store (#20); mounts a small volume
 scripts/cli.sh            # the installed `andlang` against the compiler (#19)
 scripts/cargo.sh          # an Andlang program linking a Rust crate (#21); needs cargo and rustc
