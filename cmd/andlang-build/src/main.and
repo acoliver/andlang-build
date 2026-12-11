@@ -48,7 +48,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build explain [-p NAME] [--release] [--tests] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -80,6 +80,8 @@ struct Options {
     json: bool
     /// `explain --tests`: the test program's variant.
     tests: bool
+    /// `explain --against VARIANT`: the build to compare with.
+    against: String?
     /// `--dsym`: on macOS, also a debug-info bundle beside the program.
     dsym: bool
     /// `add --path DIR`.
@@ -101,7 +103,10 @@ fn with_package(o: Options, dir: str) -> Options {
         },
         package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
-        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, dsym: o.dsym, dep_path: None, rename: None,
+        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, against: match o.against {
+            Some(a) => Some(a.clone()),
+            None => None,
+        }, dsym: o.dsym, dep_path: None, rename: None,
     }
 }
 
@@ -110,7 +115,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
-        lib: false, name: None, package_given: false, timings: false, json: false, tests: false, dsym: false, dep_path: None, rename: None,
+        lib: false, name: None, package_given: false, timings: false, json: false, tests: false, against: None, dsym: false, dep_path: None, rename: None,
     }
     var have_package = false
     var k: usize = 1
@@ -156,6 +161,12 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.json = true
         } else if a == "--tests" {
             o.tests = true
+        } else if a == "--against" {
+            if k >= args.len() {
+                return Err("`--against` needs a variant: debug, release, debug-test or release-test".to_string())
+            }
+            o.against = Some(args[k].clone())
+            k += 1
         } else if a == "--lib" {
             o.lib = true
         } else if a == "--name" {
@@ -1591,11 +1602,32 @@ fn explain(o: Options) -> i32 {
             return 2
         },
     }
-    const previous = match fs.read_to_string("{dir}/build.prev.json".as_str()) {
-        Ok(t) => trace_of(t.as_str()),
-        Err(_) => None,
+    // Against the variant's own build before, or the last build of the
+    // variant named, such as release against debug.
+    var what = if o.tests { "{profile}, test program" } else { profile.to_string() }
+    const previous = match o.against {
+        Some(other) => {
+            if !["debug", "release", "debug-test", "release-test"][..].contains(other.as_str()) {
+                eprintln("andlang-build: `--against {other}`: the variants are debug, release, debug-test and release-test")
+                return 2
+            }
+            const other_path = "{o.package}/target/andl/{other}/build.json"
+            match fs.read_to_string(other_path.as_str()) {
+                Ok(t) => {
+                    what = "{what}, against the last {other} build"
+                    trace_of(t.as_str())
+                },
+                Err(e) => {
+                    eprintln("andlang-build: no {other} build to compare with at {other_path}: {e}")
+                    return 2
+                },
+            }
+        },
+        None => match fs.read_to_string("{dir}/build.prev.json".as_str()) {
+            Ok(t) => trace_of(t.as_str()),
+            Err(_) => None,
+        },
     }
-    const what = if o.tests { "{profile}, test program" } else { profile.to_string() }
     print(explain_text(current, previous, what.as_str()))
     0
 }

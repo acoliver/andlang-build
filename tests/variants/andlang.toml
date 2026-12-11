@@ -1,0 +1,8 @@
+[package]
+name = "variants"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+sys = { path = "../../pkgs/sys" }
+json = { path = "../../pkgs/json" }

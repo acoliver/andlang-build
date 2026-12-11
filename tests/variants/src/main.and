@@ -1,0 +1,418 @@
+// Acceptance test 1 of acoliver/andlang#20, as an executable check. One
+// store serves two repositories holding the same program in different
+// directories. Then a second version of a dependency, and variants by
+// flags, CPU, toolchain, environment and SDK. Every variant must be
+// explained by `andlang-build explain`, reverting it must be a hit, and an
+// unrelated input must stay a hit. Target and generated headers are not
+// supported yet; the report says so. Exits 1 if an expectation fails.
+//
+//   variants TOOL
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/variants.sh does this).
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{metadata, read_dir, remove_dir_all}
+import sys.proc.{Command}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+    store: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap()
+}
+
+fn lib_source(secret: i32) -> String {
+    "// A private value: changing it changes no signature.\nfn secret() -> i32 {{ {secret} }}\n\npub fn answer() -> i32 {{\n    secret() + 1\n}}\n"
+}
+
+fn lib_manifest(version: str) -> String {
+    "[package]\nname = \"lib\"\nversion = \"{version}\"\nedition = \"2027\"\n"
+}
+
+/// A program and the library it depends on, in a new git repository.
+fn make_repo(c: Ctx, app: str) {
+    write("{app}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{app}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n\n@test\nfn answers() {{\n    assert_eq(answer(), 42)\n}}\n")
+    write("{app}/lib/andlang.toml".as_str(), lib_manifest("0.1.0").as_str())
+    write("{app}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const _ = Command.new("git").arg("init").arg("-q").arg(app).env("PATH", env.get("PATH").unwrap_or(String.new()).as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status()
+}
+
+/// What one build did.
+struct Built {
+    status: i32
+    stderr: String
+    names: List[String]
+    outcomes: List[String]
+    keys: List[String]
+}
+
+impl Built {
+    fn count(self, outcome: str) -> usize {
+        var n: usize = 0
+        for o in self.outcomes {
+            if o.as_str() == outcome {
+                n += 1
+            }
+        }
+        n
+    }
+
+    fn built(self) -> usize {
+        self.count("built")
+    }
+
+    fn all(self, outcome: str) -> bool {
+        self.status == 0 && !self.outcomes.is_empty() && self.count(outcome) == self.outcomes.len()
+    }
+
+    fn outcome_of(self, name: str) -> String {
+        var i: usize = 0
+        while i < self.names.len() {
+            if self.names[i].as_str() == name {
+                return self.outcomes[i].clone()
+            }
+            i += 1
+        }
+        "absent".to_string()
+    }
+
+    fn summary(self) -> String {
+        if self.status != 0 {
+            return "failed with status {self.status}: {self.stderr}"
+        }
+        var out = String.new()
+        var i: usize = 0
+        while i < self.names.len() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            out.push_str("{self.names[i]} {self.outcomes[i]}".as_str())
+            i += 1
+        }
+        out
+    }
+}
+
+fn field(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+fn tool_command(c: Ctx, args: [str], vars: [(str, str)]) -> Command {
+    var cmd = Command.new(c.tool.as_str()).env("ANDLANG_CACHE_DIR", c.store.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    for v in vars {
+        cmd = cmd.env(v.0, v.1)
+    }
+    cmd.stdin_from("/dev/null")
+}
+
+/// Builds `app` with `args` and the variables `vars`; the trace of the
+/// variant it built, read from `variant`'s directory.
+fn build(c: Ctx, mut produced: List[String], app: str, command: str, args: [str], vars: [(str, str)], variant: str) -> Built {
+    var all = List[str].new()
+    all.push(command)
+    all.push(app)
+    for a in args {
+        all.push(a)
+    }
+    const err = "{c.work}/build.stderr"
+    const exit = tool_command(c, all[..], vars).stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), names: List.new(), outcomes: List.new(), keys: List.new() }
+    if b.status != 0 && command != "test" {
+        return b
+    }
+    const trace = parse(read("{app}/target/andl/{variant}/build.json".as_str()).as_str()).unwrap()
+    const steps = trace.get("steps").unwrap()
+    for s in steps.as_array().unwrap() {
+        const label = field(s, "label")
+        const kind = field(s, "kind")
+        b.names.push(if label.is_empty() { kind } else { "{kind} {label}" })
+        const outcome = field(s, "outcome")
+        if outcome.as_str() == "built" {
+            produced.push(field(s, "key"))
+        }
+        b.outcomes.push(take outcome)
+        b.keys.push(field(s, "key"))
+    }
+    b
+}
+
+/// What `explain` prints for `app`.
+fn explain(c: Ctx, app: str, args: [str]) -> String {
+    var all = List[str].new()
+    all.push("explain")
+    all.push(app)
+    for a in args {
+        all.push(a)
+    }
+    const out = "{c.work}/explain.stdout"
+    const _ = tool_command(c, all[..], [][..]).stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    read(out.as_str())
+}
+
+/// Whether every action `text` says was built has a reason, and none is
+/// "no earlier build" or "unchanged inputs": the store kept every result,
+/// so each production must come from a named difference.
+fn all_explained(text: str) -> bool {
+    var lines = List[str].new()
+    for l in text.lines() {
+        lines.push(l)
+    }
+    var built: usize = 0
+    var i: usize = 0
+    while i < lines.len() {
+        if lines[i].starts_with("  ") && lines[i].ends_with(": built") {
+            built += 1
+            if i + 1 >= lines.len() || !lines[i + 1].starts_with("    ") {
+                return false
+            }
+            const reason = lines[i + 1]
+            if reason.contains("no earlier build") || reason.contains("same as before") || reason.contains("new since") {
+                return false
+            }
+        }
+        i += 1
+    }
+    built > 0
+}
+
+fn run_program(c: Ctx, app: str, variant: str) -> String {
+    const out = "{c.work}/run.stdout"
+    const _ = Command.new("{app}/target/andl/{variant}/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    read(out.as_str()).as_str().trim().to_string()
+}
+
+fn output_of(program: str, args: [str]) -> String {
+    const out = "/tmp/variants-probe.stdout"
+    var cmd = Command.new(program)
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    match cmd.stdin_from("/dev/null").stdout_to(out).stderr_to("/dev/null").status() {
+        Ok(e) => if e.success() { read(out).as_str().trim().to_string() } else { String.new() },
+        Err(_) => String.new(),
+    }
+}
+
+/// Copies the files directly in `from` to `to`.
+fn copy_dir(from: str, to: str) {
+    fs.create_dir_all(to).unwrap()
+    for name in read_dir(from).unwrap() {
+        const f = "{from}/{name}"
+        if metadata(f.as_str()).unwrap().is_file() {
+            fs.write_file("{to}/{name}".as_str(), read(f.as_str()).as_str()).unwrap()
+        } else {
+            copy_dir(f.as_str(), "{to}/{name}".as_str())
+        }
+    }
+}
+
+fn row(mut table: List[String], variant: str, built: usize, why: str) {
+    var name = variant.to_string()
+    while name.len() < 22 {
+        name.push(' ')
+    }
+    table.push("{name}{built} built   {why}")
+}
+
+fn main() {
+    const args = env.args()
+    const tool = args[1].clone()
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-variants-{process.id()}"
+    if metadata(work.as_str()) is Ok(_) {
+        remove_dir_all(work.as_str()).unwrap()
+    }
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool, work: work.clone(), store: "{work}/store" }
+    var failed: u64 = 0
+    var produced = List[String].new()
+    const none: [(str, str)] = [][..]
+
+    println("1. Identical trees in two repositories")
+    const a = "{work}/repo-a/app"
+    const b = "{work}/elsewhere/repo-b/checkouts/app"
+    make_repo(c, a.as_str())
+    make_repo(c, b.as_str())
+    const a1 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, a1.all("built") && run_program(c, a.as_str(), "debug") == "answer 42", "the first repository builds everything ({a1.summary()})")
+    const b1 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, b1.all("hit") && b1.keys.join(",") == a1.keys.join(",") && run_program(c, b.as_str(), "debug") == "answer 42", "the second, in another directory, is all hits with the same keys ({b1.summary()})")
+    const va = metadata("{a}/target/andl/debug/app".as_str()).unwrap()
+    const vb = metadata("{b}/target/andl/debug/app".as_str()).unwrap()
+    expect(mut failed, va.dev == vb.dev && va.ino == vb.ino && va.nlink >= 3, "both programs are one file, the store's: one inode, {va.nlink} links")
+
+    println("2. Inputs that do not matter stay hits")
+    write("{a}/README.md".as_str(), "# app\n")
+    write("{a}/lib/NOTES.txt".as_str(), "notes\n")
+    // The same contents written again: a new modification time only.
+    write("{a}/src/main.and".as_str(), read("{a}/src/main.and".as_str()).as_str())
+    var unrelated = List[(str, str)].new()
+    unrelated.push(("ANDLANG_VARIANTS_UNRELATED", "1"))
+    unrelated.push(("LANG", "C"))
+    const a2 = build(c, mut produced, a.as_str(), "build", [][..], unrelated[..], "debug")
+    expect(mut failed, a2.all("hit"), "a README, a file outside src, a rewritten source with the same bytes and two unrelated variables: all hits ({a2.summary()})")
+
+    println("3. A second version of the library")
+    write("{b}/lib/andlang.toml".as_str(), lib_manifest("0.2.0").as_str())
+    write("{b}/lib/src/lib.and".as_str(), lib_source(1).as_str())
+    const b2 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    const xb2 = explain(c, b.as_str(), [][..])
+    expect(mut failed, b2.status == 0 && b2.count("built") > 0 && run_program(c, b.as_str(), "debug") == "answer 2", "version 0.2.0 builds what depends on it ({b2.summary()})")
+    expect(mut failed, all_explained(xb2.as_str()) && xb2.as_str().contains("packages `lib` manifest: changed") && xb2.as_str().contains("packages `lib` files lib.and: changed"), "explain names the library's manifest and source:\n{xb2}")
+    const a3 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, a3.all("hit") && run_program(c, a.as_str(), "debug") == "answer 42", "the first repository, still on 0.1.0, is all hits ({a3.summary()})")
+    write("{b}/lib/andlang.toml".as_str(), lib_manifest("0.1.0").as_str())
+    write("{b}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const b3 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, b3.all("hit"), "back on 0.1.0, the second repository is all hits ({b3.summary()})")
+
+    // Each variant below is built in the first repository, explained
+    // against the build before it, and reverted, which must be a hit.
+    var table = List[String].new()
+    println("4. Flags")
+    const r1 = build(c, mut produced, a.as_str(), "build", ["--release"][..], none, "release")
+    const xr1 = explain(c, a.as_str(), ["--release", "--against", "debug"][..])
+    expect(mut failed, r1.status == 0 && all_explained(xr1.as_str()) && xr1.as_str().contains("release: was false, now true"), "release, against debug: {r1.built()} built, explained:\n{xr1}")
+    row(mut table, "release", r1.built(), "release: was false, now true")
+    const s1 = build(c, mut produced, a.as_str(), "build", ["--contracts=safety"][..], none, "debug")
+    const xs1 = explain(c, a.as_str(), [][..])
+    expect(mut failed, s1.status == 0 && all_explained(xs1.as_str()) && xs1.as_str().contains("contracts: was 2, now 1"), "contracts=safety: {s1.built()} built, explained:\n{xs1}")
+    row(mut table, "contracts=safety", s1.built(), "contracts: was 2, now 1")
+    const s2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, s2.all("hit"), "back to the default contracts: all hits ({s2.summary()})")
+    const t1 = build(c, mut produced, a.as_str(), "test", [][..], none, "debug-test")
+    const xt1 = explain(c, a.as_str(), ["--tests", "--against", "debug"][..])
+    expect(mut failed, t1.status == 0 && all_explained(xt1.as_str()) && xt1.as_str().contains("test: was false, now true"), "the test program, against debug, explained:\n{xt1}")
+    row(mut table, "test program", t1.built(), "test: was false, now true")
+
+    println("5. CPU")
+    const arch = output_of("uname", ["-m"][..])
+    const cpu_flag = if arch.as_str() == "x86_64" { "-march=native" } else { "-mcpu=native" }
+    const cpu_cc = "cc {cpu_flag}"
+    var cpu = List[(str, str)].new()
+    cpu.push(("CC", cpu_cc.as_str()))
+    const p1 = build(c, mut produced, a.as_str(), "build", [][..], cpu[..], "debug")
+    const xp1 = explain(c, a.as_str(), [][..])
+    expect(mut failed, p1.status == 0 && p1.outcome_of("emit-c").as_str() == "hit" && all_explained(xp1.as_str()) && xp1.as_str().contains("cc_command: added, {cpu_cc}".as_str()), "CC=\"{cpu_cc}\" on {arch}: C rebuilt, emit-c a hit, explained:\n{xp1}")
+    row(mut table, "CC={cpu_cc}", p1.built(), "cc_command: added")
+    const p2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, p2.all("hit"), "back to cc: all hits ({p2.summary()})")
+
+    println("6. Toolchain")
+    // A copy of std with one comment added: a different standard library
+    // to the key, though the program it gives is the same.
+    const std_dir = env.get("ANDLANG_STD_DIR").unwrap()
+    const std_copy = "{work}/std-variant"
+    copy_dir(std_dir.as_str(), std_copy.as_str())
+    var first = String.new()
+    for name in read_dir(std_copy.as_str()).unwrap() {
+        if name.as_str().ends_with(".and") && (first.is_empty() || name.as_str() < first.as_str()) {
+            first = name.clone()
+        }
+    }
+    const touched = "{std_copy}/{first}"
+    write(touched.as_str(), "{read(touched.as_str())}\n// a variant of the standard library\n".as_str())
+    var toolchain = List[(str, str)].new()
+    toolchain.push(("ANDLANG_STD_DIR", std_copy.as_str()))
+    const k1 = build(c, mut produced, a.as_str(), "build", [][..], toolchain[..], "debug")
+    const xk1 = explain(c, a.as_str(), [][..])
+    expect(mut failed, k1.status == 0 && k1.outcome_of("emit-c").as_str() == "built" && all_explained(xk1.as_str()) && xk1.as_str().contains("  emit-c: built\n    toolchain: changed\n"), "another standard library: emit-c rebuilt, explained:\n{xk1}")
+    row(mut table, "std variant", k1.built(), "toolchain: changed")
+    const k2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, k2.all("hit"), "back to the installed std: all hits ({k2.summary()})")
+
+    println("7. Environment and SDK")
+    var with_cpath = List[(str, str)].new()
+    with_cpath.push(("CPATH", "/opt/no-such-include"))
+    const e1 = build(c, mut produced, a.as_str(), "build", [][..], with_cpath[..], "debug")
+    const xe1 = explain(c, a.as_str(), [][..])
+    expect(mut failed, e1.status == 0 && e1.outcome_of("emit-c").as_str() == "hit" && all_explained(xe1.as_str()) && xe1.as_str().contains("env CPATH: added, /opt/no-such-include"), "CPATH: C rebuilt, explained:\n{xe1}")
+    row(mut table, "CPATH", e1.built(), "env CPATH: added")
+    const e2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, e2.all("hit"), "without it: all hits ({e2.summary()})")
+    if env.target_os().as_str() == "macos" {
+        const sdk = output_of("/usr/bin/xcrun", ["--show-sdk-path"][..])
+        var with_sdk = List[(str, str)].new()
+        with_sdk.push(("SDKROOT", sdk.as_str()))
+        const d1 = build(c, mut produced, a.as_str(), "build", [][..], with_sdk[..], "debug")
+        const xd1 = explain(c, a.as_str(), [][..])
+        expect(mut failed, !sdk.is_empty() && d1.status == 0 && all_explained(xd1.as_str()) && xd1.as_str().contains("env SDKROOT: added"), "SDKROOT={sdk}: explained:\n{xd1}")
+        row(mut table, "SDKROOT", d1.built(), "env SDKROOT: added")
+        const d0 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+        expect(mut failed, d0.all("hit"), "without it: all hits ({d0.summary()})")
+        var deployment = List[(str, str)].new()
+        deployment.push(("MACOSX_DEPLOYMENT_TARGET", "12.0"))
+        const d2 = build(c, mut produced, a.as_str(), "build", [][..], deployment[..], "debug")
+        const xd2 = explain(c, a.as_str(), [][..])
+        const minos = output_of("/usr/bin/otool", ["-l", "{a}/target/andl/debug/app".as_str()][..])
+        expect(mut failed, d2.status == 0 && all_explained(xd2.as_str()) && xd2.as_str().contains("env MACOSX_DEPLOYMENT_TARGET: added, 12.0") && minos.as_str().contains("minos 12.0"), "MACOSX_DEPLOYMENT_TARGET=12.0: a program for macOS 12.0, explained:\n{xd2}")
+        row(mut table, "deployment 12.0", d2.built(), "env MACOSX_DEPLOYMENT_TARGET: added, 12.0")
+        const d3 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+        expect(mut failed, d3.all("hit"), "without it: all hits ({d3.summary()})")
+    }
+
+    println("8. One production per action")
+    var repeated = List[String].new()
+    var i: usize = 0
+    while i < produced.len() {
+        var j = i + 1
+        while j < produced.len() {
+            if produced[i] == produced[j] && !repeated.contains(produced[i]) {
+                repeated.push(produced[i].clone())
+            }
+            j += 1
+        }
+        i += 1
+    }
+    expect(mut failed, repeated.is_empty(), "{produced.len()} actions were built over every build above, none twice ({repeated.len()} repeated)")
+
+    println("9. Not supported yet")
+    const target = build(c, mut produced, a.as_str(), "build", ["--target", "x86_64-unknown-linux-gnu"][..], none, "debug")
+    expect(mut failed, target.status == 2 && target.stderr.as_str().contains("unknown option `--target`"), "another target is refused as an unknown option: andlang-build builds for this machine only")
+    println("  --    generated headers: there are no generated actions yet (#20), so no variant can be made")
+
+    println("\nVariants and what explained them")
+    for line in table {
+        println("  {line}")
+    }
+    remove_dir_all(work.as_str()).unwrap()
+    if failed > 0 {
+        println("\n{failed} expectations failed")
+        process.exit(1)
+    }
+    println("\nall expectations held")
+}

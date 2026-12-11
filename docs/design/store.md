@@ -299,3 +299,44 @@ them then read as damaged, and the next build remakes them.
   it.
 - Offering a jobserver to Cargo when andlang-build runs Cargo for Rust
   dependencies (#21), so Cargo draws from the same slots.
+
+## The variant matrix (`tests/variants`)
+
+Acceptance test 1 of #20, run in CI on macOS and Ubuntu
+(`scripts/variants.sh`). One store serves two git repositories that hold
+the same program, with a library dependency, at different depths.
+
+- **Two repositories:** the second build is all hits with the same keys,
+  and both programs are one file, the store's (one inode, three links).
+- **Unrelated inputs stay hits:** a README, a file outside `src`, a source
+  rewritten with the same bytes, and two unrelated variables.
+- **A second version of the library** (0.2.0, another private value)
+  rebuilds what depends on it. `explain` names its manifest and source.
+  The first repository, still on 0.1.0, stays all hits, and reverting is a
+  hit.
+- **Each variant** is built against the base, explained, and reverted to a
+  hit. Every action it built must have a named reason:
+
+| Variant | Built | Explained by |
+|---|---|---|
+| `--release` (against debug) | 3 | `release: was false, now true` |
+| `--contracts=safety` | 2 | `contracts: was 2, now 1` |
+| the test program (against debug) | 3 | `test: was false, now true` |
+| `CC="cc -mcpu=native"` (`-march` on x86-64) | 2 | `cc_command: added, cc -mcpu=native` |
+| a standard library with one comment added | 1 | `toolchain: changed` |
+| `CPATH` | 2 | `env CPATH: added, /opt/no-such-include` |
+| `SDKROOT` (macOS) | 2 | `env SDKROOT: added` |
+| `MACOSX_DEPLOYMENT_TARGET=12.0` (macOS) | 2 | `env MACOSX_DEPLOYMENT_TARGET: added, 12.0`, and the program says `minos 12.0` |
+
+- **One production per action:** across every build, 23 actions were built
+  and no key was built twice.
+- **Not supported yet:** another target, which `build --target` refuses as
+  an unknown option; and generated headers, since there are no generated
+  actions yet.
+
+Writing this test found that the C tools inherited the environment
+without recording it, so `MACOSX_DEPLOYMENT_TARGET` returned a wrong
+program. It is fixed in [The C tools' environment](build-v0.md). The
+explanations for CPU and another compiler come from the `CC` command,
+which compile and link keys now record whenever it is not plain `cc`.
+

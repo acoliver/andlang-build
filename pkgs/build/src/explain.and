@@ -84,7 +84,10 @@ fn whole(path: str, v: Value, what: str, mut out: List[String]) {
         }
         return
     }
-    out.push("{path}: {what}")
+    match shown(v) {
+        Some(value) => out.push("{path}: {what}, {value}"),
+        None => out.push("{path}: {what}"),
+    }
 }
 
 /// What differs between `a` and `b`, two keys' inputs, one line each.
@@ -100,14 +103,14 @@ pub fn differences(path: str, a: Value, b: Value, mut out: List[String]) {
             const name = pair[0].as_str().unwrap()
             match pair_index(lb, name) {
                 Some(k) => differences("{path} {name}".as_str(), pair[1], lb[k].as_array().unwrap()[1], mut out),
-                None => out.push("{path} {name}: removed"),
+                None => whole("{path} {name}".as_str(), pair[1], "removed", mut out),
             }
         }
         for e in lb {
             const pair = e.as_array().unwrap()
             const name = pair[0].as_str().unwrap()
             if pair_index(la, name) is None {
-                out.push("{path} {name}: added")
+                whole("{path} {name}".as_str(), pair[1], "added", mut out)
             }
         }
         return
