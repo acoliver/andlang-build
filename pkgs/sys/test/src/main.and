@@ -11,6 +11,10 @@ import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
 
 fn main() {}
 
+extern "C" {
+    fn geteuid() -> u32
+}
+
 fn scratch(name: str) -> String {
     const base = match env.get("TMPDIR") {
         Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
@@ -369,10 +373,13 @@ fn permissions_can_be_set() {
     write_bytes(f.as_str(), [1u8][..]).unwrap()
     set_permissions(f.as_str(), 0o444).unwrap()
     assert_eq(metadata(f.as_str()).unwrap().permissions, 0o444)
-    // A read-only file cannot be opened for writing.
-    match File.create(f.as_str()) {
-        Ok(_) => panic("opened a read-only file for writing"),
-        Err(e) => assert_eq(e.code(), 13),
+    // A read-only file cannot be opened for writing, except by root, which
+    // the kernel lets write any file (as tests in a container run).
+    if unsafe { geteuid() } != 0 {
+        match File.create(f.as_str()) {
+            Ok(_) => panic("opened a read-only file for writing"),
+            Err(e) => assert_eq(e.code(), 13),
+        }
     }
     set_permissions(f.as_str(), 0o644).unwrap()
     remove_dir_all(d.as_str()).unwrap()
