@@ -48,7 +48,7 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 9] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove"]
+const OWN_COMMANDS: [str; 11] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.

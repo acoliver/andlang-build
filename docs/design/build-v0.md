@@ -97,10 +97,43 @@ The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,
 replacing any previous view by rename. Across filesystems it is cloned,
 then copied; a copy is reported because its bytes belong to the worktree.
 `build.json` beside it records the store, every action's key, outcome
-and output blobs, and how the view was made. `andlang-build explain`
-prints it. A build that fails replaces it with a trace that holds only
-`failed`, its status and message, so nothing describes a program the
-build did not make.
+and output blobs, and how the view was made. A build that fails
+replaces it with a trace that holds only `failed`, its status and
+message, so nothing describes a program the build did not make.
+
+### Explaining a build
+
+Each step also records `inputs`: the JSON its key is the SHA-256 of, so
+`key` can be checked against it. A successful build first renames the
+variant's previous successful trace to `build.prev.json`. A variant is
+the program or the test program, in debug or release, each with its own
+directory under `target/andl/`.
+
+`andlang-build explain [--release] [--tests]` compares the two traces.
+For each action that ran, it says why:
+
+```
+debug: 3 actions, 2 built, compared with the build before it
+  emit-c: built
+    contracts: was 2, now 0
+  cc-compile unit-0000.c: built
+    args 8: was -DAND_CONTRACTS=2, now -DAND_CONTRACTS=0
+  link: hit, from the store
+```
+
+- **Inputs that differ** are named. Lists of `[name, blob]` pairs, such as
+  source files and a job's input files, are compared by name, so a file
+  added or removed is named as such. Short values show both sides.
+  Digests are only named.
+- **The same inputs as before** mean the result had left the store, or was
+  never kept, as with a Rust library whose build is not reusable.
+- **A damaged stored result** gives the store's reason.
+- **Actions new to this build** are said to be new, and ones that are gone
+  are listed.
+
+`explain --json` prints the trace as written. For andlang-build itself,
+44 actions, the trace is 49 KB, 54% of it inputs. The dispatcher sends
+`andlang explain` and `andlang ledger` to the build tool.
 
 Each action carries three offsets from the start of the build (schema 2):
 

@@ -61,6 +61,9 @@ pub struct Step {
     pub max_rss_bytes: u64
     /// The outputs, in order.
     pub outputs: List[Output]
+    /// The JSON text the key is the SHA-256 of: what the action depends
+    /// on. `explain` compares it with the previous build's.
+    pub inputs: String
 }
 
 impl Step {
@@ -93,7 +96,12 @@ pkg fn fail(message: str) -> Failure {
 }
 
 pkg fn key_of(v: Value) -> String {
-    hex(digest_str(v.to_json().as_str())[..])
+    key_of_text(v.to_json().as_str())
+}
+
+/// The key of the inputs written as `text`.
+pkg fn key_of_text(text: str) -> String {
+    hex(digest_str(text)[..])
 }
 
 pub copy struct Profile {
@@ -116,7 +124,7 @@ pub fn for_test(p: Profile) -> Profile {
 }
 
 /// The emit-c key: everything the compiler reads to translate the program.
-pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
+pub fn emit_c_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     var v = Value.object()
     v.set("schema", Value.Int(KEY_SCHEMA))
     v.set("kind", Value.str("emit-c"))
@@ -131,11 +139,11 @@ pub fn emit_c_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     if env.get("ANDLANG_SPLIT_FUNCTIONS") is Some(n) {
         v.set("split_functions", Value.str(n.as_str()))
     }
-    key_of(v)
+    v.to_json()
 }
 
 /// The check key: everything the compiler reads to check the package.
-pub fn check_key(g: Graph, tc: Toolchain, p: Profile) -> String {
+pub fn check_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     var v = Value.object()
     v.set("schema", Value.Int(KEY_SCHEMA))
     v.set("kind", Value.str("check"))
@@ -143,7 +151,7 @@ pub fn check_key(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("release", Value.Bool(p.release))
     v.set("contracts", Value.Int(p.contracts as i64))
     v.set("packages", key_input(g))
-    key_of(v)
+    v.to_json()
 }
 
 /// Flags that make debug information independent of the directory the
@@ -324,12 +332,13 @@ const COMMON: str = "common.h"
 /// of units and the list of libraries.
 pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant) -> Result[Step, Failure] {
     const asked = origin.elapsed_ns()
-    const key = emit_c_key(g, tc, p)
+    const inputs = emit_c_inputs(g, tc, p)
+    const key = key_of_text(inputs.as_str())
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
         .Hit(m) => {
             const now = origin.elapsed_ns()
-            return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+            return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
         },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -340,7 +349,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
-        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+        return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
     }
     const slot = wait_for_slot(st)?
     const begin = origin.elapsed_ns()
@@ -348,7 +357,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used) = made?
-    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs })
+    Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: inputs.clone() })
 }
 
 fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
@@ -419,12 +428,13 @@ pub const DIAGNOSTICS: str = "diagnostics"
 /// their package, so the stored text is the same in every checkout.
 pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant) -> Result[Step, Failure] {
     const asked = origin.elapsed_ns()
-    const key = check_key(g, tc, p)
+    const inputs = check_inputs(g, tc, p)
+    const key = key_of_text(inputs.as_str())
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
         .Hit(m) => {
             const now = origin.elapsed_ns()
-            return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+            return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
         },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -435,7 +445,7 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
-        return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs })
+        return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
     }
     const slot = wait_for_slot(st)?
     const begin = origin.elapsed_ns()
@@ -443,7 +453,7 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
     const made = run_check(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used) = made?
-    Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs })
+    Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: inputs.clone() })
 }
 
 fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
@@ -535,6 +545,8 @@ pub struct Job {
     kind: String
     label: String
     key: String
+    /// What `key` is the digest of.
+    key_inputs: String
     /// (file name in the work directory, blob)
     inputs: List[(String, String)]
     args: List[String]
@@ -544,7 +556,7 @@ pub struct Job {
     tool: String?
 }
 
-fn job_key(kind: str, inputs: [(String, String)], tool_identity: str, args: [String]) -> String {
+fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, args: [String]) -> String {
     var iv = Value.array()
     for i in inputs {
         var pair = Value.array()
@@ -562,7 +574,7 @@ fn job_key(kind: str, inputs: [(String, String)], tool_identity: str, args: [Str
     v.set("inputs", take iv)
     v.set("cc", Value.str(tool_identity))
     v.set("args", take av)
-    key_of(v)
+    v.to_json()
 }
 
 /// The object file a unit compiles to.
@@ -584,10 +596,11 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     args.push(unit.to_string())
     args.push("-o".to_string())
     args.push(obj.clone())
-    const key = job_key("cc-compile", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
-    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, inputs, args, link: false, outputs, tool: None }
+    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, key_inputs, inputs, args, link: false, outputs, tool: None }
 }
 
 /// Linking the objects, (name, blob) in link order, followed by the
@@ -604,10 +617,11 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -
     for f in ldflags {
         args.push(f.clone())
     }
-    const key = job_key("link", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program".to_string(), true))
-    Job { kind: "link".to_string(), label: String.new(), key, inputs, args, link: true, outputs, tool: None }
+    Job { kind: "link".to_string(), label: String.new(), key, key_inputs, inputs, args, link: true, outputs, tool: None }
 }
 
 /// The files of a debug-info bundle that `dsym_job` keeps, relative to
@@ -631,11 +645,12 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     for a in ["program", "-o", "program.dSYM"] {
         args.push(a.to_string())
     }
-    const key = job_key("dsym", inputs[..], dsymutil_identity, args[..])
+    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, args[..])
+    const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))
     outputs.push(("program.dSYM/{DSYM_DWARF}", false))
-    Job { kind: "dsym".to_string(), label: String.new(), key, inputs, args, link: false, outputs, tool: Some("dsymutil".to_string()) }
+    Job { kind: "dsym".to_string(), label: String.new(), key, key_inputs, inputs, args, link: false, outputs, tool: Some("dsymutil".to_string()) }
 }
 
 /// A job's C compiler, started in a fresh directory holding its pinned
@@ -863,7 +878,7 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
                     match take finished {
                         Ok(outputs) => {
                             const damaged = std.mem.replace(mut damages[i], None)
-                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begins[i], end_ns: origin.elapsed_ns(), cpu_ns: e.user_ns + e.system_ns, max_rss_bytes: e.max_rss_bytes, outputs })
+                            states[i] = State.Done(Step { kind: jobs[i].kind.clone(), label: jobs[i].label.clone(), key: jobs[i].key.clone(), outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begins[i], end_ns: origin.elapsed_ns(), cpu_ns: e.user_ns + e.system_ns, max_rss_bytes: e.max_rss_bytes, outputs, inputs: jobs[i].key_inputs.clone() })
                         },
                         Err(f) => {
                             states[i] = State.Failed
@@ -929,7 +944,7 @@ fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, origin
 
 fn found_step(j: Job, outcome: str, take outputs: List[Output], origin: Instant, asked: u64) -> Step {
     const now = origin.elapsed_ns()
-    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
+    Step { kind: j.kind.clone(), label: j.label.clone(), key: j.key.clone(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs, inputs: j.key_inputs.clone() }
 }
 
 fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[Output], Failure] {

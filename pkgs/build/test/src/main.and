@@ -2,6 +2,8 @@
 // this program does not control.
 import build.cargo.{package_of}
 import build.launch.{names_refusal}
+import build.explain.{differences, explain_text}
+import json.{parse, Value}
 
 fn main() {}
 
@@ -63,4 +65,65 @@ fn a_refusal_of_another_process_does_not_count() {
 fn no_refusal_in_an_empty_log() {
     assert(!names_refusal("", 41500))
     assert(!names_refusal("Timestamp               Ty Process[PID:TID]\n", 41500))
+}
+
+fn diff(a: str, b: str) -> String {
+    var out = List[String].new()
+    differences("", parse(a).unwrap(), parse(b).unwrap(), mut out)
+    out.join("; ")
+}
+
+@test
+fn equal_inputs_have_no_differences() {
+    assert_eq(diff("{{\"kind\":\"link\",\"args\":[\"-o\",\"p\"]}}", "{{\"kind\":\"link\",\"args\":[\"-o\",\"p\"]}}"), "")
+}
+
+@test
+fn a_short_value_is_shown_and_a_digest_is_named() {
+    assert_eq(diff("{{\"release\":false,\"toolchain\":\"9f2c4e1a7d3b5c8e0f1a2b3c4d5e6f70\"}}", "{{\"release\":true,\"toolchain\":\"1111111111111111111111111111111111\"}}"), "release: was false, now true; toolchain: changed")
+}
+
+@test
+fn named_pairs_are_compared_by_name() {
+    // Inputs as [name, blob]: a file added, one changed, one removed, in
+    // any order.
+    const was = "{{\"inputs\":[[\"a.o\",\"1\"],[\"b.o\",\"2\"],[\"c.o\",\"3\"]]}}"
+    const now = "{{\"inputs\":[[\"b.o\",\"2\"],[\"a.o\",\"9\"],[\"d.o\",\"4\"]]}}"
+    assert_eq(diff(was, now), "inputs a.o: was 1, now 9; inputs c.o: removed; inputs d.o: added")
+}
+
+@test
+fn packages_are_named() {
+    const was = "{{\"packages\":[{{\"name\":\"app\",\"files\":[[\"main.and\",\"aa\"]]}}]}}"
+    const now = "{{\"packages\":[{{\"name\":\"app\",\"files\":[[\"main.and\",\"bb\"],[\"util.and\",\"cc\"]]}}]}}"
+    assert_eq(diff(was, now), "packages `app` files main.and: was aa, now bb; packages `app` files util.and: added")
+}
+
+@test
+fn a_member_added_or_removed_is_named() {
+    assert_eq(diff("{{\"a\":1}}", "{{\"b\":1}}"), "a: removed; b: added")
+}
+
+fn trace(steps: str) -> Value {
+    parse("{{\"steps\":[{steps}]}}".as_str()).unwrap()
+}
+
+@test
+fn a_rebuild_with_the_same_key_says_the_result_had_gone() {
+    const before = trace("{{\"kind\":\"link\",\"label\":\"\",\"key\":\"k1\",\"outcome\":\"built\",\"inputs\":{{\"x\":1}}}}")
+    const now = trace("{{\"kind\":\"link\",\"label\":\"\",\"key\":\"k1\",\"outcome\":\"built\",\"inputs\":{{\"x\":1}}}}")
+    assert_eq(explain_text(now, Some(before), "debug"), "debug: 1 actions, 1 built, compared with the build before it\n  link: built\n    its inputs are the same as before, so its result had left the store, or was never kept\n")
+}
+
+@test
+fn an_action_that_went_away_is_listed() {
+    const before = trace("{{\"kind\":\"cargo\",\"label\":\"glue\",\"key\":\"k\",\"outcome\":\"hit\",\"inputs\":{{}}}}")
+    const now = trace("")
+    assert_eq(explain_text(now, Some(before), "debug"), "debug: 0 actions, 0 built, compared with the build before it\n  cargo glue: not part of this build any more\n")
+}
+
+@test
+fn a_failed_build_is_reported() {
+    const failed = parse("{{\"failed\":{{\"status\":1,\"message\":\"src/main.and:3:1: error\\nmore\"}},\"steps\":[]}}").unwrap()
+    assert_eq(explain_text(failed, None, "release"), "release: the last build failed, with status 1: src/main.and:3:1: error\n")
 }

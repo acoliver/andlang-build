@@ -63,7 +63,7 @@ import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
-import self.actions.{Step, Failure, Produced, fail, key_of, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
+import self.actions.{Step, Failure, Produced, fail, key_of, key_of_text, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
 
 /// Bump when the meaning of the cargo key's inputs or Cargo's command line
 /// changes.
@@ -369,7 +369,7 @@ fn first_difference(a: [(String, String)], b: [(String, String)]) -> String? {
     None
 }
 
-fn cargo_key(toolchain: str, release: bool, features: [String], inputs: Inputs) -> String {
+fn cargo_inputs(toolchain: str, release: bool, features: [String], inputs: Inputs) -> String {
     var files = Value.array()
     for f in inputs.files {
         var pair = Value.array()
@@ -393,7 +393,7 @@ fn cargo_key(toolchain: str, release: bool, features: [String], inputs: Inputs) 
     v.set("features", take fv)
     v.set("files", take files)
     v.set("above", take above)
-    key_of(v)
+    v.to_json()
 }
 
 // -------------------------------------------------------------- toolchain
@@ -853,9 +853,9 @@ fn warnings_of(step: Step, pins: str) -> Result[String, Failure] {
     }
 }
 
-fn stored(label: str, key: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
+fn stored(label: str, key: str, key_inputs: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
     const now = origin.elapsed_ns()
-    const step = Step { kind: "cargo".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
+    const step = Step { kind: "cargo".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs, inputs: key_inputs.to_string() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
     Ok(Provided { step, native_libs, every_build: List.new(), warnings })
@@ -906,10 +906,11 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         Err(e) => return Err(usage(take e)),
     }
     var toolchain = remembered_toolchain.clone()
-    var key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+    var key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
+    var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
-        .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+        .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
     }
@@ -921,10 +922,11 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+        key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
+        key = key_of_text(key_inputs.as_str())
         damaged = None
         match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
         }
@@ -934,7 +936,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
-        return stored(pr.alias.as_str(), key.as_str(), "waited", take m.outputs, pins, origin, asked)
+        return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     match check_self_contained(mut st, pr) {
         Ok(_) => {},
@@ -974,7 +976,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     }, key.as_str(), area.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used, every_build) = made?
-    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
+    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
     Ok(Provided { step, native_libs, every_build, warnings })
@@ -1196,7 +1198,7 @@ fn member_digest(pr: Provider, inputs: Inputs) -> String {
     key_of(v)
 }
 
-fn together_key(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String]) -> String {
+fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String]) -> String {
     var ds = Value.array()
     for m in members {
         ds.push(Value.str(m.digest.as_str()))
@@ -1218,7 +1220,7 @@ fn together_key(toolchain: str, release: bool, members: [Member], registry: [Pro
     v.set("toolchain", Value.str(toolchain))
     v.set("release", Value.Bool(release))
     v.set("members", take ds)
-    key_of(v)
+    v.to_json()
 }
 
 /// What a package built together with others must not rely on: Cargo
@@ -1606,11 +1608,12 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Err(e) => return Err(usage(take e)),
     }
     var toolchain = remembered_toolchain.clone()
-    var key = together_key(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+    var key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+    var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     if have_lock || registry.is_empty() {
         match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
         }
@@ -1621,11 +1624,12 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        key = together_key(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+        key = key_of_text(key_inputs.as_str())
         damaged = None
         if have_lock || registry.is_empty() {
             match lookup_and_pin(st, key.as_str(), pins)? {
-                .Hit(m) => return stored(label.as_str(), key.as_str(), "hit", take m.outputs, pins, origin, asked),
+                .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
                 .Miss => {},
                 .Damaged(why) => { damaged = Some(why) },
             }
@@ -1636,7 +1640,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
-        return stored(label.as_str(), key.as_str(), "waited", take m.outputs, pins, origin, asked)
+        return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     var names = List[String].new()
     for m in members {
@@ -1683,14 +1687,15 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         }
         const verb = if have_lock { "updated" } else { "wrote" }
         eprintln("lock       {verb} {program_lock}")
-        key = together_key(toolchain.as_str(), release, members[..], registry[..], prepared.registry_entries[..])
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], prepared.registry_entries[..])
+        key = key_of_text(key_inputs.as_str())
         damaged = None
         key_lock = Some(match st.lock(key.as_str()) {
             Ok(l) => l,
             Err(e) => return Err(store_error(e)),
         })
         match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => return stored(label.as_str(), key.as_str(), "waited", take m.outputs, pins, origin, asked),
+            .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
         }
@@ -1716,7 +1721,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }, key.as_str(), area.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used, every_build) = made?
-    const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
+    const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
     Ok(Provided { step, native_libs, every_build, warnings })

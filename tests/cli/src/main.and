@@ -296,6 +296,37 @@ fn main() {
     const named = run(c, c.andlang.as_str(), strs(["build"][..])[..], package.as_str(), null, both_set[..])
     expect(mut failed, misspelled.status == "exit status 2" && misspelled.err.as_str().contains("{settings}: unknown setting `store.path`; the settings are `dir` in the [store] table") && named.status == "exit status 0", "a misspelled setting fails the build that relies on it, naming it, and does not stop a build that names its store ({misspelled.err})")
 
+    // explain: why each action of a variant's last build was built,
+    // against the build of that variant before it.
+    const ex = "{s}/explained"
+    fs.create_dir_all("{ex}/src".as_str()).unwrap()
+    write("{ex}/andlang.toml".as_str(), "[package]\nname = \"explained\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{ex}/src/main.and".as_str(), "fn main() {{\n    println(\"one\")\n}}\n")
+    var own = List[(String, String)].new()
+    own.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    const e1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, own[..])
+    const x1 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e1.status == "exit status 0" && x1.out.as_str().starts_with("debug: 3 actions, 3 built, with no earlier build of this variant kept\n"), "explain after the first build: everything built, nothing to compare with ({x1.out}{x1.err})")
+    write("{ex}/src/main.and".as_str(), "fn main() {{\n    println(\"two\")\n}}\n")
+    const e2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, own[..])
+    const x2 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e2.status == "exit status 0" && x2.out.as_str().contains("  emit-c: built\n    packages `explained` files main.and: changed\n") && x2.out.as_str().contains("  link: built\n    inputs unit-0000.o: changed\n"), "after an edit, explain names the changed source for emit-c and the changed object for link ({x2.out})")
+    const e3 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, own[..])
+    const x3 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e3.status == "exit status 0" && x3.out.as_str().contains("  emit-c: built\n    contracts: was 2, now 0\n"), "another contracts setting is explained as such ({x3.out})")
+    // The store emptied: the same inputs, rebuilt because the result went.
+    remove_dir_all("{s}/explain-store".as_str()).unwrap()
+    const e4 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, own[..])
+    const x4 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e4.status == "exit status 0" && x4.out.as_str().contains("  emit-c: built\n    its inputs are the same as before, so its result had left the store, or was never kept\n"), "a rebuild with unchanged inputs says the result had left the store ({x4.out})")
+    // Each variant is compared with its own previous build.
+    const e5 = run(c, c.andlang.as_str(), strs(["build", "--release"][..])[..], ex.as_str(), null, own[..])
+    const x5 = run(c, c.andlang.as_str(), strs(["explain", "--release"][..])[..], ex.as_str(), null, own[..])
+    const xj = run(c, c.andlang.as_str(), strs(["explain", "--json"][..])[..], ex.as_str(), null, own[..])
+    const lx = run(c, c.andlang.as_str(), strs(["ledger"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, lx.status == "exit status 0" && lx.out.as_str().starts_with("ledger     explained, debug: the last build succeeded\n"), "andlang ledger reaches the build tool too ({lx.out}{lx.err})")
+    expect(mut failed, e5.status == "exit status 0" && x5.out.as_str().starts_with("release: 3 actions, 3 built, with no earlier build of this variant kept\n") && xj.out.as_str().starts_with("{{\"schema\":2") && xj.out.as_str().contains("\"inputs\":{{"), "the release build has its own history, and --json prints the trace with each step's inputs")
+
     println("3. Where tools come from")
     const lib = "{prefix}/lib/andlang"
     write("{lib}/andlang-hello".as_str(), TOOL)

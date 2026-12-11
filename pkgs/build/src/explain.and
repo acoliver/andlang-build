@@ -1,0 +1,249 @@
+// Why a build did what it did (acoliver/andlang#20, per-variant
+// explanations). Each variant of a program (debug, release, and the test
+// program of each) keeps its last trace, build.json, and the one before,
+// build.prev.json. Every step records the JSON its key is the digest of,
+// so a rebuilt action is explained by what differs between its inputs and
+// those of the same action in the previous build.
+
+import json.{Value, parse}
+
+fn str_of(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// A short form of a leaf value, for "was X, now Y".
+fn shown(v: Value) -> String? {
+    const text = match v.as_str() {
+        Some(s) => s.to_string(),
+        None => v.to_json(),
+    }
+    // A digest or a long list says nothing to a reader; its name does.
+    if text.len() > 24 {
+        return None
+    }
+    Some(text)
+}
+
+/// Whether `v` is a list of `[name, value]` pairs, compared by name.
+fn is_pairs(v: Value) -> bool {
+    const list = match v.as_array() {
+        Some(l) => l,
+        None => return false,
+    }
+    if list.is_empty() {
+        return false
+    }
+    for e in list {
+        match e.as_array() {
+            Some(pair) => if pair.len() != 2 || pair[0].as_str() is None {
+                return false
+            },
+            None => return false,
+        }
+    }
+    true
+}
+
+fn pair_index(list: [Value], name: str) -> usize? {
+    var i: usize = 0
+    for e in list {
+        if e.as_array().unwrap()[0].as_str().unwrap() == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+/// The name of package `i` in `v`, a key's `packages` list, for messages.
+fn label_at(path: str, v: Value, i: usize) -> String {
+    if v.as_array() is Some(list) && i < list.len() {
+        const name = str_of(list[i], "name")
+        if !name.is_empty() {
+            return "{path} `{name}`"
+        }
+    }
+    "{path} {i}"
+}
+
+/// What differs between `a` and `b`, two keys' inputs, one line each.
+pub fn differences(path: str, a: Value, b: Value, mut out: List[String]) {
+    if a.to_json() == b.to_json() {
+        return
+    }
+    if is_pairs(a) && is_pairs(b) {
+        const la = a.as_array().unwrap()
+        const lb = b.as_array().unwrap()
+        for e in la {
+            const pair = e.as_array().unwrap()
+            const name = pair[0].as_str().unwrap()
+            match pair_index(lb, name) {
+                Some(k) => differences("{path} {name}".as_str(), pair[1], lb[k].as_array().unwrap()[1], mut out),
+                None => out.push("{path} {name}: removed"),
+            }
+        }
+        for e in lb {
+            const pair = e.as_array().unwrap()
+            const name = pair[0].as_str().unwrap()
+            if pair_index(la, name) is None {
+                out.push("{path} {name}: added")
+            }
+        }
+        return
+    }
+    if a.as_object() is Some(ma) && b.as_object() is Some(mb) {
+        for m in ma {
+            const inner = if path.is_empty() { m.key.clone() } else { "{path} {m.key}" }
+            match b.get(m.key.as_str()) {
+                Some(now) => differences(inner.as_str(), m.value, now, mut out),
+                None => out.push("{inner}: removed"),
+            }
+        }
+        for m in mb {
+            if a.get(m.key.as_str()) is None {
+                const inner = if path.is_empty() { m.key.clone() } else { "{path} {m.key}" }
+                out.push("{inner}: added")
+            }
+        }
+        return
+    }
+    if a.as_array() is Some(la) && b.as_array() is Some(lb) {
+        var i: usize = 0
+        while i < la.len() && i < lb.len() {
+            const at = label_at(path, a, i)
+            differences(at.as_str(), la[i], lb[i], mut out)
+            i += 1
+        }
+        while i < la.len() {
+            const at = label_at(path, a, i)
+            out.push("{at}: removed")
+            i += 1
+        }
+        while i < lb.len() {
+            const at = label_at(path, b, i)
+            out.push("{at}: added")
+            i += 1
+        }
+        return
+    }
+    match (shown(a), shown(b)) {
+        (Some(was), Some(now)) => out.push("{path}: was {was}, now {now}"),
+        _ => out.push("{path}: changed"),
+    }
+}
+
+fn name_of(step: Value) -> String {
+    const (kind, label) = (str_of(step, "kind"), str_of(step, "label"))
+    if label.is_empty() { kind } else { "{kind} {label}" }
+}
+
+/// Why `s`, a step that was built, was built, given `before`, the steps of
+/// the previous build, if there was one.
+fn reasons(s: Value, before: [Value], had_previous: bool) -> List[String] {
+    var why = List[String].new()
+    const damaged = str_of(s, "damaged")
+    if !damaged.is_empty() {
+        why.push("the stored result was damaged: {damaged}")
+    }
+    const name = name_of(s)
+    for b in before {
+        if name_of(b) != name {
+            continue
+        }
+        if str_of(b, "key") == str_of(s, "key") {
+            why.push("its inputs are the same as before, so its result had left the store, or was never kept".to_string())
+            return why
+        }
+        match (b.get("inputs"), s.get("inputs")) {
+            (Some(was), Some(now)) => {
+                if was.is_null() || now.is_null() {
+                    why.push("its inputs changed; one of the traces does not record them".to_string())
+                } else {
+                    differences("", was, now, mut why)
+                }
+            },
+            _ => why.push("its inputs changed; the previous trace does not record them".to_string()),
+        }
+        return why
+    }
+    why.push(if had_previous { "new since the build before".to_string() } else { "no earlier build of this variant to compare with".to_string() })
+    why
+}
+
+/// The explanation of `current`, the trace of a variant's last build,
+/// against `previous`, the one before, if there was one.
+pub fn explain_text(current: Value, previous: Value?, variant: str) -> String {
+    var out = String.new()
+    if current.get("failed") is Some(f) {
+        const status = match f.get("status") {
+            Some(n) => n.as_i64().unwrap_or(0),
+            None => 0,
+        }
+        var first = String.new()
+        for line in str_of(f, "message").as_str().lines() {
+            first = line.to_string()
+            break
+        }
+        out.push_str("{variant}: the last build failed, with status {status}: {first}\n".as_str())
+        return out
+    }
+    const no_steps = Value.array()
+    const listed = match current.get("steps") {
+        Some(l) => l,
+        None => no_steps,
+    }
+    const steps = listed.as_array().unwrap_or([][..])
+    const had_previous = previous is Some(_)
+    const listed_before = match previous {
+        Some(p) => match p.get("steps") {
+            Some(l) => l,
+            None => no_steps,
+        },
+        None => no_steps,
+    }
+    const before = listed_before.as_array().unwrap_or([][..])
+    var built: usize = 0
+    for s in steps {
+        if str_of(s, "outcome").as_str() == "built" {
+            built += 1
+        }
+    }
+    const against = if had_previous { "compared with the build before it" } else { "with no earlier build of this variant kept" }
+    out.push_str("{variant}: {steps.len()} actions, {built} built, {against}\n".as_str())
+    for s in steps {
+        const name = name_of(s)
+        const outcome = str_of(s, "outcome")
+        if outcome.as_str() != "built" {
+            out.push_str("  {name}: {outcome}, from the store\n".as_str())
+            continue
+        }
+        out.push_str("  {name}: built\n".as_str())
+        for w in reasons(s, before, had_previous) {
+            out.push_str("    {w}\n".as_str())
+        }
+    }
+    for b in before {
+        var still = false
+        for s in steps {
+            if name_of(s) == name_of(b) {
+                still = true
+            }
+        }
+        if !still {
+            const gone = name_of(b)
+            out.push_str("  {gone}: not part of this build any more\n".as_str())
+        }
+    }
+    out
+}
+
+/// `text` as a trace, or None if it is not JSON.
+pub fn trace_of(text: str) -> Value? {
+    match parse(text) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
