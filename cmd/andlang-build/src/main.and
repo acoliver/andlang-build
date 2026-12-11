@@ -841,7 +841,13 @@ fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
         },
     }
     const path = "{at}/{LOCK_FILE}"
-    const new = render(g, at.as_str())
+    const new = match render(g, at.as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
     const old = fs.read_to_string(path.as_str())
     var reason = String.new()
     match old {

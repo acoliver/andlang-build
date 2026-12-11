@@ -439,6 +439,41 @@ fn main() {
     expect(mut failed, tool_lines(c, deep.as_str(), ["why", "glue"][..]) == "app -> glue\n" && tool_lines(c, deep.as_str(), ["why", "g"][..]) == "app -> mid -> g\n", "why follows Andlang dependencies to a Rust package under each alias")
     expect(mut failed, rust_tools(c).is_empty(), "tree -i and why start no Rust tool: {rust_tools(c)}")
 
+    println("1b. andlang.lock records the Rust dependency")
+    const lockcheck = "{work}/lockcheck/app"
+    fs.create_dir_all("{work}/lockcheck".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), lockcheck.as_str())
+    const l1 = build(c, lockcheck.as_str(), store.as_str())
+    const lock_path = "{lockcheck}/andlang.lock"
+    const lock1 = read(lock_path.as_str())
+    const edge = "providers = {{ \"glue\" = {{ path = \"rust/glue\", features = [] }} }}\n"
+    expect(mut failed, l1.status == 0 && lock1.as_str().contains(edge) && lock1.as_str().contains("\n[cargo.\"rust/glue\"]\ncargo-lock = \"sha256:"), "the lock names the Rust package on app's entry and holds the digest of its Cargo.lock")
+    if !lock1.as_str().contains(edge) {
+        println("    got:\n{lock1}")
+    }
+    // A value no later section builds, so their store lookups miss as
+    // they expect.
+    edit("{lockcheck}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = 0;", "const BONUS: usize = 41;")
+    const l2 = build(c, lockcheck.as_str(), store.as_str())
+    expect(mut failed, l2.status == 0 && read(lock_path.as_str()) == lock1 && !l2.stderr.as_str().contains("lock       updated"), "an ordinary Rust edit leaves the lock as it was")
+    const cargo_lock = "{lockcheck}/rust/glue/Cargo.lock"
+    const cargo_lock_text = read(cargo_lock.as_str())
+    write(cargo_lock.as_str(), "{cargo_lock_text}\n".as_str())
+    const locked_err = "{work}/locked.stderr"
+    const locked = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(lockcheck.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(locked_err.as_str()).status().unwrap()
+    const said = read(locked_err.as_str())
+    expect(mut failed, locked.code == Some(2) && said.as_str().contains("changed cargo rust/glue") && said.as_str().contains("--locked forbids updating it"), "a changed Cargo.lock is a change to the graph: --locked refuses, naming the Rust package")
+    if !said.as_str().contains("changed cargo rust/glue") {
+        println("    got {locked}: {said}")
+    }
+    write(cargo_lock.as_str(), cargo_lock_text.as_str())
+    const l3 = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(lockcheck.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    expect(mut failed, l3.success() && read(lock_path.as_str()) == lock1, "with the Cargo.lock restored, --locked builds and the lock is unchanged")
+
     println("2. Build A again with nothing changed")
     clear_log(c)
     const a2 = build(c, a.as_str(), store.as_str())

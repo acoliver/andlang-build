@@ -147,6 +147,13 @@ dependencies = { "base" = "shared/base", "u" = "util" }
 
 - **Keys:** packages are keyed by directory relative to the lock and
   sorted, because two directories can provide packages with the same name.
+- **Cargo dependencies:** a `provider = "cargo"` dependency is a
+  `providers` edge on the declaring package, with its directory and Cargo
+  features, and the Cargo package has its own `[cargo."DIR"]` entry holding
+  the SHA-256 of its `Cargo.lock`. That digest changes when the Rust graph
+  does, so `--locked` refuses a changed `Cargo.lock`, and an ordinary Rust
+  edit leaves `andlang.lock` alone. A missing `Cargo.lock` stops the build
+  here, saying how to make one ([cargo.md](cargo.md)).
 - **Contents:** no absolute paths and no source digests. Moving or copying
   the checkout, or editing code, leaves the lock unchanged. Only a
   manifest that changes the graph changes it.

@@ -195,5 +195,3 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   so rustc's own threads are not counted against the slots.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.
-- **`andlang.lock` does not record providers.** The Cargo package's own
-  `Cargo.lock` pins its crates, and `--locked` is always passed to Cargo.

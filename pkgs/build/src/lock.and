@@ -19,12 +19,30 @@
 // may provide packages with one name. It lives at the workspace root, or
 // beside a lone package's manifest.
 //
+// A Cargo dependency (`provider = "cargo"`) is an edge of the package that
+// declares it, with its directory and Cargo features, and the Cargo package
+// gets its own entry keyed by directory, holding the SHA-256 of its
+// Cargo.lock. That digest changes exactly when the Rust graph does, so an
+// ordinary Rust edit leaves this lock alone, as an Andlang edit does:
+//
+//   [package."app"]
+//   ...
+//   providers = { glue = { path = "rust/glue", features = [] } }
+//
+//   [cargo."rust/glue"]
+//   cargo-lock = "sha256:..."
+//
+// Cargo packages have a table of their own so that one directory holding
+// both manifests cannot collide with an Andlang package's entry.
+//
 // Locks are compared by meaning, not bytes: comments and spacing do not
 // count. Git dependencies (spec 9.5, full profile) will add `source =
 // "git+URL"`, `rev` and `hash` once the compiler reads them.
 
 import json.{Value}
 import toml.{parse, quote}
+import sha256.{digest, hex}
+import sys.fs.{read_bytes}
 import self.graph.{Graph}
 
 pub const LOCK_FILE: str = "andlang.lock"
@@ -72,8 +90,50 @@ struct Entry {
     text: String
 }
 
-/// The lock for graph `g`, at directory `at`.
-pub fn render(g: Graph, at: str) -> String {
+fn sort_entries(mut entries: List[Entry]) {
+    var i: usize = 1
+    while i < entries.len() {
+        var j = i
+        while j > 0 && entries[j].key.as_str() < entries[j - 1].key.as_str() {
+            entries.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+/// The entries of the Cargo packages `g` depends on, each directory once,
+/// with the digest of its Cargo.lock.
+fn cargo_entries(g: Graph, at: str) -> Result[List[Entry], String] {
+    var out = List[Entry].new()
+    for pk in g.packages {
+        for pr in pk.providers {
+            const key = relative(at, pr.dir.as_str())
+            var seen = false
+            for e in out {
+                if e.key.as_str() == "cargo {key}".as_str() {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            const file = "{pr.dir}/Cargo.lock"
+            const bytes = match read_bytes(file.as_str()) {
+                Ok(b) => b,
+                Err(_) => return Err("the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"),
+            }
+            const text = "[cargo.{quote(key.as_str())}]\ncargo-lock = \"sha256:{hex(digest(bytes[..])[..])}\"\n"
+            out.push(Entry { key: "cargo {key}", text })
+        }
+    }
+    sort_entries(mut out)
+    Ok(out)
+}
+
+/// The lock for graph `g`, at directory `at`. Fails if a Cargo package it
+/// depends on has no Cargo.lock.
+pub fn render(g: Graph, at: str) -> Result[String, String] {
     var entries = List[Entry].new()
     for pk in g.packages {
         const key = relative(at, pk.dir.as_str())
@@ -100,23 +160,47 @@ pub fn render(g: Graph, at: str) -> String {
             text.push_str("{sep}{quote(d.0.as_str())} = {quote(d.1.as_str())}")
         }
         text.push_str(if deps.is_empty() { "}}\n" } else { " }}\n" })
+        // Cargo dependencies, by alias, only when there are any, so a lock
+        // without them reads as it always has.
+        var prs = List[(String, String)].new()
+        for pr in pk.providers {
+            var features = String.new()
+            for (k, f) in pr.features.enumerate() {
+                features.push_str(if k == 0 { "" } else { ", " })
+                features.push_str(quote(f.as_str()).as_str())
+            }
+            prs.push((pr.alias.clone(), "{{ path = {quote(relative(at, pr.dir.as_str()).as_str())}, features = [{features}] }}"))
+        }
+        if !prs.is_empty() {
+            var k: usize = 1
+            while k < prs.len() {
+                var j = k
+                while j > 0 && prs[j].0.as_str() < prs[j - 1].0.as_str() {
+                    prs.swap(j, j - 1)
+                    j -= 1
+                }
+                k += 1
+            }
+            text.push_str("providers = {{")
+            for (k, pr) in prs.enumerate() {
+                const sep = if k == 0 { " " } else { ", " }
+                text.push_str("{sep}{quote(pr.0.as_str())} = {pr.1}")
+            }
+            text.push_str(" }}\n")
+        }
         entries.push(Entry { key, text })
     }
-    var i: usize = 1
-    while i < entries.len() {
-        var j = i
-        while j > 0 && entries[j].key.as_str() < entries[j - 1].key.as_str() {
-            entries.swap(j, j - 1)
-            j -= 1
-        }
-        i += 1
-    }
+    sort_entries(mut entries)
     var out = "# Written by andlang-build: the package graph this workspace resolves to.\n# Commit it. It changes only when a manifest changes the graph.\nversion = {VERSION}\n"
     for e in entries {
         out.push_str("\n")
         out.push_str(e.text.as_str())
     }
-    out
+    for e in cargo_entries(g, at)? {
+        out.push_str("\n")
+        out.push_str(e.text.as_str())
+    }
+    Ok(out)
 }
 
 /// The packages of a lock, by key, as JSON text for comparison.
@@ -132,16 +216,19 @@ fn entries_of(text: str) -> Result[List[(String, String)], String] {
         None => return Err("no version".to_string()),
     }
     var out = List[(String, String)].new()
-    match v.get("package") {
-        Some(p) => match p.as_object() {
-            Some(ms) => {
-                for m in ms {
-                    out.push((m.key.clone(), m.value.to_json()))
-                }
+    // An Andlang package by its directory; a Cargo package as `cargo DIR`.
+    for (table, prefix) in [("package", ""), ("cargo", "cargo ")] {
+        match v.get(table) {
+            Some(p) => match p.as_object() {
+                Some(ms) => {
+                    for m in ms {
+                        out.push(("{prefix}{m.key}", m.value.to_json()))
+                    }
+                },
+                None => return Err("[{table}] is not a table"),
             },
-            None => return Err("[package] is not a table".to_string()),
-        },
-        None => {},
+            None => {},
+        }
     }
     Ok(out)
 }
