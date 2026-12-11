@@ -1,0 +1,346 @@
+// Acceptance test 4 of acoliver/andlang#20, the parts a single machine can
+// cause on demand: builds killed at many points, the linker killed while it
+// writes, stored blobs truncated, corrupted and removed, the store moved,
+// a source edited while the compiler reads it. After each fault the next
+// build must succeed and match a clean build, no partial result may be
+// used, and collection must reclaim what the fault left. Disk exhaustion
+// is tests/diskfull, and kills under 20 concurrent worktrees are
+// tests/worktrees. Exits 1 if an expectation fails.
+//
+//   faults TOOL
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/faults.sh does this).
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file, rename_file, set_permissions}
+import sys.proc.{Command}
+import sys.time.{sleep_ns, Instant}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap()
+}
+
+fn lib_source(secret: i64) -> String {
+    "fn secret() -> i64 {{ {secret} }}\n\npub fn answer() -> i64 {{\n    secret() + 1\n}}\n\npub fn twice(x: i64) -> i64 {{\n    x * 2\n}}\n"
+}
+
+fn make_app(dir: str, secret: i64) {
+    write("{dir}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{dir}/src/main.and".as_str(), "import lib.{{answer, twice}}\n\nfn main() {{\n    const a = answer()\n    println(\"answer {{a}} {{twice(a)}}\")\n}}\n")
+    write("{dir}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{dir}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+}
+
+/// What one build did and made.
+struct Built {
+    status: i32
+    stderr: String
+    output: String
+    outcomes: List[String]
+    /// Every output's blob, in trace order.
+    blobs: List[String]
+}
+
+impl Built {
+    fn ok(self) -> bool { self.status == 0 }
+
+    fn all_hits(self) -> bool {
+        if self.status != 0 || self.outcomes.is_empty() {
+            return false
+        }
+        for o in self.outcomes {
+            if o.as_str() != "hit" {
+                return false
+            }
+        }
+        true
+    }
+}
+
+fn field(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+fn command(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Command {
+    var cmd = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store).env("ANDLANG_SPLIT_FUNCTIONS", "0")
+    for v in vars {
+        cmd = cmd.env(v.0, v.1)
+    }
+    cmd.stdin_from("/dev/null")
+}
+
+fn build(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = command(c, app, store, vars).stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), output: String.new(), outcomes: List.new(), blobs: List.new() }
+    if b.status != 0 {
+        return b
+    }
+    const out = "{c.work}/run.stdout"
+    const _ = Command.new("{app}/target/andl/debug/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    b.output = read(out.as_str()).as_str().trim().to_string()
+    const trace = parse(read("{app}/target/andl/debug/build.json".as_str()).as_str()).unwrap()
+    const steps = trace.get("steps").unwrap()
+    for s in steps.as_array().unwrap() {
+        b.outcomes.push(field(s, "outcome"))
+        const outputs = s.get("outputs").unwrap()
+        for o in outputs.as_array().unwrap() {
+            b.blobs.push(field(o, "blob"))
+        }
+    }
+    b
+}
+
+/// The blobs a clean build of a copy of `app` makes, in an empty store.
+fn oracle(c: Ctx, app: str, name: str) -> Built {
+    const tree = "{c.work}/oracle-{name}"
+    copy_tree(app, tree.as_str())
+    build(c, tree.as_str(), "{tree}-store".as_str(), [][..])
+}
+
+fn copy_tree(from: str, to: str) {
+    fs.create_dir_all(to).unwrap()
+    for name in read_dir(from).unwrap() {
+        if name.as_str() == "target" {
+            continue
+        }
+        const f = "{from}/{name}"
+        if metadata(f.as_str()).unwrap().is_file() {
+            fs.write_file("{to}/{name}".as_str(), read(f.as_str()).as_str()).unwrap()
+        } else {
+            copy_tree(f.as_str(), "{to}/{name}".as_str())
+        }
+    }
+}
+
+fn tool(c: Ctx, args: [str], store: str) -> String {
+    const out = "{c.work}/tool.stdout"
+    var cmd = Command.new(c.tool.as_str()).env("ANDLANG_CACHE_DIR", store)
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    const _ = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    read(out.as_str())
+}
+
+fn blob_path(store: str, id: str) -> String {
+    "{store}/v1/blobs/{id[0..2]}/{id}"
+}
+
+fn entries(dir: str) -> usize {
+    match read_dir(dir) {
+        Ok(n) => n.len(),
+        Err(_) => 0,
+    }
+}
+
+fn main() {
+    const args = env.args()
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-faults-{process.id()}"
+    if metadata(work.as_str()) is Ok(_) {
+        remove_dir_all(work.as_str()).unwrap()
+    }
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    var failed: u64 = 0
+    const app = "{work}/app"
+    const store = "{work}/store"
+    const none: [(str, str)] = [][..]
+    make_app(app.as_str(), 41)
+
+    println("1. A build killed at many points")
+    // A cold build, timed, to spread the kills across its whole run.
+    const clock = Instant.now()
+    const cold = build(c, app.as_str(), store.as_str(), none)
+    const cold_ns = clock.elapsed_ns()
+    expect(mut failed, cold.ok() && cold.output == "answer 42 84", "a cold build: {cold.output} in {cold_ns / 1_000_000} ms")
+    const KILLS: u64 = 12
+    var secret: i64 = 100
+    var rebuilt_ok = 0
+    var matched = 0
+    var hits_after = 0
+    var k: u64 = 0
+    while k < KILLS {
+        secret += 1
+        write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+        var child = command(c, app.as_str(), store.as_str(), none).own_process_group().stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
+        // From the start of the build to past its end, in equal steps.
+        sleep_ns(cold_ns * (k + 1) / KILLS)
+        // The last ones may come after the build has ended; nothing to kill.
+        const _ = child.kill(9)
+        const _ = child.wait().unwrap()
+        const after = build(c, app.as_str(), store.as_str(), none)
+        const want = "answer {secret + 1} {2 * (secret + 1)}"
+        if after.ok() && after.output == want {
+            rebuilt_ok += 1
+        } else {
+            println("    kill {k}: the next build said {after.status}: {after.output} {after.stderr}")
+        }
+        const clean = oracle(c, app.as_str(), "kill-{k}")
+        if after.blobs.join(",") == clean.blobs.join(",") {
+            matched += 1
+        }
+        if build(c, app.as_str(), store.as_str(), none).all_hits() {
+            hits_after += 1
+        }
+        k += 1
+    }
+    expect(mut failed, rebuilt_ok == KILLS, "after each of {KILLS} kills, the next build succeeded and printed the new answer ({rebuilt_ok})")
+    expect(mut failed, matched == KILLS, "and made every output the same as a clean build ({matched})")
+    expect(mut failed, hits_after == KILLS, "and the build after that was all hits ({hits_after})")
+    const v1 = tool(c, ["cache", "verify"][..], store.as_str())
+    expect(mut failed, v1.as_str().contains("0 did not match"), "every blob in the store matches its digest: {v1.as_str().trim()}")
+    const g1 = tool(c, ["cache", "gc", "--grace-seconds", "0"][..], store.as_str())
+    expect(mut failed, entries("{store}/v1/tmp".as_str()) == 0, "collection removed what the kills left in staging: {g1.as_str().trim()}")
+
+    println("2. The linker killed while it writes the program")
+    // A linker that writes half a program and is then killed: what it
+    // wrote must not become the program, and the next link must run.
+    const ld = "{work}/cc-dies-linking"
+    const marker = "{work}/die-once"
+    write(ld.as_str(), "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && exec cc \"$@\"; done\n[ \"$1\" = --version ] && exec cc --version\nif [ -f {marker} ]; then rm {marker}; printf 'half a program' > program; kill -9 $$; fi\nexec cc \"$@\"\n".as_str())
+    set_permissions(ld.as_str(), 0o755).unwrap()
+    secret += 1
+    write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+    write(marker.as_str(), "")
+    var cc = List[(str, str)].new()
+    cc.push(("CC", ld.as_str()))
+    const died = build(c, app.as_str(), store.as_str(), cc[..])
+    expect(mut failed, died.status != 0 && !fs.exists(marker.as_str()).unwrap(), "the link failed when its linker was killed (status {died.status})")
+    const relinked = build(c, app.as_str(), store.as_str(), cc[..])
+    expect(mut failed, relinked.ok() && relinked.output == "answer {secret + 1} {2 * (secret + 1)}" && relinked.outcomes[relinked.outcomes.len() - 1].as_str() == "built", "the next build linked again, and the program runs: {relinked.output}")
+
+    println("3. Stored blobs truncated, corrupted and removed")
+    const base_blobs = relinked.blobs.clone()
+    // The first object: outputs are emit-c's files, then the objects.
+    var object = String.new()
+    for b in base_blobs {
+        if fs.exists(blob_path(store.as_str(), b.as_str()).as_str()).unwrap() && read_bytes(blob_path(store.as_str(), b.as_str()).as_str()).unwrap().len() > 10000 && !b.as_str().ends_with(".x") && object.is_empty() {
+            const bytes = read_bytes(blob_path(store.as_str(), b.as_str()).as_str()).unwrap()
+            // An object file starts with a Mach-O or ELF magic number.
+            if (bytes[0] == 0xcf && bytes[1] == 0xfa) || (bytes[0] == 0x7f && bytes[1] == 0x45) {
+                object = b.clone()
+            }
+        }
+    }
+    expect(mut failed, !object.is_empty(), "found a stored object file to damage")
+    const program = base_blobs[base_blobs.len() - 1].clone()
+    for fault in ["truncate", "remove"] {
+        const target_file = blob_path(store.as_str(), object.as_str())
+        set_permissions(target_file.as_str(), 0o644).unwrap()
+        if fault == "truncate" {
+            const bytes = read_bytes(target_file.as_str()).unwrap()
+            write_bytes(target_file.as_str(), bytes[0..1000]).unwrap()
+        } else {
+            remove_file(target_file.as_str()).unwrap()
+        }
+        // The program too, so the link must read the object again.
+        const p = blob_path(store.as_str(), program.as_str())
+        set_permissions(p.as_str(), 0o755).unwrap()
+        remove_file(p.as_str()).unwrap()
+        remove_dir_all("{app}/target".as_str()).unwrap()
+        const after = build(c, app.as_str(), store.as_str(), none)
+        expect(mut failed, after.ok() && after.stderr.as_str().contains("stored result unusable") && after.blobs.join(",") == base_blobs.join(","), "{fault} the object and the program: rebuilt to the same bytes ({after.status})")
+        expect(mut failed, read_bytes(target_file.as_str()).unwrap().len() > 1000, "and the object's blob is whole again")
+        expect(mut failed, build(c, app.as_str(), store.as_str(), none).all_hits(), "and the next build is all hits")
+    }
+    // Same size, one byte flipped: only verify can see it.
+    const target_file = blob_path(store.as_str(), object.as_str())
+    set_permissions(target_file.as_str(), 0o644).unwrap()
+    var bytes = read_bytes(target_file.as_str()).unwrap()
+    const mid = bytes.len() / 2
+    bytes[mid] = bytes[mid] ^ 0xff
+    write_bytes(target_file.as_str(), bytes[..]).unwrap()
+    const v3 = tool(c, ["cache", "verify"][..], store.as_str())
+    expect(mut failed, v3.as_str().contains(object.as_str()), "a byte flipped in place: cache verify names the blob and removes it")
+    const p3 = blob_path(store.as_str(), program.as_str())
+    set_permissions(p3.as_str(), 0o755).unwrap()
+    remove_file(p3.as_str()).unwrap()
+    const after3 = build(c, app.as_str(), store.as_str(), none)
+    expect(mut failed, after3.ok() && after3.blobs.join(",") == base_blobs.join(","), "and the next build rebuilds it to the same bytes")
+
+    println("4. The store moved")
+    const moved = "{work}/moved-store"
+    rename_file(store.as_str(), moved.as_str()).unwrap()
+    const at_new = build(c, app.as_str(), moved.as_str(), none)
+    expect(mut failed, at_new.all_hits() && at_new.output == "answer {secret + 1} {2 * (secret + 1)}", "the same build against the moved store: all hits")
+    const v4 = tool(c, ["cache", "verify"][..], moved.as_str())
+    expect(mut failed, v4.as_str().contains("0 did not match"), "and it verifies: {v4.as_str().trim()}")
+    // The old location no longer exists: a build there starts empty.
+    const at_old = build(c, app.as_str(), store.as_str(), none)
+    expect(mut failed, at_old.ok() && at_old.blobs.join(",") == at_new.blobs.join(","), "a build naming the old location starts a new store, with the same bytes")
+    remove_dir_all(store.as_str()).unwrap()
+    rename_file(moved.as_str(), store.as_str()).unwrap()
+
+    println("5. A source edited while the C is compiled")
+    // The edit to the compiler's own read is tests/first-result section 8,
+    // which fails the build. Here the edit lands later, while the C made
+    // from the hashed sources is being compiled: that build is of the old
+    // sources, and the next one is of the new.
+    const editing = "{work}/cc-edits"
+    const edit_marker = "{work}/edit-once"
+    write(editing.as_str(), "#!/bin/sh\ncompiling=no\nfor a in \"$@\"; do [ \"$a\" = -c ] && compiling=yes; done\nif [ $compiling = yes ] && [ -f {edit_marker} ]; then rm {edit_marker}; printf '{lib_source(9000)}' > {app}/lib/src/lib.and; fi\nexec cc \"$@\"\n".as_str())
+    set_permissions(editing.as_str(), 0o755).unwrap()
+    secret += 1
+    write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+    // Built once without the wrapper's edit, so the store has these keys.
+    var ed = List[(str, str)].new()
+    ed.push(("CC", editing.as_str()))
+    const before5 = build(c, app.as_str(), store.as_str(), ed[..])
+    write(edit_marker.as_str(), "")
+    secret += 1
+    write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+    const during = build(c, app.as_str(), store.as_str(), ed[..])
+    if !during.ok() {
+        println("    the build said {during.status}: {during.stderr}")
+    }
+    expect(mut failed, before5.ok() && during.ok() && during.output == "answer {secret + 1} {2 * (secret + 1)}" && !fs.exists(edit_marker.as_str()).unwrap(), "the build during which the source changed made the program of the sources it hashed: {during.output}")
+    const after5 = build(c, app.as_str(), store.as_str(), ed[..])
+    const clean5 = oracle(c, app.as_str(), "edit")
+    expect(mut failed, after5.ok() && after5.output == "answer 9001 18002" && after5.blobs.join(",") == clean5.blobs.join(","), "the next build is of the edited source, and matches a clean build of it: {after5.output}")
+    write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
+    const back5 = build(c, app.as_str(), store.as_str(), ed[..])
+    expect(mut failed, back5.all_hits() && back5.blobs.join(",") == during.blobs.join(","), "and putting back the source the edited build hashed is all hits on that build's results")
+
+    println("\nNot covered here: a full disk (tests/diskfull), kills among 20 concurrent")
+    println("worktrees (tests/worktrees), a crash of the whole machine, and Windows.")
+    remove_dir_all(work.as_str()).unwrap()
+    if failed > 0 {
+        println("\n{failed} expectations failed")
+        process.exit(1)
+    }
+    println("\nall expectations held")
+}

@@ -5,7 +5,7 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, hard_link, remove_file, set_permissions, write_atomic_str, touch}
+import sys.fs.{File, metadata, hard_link, remove_file, rename_file, set_permissions, write_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
@@ -174,7 +174,8 @@ impl Store {
         var h = Sha256.new()
         h.update(data)
         const digest = hex(h.finish()[..])
-        if self.has_blob(digest.as_str()) {
+        // Already stored, unless what is there has another size: damaged.
+        if metadata(self.blob_path(digest.as_str()).as_str()) is Ok(m) && m.len == data.len() as u64 {
             return Ok(digest)
         }
         const tmp = self.temp_path()
@@ -208,15 +209,26 @@ impl Store {
 
     /// Moves a complete, synced staging file into place as blob `digest`.
     /// Another process may publish the same digest first; its bytes are the
-    /// same, so that is success.
+    /// same, so that is success. A blob already there with another size was
+    /// damaged after it was stored, which is why a lookup sent the caller
+    /// to rebuild it: the new copy replaces it, by rename, so a reader sees
+    /// one file or the other whole.
     fn install(self, tmp: str, digest: str, mode: u32) -> Result[(), Error] {
         const d = "{self.dir}/blobs/{bucket(digest)}"
+        const path = self.blob_path(digest)
         var linked = set_permissions(tmp, mode)
         if linked is Ok(()) {
             linked = mkdirs(d.as_str())
         }
         if linked is Ok(()) {
-            linked = hard_link(tmp, self.blob_path(digest).as_str())
+            linked = hard_link(tmp, path.as_str())
+        }
+        if linked is Err(e) && e.already_exists() {
+            const staged = metadata(tmp)?
+            const there = metadata(path.as_str())?
+            if there.len != staged.len {
+                return rename_file(tmp, path.as_str())
+            }
         }
         remove_file(tmp)?
         match take linked {

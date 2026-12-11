@@ -381,3 +381,39 @@ With the packages left out of the emit-c key, as a negative control, 23
 checks fail: the incremental build reuses C that the clean build does
 not produce, and passes where the clean build fails.
 
+## Faults (`tests/faults`)
+
+Acceptance test 4 of #20, the parts one machine can cause on demand, run
+in CI (`scripts/faults.sh`). After each fault the next build must succeed
+and match a clean build, no partial result may be used, and collection
+must reclaim what the fault left.
+
+- **Kills at 12 points** spread over a cold build's whole run, each with a
+  new private value: the next build succeeded, printed the new answer and
+  made the same bytes as a clean build, and the build after was all hits,
+  12 of 12. Every blob then verified, and `cache gc` removed the staging
+  entries the kills left (6 in one run).
+- **The linker killed** after writing half a program: the build failed, and
+  the next one linked again and ran.
+- **A stored object truncated, or removed**, together with the program, so
+  the link reads it again: the build said the result was unusable, rebuilt
+  it to the same bytes, and the next build was all hits. **A byte flipped
+  in place** is found by `cache verify`, which removes it, and the next
+  build restores it.
+- **The store moved** with `mv`: builds against the new place are all
+  hits and it verifies; a build naming the old place starts a new store.
+- **A source edited while the C is compiled**: that build is of the
+  sources it hashed, the next of the edited ones, matching a clean build.
+  An edit the compiler might read fails the build (tests/first-result).
+
+The truncation found a bug. A rebuilt blob whose digest was already in the
+store, at the wrong size, was taken as stored, because the bytes of one
+digest are the same. So the damaged file stayed, every later lookup found
+it damaged again, and a link that read it failed. Storing a blob now
+replaces, by rename, one that is there with another size. A store unit
+test covers it, and with the old store this suite fails at the
+truncation.
+
+Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
+worktrees (tests/worktrees), a crash of the whole machine, and Windows.
+

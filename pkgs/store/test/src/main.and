@@ -125,6 +125,26 @@ fn results_round_trip_and_misses_are_explained() {
     remove_dir_all(root.as_str()).unwrap()
 }
 
+@test
+fn a_damaged_blob_is_replaced_when_its_bytes_are_stored_again() {
+    const root = scratch("replace")
+    var s = Store.open(root.as_str()).unwrap()
+    const d = s.put_bytes(hello()[..]).unwrap()
+    const blob = s.blob_path(d.as_str())
+    // Cut short behind the store's back, as a crash or a full disk might.
+    set_permissions(blob.as_str(), 0o644).unwrap()
+    write_bytes(blob.as_str(), [0x68u8, 0x65][..]).unwrap()
+    assert_eq(s.put_bytes(hello()[..]).unwrap(), d.clone())
+    assert_eq(read_bytes(blob.as_str()).unwrap().len(), hello().len())
+    assert_eq(metadata(blob.as_str()).unwrap().permissions, 0o444)
+    assert(read_dir("{root}/v1/tmp".as_str()).unwrap().is_empty())
+    // A blob of the right size is the same bytes, and is left alone.
+    const before = metadata(blob.as_str()).unwrap().ino
+    assert_eq(s.put_bytes(hello()[..]).unwrap(), d.clone())
+    assert_eq(metadata(blob.as_str()).unwrap().ino, before)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
 @test(should_panic)
 fn publishing_before_outputs_exist_is_a_bug() {
     const root = scratch("early")
