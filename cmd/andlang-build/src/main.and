@@ -728,6 +728,20 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked)
+    // Every result this build used counts as used when it finished, so
+    // that eviction does not treat the ones it began with as the oldest
+    // (`Store.refresh`). This comes before the pins go: once they are gone
+    // nothing else may hold those blobs, and a collection in between would
+    // evict, as the least recently used, results this build just used.
+    // Like collection, this cannot fail a build that succeeded.
+    if ran is Ok(r) {
+        for step in r.steps {
+            match st.refresh(step.key.as_str()) {
+                Ok(()) => {},
+                Err(e) => eprintln("store      cannot mark a result as used: {e}"),
+            }
+        }
+    }
     const _ = remove_dir_all(pins.as_str())
     const done = match take ran {
         Ok(r) => r,
@@ -796,16 +810,6 @@ fn build(o: Options) -> Result[String, i32] {
     }
     if o.timings {
         show_timings(done.steps[..], start.elapsed_ns(), graph_ns, tc_ns, tc.timings[..])
-    }
-    // Every result this build used counts as used when it finished, so
-    // that eviction does not treat the ones it began with as the oldest
-    // (`Store.refresh`). Like collection, this cannot fail a build that
-    // succeeded.
-    for s in done.steps {
-        match st.refresh(s.key.as_str()) {
-            Ok(()) => {},
-            Err(e) => eprintln("store      cannot mark a result as used: {e}"),
-        }
     }
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
