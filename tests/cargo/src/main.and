@@ -194,8 +194,13 @@ fn cache(c: Ctx, store: str, args: [str]) -> String {
 
 /// The number on the `scratch` line of `cache status`.
 fn scratch_bytes(status: str) -> u64 {
+    status_bytes(status, "scratch")
+}
+
+/// The first number on the line of `cache status` that starts with `label`.
+fn status_bytes(status: str, label: str) -> u64 {
     for line in status.lines() {
-        if line.starts_with("scratch") {
+        if line.starts_with(label) {
             var n: u64 = 0
             for b in line.bytes() {
                 if b >= 0x30 && b <= 0x39 {
@@ -710,11 +715,18 @@ fn main() {
     expect(mut failed, half_built == MANY / 2 && cargo_builds(c) == MANY / 2 && distinct_libraries(half[..]) == MANY / 2, "Cargo built {MANY / 2} libraries, and the other {MANY / 2} checkouts used them ({half_built} built, {cargo_builds(c)} cargo builds)".as_str())
     expect(mut failed, !native_rebuilt(half[..]) && !rust_tools(c).as_str().contains("cargo overlap"), "no native work was redone, and no two Cargo builds ran at once")
 
-    // Cargo's target directory counts toward the cap and cannot be removed
-    // while Cargo uses it, so the cap leaves room beside it for a few
-    // libraries (19 MB each). Under a cap close to the target directory's
-    // size, collection has to evict nearly every result while Cargo runs.
-    println("14d. All {MANY} change again while `cache gc` evicts to 160 MB, repeatedly")
+    // Two parts of the store count toward the cap but cannot be freed
+    // during this round: Cargo's target directory while Cargo uses it, and
+    // the programs each checkout's view still links. Both differ by
+    // platform (the target directory is about 40 MB on macOS and 80 MB on
+    // Linux). The cap leaves the same room beside them on each, about four
+    // libraries of 19 MB once collection has brought the store down to 80%
+    // of the cap. A cap that left no room would rightly evict everything.
+    const status = cache(c, many_store.as_str(), ["status"][..])
+    const in_use = scratch_bytes(status.as_str())
+    const linked = status_bytes(status.as_str(), "also linked")
+    const cap = (in_use + linked + 80 * 1024 * 1024) * 100 / 80
+    println("14d. All {MANY} change again while `cache gc` evicts to {cap / (1024 * 1024)} MB ({in_use / (1024 * 1024)} MB of Cargo scratch, {linked / (1024 * 1024)} MB linked by views), repeatedly")
     i = 0
     while i < MANY {
         const before_bonus = 100 + i % (MANY / 2)
@@ -724,8 +736,8 @@ fn main() {
     }
     const stop = "{work}/gc-stop"
     const gc_log = "{work}/gc.log"
-    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --max-bytes 167772160 --grace-seconds 0 >> \"$3\" 2>&1; sleep 0.05; done"
-    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(c.tool.as_str()).arg(gc_log.as_str())
+    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --max-bytes \"$4\" --grace-seconds 0 >> \"$3\" 2>&1; sleep 0.05; done"
+    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(c.tool.as_str()).arg(gc_log.as_str()).arg("{cap}".as_str())
         .env("ANDLANG_CACHE_DIR", many_store.as_str()).env("PATH", c.path.as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
     clear_log(c)
