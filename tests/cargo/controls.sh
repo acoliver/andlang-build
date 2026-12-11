@@ -1,28 +1,36 @@
 #!/bin/sh
 # Negative controls for tests/cargo. Run by hand; needs python3.
 #
-# Removes one safeguard from pkgs/build/src/cargo.and at a time and shows
-# which check of scripts/cargo.sh then fails. The file is restored after
-# each control and compared with the original at the end. A control whose
-# edit does not apply reports no result. A safeguard with no failing check
-# is untested, which is the thing this script exists to find.
+# Removes one safeguard at a time, from pkgs/build/src/cargo.and unless
+# another file is named, and shows which check of scripts/cargo.sh then
+# fails. Each file is restored after its control and compared with the
+# original at the end. A control whose edit does not apply reports no
+# result. A safeguard with no failing check is untested, which is the thing
+# this script exists to find.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
-f="$root/pkgs/build/src/cargo.and"
-good=/tmp/cargo.and.good
-cp "$f" "$good"
+files="pkgs/build/src/cargo.and pkgs/build/src/archive.and cmd/andlang-build/src/main.and"
+for rel in $files; do
+    cp "$root/$rel" "/tmp/control-$(basename "$rel").good"
+done
 
-control() { # label, text to replace (must occur once), replacement
+control_in() { # file, label, text to replace (must occur once), replacement
+    f="$root/$1"
+    good="/tmp/control-$(basename "$1").good"
     cp "$good" "$f"
-    python3 "$root/tests/cargo/replace-once.py" "$f" "$2" "$3"
+    python3 "$root/tests/cargo/replace-once.py" "$f" "$3" "$4"
     if cmp -s "$good" "$f"; then
-        echo "== $1: the edit did not apply; no result"
+        echo "== $2: the edit did not apply; no result"
         return
     fi
-    "$root/scripts/cargo.sh" > "/tmp/cargo-control-$1.log" 2>&1
-    echo "== $1: exit $? ok=$(grep -c '^  ok' "/tmp/cargo-control-$1.log") fail=$(grep -c '^  FAIL' "/tmp/cargo-control-$1.log")"
-    grep -E '^  FAIL|^src/|error\[|^panic' "/tmp/cargo-control-$1.log" | cut -c1-200
+    "$root/scripts/cargo.sh" > "/tmp/cargo-control-$2.log" 2>&1
+    echo "== $2: exit $? ok=$(grep -c '^  ok' "/tmp/cargo-control-$2.log") fail=$(grep -c '^  FAIL' "/tmp/cargo-control-$2.log")"
+    grep -E '^  FAIL|^src/|error\[|^panic' "/tmp/cargo-control-$2.log" | cut -c1-200
     cp "$good" "$f"
+}
+
+control() { # label, text to replace in cargo.and, replacement
+    control_in pkgs/build/src/cargo.and "$@"
 }
 
 control outside-file-not-checked \
@@ -53,4 +61,13 @@ control warnings-not-replayed \
     'every_build: List.new(), warnings })' \
     'every_build: List.new(), warnings: String.new() })'
 
-cmp "$good" "$f" && echo "cargo.and restored"
+control_in cmd/andlang-build/src/main.and called-twice-not-checked \
+    'check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), pr.alias.as_str())?' \
+    'const _ = unit_blobs.len()'
+control_in pkgs/build/src/archive.and second-member-not-counted \
+    '        if offsets.len() > 1 {' \
+    '        if offsets.len() > 2 {'
+
+for rel in $files; do
+    cmp "/tmp/control-$(basename "$rel").good" "$root/$rel" && echo "$rel restored"
+done

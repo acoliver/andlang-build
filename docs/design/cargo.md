@@ -137,8 +137,18 @@ error, not a guess:
   They must be one Cargo package.
 - **A registry package named directly** (`package = "memchr"`). Not built
   yet; see below.
+- **A function defined twice.** If a function the program calls through
+  `extern "C"` is defined by more than one member of the Rust library, for
+  example by two crates in the Cargo graph that export one name, the build
+  fails and names both members. This applies to every build, stored or not.
+  Cargo and the linker accept the library, and the linker would take
+  whichever member it finds first. The build reads only the archive's symbol
+  index (BSD on macOS, GNU on Linux) and the program's emitted C, where the
+  compiler declares each foreign function with `AND_SYM("name")`. Only
+  called functions are checked, because weak definitions, such as inline C
+  compiled into several objects, are legitimately duplicated.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes nine
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes eleven
 of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
