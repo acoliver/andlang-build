@@ -146,7 +146,7 @@ error, not a guess:
   compiled into several objects, are legitimately duplicated.
 
 `tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
-twenty-two of the safeguards from the source one at a time and reruns the checks; each
+twenty-four of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
 ## Several Cargo packages in one program
@@ -227,6 +227,50 @@ from a registry. Commit it, as with `andlang.lock`.
 
 The local packages' own `Cargo.lock` pins must still all be kept, as
 above; a registry package may add crates but not move theirs.
+
+## The dependency ledger
+
+`andlang-build ledger [-p NAME] [--release] [--json]` accounts for the last
+build of a program, by part. It reads the build's trace and the store, and
+starts no tool, so it works the same whether Cargo ran or the library came
+from the store.
+
+```
+ledger     d, debug: the last build succeeded
+native     emit-c: 1 action, 1 built, 85214 bytes of C, CPU 0.038s
+           cc-compile: 1 action, 0 built, 68960 bytes of objects, CPU 0.000s
+rust       glue, old: cargo built, a 19348424-byte library, CPU 0.672s
+           compiled, local: glue 0.1.0
+           compiled, from a registry: libc 0.2.191, memchr 1.0.2, memchr 2.8.4
+           host code: build-script libc
+           duplicated: memchr (1.0.2, 2.8.4)
+glue       no projected adapters, as the boundary is hand-written `extern "C"`; generated packages: andlang-providers
+link       built: a 1594680-byte program from 68960 bytes of objects and a 19348424-byte Rust library, CPU 0.107s
+disk       21097474 bytes in the store for this build's results
+           247939072 bytes of Cargo working files in the store, shared by every program
+           101302272 bytes in Cargo's home for these registry crates, outside the store's limit
+```
+
+- **Rust** lists what Cargo compiled. The cargo action stores this as an
+  output, `crates`, one line per unit: kind, name, version and kind of
+  source, with no paths. It includes crates that only build scripts use,
+  which Cargo's messages do not mark. If the result has been evicted since
+  the build, the ledger says the crates are not known.
+- **Duplicated** names each library compiled in more than one version.
+- **Glue** is empty until D025 generates adapters. The generated package
+  that joins several Cargo packages holds only `extern crate` lines.
+- **Disk** counts this build's results once each. It also counts Cargo's
+  target directories in the store, and the source and `.crate` files Cargo's
+  home holds for the registry crates, which matched `du` on the test
+  machine. Cargo's home is outside the store's limit, and the ledger reports
+  it so that those bytes are not mistaken for savings.
+- **A failed build** is reported with its status and first line, from the
+  trace a failed build now writes.
+
+`tests/cargo` section 11f checks the ledger of a hit with no Rust tool
+started, `--json`, a real duplicate (`memchr` 1 beside 2), and a failed
+build after a successful one. Section 12 checks a program with no Rust
+part.
 
 ## Cargo's working files
 

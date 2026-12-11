@@ -69,12 +69,16 @@ import self.actions.{Step, Failure, Produced, fail, key_of, store_error, lookup_
 /// changes.
 // 2: a result also stores rustc's warnings, so a build that reuses it shows
 // them again.
-const CARGO_SCHEMA: i64 = 2
+const CARGO_SCHEMA: i64 = 3
 
 /// The outputs of the cargo action.
 pub const ARCHIVE: str = "provider.a"
 const NATIVE_LIBS: str = "native-libs"
 const WARNINGS: str = "warnings"
+/// What Cargo compiled, one unit a line: `KIND NAME VERSION SOURCE`, where
+/// KIND is lib, build-script or proc-macro and SOURCE is registry, git,
+/// path or generated. No paths, since the result is shared.
+pub const CRATES: str = "crates"
 
 /// The environment Cargo runs with, taken from the caller's: where the
 /// tools and their homes are, which toolchain rustup selects, how to reach
@@ -473,6 +477,8 @@ struct Messages {
     rendered: String
     /// Its warnings alone, shown on a successful build and stored with it.
     warnings: String
+    /// What it compiled, as stored in `CRATES`.
+    units: List[String]
 }
 
 /// The string member `key` of the JSON object `v`, or the empty string.
@@ -522,8 +528,12 @@ fn read_artifact(mut m: Messages, v: Value) {
         Some(a) => a,
         None => return,
     }
+    const (name, version, from) = package_of(text_of(v, "package_id").as_str())
+    const source = if name.as_str() == "andlang-providers" && from.as_str() == "path" { "generated".to_string() } else { from }
     for kind in kinds {
         const k = kind.as_str().unwrap_or("")
+        const unit = if k == "custom-build" { "build-script" } else if k == "proc-macro" { "proc-macro" } else { "lib" }
+        push_once(mut m.units, "{unit} {name} {version} {source}".as_str())
         if k == "staticlib" {
             if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
                 for f in list {
@@ -571,7 +581,7 @@ fn read_diagnostic(mut m: Messages, v: Value) {
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new() }
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -589,7 +599,47 @@ fn messages_of(text: str) -> Messages {
     }
     // Cargo reports artifacts in the order they finish.
     m.opaque.sort()
+    m.units.sort()
     m
+}
+
+/// The name, version and kind of source of a Cargo package id. Cargo has
+/// written two forms: `registry+URL#name@1.0.0` (or `path+URL#1.0.0`, with
+/// the name taken from the URL), and before that `name 1.0.0 (registry+URL)`.
+pub fn package_of(id: str) -> (String, String, String) {
+    if id.find("#") is Some(hash) {
+        const url = id[0..hash]
+        const rest = id[hash + 1..id.len()]
+        const source = match url.find("+") {
+            Some(p) => url[0..p].to_string(),
+            None => "unknown".to_string(),
+        }
+        if rest.find("@") is Some(at) {
+            return (rest[0..at].to_string(), rest[at + 1..rest.len()].to_string(), source)
+        }
+        var last: usize = 0
+        var i: usize = 0
+        for b in url.bytes() {
+            i += 1
+            if b == 0x2f {
+                last = i
+            }
+        }
+        return (url[last..url.len()].to_string(), rest.to_string(), source)
+    }
+    var words = List[str].new()
+    for w in id.split(" ") {
+        words.push(w)
+    }
+    if words.len() >= 3 && words[2].starts_with("(") {
+        const s = words[2][1..words[2].len()]
+        const source = match s.find("+") {
+            Some(p) => s[0..p].to_string(),
+            None => "unknown".to_string(),
+        }
+        return (words[0].to_string(), words[1].to_string(), source)
+    }
+    (id.to_string(), String.new(), "unknown".to_string())
 }
 
 /// The files a dep-info file lists after its target: `target: a b\ c`,
@@ -978,6 +1028,15 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         Ok(()) => {},
         Err(e) => return Err(fail("build store: write {libs}: {e}")),
     }
+    const crates = "{work}/{CRATES}"
+    var compiled = String.new()
+    for u in m.units {
+        compiled.push_str("{u}\n".as_str())
+    }
+    match fs.write_file(crates.as_str(), compiled.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {crates}: {e}")),
+    }
     const warned = "{work}/{WARNINGS}"
     match fs.write_file(warned.as_str(), m.warnings.as_str()) {
         Ok(()) => {},
@@ -987,6 +1046,7 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     files.push(Produced { name: ARCHIVE.to_string(), path: archive, executable: false })
     files.push(Produced { name: NATIVE_LIBS.to_string(), path: libs, executable: false })
     files.push(Produced { name: WARNINGS.to_string(), path: warned, executable: false })
+    files.push(Produced { name: CRATES.to_string(), path: crates, executable: false })
     var publish_as: str? = None
     if reasons.is_empty() {
         publish_as = Some(key)

@@ -130,6 +130,18 @@ fn at(b: Built, kind: str) -> usize {
     panic("the build has no `{kind}` action: {b.stderr}")
 }
 
+/// What `ledger` prints for the program in `app`, with `--json` if asked.
+fn ledger_of(c: Ctx, app: str, store: str, json: bool) -> String {
+    const out = "{c.work}/ledger.stdout"
+    var cmd = Command.new(c.tool.as_str()).arg("ledger").arg(app)
+    if json {
+        cmd = cmd.arg("--json")
+    }
+    const _ = cmd.env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    read(out.as_str())
+}
+
 /// The most `start` lines in `file` without a matching `end`.
 fn most_at_once(file: str) -> u64 {
     var now: u64 = 0
@@ -862,6 +874,33 @@ fn main() {
     const m2 = build(c, reg_c.as_str(), store.as_str())
     expect(mut failed, m2.status == 0 && m2.outcomes[at(m2, "cargo")].as_str() == "hit" && m2.keys[at(m2, "cargo")] == m1.keys[at(m1, "cargo")], "another checkout with the same andlang.cargo.lock: Cargo does not run ({summary(m2)})")
 
+    println("11f. The dependency ledger")
+    // reg_c: glue and memchr from crates.io, the last build a hit.
+    clear_log(c)
+    const lg = ledger_of(c, reg_c.as_str(), store.as_str(), false)
+    expect(mut failed, rust_tools(c).is_empty() && lg.as_str().contains("rust       glue, m: cargo hit, a ") && lg.as_str().contains("compiled, local: glue 0.1.0\n") && lg.as_str().contains("compiled, from a registry: memchr 2.8.4\n") && lg.as_str().contains("host code: none\n") && lg.as_str().contains("duplicated: none\n") && lg.as_str().contains("generated packages: andlang-providers\n"), "the ledger of a program with a local and a registry Cargo package names each, from the store, without Cargo: {lg}")
+    expect(mut failed, lg.as_str().contains("in Cargo's home for these registry crates, outside the store's limit") && !lg.as_str().contains("\n           0 bytes in Cargo's home"), "and counts the bytes Cargo's home holds for them")
+    const lj = parse(ledger_of(c, reg_c.as_str(), store.as_str(), true).as_str()).unwrap()
+    const lj_rust = lj.get("rust").unwrap()
+    expect(mut failed, lj_rust.get("crates").unwrap().as_array().unwrap().len() == 3 && lj.get("link").unwrap().get("program_bytes").unwrap().as_i64().unwrap() > 0 && lj.get("failed").unwrap().is_null(), "--json gives the same as JSON: three crates, the program's size, no failure")
+    // memchr 1 from crates.io beside glue's memchr 2: two versions.
+    const reg_d = "{work}/reg/d"
+    copy_tree("{args[2]}/app".as_str(), reg_d.as_str())
+    const reg_d_manifest = "{reg_d}/andlang.toml"
+    const reg_d_text = read(reg_d_manifest.as_str())
+    write(reg_d_manifest.as_str(), "{reg_d_text}old = {{ provider = \"cargo\", package = \"memchr\", version = \"1\" }}\n".as_str())
+    const d1 = build(c, reg_d.as_str(), store.as_str())
+    const ld = ledger_of(c, reg_d.as_str(), store.as_str(), false)
+    expect(mut failed, d1.status == 0 && ld.as_str().contains("duplicated: memchr (1.") && ld.as_str().contains(", 2.8.4)"), "a crate in two versions is listed as duplicated ({summary(d1)}): {ld}")
+    // A failed build replaces the trace, and the ledger says so.
+    const reg_d_main = "{reg_d}/src/main.and"
+    const reg_d_source = read(reg_d_main.as_str())
+    write(reg_d_main.as_str(), "{reg_d_source}fn broken( {{\n".as_str())
+    const d2 = build(c, reg_d.as_str(), store.as_str())
+    const lf = ledger_of(c, reg_d.as_str(), store.as_str(), false)
+    expect(mut failed, d2.status == 1 && lf.as_str().contains("the last build failed, with status 1: src/main.and:") && !lf.as_str().contains("rust "), "after a failed build the ledger names the failure, not the last success: {lf}")
+    write(reg_d_main.as_str(), reg_d_source.as_str())
+
     println("11e. Cargo shares a parent's jobserver")
     // glue and extra both wait only for memchr, so Cargo can compile them
     // at once if it has two jobs. Each run uses a new store, so Cargo
@@ -903,6 +942,8 @@ fn main() {
     const p1 = build(c, plain.as_str(), store.as_str())
     expect(mut failed, summary(p1) == "emit-c=built cc-compile=built link=built", "has no cargo action ({summary(p1)})")
     expect(mut failed, run(c, plain.as_str()) == "plain" && rust_tools(c).is_empty(), "and starts no cargo or rustc process, on a cold build")
+    const lp = ledger_of(c, plain.as_str(), store.as_str(), false)
+    expect(mut failed, lp.as_str().contains("rust       none\n") && lp.as_str().contains("cc-compile: 1 action, 1 built") && rust_tools(c).is_empty(), "its ledger has no Rust part, and still no Rust tool ran: {lp}")
 
     println("13. Cargo's working files are counted and collected")
     const before = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())

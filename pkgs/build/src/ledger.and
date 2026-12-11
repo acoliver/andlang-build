@@ -1,0 +1,398 @@
+// The dependency ledger (acoliver/andlang#21): what a program's last build
+// spent on its Andlang and C code, on its Rust dependencies, on generated
+// glue and on the link, and the disk each takes, in the store and outside
+// it. It is read from the build's trace (build.json) and the store, and
+// starts no tool.
+//
+// Bytes moved into Cargo's home are reported, not left out: they are
+// outside the store's limit, which does not make them free.
+
+import std.fs
+import json.{Value}
+import store.{Store}
+import store.gc.{allocated_under, scan_scratch}
+import sys.fs.{read_dir}
+
+/// One unit Cargo compiled, from the cargo result's `crates` output.
+struct Unit {
+    kind: String
+    name: String
+    version: String
+    source: String
+}
+
+fn units_of(text: str) -> List[Unit] {
+    var out = List[Unit].new()
+    for line in text.lines() {
+        var words = List[str].new()
+        for w in line.split(" ") {
+            words.push(w)
+        }
+        if words.len() == 4 {
+            out.push(Unit { kind: words[0].to_string(), name: words[1].to_string(), version: words[2].to_string(), source: words[3].to_string() })
+        }
+    }
+    out
+}
+
+fn int_of(v: Value, key: str) -> u64 {
+    match v.get(key) {
+        Some(n) => match n.as_i64() {
+            Some(i) => i as! u64,
+            None => 0,
+        },
+        None => 0,
+    }
+}
+
+fn str_of(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// The size of the output `name` of a step, and its blob.
+fn output_of(step: Value, name: str) -> (u64, String)? {
+    if step.get("outputs") is Some(os) && os.as_array() is Some(list) {
+        for o in list {
+            if str_of(o, "name").as_str() == name {
+                return Some((int_of(o, "size"), str_of(o, "blob")))
+            }
+        }
+    }
+    None
+}
+
+fn output_bytes(step: Value) -> u64 {
+    var total: u64 = 0
+    if step.get("outputs") is Some(os) && os.as_array() is Some(list) {
+        for o in list {
+            total += int_of(o, "size")
+        }
+    }
+    total
+}
+
+/// Actions of one kind: how many, how many ran, their outputs' bytes, and
+/// the CPU time of the ones that ran.
+fn tally(steps: [Value], kind: str) -> Value {
+    var (count, built, bytes, cpu) = (0u64, 0u64, 0u64, 0u64)
+    for s in steps {
+        if str_of(s, "kind").as_str() != kind {
+            continue
+        }
+        count += 1
+        bytes += output_bytes(s)
+        if str_of(s, "outcome").as_str() == "built" {
+            built += 1
+            cpu += int_of(s, "cpu_ns")
+        }
+    }
+    var v = Value.object()
+    v.set("actions", Value.Int(count as! i64))
+    v.set("built", Value.Int(built as! i64))
+    v.set("bytes", Value.Int(bytes as! i64))
+    v.set("cpu_ns", Value.Int(cpu as! i64))
+    v
+}
+
+fn has(list: [String], item: str) -> bool {
+    for x in list {
+        if x.as_str() == item {
+            return true
+        }
+    }
+    false
+}
+
+fn names(list: [String]) -> Value {
+    var a = Value.array()
+    for n in list {
+        a.push(Value.str(n.as_str()))
+    }
+    a
+}
+
+/// The bytes Cargo's home holds for registry crate `name` `version`: its
+/// unpacked source and its downloaded `.crate`, in every registry index.
+fn cargo_home_bytes(home: str, name: str, version: str) -> u64 {
+    var total: u64 = 0
+    for (sub, suffix) in [("registry/src", ""), ("registry/cache", ".crate")] {
+        const dir = "{home}/{sub}"
+        const indexes = match read_dir(dir.as_str()) {
+            Ok(n) => n,
+            Err(_) => continue,
+        }
+        for index in indexes {
+            total += allocated_under("{dir}/{index}/{name}-{version}{suffix}".as_str()).unwrap_or(0)
+        }
+    }
+    total
+}
+
+/// The ledger of the build whose trace is `trace`, as JSON. `st` must be
+/// the store that build used; `cargo_home` is Cargo's home directory.
+pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String] {
+    var v = Value.object()
+    v.set("profile", Value.str(str_of(trace, "profile").as_str()))
+    if trace.get("failed") is Some(f) {
+        var fv = Value.object()
+        fv.set("status", Value.Int(int_of(f, "status") as! i64))
+        fv.set("message", Value.str(str_of(f, "message").as_str()))
+        v.set("failed", take fv)
+        return Ok(v)
+    }
+    v.set("failed", Value.Null)
+    const listed_steps = match trace.get("steps") {
+        Some(s) => s,
+        None => return Err("the build's trace has no list of steps".to_string()),
+    }
+    const steps = match listed_steps.as_array() {
+        Some(a) => a,
+        None => return Err("the build's trace has no list of steps".to_string()),
+    }
+    var native = Value.object()
+    native.set("emit_c", tally(steps, "emit-c"))
+    native.set("cc_compile", tally(steps, "cc-compile"))
+    v.set("native", take native)
+
+    var library_bytes: u64 = 0
+    var registry = List[(String, String)].new()
+    var generated = List[String].new()
+    var rust = Value.Null
+    for s in steps {
+        if str_of(s, "kind").as_str() != "cargo" {
+            continue
+        }
+        var rv = Value.object()
+        rv.set("label", Value.str(str_of(s, "label").as_str()))
+        rv.set("outcome", Value.str(str_of(s, "outcome").as_str()))
+        rv.set("cpu_ns", Value.Int(int_of(s, "cpu_ns") as! i64))
+        if output_of(s, "provider.a") is Some(a) {
+            library_bytes = a.0
+        }
+        rv.set("library_bytes", Value.Int(library_bytes as! i64))
+        // A result evicted since the build has lost its list of crates.
+        var units: List[Unit]? = None
+        if output_of(s, "crates") is Some(c) {
+            if fs_read(st.blob_path(c.1.as_str()).as_str()) is Some(text) {
+                units = Some(units_of(text.as_str()))
+            }
+        }
+        match units {
+            None => rv.set("crates", Value.Null),
+            Some(list) => {
+                var all = Value.array()
+                var (local, from_registry, host) = (List[String].new(), List[String].new(), List[String].new())
+                // Each library as `name version`, once.
+                var libs = List[(String, String)].new()
+                for u in list {
+                    var uv = Value.object()
+                    uv.set("kind", Value.str(u.kind.as_str()))
+                    uv.set("name", Value.str(u.name.as_str()))
+                    uv.set("version", Value.str(u.version.as_str()))
+                    uv.set("source", Value.str(u.source.as_str()))
+                    all.push(take uv)
+                    if u.kind.as_str() != "lib" {
+                        host.push("{u.kind} {u.name}")
+                        continue
+                    }
+                    const id = "{u.name} {u.version}"
+                    if u.source.as_str() == "registry" {
+                        from_registry.push(id.clone())
+                        registry.push((u.name.clone(), u.version.clone()))
+                    } else if u.source.as_str() == "generated" {
+                        generated.push(u.name.clone())
+                    } else {
+                        local.push(id.clone())
+                    }
+                    libs.push((u.name.clone(), u.version.clone()))
+                }
+                var duplicated = Value.array()
+                var reported = List[String].new()
+                for l in libs {
+                    if has(reported[..], l.0.as_str()) {
+                        continue
+                    }
+                    var vs = List[String].new()
+                    for m in libs {
+                        if m.0 == l.0 && !has(vs[..], m.1.as_str()) {
+                            vs.push(m.1.clone())
+                        }
+                    }
+                    if vs.len() > 1 {
+                        var dv = Value.object()
+                        dv.set("name", Value.str(l.0.as_str()))
+                        dv.set("versions", names(vs[..]))
+                        duplicated.push(take dv)
+                        reported.push(l.0.clone())
+                    }
+                }
+                rv.set("crates", take all)
+                rv.set("local", names(local[..]))
+                rv.set("registry", names(from_registry[..]))
+                rv.set("generated", names(generated[..]))
+                rv.set("host_code", names(host[..]))
+                rv.set("duplicated", take duplicated)
+            },
+        }
+        rust = rv
+    }
+    v.set("rust", take rust)
+
+    // No adapter code is generated yet: the boundary is hand-written
+    // `extern "C"`. The generated package that joins several Cargo
+    // packages holds only `extern crate` lines.
+    var glue = Value.object()
+    glue.set("projected_bytes", Value.Int(0))
+    glue.set("generated_packages", names(generated[..]))
+    v.set("glue", take glue)
+
+    for s in steps {
+        if str_of(s, "kind").as_str() != "link" {
+            continue
+        }
+        var lv = Value.object()
+        lv.set("outcome", Value.str(str_of(s, "outcome").as_str()))
+        lv.set("program_bytes", Value.Int(output_bytes(s) as! i64))
+        const objects = tally(steps, "cc-compile")
+        lv.set("object_bytes", Value.Int(int_of(objects, "bytes") as! i64))
+        lv.set("library_bytes", Value.Int(library_bytes as! i64))
+        lv.set("cpu_ns", Value.Int(int_of(s, "cpu_ns") as! i64))
+        v.set("link", take lv)
+    }
+
+    // Each blob once, though several actions may name it.
+    var seen = List[String].new()
+    var store_bytes: u64 = 0
+    for s in steps {
+        if s.get("outputs") is Some(os) && os.as_array() is Some(list) {
+            for o in list {
+                const d = str_of(o, "blob")
+                if !has(seen[..], d.as_str()) {
+                    store_bytes += int_of(o, "size")
+                    seen.push(take d)
+                }
+            }
+        }
+    }
+    var scratch: u64 = 0
+    match scan_scratch(st) {
+        Ok(areas) => for a in areas {
+            if a.0.as_str().starts_with("cargo-") {
+                scratch += a.1
+            }
+        },
+        Err(e) => return Err("{e}"),
+    }
+    var home: u64 = 0
+    for r in registry {
+        home += cargo_home_bytes(cargo_home, r.0.as_str(), r.1.as_str())
+    }
+    var dv = Value.object()
+    dv.set("store_bytes", Value.Int(store_bytes as! i64))
+    dv.set("cargo_scratch_bytes", Value.Int(scratch as! i64))
+    dv.set("cargo_home_bytes", Value.Int(home as! i64))
+    v.set("disk", take dv)
+    Ok(v)
+}
+
+fn fs_read(path: str) -> String? {
+    match fs.read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(_) => None,
+    }
+}
+
+fn plural(n: u64, one: str, many: str) -> String {
+    if n == 1 { "1 {one}" } else { "{n} {many}" }
+}
+
+fn seconds(ns: u64) -> String {
+    const ms = ns / 1_000_000
+    const frac = ms % 1000
+    const pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "{ms / 1000}.{pad}{frac}s"
+}
+
+fn listed(v: Value, key: str) -> String {
+    var out = List[String].new()
+    if v.get(key) is Some(a) && a.as_array() is Some(list) {
+        for x in list {
+            out.push(x.as_str().unwrap_or("").to_string())
+        }
+    }
+    if out.is_empty() { "none".to_string() } else { out.join(", ") }
+}
+
+/// The ledger as text, for `program`.
+pub fn ledger_text(v: Value, program: str) -> String {
+    const profile = str_of(v, "profile")
+    var out = String.new()
+    if v.get("failed") is Some(f) && !f.is_null() {
+        const message = str_of(f, "message")
+        var first = String.new()
+        for line in message.as_str().lines() {
+            first = line.to_string()
+            break
+        }
+        const status = int_of(f, "status")
+        out.push_str("ledger     {program}, {profile}: the last build failed, with status {status}: {first}\n".as_str())
+        return out
+    }
+    out.push_str("ledger     {program}, {profile}: the last build succeeded\n".as_str())
+    if v.get("native") is Some(n) {
+        if n.get("emit_c") is Some(e) {
+            const (count, built, bytes, cpu) = (plural(int_of(e, "actions"), "action", "actions"), int_of(e, "built"), int_of(e, "bytes"), seconds(int_of(e, "cpu_ns")))
+            out.push_str("native     emit-c: {count}, {built} built, {bytes} bytes of C, CPU {cpu}\n".as_str())
+        }
+        if n.get("cc_compile") is Some(c) {
+            const (count, built, bytes, cpu) = (plural(int_of(c, "actions"), "action", "actions"), int_of(c, "built"), int_of(c, "bytes"), seconds(int_of(c, "cpu_ns")))
+            out.push_str("           cc-compile: {count}, {built} built, {bytes} bytes of objects, CPU {cpu}\n".as_str())
+        }
+    }
+    var rust_shown = false
+    if v.get("rust") is Some(r) && !r.is_null() {
+        rust_shown = true
+        const (label, outcome, bytes, cpu) = (str_of(r, "label"), str_of(r, "outcome"), int_of(r, "library_bytes"), seconds(int_of(r, "cpu_ns")))
+        out.push_str("rust       {label}: cargo {outcome}, a {bytes}-byte library, CPU {cpu}\n".as_str())
+        if r.get("crates") is Some(c) && c.is_null() {
+            out.push_str("           which crates: not known, as the result is no longer in the store\n")
+        } else {
+            const (local, registry, host) = (listed(r, "local"), listed(r, "registry"), listed(r, "host_code"))
+            // What Cargo compiled, including crates that only build scripts
+            // use; a build log cannot tell those apart.
+            out.push_str("           compiled, local: {local}\n".as_str())
+            out.push_str("           compiled, from a registry: {registry}\n".as_str())
+            out.push_str("           host code: {host}\n".as_str())
+            var dups = List[String].new()
+            if r.get("duplicated") is Some(d) && d.as_array() is Some(list) {
+                for e in list {
+                    const (name, versions) = (str_of(e, "name"), listed(e, "versions"))
+                    dups.push("{name} ({versions})")
+                }
+            }
+            const shown = if dups.is_empty() { "none".to_string() } else { dups.join(", ") }
+            out.push_str("           duplicated: {shown}\n".as_str())
+        }
+    }
+    if !rust_shown {
+        out.push_str("rust       none\n")
+    }
+    if v.get("glue") is Some(g) {
+        const generated = listed(g, "generated_packages")
+        out.push_str("glue       no projected adapters, as the boundary is hand-written `extern \"C\"`; generated packages: {generated}\n".as_str())
+    }
+    if v.get("link") is Some(l) {
+        const (outcome, program_bytes, objects, library, cpu) = (str_of(l, "outcome"), int_of(l, "program_bytes"), int_of(l, "object_bytes"), int_of(l, "library_bytes"), seconds(int_of(l, "cpu_ns")))
+        out.push_str("link       {outcome}: a {program_bytes}-byte program from {objects} bytes of objects and a {library}-byte Rust library, CPU {cpu}\n".as_str())
+    }
+    if v.get("disk") is Some(d) {
+        const (store_bytes, scratch, home) = (int_of(d, "store_bytes"), int_of(d, "cargo_scratch_bytes"), int_of(d, "cargo_home_bytes"))
+        out.push_str("disk       {store_bytes} bytes in the store for this build's results\n".as_str())
+        out.push_str("           {scratch} bytes of Cargo working files in the store, shared by every program\n".as_str())
+        out.push_str("           {home} bytes in Cargo's home for these registry crates, outside the store's limit\n".as_str())
+    }
+    out
+}

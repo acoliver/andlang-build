@@ -98,7 +98,9 @@ replacing any previous view by rename. Across filesystems it is cloned,
 then copied; a copy is reported because its bytes belong to the worktree.
 `build.json` beside it records the store, every action's key, outcome
 and output blobs, and how the view was made. `andlang-build explain`
-prints it.
+prints it. A build that fails replaces it with a trace that holds only
+`failed`, its status and message, so nothing describes a program the
+build did not make.
 
 Each action carries three offsets from the start of the build (schema 2):
 

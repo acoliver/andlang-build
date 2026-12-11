@@ -9,7 +9,7 @@
 # this script exists to find. ONLY=LABEL runs one control.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
-files="pkgs/build/src/cargo.and pkgs/build/src/archive.and cmd/andlang-build/src/main.and"
+files="pkgs/build/src/cargo.and pkgs/build/src/archive.and pkgs/build/src/ledger.and cmd/andlang-build/src/main.and"
 for rel in $files; do
     cp "$root/$rel" "/tmp/control-$(basename "$rel").good"
 done
@@ -105,6 +105,12 @@ control_in cmd/andlang-build/src/main.and jobserver-not-shared \
 control_in cmd/andlang-build/src/main.and jobserver-ignored \
     'Some(t) => Jobs.Shared(t.makeflags()),' \
     'Some(_) => Jobs.Own(parallel),'
+control_in pkgs/build/src/ledger.and duplicate-not-reported \
+    '                    if vs.len() > 1 {' \
+    '                    if false {'
+control_in cmd/andlang-build/src/main.and failure-not-traced \
+    'trace.set("failed", take fv)' \
+    'const _ = fv'
 
 for rel in $files; do
     cmp "/tmp/control-$(basename "$rel").good" "$root/$rel" && echo "$rel restored"

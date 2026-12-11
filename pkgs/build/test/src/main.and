@@ -1,0 +1,43 @@
+// Unit tests of the build package's parsers of other tools' output, which
+// this program does not control.
+import build.cargo.{package_of}
+
+fn main() {}
+
+fn check(id: str, name: str, version: str, source: str) {
+    const (n, v, s) = package_of(id)
+    assert_eq(n, name.to_string())
+    assert_eq(v, version.to_string())
+    assert_eq(s, source.to_string())
+}
+
+@test
+fn registry_package_id() {
+    check("registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.4", "memchr", "2.8.4", "registry")
+}
+
+@test
+fn path_package_id_with_its_name() {
+    check("path+file:///tmp/store/src/9f2c#extra@0.1.0", "extra", "0.1.0", "path")
+}
+
+@test
+fn path_package_id_named_by_its_directory() {
+    // Cargo leaves the name out when it is the directory's name.
+    check("path+file:///tmp/app/rust/glue#0.1.0", "glue", "0.1.0", "path")
+}
+
+@test
+fn git_package_id() {
+    check("git+https://github.com/a/b?rev=1234#b@1.2.3", "b", "1.2.3", "git")
+}
+
+@test
+fn older_package_id() {
+    check("memchr 2.8.4 (registry+https://github.com/rust-lang/crates.io-index)", "memchr", "2.8.4", "registry")
+}
+
+@test
+fn unreadable_package_id() {
+    check("something else", "something else", "", "unknown")
+}
