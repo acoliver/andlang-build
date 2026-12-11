@@ -1,0 +1,70 @@
+// Running a program this build has just made.
+//
+// On macOS the kernel sometimes refuses to start a newly written
+// executable: the first run ends with SIGKILL before it prints anything,
+// and the system log says `ASP: Security policy would not allow process:
+// PID, PATH`. The same file then runs (docs/notes/macos-exec-kills.md).
+// Such a run is tried once more, with a note. A run killed for any other
+// reason, such as memory or a signal from a user, has no such line in the
+// log and is reported as it ended.
+
+import std.env
+import std.fs
+import sys.proc.{Command, Exit}
+import sys.time.{sleep_ns}
+
+const SIGKILL: i32 = 9
+
+/// Whether `log`, the output of `log show`, says the kernel refused to
+/// start process `pid`.
+pub fn names_refusal(log: str, pid: i32) -> bool {
+    // The comma keeps pid 4601 from matching a line about 46018.
+    log.contains("ASP: Security policy would not allow process: {pid},".as_str())
+}
+
+/// Whether macOS's system log says the kernel refused to start process
+/// `pid`. `scratch` is a directory for the log's output.
+fn refused_by_macos(pid: i32, scratch: str) -> bool {
+    if env.target_os().as_str() != "macos" {
+        return false
+    }
+    const out = "{scratch}/system-log.txt"
+    const predicate = "eventMessage BEGINSWITH \"ASP: Security policy would not allow process: {pid},\""
+    // The line can reach the log just after the process is reaped.
+    for attempt in 0..2 {
+        if attempt > 0 {
+            sleep_ns(1_000_000_000)
+        }
+        const ran = Command.new("/usr/bin/log").arg("show").arg("--last").arg("5m").arg("--style").arg("compact").arg("--predicate").arg(predicate.as_str())
+            .stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status()
+        if ran is Ok(e) && e.success() {
+            const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+            if names_refusal(text.as_str(), pid) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs `cmd`, a program this build made; if macOS refused to start it,
+/// says so and runs it once more. `what` names it in the note.
+pub fn status_of_new(cmd: Command, what: str, scratch: str) -> Result[Exit, String] {
+    var child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err("cannot run {what}: {e}"),
+    }
+    const pid = child.id()
+    const exit = match child.wait() {
+        Ok(e) => e,
+        Err(e) => return Err("cannot wait for {what}: {e}"),
+    }
+    if exit.signal == Some(SIGKILL) && refused_by_macos(pid, scratch) {
+        eprintln("note: macOS refused to start {what} (the system log has \"Security policy would not allow process: {pid}\"); running it again")
+        return match cmd.status() {
+            Ok(e) => Ok(e),
+            Err(e) => Err("cannot run {what}: {e}"),
+        }
+    }
+    Ok(exit)
+}

@@ -35,6 +35,7 @@ import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
 import build.ledger.{ledger, ledger_text}
+import build.launch.{status_of_new}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -822,7 +823,8 @@ fn run(o: Options) -> i32 {
         Ok(e) => e,
         Err(status) => return status,
     }
-    match Command.new(exe.as_str()).args(o.run_args[..]).status() {
+    const scratch = parent_dir(exe.as_str())
+    match status_of_new(Command.new(exe.as_str()).args(o.run_args[..]), exe.as_str(), scratch.as_str()) {
         Ok(e) => match e.code {
             Some(c) => c,
             None => match e.signal {
@@ -831,7 +833,7 @@ fn run(o: Options) -> i32 {
             },
         },
         Err(e) => {
-            eprintln("andlang-build: cannot run {exe}: {e}")
+            eprintln("andlang-build: {e}")
             2
         },
     }

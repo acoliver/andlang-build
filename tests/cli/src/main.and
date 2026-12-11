@@ -13,7 +13,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir}
 import json.{Value, parse}
 
 struct Ran {
@@ -239,6 +239,14 @@ fn main() {
     const wrong = via(c, strs(["build", "-o", "x"][..])[..], package.as_str(), null)
     expect(mut failed, wrong.status == "exit status 2" && wrong.err.as_str().contains("andlang-build: unknown option `-o`"), "in a package, a compiler option without a file is the build tool's usage error")
     expect(mut failed, r.status == "exit status 0" && r.out == "pkg 2\n", "run with no file runs it, with the arguments after --")
+    // A program that kills itself before printing: run once, its status
+    // passed on, with no note. Only a refusal the system log names is run
+    // again (build.launch).
+    const runs = "{s}/killed-runs"
+    fs.create_dir_all(runs.as_str()).unwrap()
+    const k = via(c, strs(["run", "--", runs.as_str()][..])[..], "{s}/killed".as_str(), null)
+    const ran = read_dir(runs.as_str()).unwrap().len()
+    expect(mut failed, k.status == "exit status 137" && ran == 1 && !k.err.as_str().contains("refused to start"), "a program killed by SIGKILL is run once, and run exits 137, as a shell would (ran {ran} times, {k.status})")
     // Tests through the store: the same report and status as the
     // compiler's own `test` on the package, with and without a filter.
     const tpkg = "{s}/tpkg"

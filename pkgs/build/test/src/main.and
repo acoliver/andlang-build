@@ -1,6 +1,7 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
 import build.cargo.{package_of}
+import build.launch.{names_refusal}
 
 fn main() {}
 
@@ -40,4 +41,26 @@ fn older_package_id() {
 @test
 fn unreadable_package_id() {
     check("something else", "something else", "", "unknown")
+}
+
+// The line `log show --style compact` printed on macOS 26.4 when the
+// kernel refused tests/cli's freshly built test program, 2026-12-11.
+const REFUSED: str = "2026-12-11 00:07:28.365 Df kernel[0:10a02112] (AppleSystemPolicy) ASP: Security policy would not allow process: 41500, /private/var/folders/qd/962lhrjj0232rjykgg3lgmrw0000gn/T/andlang-cli.zmCQgy/scratch/tpkg/target/andl/debug-test/3f5272b711fa068ee37d8c756a405a84c23b16d028f69c29cb0bd2c1ba17b951.x\n"
+
+@test
+fn a_refusal_names_its_process() {
+    assert(names_refusal(REFUSED, 41500))
+}
+
+@test
+fn a_refusal_of_another_process_does_not_count() {
+    // 4150 is a prefix of 41500.
+    assert(!names_refusal(REFUSED, 4150))
+    assert(!names_refusal(REFUSED, 41501))
+}
+
+@test
+fn no_refusal_in_an_empty_log() {
+    assert(!names_refusal("", 41500))
+    assert(!names_refusal("Timestamp               Ty Process[PID:TID]\n", 41500))
 }

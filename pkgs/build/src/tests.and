@@ -7,6 +7,7 @@
 
 import std.fs
 import sys.proc.{Command, Exit}
+import self.launch.{status_of_new}
 
 const PANIC_STATUS: i32 = 101
 const SHOULD_PANIC: str = " should_panic"
@@ -29,10 +30,7 @@ fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
     if arg is Some(a) {
         cmd = cmd.arg(a)
     }
-    const exit = match cmd.stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
-        Ok(e) => e,
-        Err(e) => return Err("cannot run `{exe}`: {e}"),
-    }
+    const exit = status_of_new(cmd.stdout_to(out.as_str()).stderr_to(err.as_str()), "`{exe}`".as_str(), scratch)?
     const stdout = fs.read_to_string(out.as_str()).unwrap_or(String.new())
     const stderr = fs.read_to_string(err.as_str()).unwrap_or(String.new())
     Ok(Ran { exit, stdout, stderr })
