@@ -164,6 +164,26 @@ pub struct Command {
     own_group: bool
 }
 
+fn without_set(list: [(String, String)], name: str) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for kv in list {
+        if kv.0.as_str() != name {
+            out.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    out
+}
+
+fn without_name(list: [String], name: str) -> List[String] {
+    var out = List[String].new()
+    for n in list {
+        if n.as_str() != name {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
 impl Command {
     /// Runs `program`, found on PATH if it has no `/`.
     pub fn new(program: str) -> Command {
@@ -202,14 +222,21 @@ impl Command {
         c
     }
 
+    /// Sets `name` for the child. Setting it again replaces the value, and
+    /// a later `env_remove` removes it.
     pub fn env(take self, name: str, value: str) -> Command {
         var c = self
+        c.env_set = without_set(c.env_set[..], name)
+        c.env_removed = without_name(c.env_removed[..], name)
         c.env_set.push((name.to_string(), value.to_string()))
         c
     }
 
+    /// Removes `name` from the child's environment, including a value set
+    /// earlier with `env`; a later `env` sets it again.
     pub fn env_remove(take self, name: str) -> Command {
         var c = self
+        c.env_set = without_set(c.env_set[..], name)
         c.env_removed.push(name.to_string())
         c
     }

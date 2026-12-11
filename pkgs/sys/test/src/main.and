@@ -289,6 +289,11 @@ fn environment_is_explicit() {
     assert_eq(text_of(out.as_str()), "1:unset\n")
     sh("test -n \"$HOME\" && echo \"set:$B\" || echo \"unset:$B\"").env_remove("HOME").env("B", "x=y").stdout_to(out.as_str()).status().unwrap()
     assert_eq(text_of(out.as_str()), "unset:x=y\n")
+    // The last word on a name wins, as in Rust's Command. Two entries for
+    // one name must not reach the child: sh reads the last, andlang-build's
+    // getenv read the first.
+    sh("echo \"[$C][${{D-gone}}][$E]\"").env("C", "first").env("C", "second").env("D", "x").env_remove("D").env_remove("E").env("E", "back").stdout_to(out.as_str()).status().unwrap()
+    assert_eq(text_of(out.as_str()), "[second][gone][back]\n")
     var has_path = false
     for e in environment() {
         if e.as_str().starts_with("PATH=") {
