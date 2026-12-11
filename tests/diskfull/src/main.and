@@ -14,7 +14,8 @@ import std.env
 import std.fs
 import std.process
 import sys.fs.{available_space, read_dir, remove_dir_all, remove_file, write_bytes}
-import sys.proc.{Command}
+import sys.proc.{Command, Child}
+import sys.time.{sleep_ns}
 
 fn expect(mut failed: u64, ok: bool, what: str) {
     if ok {
@@ -170,6 +171,75 @@ fn main() {
     const v9 = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
     expect(mut failed, v9.as_str().contains("0 did not match"), "every stored blob matches its digest")
     remove_dir_all(filler.as_str()).unwrap()
+
+    // Many builds at once on the nearly full volume, while `cache gc`
+    // runs in a loop: each either succeeds, or fails saying the disk is
+    // full, nothing stored is damaged, and with room again all succeed.
+    step += 1
+    const MANY: usize = 8
+    println("{step}. {MANY} divergent builds at once, 2 MiB free, a 1 MiB reserve, `cache gc` in a loop")
+    var apps = List[String].new()
+    var i: usize = 0
+    while i < MANY {
+        const tree = "{scratch}/many-{i}"
+        const _ = Command.new("/bin/cp").arg("-R").arg(app).arg(tree.as_str()).status().unwrap()
+        const _ = remove_dir_all("{tree}/target".as_str())
+        fs.write_file("{tree}/lib/src/lib.and".as_str(), lib_source(700 + i as! i64).as_str()).unwrap()
+        apps.push(take tree)
+        i += 1
+    }
+    fill(filler.as_str(), 2 * 1024 * 1024)
+    const stop = "{scratch}/stop-gc"
+    const _ = fs.remove_file(stop.as_str())
+    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --grace-seconds 0 > /dev/null 2>&1; printf . >> \"$3\"; done"
+    const gc_count = "{scratch}/gc.count"
+    fs.write_file(gc_count.as_str(), "").unwrap()
+    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(tool).arg(gc_count.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("ANDLANG_CACHE_MIN_FREE_BYTES", "1048576").stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
+    var children = List[Child].new()
+    i = 0
+    while i < MANY {
+        children.push(Command.new(tool).arg("build").arg(apps[i].as_str()).env("ANDLANG_CACHE_DIR", store.as_str())
+            .env("ANDLANG_CACHE_MIN_FREE_BYTES", "1048576").env("ANDLANG_CACHE_GRACE_SECONDS", "0")
+            .stdout_to("/dev/null").stderr_to("{apps[i]}.stderr".as_str()).spawn().unwrap())
+        i += 1
+    }
+    var succeeded = 0
+    var full = 0
+    var other = 0
+    i = 0
+    while i < MANY {
+        const e = children[i].wait().unwrap()
+        const err = fs.read_to_string("{apps[i]}.stderr".as_str()).unwrap()
+        if e.success() {
+            succeeded += 1
+        } else if err.as_str().contains("No space left") || err.as_str().contains("os error 28") {
+            full += 1
+        } else {
+            other += 1
+            println("  build {i} failed otherwise ({e}): {err}")
+        }
+        i += 1
+    }
+    fs.write_file(stop.as_str(), "").unwrap()
+    const _ = gc.wait().unwrap()
+    const collections = fs.read_to_string(gc_count.as_str()).unwrap().as_str().trim().len()
+    println("  {succeeded} succeeded, {full} failed for lack of space, {other} failed otherwise; {collections} collections ran meanwhile")
+    expect(mut failed, other == 0 && collections > 0, "every failure was a full disk, while collection ran")
+    const v10 = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
+    expect(mut failed, v10.as_str().contains("0 did not match"), "every stored blob matches its digest")
+    remove_dir_all(filler.as_str()).unwrap()
+    var all_good = true
+    i = 0
+    while i < MANY {
+        const again = build(tool, store.as_str(), apps[i].as_str(), scratch.as_str())
+        const out = "{scratch}/run.stdout"
+        Command.new("{apps[i]}/target/andl/debug/app".as_str()).stdout_to(out.as_str()).status().unwrap()
+        all_good = all_good && again.ok && fs.read_to_string(out.as_str()).unwrap().as_str().trim() == "answer {701 + i as! i64}"
+        i += 1
+    }
+    expect(mut failed, all_good, "with room again every build succeeds and prints its own answer")
+    expect(mut failed, read_dir("{store}/v1/tmp".as_str()).unwrap().is_empty(), "no staging files were left behind")
 
     if failed == 0 {
         println("\nall expectations met")

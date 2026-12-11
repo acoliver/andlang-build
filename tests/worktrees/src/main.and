@@ -74,6 +74,9 @@ struct Built {
     keys: List[String]
     blobs: List[String]
     ms: i64
+    /// When each tool this build ran started and ended, in wall-clock
+    /// nanoseconds; a stored result ran no tool.
+    tools: List[(i64, i64)]
 }
 
 fn field(v: Value, k: str) -> String {
@@ -82,7 +85,7 @@ fn field(v: Value, k: str) -> String {
 }
 
 fn read_build(dir: str, exit: Exit, err: str) -> Built {
-    var b = Built { ok: exit.success(), outcomes: List.new(), keys: List.new(), blobs: List.new(), ms: 0 }
+    var b = Built { ok: exit.success(), outcomes: List.new(), keys: List.new(), blobs: List.new(), ms: 0, tools: List.new() }
     const stderr = fs.read_to_string(err).unwrap()
     if !b.ok {
         println("  build in {dir} failed ({exit}):\n{stderr}")
@@ -91,9 +94,16 @@ fn read_build(dir: str, exit: Exit, err: str) -> Built {
     const text = fs.read_to_string("{dir}/target/andl/debug/build.json".as_str()).unwrap()
     const trace = parse(text.as_str()).unwrap()
     const total = trace.get("total_ns").unwrap()
-    b.ms = total.as_i64().unwrap() / 1_000_000
+    const total_ns = total.as_i64().unwrap()
+    b.ms = total_ns / 1_000_000
+    const finished = trace.get("finished_ns").unwrap()
+    const started = finished.as_i64().unwrap() - total_ns
     const steps_v = trace.get("steps").unwrap()
     for s in steps_v.as_array().unwrap() {
+        if field(s, "outcome").as_str() == "built" {
+            const (begin, end) = (s.get("begin_ns").unwrap(), s.get("end_ns").unwrap())
+            b.tools.push((started + begin.as_i64().unwrap(), started + end.as_i64().unwrap()))
+        }
         b.outcomes.push(field(s, "outcome"))
         b.keys.push(field(s, "key"))
         const outs_v = s.get("outputs").unwrap()
@@ -186,6 +196,41 @@ fn count(r: Round, step: usize, outcome: str) -> usize {
         }
     }
     n
+}
+
+/// The most tools, of every build in `r`, running at one instant, and how
+/// many builds ran a tool while another build's tool was running.
+fn overlap(r: Round) -> (usize, usize) {
+    var most: usize = 0
+    var overlapped: usize = 0
+    var i: usize = 0
+    while i < r.builds.len() {
+        var with_other = false
+        for t in r.builds[i].tools {
+            // Tools running when this one started, this one included.
+            var at = 0
+            var j: usize = 0
+            while j < r.builds.len() {
+                for u in r.builds[j].tools {
+                    if u.0 <= t.0 && t.0 < u.1 {
+                        at += 1
+                        if j != i {
+                            with_other = true
+                        }
+                    }
+                }
+                j += 1
+            }
+            if at > most {
+                most = at
+            }
+        }
+        if with_other {
+            overlapped += 1
+        }
+        i += 1
+    }
+    (most, overlapped)
 }
 
 fn all_ok(r: Round) -> bool {
@@ -461,6 +506,10 @@ fn main() {
     expect(mut k, all_ok(r4) && count(r4, 0, "built") == n && count(r4, 1, "built") == n && count(r4, 2, "built") == n, "each worktree built its own change")
     expect(mut k, outputs_are(c, dirs[..], answers[..]), "each worktree prints its own answer")
     expect(mut k, blobs_in(store.as_str()) == before4 + 3 * n, "three new blobs per distinct change")
+    // Independent work proceeds together: no build waits for another's.
+    const (most4, overlapped4) = overlap(r4)
+    println("  at most {most4} tools ran at once; {overlapped4} of {n} builds ran a tool while another build's was running")
+    expect(mut k, most4 >= 2 && overlapped4 >= n / 2, "independent builds made progress at the same time")
     const settled4 = physical(measured[..])
     println("  settled {settled4 / 1024} KiB, {(settled4 - settled1) / n as u64 / 1024} KiB per divergent worktree")
     record(mut k, "divergent", r4, settled4)
@@ -590,6 +639,30 @@ fn main() {
     expect(mut k, runs == 2 * n as! i64, "one compile and one link per worktree")
     expect(mut k, most <= 4, "never more than 4 compilers at once across all {n} builds")
     record(mut k, "divergent_jobs_4", r9, physical(measured[..]))
+
+    println("10. Overlapping dependency versions: three versions of json among the {n} worktrees")
+    // Every worktree has the same library and program; worktree i uses
+    // json version i % 3. Three distinct graphs, each built once.
+    const json_text = fs.read_to_string("{c.repo}/json/src/lib.and".as_str()).unwrap()
+    const before10 = blobs_in(store.as_str())
+    i = 0
+    while i < n {
+        const v = i % 3
+        write("{dirs[i]}/lib/src/lib.and".as_str(), lib_source(600).as_str())
+        write("{dirs[i]}/json/andlang.toml".as_str(), "[package]\nname = \"json\"\nversion = \"0.{v + 1}.0\"\nedition = \"2027\"\n".as_str())
+        write("{dirs[i]}/json/src/lib.and".as_str(), "{json_text}\n/// Which version of the package this is.\npub fn package_version() -> i64 {{ {v + 1} }}\n".as_str())
+        answers[i] = 601
+        i += 1
+    }
+    const r10 = round(c, dirs[..], shared[..], measured[..])
+    println("  {describe(r10)}")
+    const distinct = if n < 3 { n } else { 3 }
+    expect(mut k, all_ok(r10) && count(r10, 0, "built") == distinct && count(r10, 0, "waited") + count(r10, 0, "hit") == n - distinct, "one production per version: {distinct} built, the rest waited for them")
+    expect(mut k, count(r10, 1, "built") <= distinct && count(r10, 2, "built") <= distinct, "and at most one compile and link per version")
+    expect(mut k, outputs_are(c, dirs[..], answers[..]), "every worktree prints answer 601")
+    const added10 = blobs_in(store.as_str()) - before10
+    expect(mut k, added10 <= 7 * distinct, "storage grows with the versions, not the worktrees: {added10} new blobs for {distinct} versions and {n} worktrees")
+    record(mut k, "dependency_versions", r10, physical(measured[..]))
 
     if args.len() == 4 {
         var out = Value.object()

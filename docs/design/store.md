@@ -417,3 +417,27 @@ truncation.
 Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
 worktrees (tests/worktrees), a crash of the whole machine, and Windows.
 
+## 20 worktrees (`tests/worktrees`, `tests/diskfull`)
+
+Acceptance test 3 of #20. `tests/worktrees` starts 20 Git worktrees of one
+repository at a barrier, against one store, sampling the bytes of the
+store and the views every 20 ms while they run (the peak). It covers
+identical, divergent and overlapping changes, a store per worktree for
+comparison, builds while `cache gc` evicts in a loop, a kill, a
+corruption and a job limit. Two rounds were added:
+
+- **Independent progress:** in the divergent round, each build's tools are
+  placed on one clock from its trace. At most 16 tools ran at once, and
+  all 20 builds ran a tool while another build's was running.
+- **Overlapping dependency versions:** worktree i uses version `0.(i % 3 +
+  1).0` of the json package. emit-c ran 3 times and the other 17 builds
+  waited for those; 3 new blobs were stored, for 3 versions and 20
+  worktrees. The three versions make the same C here, so one compile and
+  one link served all of them.
+
+`tests/diskfull` adds a round of 8 divergent builds at once on its 32 MiB
+volume, filled to 2 MiB free with a 1 MiB reserve, while `cache gc` runs
+in a loop: in one run all 8 succeeded with 33 collections meanwhile. Any
+failure must be a full disk, every blob must verify, and with room again
+every build succeeds.
+
