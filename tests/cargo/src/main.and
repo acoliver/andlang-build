@@ -91,6 +91,49 @@ fn field(v: Value, k: str) -> String {
     f.as_str().unwrap().to_string()
 }
 
+/// `build`, with `name` set to `value` for andlang-build.
+fn build_env(c: Ctx, app: str, store: str, name: str, value: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+        .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str()).env(name, value)
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    read_built(app, exit.code.unwrap_or(-1), read(err.as_str()).as_str())
+}
+
+/// The blob of the cargo step's library in `b`.
+fn library_of(b: Built) -> String {
+    var i: usize = 0
+    while i < b.kinds.len() {
+        if b.kinds[i].as_str() == "cargo" {
+            return b.blobs[i].clone()
+        }
+        i += 1
+    }
+    String.new()
+}
+
+/// The oldest macOS the objects of `glue` in the stored library `blob`
+/// were built for, from `otool`.
+fn glue_minos(c: Ctx, store: str, blob: str) -> String {
+    const dir = "{c.work}/ar-{blob[0..12]}"
+    fs.create_dir_all(dir.as_str()).unwrap()
+    const _ = Command.new("ar").arg("x").arg("{store}/v1/blobs/{blob[0..2]}/{blob}".as_str()).current_dir(dir.as_str())
+        .env("PATH", c.path.as_str()).stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    for name in read_dir(dir.as_str()).unwrap() {
+        if name.as_str().starts_with("glue-") {
+            const out = "{c.work}/otool.out"
+            const _ = Command.new("otool").arg("-l").arg("{dir}/{name}".as_str()).env("PATH", c.path.as_str())
+                .stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+            for line in read(out.as_str()).as_str().lines() {
+                if line.trim().starts_with("minos ") {
+                    return line.trim()[6..line.trim().len()].to_string()
+                }
+            }
+        }
+    }
+    String.new()
+}
+
 fn build(c: Ctx, app: str, store: str) -> Built {
     const err = "{c.work}/build.stderr"
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
@@ -954,6 +997,20 @@ fn main() {
         }
     }
     remove_file("{work}/count-crates".as_str()).unwrap()
+
+    if env.target_os().as_str() == "macos" {
+        println("11g. The C tools' environment reaches Cargo, and its key")
+        // reg_c's library, built without MACOSX_DEPLOYMENT_TARGET, then with
+        // it: a new library whose objects say so, then the old one again.
+        const g0 = build(c, reg_c.as_str(), store.as_str())
+        const g1 = build_env(c, reg_c.as_str(), store.as_str(), "MACOSX_DEPLOYMENT_TARGET", "12.0")
+        const g2 = build(c, reg_c.as_str(), store.as_str())
+        const (lib0, lib1, lib2) = (library_of(g0), library_of(g1), library_of(g2))
+        const minos1 = glue_minos(c, store.as_str(), lib1.as_str())
+        const minos0 = glue_minos(c, store.as_str(), lib0.as_str())
+        expect(mut failed, g1.status == 0 && lib1 != lib0 && minos1 == "12.0" && minos0 != "12.0", "MACOSX_DEPLOYMENT_TARGET=12.0 builds a new Rust library for macOS 12.0 (it was {minos0}, now {minos1})")
+        expect(mut failed, g2.status == 0 && lib2 == lib0 && g2.stderr.as_str().contains("cargo      hit"), "without it, the first library again, from the store ({summary(g2)})")
+    }
 
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"

@@ -46,7 +46,7 @@ pub const CC_KEYED: [str; 11] = [
 ]
 
 /// The values of `CC_KEYED` set in this process, in the list's order.
-fn keyed_environment() -> List[(String, String)] {
+pub fn keyed_environment() -> List[(String, String)] {
     var out = List[(String, String)].new()
     for name in CC_KEYED {
         if env.get(name) is Some(v) {

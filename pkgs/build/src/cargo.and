@@ -59,6 +59,7 @@ import sha256.{Sha256, digest, digest_str, hex}
 import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
+import self.toolchain.{keyed_environment}
 import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
@@ -97,7 +98,49 @@ fn with_env(take cmd: Command) -> Command {
             c = c.env(name, v.as_str())
         }
     }
+    // What changes the C tools' output changes rustc's and build scripts'
+    // too (the `cc` crate reads CPATH and the SDK; rustc reads
+    // MACOSX_DEPLOYMENT_TARGET), so Cargo gets those, and its key records
+    // them (`keyed`).
+    for kv in keyed_environment() {
+        c = c.env(kv.0.as_str(), kv.1.as_str())
+    }
     c
+}
+
+/// The target directory Cargo uses for `toolchain` and the C tools'
+/// environment. Cargo decides what is fresh from its own records, which do
+/// not include variables such as MACOSX_DEPLOYMENT_TARGET: in a shared
+/// directory it would reuse objects built without them. With none set the
+/// name is the toolchain's alone, as before.
+fn area_for(toolchain: str) -> String {
+    const set = keyed_environment()
+    if set.is_empty() {
+        return "cargo-{toolchain[0..12]}"
+    }
+    var text = String.new()
+    for kv in set {
+        text.push_str("{kv.0}={kv.1}\n".as_str())
+    }
+    const d = hex(digest_str(text.as_str())[..])
+    "cargo-{toolchain[0..12]}-{d[0..12]}"
+}
+
+/// `v` with the C tools' environment as `env`, when any of it is set, so
+/// that keys made without any are unchanged.
+fn keyed(mut v: Value) {
+    const set = keyed_environment()
+    if set.is_empty() {
+        return
+    }
+    var ev = Value.array()
+    for kv in set {
+        var pair = Value.array()
+        pair.push(Value.str(kv.0.as_str()))
+        pair.push(Value.str(kv.1.as_str()))
+        ev.push(take pair)
+    }
+    v.set("env", take ev)
 }
 
 // ------------------------------------------------------------ the program
@@ -393,6 +436,7 @@ fn cargo_inputs(toolchain: str, release: bool, features: [String], inputs: Input
     v.set("features", take fv)
     v.set("files", take files)
     v.set("above", take above)
+    keyed(mut v)
     v.to_json()
 }
 
@@ -944,7 +988,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     }
     // One Cargo at a time in the shared target directory. The area is
     // taken before any job slot, so a build waiting for it holds none.
-    const area_name = "cargo-{toolchain.as_str()[0..12]}"
+    const area_name = area_for(toolchain.as_str())
     const area_lock = match st.lock_area(area_name.as_str()) {
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
@@ -1220,6 +1264,7 @@ fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [
     v.set("toolchain", Value.str(toolchain))
     v.set("release", Value.Bool(release))
     v.set("members", take ds)
+    keyed(mut v)
     v.to_json()
 }
 
@@ -1649,7 +1694,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             Err(e) => return Err(usage(take e)),
         }
     }
-    const area_name = "cargo-{toolchain.as_str()[0..12]}"
+    const area_name = area_for(toolchain.as_str())
     const area_lock = match st.lock_area(area_name.as_str()) {
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),

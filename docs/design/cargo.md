@@ -62,11 +62,21 @@ Like the other actions, the key holds what the tool reads and no paths.
 | The package | Every file in its directory, by content, except `target` and `.git`. This includes `Cargo.lock`, which pins registry crates by checksum |
 | Cargo settings | Config files in the directories above the package and in Cargo's home |
 | A workspace above | Any `Cargo.toml` in the directories above, since Cargo looks upward for a workspace |
+| The C tools' environment | The variables of `toolchain.CC_KEYED` that are set, such as `MACOSX_DEPLOYMENT_TARGET`, `SDKROOT` and `CPATH` (build-v0.md) |
 
 Cargo runs with a cleared environment. Only `PATH`, the tools' home
 directories, `RUSTUP_TOOLCHAIN`, proxy and certificate settings and `TMPDIR`
 pass through, plus `CARGO_INCREMENTAL=0`. So `RUSTFLAGS` or a `CARGO_*`
 variable in the caller's shell cannot change the result.
+
+The variables that change the C tools' output pass through too, since they
+change rustc's and build scripts' output the same way: rustc reads
+`MACOSX_DEPLOYMENT_TARGET`, and the `cc` crate reads the SDK and `CPATH`.
+Each one set is in the key, and Cargo gets a target directory of its own
+for each such set of values. Cargo decides what is fresh from its own
+records, which leave these out, so in one shared directory it reused
+objects built for macOS 11.0 under a key that said 12.0. `tests/cargo`
+section 11g checks both on macOS.
 
 rustc is told to record the package directory as `.`. Two checkouts of the
 same source then produce byte-identical archives and share one stored
@@ -155,7 +165,7 @@ error, not a guess:
   compiled into several objects, are legitimately duplicated.
 
 `tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
-twenty-five of the safeguards from the source one at a time and reruns the checks; each
+twenty-seven of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
 ## Several Cargo packages in one program

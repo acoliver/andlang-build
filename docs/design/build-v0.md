@@ -44,9 +44,8 @@ Known limits:
 
 - **`PATH`** is not in the key. A different `ld` found on `PATH` beside the
   same `cc` is not noticed.
-- **Cargo** runs with its own list of variables (`cargo.md`), which does
-  not include these. A Rust library is built for the default deployment
-  target even when the link sets another.
+- **Cargo** gets these too, in its key and in a target directory per set
+  of values (`cargo.md`).
 - **A variable not in the list** that a C tool needs is not passed. Such a
   build fails, or ignores the variable, and is never silently mixed with
   another.

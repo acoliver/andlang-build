@@ -108,6 +108,20 @@ control_in cmd/andlang-build/src/main.and jobserver-ignored \
 control foreign-target-not-refused \
     'if targets.len() == 1 && targets[0] == host {' \
     'if true {'
+control cc-environment-not-keyed \
+    '    const set = keyed_environment()
+    if set.is_empty() {
+        return
+    }' \
+    '    const set = keyed_environment()
+    if true {
+        return
+    }'
+control area-shared-across-environments \
+    '    if set.is_empty() {
+        return "cargo-{toolchain[0..12]}"' \
+    '    if true {
+        return "cargo-{toolchain[0..12]}"'
 control_in pkgs/build/src/ledger.and duplicate-not-reported \
     '                    if vs.len() > 1 {' \
     '                    if false {'
