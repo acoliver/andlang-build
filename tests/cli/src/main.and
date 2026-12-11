@@ -364,7 +364,9 @@ fn main() {
     const cc_runs_it = fs.exists("{ld_dir}/ran".as_str()).unwrap()
     const e9 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, other_ld[..])
     const relinked = e9.err.as_str().contains("link       built")
-    expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it})")
+    // The linker the link key recorded, to show when this fails.
+    const recorded = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it}); {recorded.out}{e9.err}")
 
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
