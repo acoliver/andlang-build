@@ -127,3 +127,9 @@ fn a_failed_build_is_reported() {
     const failed = parse("{{\"failed\":{{\"status\":1,\"message\":\"src/main.and:3:1: error\\nmore\"}},\"steps\":[]}}").unwrap()
     assert_eq(explain_text(failed, None, "release"), "release: the last build failed, with status 1: src/main.and:3:1: error\n")
 }
+
+@test
+fn an_added_environment_names_each_variable() {
+    assert_eq(diff("{{\"cc\":\"x\"}}", "{{\"cc\":\"x\",\"env\":[[\"MACOSX_DEPLOYMENT_TARGET\",\"12.0\"],[\"SDKROOT\",\"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform\"]]}}"), "env MACOSX_DEPLOYMENT_TARGET: added, 12.0; env SDKROOT: added")
+    assert_eq(diff("{{\"env\":[[\"CPATH\",\"/opt/inc\"]]}}", "{{}}"), "env CPATH: removed, /opt/inc")
+}

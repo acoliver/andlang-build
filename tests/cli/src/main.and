@@ -327,6 +327,32 @@ fn main() {
     expect(mut failed, lx.status == "exit status 0" && lx.out.as_str().starts_with("ledger     explained, debug: the last build succeeded\n"), "andlang ledger reaches the build tool too ({lx.out}{lx.err})")
     expect(mut failed, e5.status == "exit status 0" && x5.out.as_str().starts_with("release: 3 actions, 3 built, with no earlier build of this variant kept\n") && xj.out.as_str().starts_with("{{\"schema\":2") && xj.out.as_str().contains("\"inputs\":{{"), "the release build has its own history, and --json prints the trace with each step's inputs")
 
+    // The C tools get a cleared environment: a variable that changes
+    // their output is part of their keys, and any other does not reach
+    // them. Same flags as e4, so only the environment differs.
+    var with_cpath = List[(String, String)].new()
+    with_cpath.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    with_cpath.push(("CPATH".to_string(), "/opt/no-such-include".to_string()))
+    const e6 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, with_cpath[..])
+    const x6 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, e6.status == "exit status 0" && x6.out.as_str().contains("  emit-c: hit, from the store\n") && x6.out.as_str().contains("  cc-compile unit-0000.c: built\n    env CPATH: added, /opt/no-such-include\n"), "CPATH, which changes what the C compiler reads, rebuilds C and is named ({x6.out})")
+    var unrelated = List[(String, String)].new()
+    unrelated.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    unrelated.push(("ANDLANG_UNRELATED_VARIABLE".to_string(), "1".to_string()))
+    const e7 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, unrelated[..])
+    expect(mut failed, e7.status == "exit status 0" && e7.err.as_str().contains("cc-compile hit") && e7.err.as_str().contains("link       hit"), "a variable that cannot reach the C tools leaves every result a hit")
+    if env.target_os().as_str() == "macos" {
+        // The case that was wrong: the store returned a program linked for
+        // the default macOS as one linked with this set.
+        var deployment = List[(String, String)].new()
+        deployment.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+        deployment.push(("MACOSX_DEPLOYMENT_TARGET".to_string(), "12.0".to_string()))
+        const e8 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, deployment[..])
+        const x8 = run(c, c.andlang.as_str(), strs(["explain"][..])[..], ex.as_str(), null, own[..])
+        const minos = run(c, "otool", strs(["-l", "{ex}/target/andl/debug/explained".as_str()][..])[..], ex.as_str(), null, [][..])
+        expect(mut failed, e8.status == "exit status 0" && x8.out.as_str().contains("  link: built\n") && x8.out.as_str().contains("env MACOSX_DEPLOYMENT_TARGET: added, 12.0") && minos.out.as_str().contains("minos 12.0"), "MACOSX_DEPLOYMENT_TARGET=12.0 links a new program, for macOS 12.0 ({x8.out})")
+    }
+
     println("3. Where tools come from")
     const lib = "{prefix}/lib/andlang"
     write("{lib}/andlang-hello".as_str(), TOOL)

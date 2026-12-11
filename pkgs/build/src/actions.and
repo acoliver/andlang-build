@@ -32,7 +32,7 @@ import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
 import self.graph.{Graph, key_input, load, first_change}
-import self.toolchain.{Toolchain, CcFamily}
+import self.toolchain.{Toolchain, CcFamily, with_cc_environment}
 import sys.dirs.{canonical}
 
 /// Bump when the meaning of a key's inputs changes.
@@ -556,7 +556,7 @@ pub struct Job {
     tool: String?
 }
 
-fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, args: [String]) -> String {
+fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, args: [String], environment: [(String, String)]) -> String {
     var iv = Value.array()
     for i in inputs {
         var pair = Value.array()
@@ -574,6 +574,17 @@ fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, args: [
     v.set("inputs", take iv)
     v.set("cc", Value.str(tool_identity))
     v.set("args", take av)
+    // Only when set, so that keys made without any are unchanged.
+    if !environment.is_empty() {
+        var ev = Value.array()
+        for kv in environment {
+            var pair = Value.array()
+            pair.push(Value.str(kv.0.as_str()))
+            pair.push(Value.str(kv.1.as_str()))
+            ev.push(take pair)
+        }
+        v.set("env", take ev)
+    }
     v.to_json()
 }
 
@@ -596,7 +607,7 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     args.push(unit.to_string())
     args.push("-o".to_string())
     args.push(obj.clone())
-    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), args[..], tc.cc_env[..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
@@ -617,7 +628,7 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -
     for f in ldflags {
         args.push(f.clone())
     }
-    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), args[..])
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), args[..], tc.cc_env[..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program".to_string(), true))
@@ -635,7 +646,7 @@ pub const DSYM_DWARF: str = "Contents/Resources/DWARF/program"
 /// in. This runs dsymutil on the program beside its objects, collecting
 /// the debug information into a bundle a debugger finds beside the
 /// program from anywhere.
-pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: str) -> Job {
+pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: str, environment: [(String, String)]) -> Job {
     var inputs = List[(String, String)].new()
     for o in objects {
         inputs.push((o.0.clone(), o.1.clone()))
@@ -645,7 +656,7 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     for a in ["program", "-o", "program.dSYM"] {
         args.push(a.to_string())
     }
-    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, args[..])
+    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, args[..], environment)
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))
@@ -681,10 +692,10 @@ fn spawn_in(work: str, j: Job, tc: Toolchain, pins: str) -> Result[Child, Failur
             Err(e) => return Err(store_error(e)),
         }
     }
-    var cmd = Command.new(match j.tool {
+    var cmd = with_cc_environment(Command.new(match j.tool {
         Some(t) => t.as_str(),
         None => tc.cc[0].as_str(),
-    }).current_dir(work)
+    }), tc.cc_env[..]).current_dir(work)
     if j.tool is None {
         var k: usize = 1
         while k < tc.cc.len() {

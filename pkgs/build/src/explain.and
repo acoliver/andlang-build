@@ -69,6 +69,24 @@ fn label_at(path: str, v: Value, i: usize) -> String {
     "{path} {i}"
 }
 
+/// `v` added or removed at `path`: each pair by name if it is a list of
+/// named pairs, so that `env MACOSX_DEPLOYMENT_TARGET: added, 12.0`
+/// names the variable.
+fn whole(path: str, v: Value, what: str, mut out: List[String]) {
+    if is_pairs(v) {
+        for e in v.as_array().unwrap() {
+            const pair = e.as_array().unwrap()
+            const name = pair[0].as_str().unwrap()
+            match shown(pair[1]) {
+                Some(value) => out.push("{path} {name}: {what}, {value}"),
+                None => out.push("{path} {name}: {what}"),
+            }
+        }
+        return
+    }
+    out.push("{path}: {what}")
+}
+
 /// What differs between `a` and `b`, two keys' inputs, one line each.
 pub fn differences(path: str, a: Value, b: Value, mut out: List[String]) {
     if a.to_json() == b.to_json() {
@@ -99,13 +117,13 @@ pub fn differences(path: str, a: Value, b: Value, mut out: List[String]) {
             const inner = if path.is_empty() { m.key.clone() } else { "{path} {m.key}" }
             match b.get(m.key.as_str()) {
                 Some(now) => differences(inner.as_str(), m.value, now, mut out),
-                None => out.push("{inner}: removed"),
+                None => whole(inner.as_str(), m.value, "removed", mut out),
             }
         }
         for m in mb {
             if a.get(m.key.as_str()) is None {
                 const inner = if path.is_empty() { m.key.clone() } else { "{path} {m.key}" }
-                out.push("{inner}: added")
+                whole(inner.as_str(), m.value, "added", mut out)
             }
         }
         return

@@ -628,7 +628,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
             Err(e) => return Err(Failure { message: e, status: 2 }),
         }
         var dsyms = List[Job].new()
-        dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str()))
+        dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str(), tc.cc_env[..]))
         var bundled = run_jobs(mut st, dsyms[..], tc, 1, pins, origin, mut tokens)?
         const d = bundled.pop().unwrap()
         show_step(d)

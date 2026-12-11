@@ -18,6 +18,59 @@ import sys.time.{Instant}
 
 pub copy enum CcFamily { Clang, Gcc, Other }
 
+// The C compiler, the linker and dsymutil run with a cleared environment,
+// so that a variable no key records cannot change what they produce. A
+// variable in CC_KEYED changes their output, and is passed, when set, and
+// recorded in every key their output depends on. One in CC_PASSED is
+// passed but not recorded: they need it to run, and it does not change
+// their output.
+//
+// MACOSX_DEPLOYMENT_TARGET is why: before this, a program linked with it
+// set to 12.0 was taken from the store as the one linked without it.
+
+/// Passed to the C tools, and not part of any key.
+const CC_PASSED: [str; 3] = ["PATH", "HOME", "TMPDIR"]
+
+/// Passed to the C tools when set, and part of their keys.
+pub const CC_KEYED: [str; 11] = [
+    // Apple: which SDK and developer directory, and the oldest macOS the
+    // program is built for.
+    "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET",
+    // GCC and Clang: where headers and libraries are searched for, and
+    // where GCC finds its own programs.
+    "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+    // Which shared libraries the tools themselves load.
+    "LD_LIBRARY_PATH",
+    // Timestamps recorded in objects, and options Clang adds to every run.
+    "SOURCE_DATE_EPOCH", "CCC_OVERRIDE_OPTIONS",
+]
+
+/// The values of `CC_KEYED` set in this process, in the list's order.
+fn keyed_environment() -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for name in CC_KEYED {
+        if env.get(name) is Some(v) {
+            out.push((name.to_string(), v))
+        }
+    }
+    out
+}
+
+/// `cmd` with the environment the C tools get: CC_PASSED from this
+/// process, and `keyed`.
+pub fn with_cc_environment(take cmd: Command, keyed: [(String, String)]) -> Command {
+    var c = cmd.env_clear()
+    for name in CC_PASSED {
+        if env.get(name) is Some(v) {
+            c = c.env(name, v.as_str())
+        }
+    }
+    for kv in keyed {
+        c = c.env(kv.0.as_str(), kv.1.as_str())
+    }
+    c
+}
+
 pub struct Toolchain {
     pub compiler: String
     pub std_dir: String
@@ -28,6 +81,8 @@ pub struct Toolchain {
     pub compiler_identity: String
     /// Digest of the C compiler command and its `--version` output.
     pub cc_identity: String
+    /// The variables of `CC_KEYED` that are set, as the C tools get them.
+    pub cc_env: List[(String, String)]
     /// Which C compiler it is, from `--version`, so that its debug
     /// information can be made independent of the directory it ran in.
     pub cc_family: CcFamily
@@ -114,8 +169,8 @@ fn cc_words() -> List[String] {
 }
 
 /// The C compiler's identity: its command and what it says it is.
-fn cc_identity(cc: [String], scratch: str) -> Result[(String, CcFamily), String] {
-    var cmd = Command.new(cc[0].as_str())
+fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[(String, CcFamily), String] {
+    var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
     var i: usize = 1
     while i < cc.len() {
         cmd = cmd.arg(cc[i].as_str())
@@ -169,10 +224,11 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     timings[2] = clock.elapsed_ns()
     clock = Instant.now()
     const cc = cc_words()
-    const (cc_id, cc_family) = cc_identity(cc[..], scratch.as_str())?
+    const cc_env = keyed_environment()
+    const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_family, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, cc_family, timings })
 }
 
 /// `dsymutil`'s identity, for keying the debug-info bundles it makes on
