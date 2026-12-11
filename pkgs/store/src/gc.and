@@ -283,6 +283,23 @@ pub fn collect_if_due(s: Store, policy: Policy, interval_ns: i64, now_ns: i64) -
     Ok(Some(report?))
 }
 
+/// Whether evicting result `r` can free space now. A result whose every
+/// blob is also linked elsewhere frees nothing: by a worktree's view, or
+/// by a running build's pin while it waits for a later step. Evicting it
+/// would only make the next build redo it. A blob missing from the store
+/// makes the result useless, so that one goes.
+fn frees_space(r: ResultInfo, blobs: [BlobInfo]) -> bool {
+    for d in r.digests {
+        match find(blobs, d.as_str()) {
+            Some(i) => if !blobs[i].shared {
+                return true
+            },
+            None => return true,
+        }
+    }
+    r.digests.is_empty()
+}
+
 fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
@@ -340,7 +357,7 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
 
     var k: usize = 0
     while k < results.len() {
-        const evict = results[k].damaged || report.freed_bytes < need
+        const evict = results[k].damaged || (report.freed_bytes < need && frees_space(results[k], blobs[..]))
         if evict {
             if results[k].damaged {
                 report.damaged.push(results[k].key.clone())

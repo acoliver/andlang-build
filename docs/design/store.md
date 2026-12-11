@@ -101,7 +101,13 @@ directory once, so every process in a build uses the same path.
   period.
 - **What goes.** Damaged results always. Then results by least recent use
   until enough bytes are freed, with each blob removed once no remaining
-  result names it. Blobs no result names (left by a producer that died
+  result names it. A result whose every blob is also linked elsewhere is
+  skipped, because evicting it frees nothing: a worktree's view links it,
+  or a running build has pinned it while it waits for a later step. With
+  20 checkouts queued behind one Cargo, each build's Andlang result was
+  otherwise the oldest in the store and was evicted while every build was
+  still using it (`tests/cargo` section 14d). Once the last link is gone,
+  such a result is evicted like any other. Blobs no result names (left by a producer that died
   before publishing) and staging files go once older than the grace period.
 - **Safety.** Collection holds `gc.lock` exclusively. A build holds it
   shared only for short steps, never while compiling: looking a result up

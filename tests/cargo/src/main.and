@@ -691,7 +691,9 @@ fn main() {
     const after = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
     expect(mut failed, collected.as_str().contains("bytes of scratch") && after == 0, "collection over the limit removes it ({after} bytes left)")
     const b8 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
+    // The link result stays: B's view still links its program, so
+    // evicting it would free nothing.
+    expect(mut failed, summary(b8) == "emit-c=built cargo=built cc-compile=built link=hit" && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again except the program B's view still links: commas: 3 ({summary(b8)})")
     expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
 
     println("14. {MANY} checkouts with the Rust dependency, built together against one store")

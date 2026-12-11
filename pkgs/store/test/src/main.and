@@ -295,13 +295,20 @@ fn gc_spares_young_blobs_and_counts_shared_ones() {
     assert(st.has_blob(orphan.as_str()))
     assert(r1.before.shared_bytes > 0)
 
-    // Without one, the orphan goes; evicting the viewed result removes the
-    // store's name but frees nothing while the view still links it.
+    // Without one, the orphan goes. The viewed result stays: evicting it
+    // would free nothing while the view still links its blob.
     const r2 = collect(st, policy(1), false, wall_ns()).unwrap()
     assert(!st.has_blob(orphan.as_str()))
-    assert(!st.has_blob(kept.as_str()))
-    assert(r2.still_linked_bytes > 0)
+    assert(st.has_blob(kept.as_str()))
+    assert(st.lookup(key("viewed").as_str()).unwrap() is .Hit(_))
+    assert_eq(r2.still_linked_bytes, 0)
     assert_eq(metadata(view.as_str()).unwrap().len, 10006)
+
+    // Once the view is gone, it is evicted like any other.
+    remove_file(view.as_str()).unwrap()
+    const r3 = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(!st.has_blob(kept.as_str()))
+    assert(r3.freed_bytes > 0)
     remove_dir_all(root.as_str()).unwrap()
 }
 
