@@ -341,6 +341,31 @@ fn main() {
     unrelated.push(("ANDLANG_UNRELATED_VARIABLE".to_string(), "1".to_string()))
     const e7 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, unrelated[..])
     expect(mut failed, e7.status == "exit status 0" && e7.err.as_str().contains("cc-compile hit") && e7.err.as_str().contains("link       hit"), "a variable that cannot reach the C tools leaves every result a hit")
+    // Another `ld` first on PATH: the program must be linked again exactly
+    // when the C compiler runs that one (GCC finds `ld` on PATH; Apple's
+    // clang names its own by full path), and never taken from the store
+    // as one linked by another linker.
+    const ld_dir = "{s}/other-ld"
+    fs.create_dir_all(ld_dir.as_str()).unwrap()
+    const real_ld = "{s}/real-ld.path"
+    const _ = Command.new("/bin/sh").arg("-c").arg("command -v ld").stdout_to(real_ld.as_str()).stderr_to("/dev/null").status().unwrap()
+    const ld_path = fs.read_to_string(real_ld.as_str()).unwrap().as_str().trim().to_string()
+    write("{ld_dir}/ld".as_str(), "#!/bin/sh\necho ran > {ld_dir}/ran\nexec {ld_path} \"$@\"\n".as_str())
+    set_permissions("{ld_dir}/ld".as_str(), 0o755).unwrap()
+    var other_ld = List[(String, String)].new()
+    other_ld.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    const outer_path = env.get("PATH").unwrap()
+    other_ld.push(("PATH".to_string(), "{ld_dir}:{outer_path}"))
+    // Whether `cc` runs that ld, found by linking a C program with it
+    // directly, outside andlang-build.
+    write("{ld_dir}/probe.c".as_str(), "int main(void) {{ return 0; }}\n")
+    const _ = Command.new("cc").arg("probe.c").arg("-o").arg("probe").current_dir(ld_dir.as_str()).env("PATH", "{ld_dir}:{outer_path}".as_str())
+        .stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    const cc_runs_it = fs.exists("{ld_dir}/ran".as_str()).unwrap()
+    const e9 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, other_ld[..])
+    const relinked = e9.err.as_str().contains("link       built")
+    expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it})")
+
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
         // the default macOS as one linked with this set.

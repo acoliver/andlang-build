@@ -42,8 +42,14 @@ MACOSX_DEPLOYMENT_TARGET: added, 12.0`.
 
 Known limits:
 
-- **`PATH`** is not in the key. A different `ld` found on `PATH` beside the
-  same `cc` is not noticed.
+- **`PATH`** is not in the key as such. What it changes for a link is
+  which `ld` the C compiler runs: GCC looks it up on `PATH`, Apple's clang
+  uses its own by full path. The link key records that linker, by path
+  and digest (`ld` in the trace), from `cc -print-prog-name=ld`, which is
+  remembered in the store per C compiler, `PATH` and keyed variables. So a
+  different `ld` first on `PATH` relinks under GCC and changes nothing
+  under clang, as `tests/cli` checks against a direct `cc` link. Other
+  programs found on `PATH`, such as an assembler, are not recorded.
 - **Cargo** gets these too, in its key and in a target directory per set
   of values (`cargo.md`).
 - **A variable not in the list** that a C tool needs is not passed. Such a

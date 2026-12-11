@@ -603,10 +603,11 @@ fn main() {
     println("9. Divergent builds with ANDLANG_JOBS=4 and a C compiler that logs when it runs")
     // The wrapper appends `+` when a compile or link starts and `-` when it
     // ends; the most `+` lines outstanding at once is the concurrency.
-    // `cc --version`, which identifies the toolchain, is not counted.
+    // `cc --version` and `cc -print-prog-name=ld`, which identify the
+    // toolchain, are not counted.
     const log = "{work}/cc.log"
     const wrapper = "{work}/cc-logged"
-    fs.write_file(wrapper.as_str(), "#!/bin/sh\n[ \"$1\" = --version ] && exec cc --version\necho + >> {log}\ncc \"$@\"\nstatus=$?\necho - >> {log}\nexit $status\n".as_str()).unwrap()
+    fs.write_file(wrapper.as_str(), "#!/bin/sh\n[ \"$1\" = --version ] && exec cc --version\ncase \"$1\" in -print-*) exec cc \"$@\";; esac\necho + >> {log}\ncc \"$@\"\nstatus=$?\necho - >> {log}\nexit $status\n".as_str()).unwrap()
     set_permissions(wrapper.as_str(), 0o755).unwrap()
     fs.write_file(log.as_str(), "").unwrap()
     i = 0

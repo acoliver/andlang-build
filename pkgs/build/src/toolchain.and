@@ -45,6 +45,21 @@ pub const CC_KEYED: [str; 11] = [
     "SOURCE_DATE_EPOCH", "CCC_OVERRIDE_OPTIONS",
 ]
 
+/// The first file named `program` in the directories of PATH.
+pub fn find_on_path(program: str) -> String? {
+    const p = env.get("PATH")?
+    for d in p.as_str().split(":") {
+        if d.is_empty() {
+            continue
+        }
+        const candidate = "{d}/{program}"
+        if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
+            return Some(candidate)
+        }
+    }
+    None
+}
+
 /// The values of `CC_KEYED` set in this process, in the list's order.
 pub fn keyed_environment() -> List[(String, String)] {
     var out = List[(String, String)].new()
@@ -83,6 +98,9 @@ pub struct Toolchain {
     pub cc_identity: String
     /// The variables of `CC_KEYED` that are set, as the C tools get them.
     pub cc_env: List[(String, String)]
+    /// The linker the C compiler runs, by path and digest, for link keys:
+    /// another `ld` on PATH beside the same `cc` links differently.
+    pub ld_identity: String
     /// Which C compiler it is, from `--version`, so that its debug
     /// information can be made independent of the directory it ran in.
     pub cc_family: CcFamily
@@ -204,6 +222,62 @@ fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[
     Ok((hex(h.finish()[..]), family))
 }
 
+/// The linker `cc` runs: what `cc -print-prog-name=ld` names, found on
+/// PATH when it is a bare name, as GCC's driver does, and the digest of
+/// that file. Empty if the compiler cannot say, as with a wrapper script
+/// that only handles compiling; the C compiler's identity then stands.
+fn linker_identity(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+    const name = linker_name(mut st, cc, cc_id, keyed, scratch)?
+    if name.is_empty() {
+        return Ok(String.new())
+    }
+    const file = if name.as_str().contains("/") {
+        name.clone()
+    } else {
+        match find_on_path(name.as_str()) {
+            Some(f) => f,
+            None => return Ok(name),
+        }
+    }
+    const d = tool_digest(mut st, file.as_str())?
+    Ok("{file} {d}")
+}
+
+/// What `cc -print-prog-name=ld` prints, remembered in the store under
+/// what decides it: the C compiler's identity, PATH and the keyed
+/// variables. Running it costs about as much as `cc --version`, on every
+/// build; the file it names is checked each time by `tool_digest`.
+fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+    const path = env.get("PATH").unwrap_or(String.new())
+    var basis = "linker-name\n{cc_id}\n{path}\n"
+    for kv in keyed {
+        basis.push_str("{kv.0}={kv.1}\n".as_str())
+    }
+    const memo = "{st.root()}/memo/{hex(digest_str(basis.as_str())[..])}"
+    if fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("ld:") {
+        return Ok(text.as_str()[3..text.len()].to_string())
+    }
+    var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
+    var i: usize = 1
+    while i < cc.len() {
+        cmd = cmd.arg(cc[i].as_str())
+        i += 1
+    }
+    const ran = cmd.arg("-print-prog-name=ld").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status()
+    const said = fs.read_to_string(scratch).unwrap_or(String.new())
+    const _ = remove_file(scratch)
+    const name = if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
+    match fs.create_dir_all("{st.root()}/memo".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {st.root()}/memo: {e}"),
+    }
+    const tmp = st.scratch_path(".memo")
+    match write_atomic_str(memo.as_str(), tmp.as_str(), "ld:{name}".as_str()) {
+        Ok(()) => Ok(name),
+        Err(e) => Err("{e}"),
+    }
+}
+
 /// The toolchain this process is configured with.
 pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const scratch = st.scratch_path(".cc-version")
@@ -226,9 +300,10 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const cc = cc_words()
     const cc_env = keyed_environment()
     const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
+    const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, cc_family, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, cc_family, timings })
 }
 
 /// `dsymutil`'s identity, for keying the debug-info bundles it makes on

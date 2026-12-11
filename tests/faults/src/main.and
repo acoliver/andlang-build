@@ -231,7 +231,7 @@ fn main() {
     // wrote must not become the program, and the next link must run.
     const ld = "{work}/cc-dies-linking"
     const marker = "{work}/die-once"
-    write(ld.as_str(), "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && exec cc \"$@\"; done\n[ \"$1\" = --version ] && exec cc --version\nif [ -f {marker} ]; then rm {marker}; printf 'half a program' > program; kill -9 $$; fi\nexec cc \"$@\"\n".as_str())
+    write(ld.as_str(), "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && exec cc \"$@\"; done\n[ \"$1\" = --version ] && exec cc --version\ncase \"$1\" in -print-*) exec cc \"$@\";; esac\nif [ -f {marker} ]; then rm {marker}; printf 'half a program' > program; kill -9 $$; fi\nexec cc \"$@\"\n".as_str())
     set_permissions(ld.as_str(), 0o755).unwrap()
     secret += 1
     write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())

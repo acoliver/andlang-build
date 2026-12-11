@@ -59,7 +59,7 @@ import sha256.{Sha256, digest, digest_str, hex}
 import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
-import self.toolchain.{keyed_environment}
+import self.toolchain.{keyed_environment, find_on_path}
 import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
@@ -442,19 +442,6 @@ fn cargo_inputs(toolchain: str, release: bool, features: [String], inputs: Input
 
 // -------------------------------------------------------------- toolchain
 
-fn find_on_path(program: str) -> String? {
-    const p = env.get("PATH")?
-    for d in p.as_str().split(":") {
-        if d.is_empty() {
-            continue
-        }
-        const candidate = "{d}/{program}"
-        if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
-            return Some(candidate)
-        }
-    }
-    None
-}
 
 /// A file's identity: a file with the same path, device, inode, size and
 /// modification time is taken to have the same contents, as for the other
