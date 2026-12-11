@@ -1,7 +1,7 @@
 # Rust dependencies built by Cargo
 
-Status: first version, for acoliver/andlang#21. One local Cargo package per
-program, on the host target. The code is `pkgs/build/src/cargo.and`, and
+Status: first version, for acoliver/andlang#21. Local Cargo packages, any
+number per program, on the host target. The code is `pkgs/build/src/cargo.and`, and
 `tests/cargo` checks everything this page claims.
 
 ## What a package writes
@@ -132,9 +132,6 @@ error, not a guess:
   Cargo exits. A difference fails the build, since the library may match
   neither version.
 - **No `Cargo.lock`.** Refused, with the command that makes one.
-- **Two Rust providers in one program.** Each Rust static library carries
-  its own copy of Rust's standard library, and two collide at link time.
-  They must be one Cargo package.
 - **A registry package named directly** (`package = "memchr"`). Not built
   yet; see below.
 - **A function defined twice.** If a function the program calls through
@@ -148,9 +145,57 @@ error, not a guess:
   called functions are checked, because weak definitions, such as inline C
   compiled into several objects, are legitimately duplicated.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes eleven
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes sixteen
 of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
+
+## Several Cargo packages in one program
+
+A program whose packages depend on more than one Cargo package gets one
+static library holding all of them. Two libraries would each carry Rust's
+standard library and collide at link time. Built together, the program has
+one copy of the standard library, and each registry crate is compiled once.
+A single Cargo package is built in place, as above.
+
+On a miss the build:
+
+1. **Copies each package** into the Cargo scratch area, under a directory
+   named by the digest of its features and files. An unchanged package keeps
+   its directory, so Cargo reuses what it compiled from it. Every file is
+   hashed again as it is copied and must match the key, so an edit during
+   the build fails it.
+2. **Writes a package `andlang-providers`** that depends on the copies by
+   path (`p0 = { package = "glue", path = ..., features = [...] }`) and does
+   nothing else.
+3. **Seeds its `Cargo.lock`** with every `[[package]]` entry of the
+   packages' own locks, then lets Cargo resolve from that. If any registry
+   crate a package locked is not in the result, the build fails and names
+   it: the program would otherwise link a version its package never locked.
+   Locks that pin different versions of one semver-compatible crate cannot
+   both be kept, so they must be brought to the same version.
+4. **Builds it** as in the single case, with
+   `RUSTFLAGS=--remap-path-prefix=<scratch>/src=/andlang-src` so every crate
+   records the same paths from any store. The library is checked for the
+   scratch path before it is stored.
+
+The key is the toolchain, the profile and each package's digest, in digest
+order, so it does not depend on where the packages are or which alias names
+them. Two aliases for byte-identical packages are one crate.
+
+Refused, because Cargo would ignore the setting without a word once the
+package is no longer the one it builds: a `.cargo/config` in or above one of
+the packages, and a `[profile]`, `[patch]` or `[replace]` section in one of
+their manifests. Each message says to move the setting or link one Cargo
+package. A Cargo configuration file above the store is refused too, since it
+would apply without being part of the key.
+
+`tests/cargo` section 11c covers this case. It builds `glue` and `extra`,
+both using `memchr`, into one program and checks its output. A second
+checkout is a hit with the same key. A private edit in `extra` rebuilds the
+library, adds one copy and keeps `glue`'s, and only that checkout's program
+changes; reverting the edit is a hit again. Two locks pinning different
+`memchr` versions are refused, as is a `[profile]` section. Two aliases for
+identical packages build as one.
 
 ## Cargo's working files
 
@@ -195,8 +240,8 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   boundary is hand-written on both sides.
 - **Local packages only.** `package = "name", version = "..."` needs a
   generated Cargo package and lock, which is not built.
-- **One provider per program.** Several need to be built together as one
-  Cargo graph so they share one copy of Rust's standard library.
+- **Copies of packages built together are kept** in the scratch area, one
+  per distinct version of each package, until collection removes the area.
 - **Host target only.**
 - **Tools named in Cargo config.** A `build.rustc`, wrapper or linker set in
   a config file is covered by the config's text, not by that tool's

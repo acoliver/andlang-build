@@ -6,7 +6,7 @@
 # fails. Each file is restored after its control and compared with the
 # original at the end. A control whose edit does not apply reports no
 # result. A safeguard with no failing check is untested, which is the thing
-# this script exists to find.
+# this script exists to find. ONLY=LABEL runs one control.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
 files="pkgs/build/src/cargo.and pkgs/build/src/archive.and cmd/andlang-build/src/main.and"
@@ -15,6 +15,9 @@ for rel in $files; do
 done
 
 control_in() { # file, label, text to replace (must occur once), replacement
+    if [ -n "${ONLY:-}" ] && [ "$ONLY" != "$2" ]; then
+        return
+    fi
     f="$root/$1"
     good="/tmp/control-$(basename "$1").good"
     cp "$good" "$f"
@@ -62,11 +65,26 @@ control warnings-not-replayed \
     'every_build: List.new(), warnings: String.new() })'
 
 control_in cmd/andlang-build/src/main.and called-twice-not-checked \
-    'check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), pr.alias.as_str())?' \
+    'check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), label.as_str())?' \
     'const _ = unit_blobs.len()'
 control_in pkgs/build/src/archive.and second-member-not-counted \
     '        if offsets.len() > 1 {' \
     '        if offsets.len() > 2 {'
+control pins-not-compared \
+    'if wanted.join("\n") != got.join("\n") {' \
+    'if false {'
+control together-remap-dropped \
+    'rustflags: "--remap-path-prefix={src}=/andlang-src",' \
+    'rustflags: String.new(),'
+control copy-not-named-by-content \
+    'const copied = "{src}/{m.digest.as_str()[0..16]}"' \
+    'const copied = "{src}/p{k}"'
+control profile-section-not-refused \
+    'if t.starts_with(section) {' \
+    'if false {'
+control identical-members-not-merged \
+    'if m.digest == d {' \
+    'if false {'
 
 for rel in $files; do
     cmp "/tmp/control-$(basename "$rel").good" "$root/$rel" && echo "$rel restored"

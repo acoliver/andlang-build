@@ -33,7 +33,7 @@ import build.toolchain.{detect}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
-import build.cargo.{program_provider, provide, ARCHIVE}
+import build.cargo.{program_providers, provide, provide_together, ARCHIVE}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -541,22 +541,27 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     // Cargo gets one job, the one this build may run without a token.
     var ldflags = u.ldflags.clone()
     var archive: (String, String)? = None
-    const provider = match program_provider(g) {
+    const providers = match program_providers(g) {
         Ok(p) => p,
         Err(e) => return Err(Failure { message: e, status: 2 }),
     }
-    if provider is Some(pr) {
+    if !providers.is_empty() {
         const cargo_jobs = if tokens is Some(_) { 1 } else { parallel }
-        var provided = provide(mut st, pr, p.release, cargo_jobs, pins, origin)?
+        var provided = if providers.len() == 1 {
+            provide(mut st, providers[0], p.release, cargo_jobs, pins, origin)?
+        } else {
+            provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin)?
+        }
+        const label = provided.step.label.clone()
         show_step(provided.step)
         // Stored with the library, so a build that reuses it shows them too.
         eprint(provided.warnings)
         if !provided.every_build.is_empty() {
             const reasons = provided.every_build.join(", ")
-            eprintln("note: Cargo runs on every build of `{pr.alias}`, because its library is not safe to keep for reuse: {reasons}")
+            eprintln("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}")
         }
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
-        check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), pr.alias.as_str())?
+        check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), label.as_str())?
         // What rustc says a link with the archive needs, in its order and
         // with its repeats, which it warns can matter on some platforms.
         for lib in provided.native_libs {

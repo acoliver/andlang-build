@@ -16,7 +16,7 @@
 import std.env
 import std.fs
 import std.process
-import sys.fs.{metadata, remove_dir_all, remove_file, set_permissions, symlink_to}
+import sys.fs.{metadata, read_dir, remove_dir_all, remove_file, set_permissions, symlink_to}
 import sys.proc.{Command, Child}
 import sys.time.{sleep_ns}
 import json.{Value, parse}
@@ -651,10 +651,14 @@ fn main() {
     write(lock.as_str(), lock_text.as_str())
     const manifest = "{b}/andlang.toml"
     const manifest_text = read(manifest.as_str())
+    // A second package, `other`, that is glue under another name: built
+    // together with glue, it defines `glue_count` a second time.
     copy_tree("{b}/rust/glue".as_str(), "{b}/rust/other".as_str())
+    edit("{b}/rust/other/Cargo.toml".as_str(), "name = \"glue\"", "name = \"other\"")
+    edit("{b}/rust/other/Cargo.lock".as_str(), "name = \"glue\"", "name = \"other\"")
     write(manifest.as_str(), "{manifest_text}other = {{ provider = \"cargo\", path = \"rust/other\" }}\n".as_str())
     const two = build(c, b.as_str(), store.as_str())
-    expect(mut failed, two.status == 2 && two.stderr.as_str().contains("has two Rust providers, `glue`") && two.stderr.as_str().contains("Combine them in one Cargo package"), "two Rust providers in one program: refused, saying why")
+    expect(mut failed, two.status == 2 && two.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue, other`"), "two Rust packages that export one function: refused, naming it ({summary(two)})")
     write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "package = \"memchr\", version = \"2\"").as_str())
     const registry = build(c, b.as_str(), store.as_str())
     expect(mut failed, registry.status == 2 && registry.stderr.as_str().contains("builds only local Cargo packages so far"), "a registry package named directly: refused, saying what is supported")
@@ -697,6 +701,93 @@ fn main() {
     const twice = build(c, dup.as_str(), store.as_str())
     expect(mut failed, twice.status == 2 && twice.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue`") && twice.stderr.as_str().contains("twin"), "refused, naming the symbol and both members: {summary(twice)}".as_str())
     expect(mut failed, fs.exists("{dup}/target/andl/debug/app".as_str()) is Ok(false), "and no program was written")
+
+    println("11c. Two Rust packages in one program are built together")
+    // rust/extra exports `extra_last` and uses memchr, as glue does.
+    const two_a = "{work}/two/a"
+    fs.create_dir_all("{work}/two".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), two_a.as_str())
+    copy_tree("{args[2]}/extra".as_str(), "{two_a}/rust/extra".as_str())
+    const two_manifest = "{two_a}/andlang.toml"
+    write(two_manifest.as_str(), "{read(two_manifest.as_str())}extra = {{ provider = \"cargo\", path = \"rust/extra\" }}\n".as_str())
+    const two_main = "{two_a}/src/main.and"
+    edit(two_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn extra_last(data: *u8, len: usize, needle: u8) -> usize\n")
+    edit(two_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const last = unsafe {{ extra_last(text.as_ptr(), text.len(), 0x2c) }}\n    println(\"{{label()}}: {{n}}, last at {{last}}\")")
+    const t1 = build(c, two_a.as_str(), store.as_str())
+    expect(mut failed, t1.status == 0 && t1.outcomes[at(t1, "cargo")].as_str() == "built" && run(c, two_a.as_str()) == "commas: 3, last at 5", "one cargo action builds both, and the program calls each: {summary(t1)}".as_str())
+    const lock_two = read("{two_a}/andlang.lock".as_str())
+    expect(mut failed, lock_two.as_str().contains("[cargo.\"rust/extra\"]") && lock_two.as_str().contains("[cargo.\"rust/glue\"]"), "andlang.lock holds both Cargo packages")
+    // Another checkout of the same sources: the library does not hold any
+    // checkout's path, or the store's, so it was stored and is reused.
+    const two_b = "{work}/two/b"
+    copy_tree(two_a.as_str(), two_b.as_str())
+    remove_dir_all("{two_b}/target".as_str()).unwrap()
+    const t2 = build(c, two_b.as_str(), store.as_str())
+    expect(mut failed, t2.status == 0 && t2.outcomes[at(t2, "cargo")].as_str() == "hit" && t2.keys[at(t2, "cargo")] == t1.keys[at(t1, "cargo")] && run(c, two_b.as_str()) == "commas: 3, last at 5", "the same sources in another directory: Cargo does not run ({summary(t2)})")
+    // A private edit in one package. The other keeps its copy in the
+    // store, so Cargo can reuse what it compiled from it.
+    var copies_before = List[String].new()
+    for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
+        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+            for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
+                if !d.as_str().starts_with("together-") {
+                    copies_before.push(d.clone())
+                }
+            }
+        }
+    }
+    edit("{two_b}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 0;", "const OFFSET: usize = 10;")
+    const t3 = build(c, two_b.as_str(), store.as_str())
+    var copies_after = List[String].new()
+    for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
+        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+            for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
+                if !d.as_str().starts_with("together-") {
+                    copies_after.push(d.clone())
+                }
+            }
+        }
+    }
+    var kept = 0
+    for d in copies_before {
+        for e in copies_after {
+            if d == e {
+                kept += 1
+            }
+        }
+    }
+    expect(mut failed, t3.status == 0 && t3.outcomes[at(t3, "cargo")].as_str() == "built" && run(c, two_b.as_str()) == "commas: 3, last at 15" && run(c, two_a.as_str()) == "commas: 3, last at 5", "a private edit in extra rebuilds the library, and only that checkout's program changes ({summary(t3)})")
+    expect(mut failed, copies_after.len() == copies_before.len() + 1 && kept == copies_before.len(), "the store gains one copy, of the edited package; the unchanged one keeps its copy ({copies_before.len()} before, {copies_after.len()} after)")
+    edit("{two_b}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 10;", "const OFFSET: usize = 0;")
+    const t4 = build(c, two_b.as_str(), store.as_str())
+    expect(mut failed, t4.status == 0 && t4.outcomes[at(t4, "cargo")].as_str() == "hit" && run(c, two_b.as_str()) == "commas: 3, last at 5", "reverting the edit is a hit on the first library ({summary(t4)})")
+    // A package whose Cargo.lock pins another version of a crate glue
+    // locks: Cargo keeps one, so the program would not get the crate one
+    // of them locked.
+    const two_c = "{work}/two/c"
+    copy_tree(two_a.as_str(), two_c.as_str())
+    remove_dir_all("{two_c}/target".as_str()).unwrap()
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "version = \"2.8.4\"", "version = \"2.7.4\"")
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3")
+    const t5 = build(c, two_c.as_str(), store.as_str())
+    expect(mut failed, t5.status == 2 && t5.stderr.as_str().contains("do not make one Cargo graph: Cargo could not keep memchr ") && t5.stderr.as_str().contains("cargo update -p NAME --precise VERSION"), "two locks pinning different memchr versions: refused, naming the one Cargo could not keep ({summary(t5)})")
+    // Cargo takes [profile] only from the package it builds, which is not
+    // extra once the two are built together.
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "version = \"2.7.4\"", "version = \"2.8.4\"")
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36")
+    const extra_manifest = "{two_c}/rust/extra/Cargo.toml"
+    write(extra_manifest.as_str(), "{read(extra_manifest.as_str())}\n[profile.release]\nopt-level = 1\n".as_str())
+    const t6 = build(c, two_c.as_str(), store.as_str())
+    expect(mut failed, t6.status == 2 && t6.stderr.as_str().contains("has a `[profile.release]` section"), "a [profile] section in one of them: refused, since it would be ignored ({summary(t6)})")
+    // Two aliases for byte-identical packages are one crate.
+    const two_d = "{work}/two/d"
+    copy_tree("{args[2]}/app".as_str(), two_d.as_str())
+    copy_tree("{two_d}/rust/glue".as_str(), "{two_d}/rust/same".as_str())
+    const same_manifest = "{two_d}/andlang.toml"
+    const same_text = read(same_manifest.as_str())
+    write(same_manifest.as_str(), "{same_text}same = {{ provider = \"cargo\", path = \"rust/same\" }}\n".as_str())
+    const t7 = build(c, two_d.as_str(), store.as_str())
+    expect(mut failed, t7.status == 0 && run(c, two_d.as_str()) == "commas: 3", "two aliases for identical packages: built once, as one ({summary(t7)})")
 
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
