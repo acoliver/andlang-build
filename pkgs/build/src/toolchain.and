@@ -222,25 +222,34 @@ fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[
     Ok((hex(h.finish()[..]), family))
 }
 
-/// The linker `cc` runs: what `cc -print-prog-name=ld` names, found on
-/// PATH when it is a bare name, as GCC's driver does, and the digest of
-/// that file. Empty if the compiler cannot say, as with a wrapper script
-/// that only handles compiling; the C compiler's identity then stands.
-fn linker_identity(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+/// The linker `cc` runs, by path and digest: what `cc -print-prog-name=ld`
+/// names, found on PATH when it is a bare name. GCC's collect2 does not
+/// always run that one: it looks for `ld` on PATH as well (on GitHub's
+/// Ubuntu runner it names `/usr/bin/x86_64-linux-gnu-ld` and runs the `ld`
+/// first on PATH), so for GCC the first `ld` on PATH is recorded too.
+/// Empty if the compiler cannot say, as with a wrapper script that only
+/// handles compiling; the C compiler's identity then stands.
+fn linker_identity(mut st: Store, cc: [String], cc_id: str, family: CcFamily, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+    var out = String.new()
     const name = linker_name(mut st, cc, cc_id, keyed, scratch)?
-    if name.is_empty() {
-        return Ok(String.new())
-    }
-    const file = if name.as_str().contains("/") {
-        name.clone()
-    } else {
-        match find_on_path(name.as_str()) {
-            Some(f) => f,
-            None => return Ok(name),
+    if !name.is_empty() {
+        const file = if name.as_str().contains("/") { Some(name.clone()) } else { find_on_path(name.as_str()) }
+        match file {
+            Some(f) => {
+                const d = tool_digest(mut st, f.as_str())?
+                out.push_str("{f} {d}".as_str())
+            },
+            None => out.push_str(name.as_str()),
         }
     }
-    const d = tool_digest(mut st, file.as_str())?
-    Ok("{file} {d}")
+    if family is .Gcc && find_on_path("ld") is Some(f) {
+        const d = tool_digest(mut st, f.as_str())?
+        if !out.is_empty() {
+            out.push_str("; ")
+        }
+        out.push_str("on PATH {f} {d}".as_str())
+    }
+    Ok(out)
 }
 
 /// What `cc -print-prog-name=ld` prints, remembered in the store under
@@ -300,7 +309,7 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const cc = cc_words()
     const cc_env = keyed_environment()
     const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
-    const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
+    const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_family, cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
     Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, cc_family, timings })

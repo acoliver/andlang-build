@@ -43,10 +43,13 @@ MACOSX_DEPLOYMENT_TARGET: added, 12.0`.
 Known limits:
 
 - **`PATH`** is not in the key as such. What it changes for a link is
-  which `ld` the C compiler runs: GCC looks it up on `PATH`, Apple's clang
-  uses its own by full path. The link key records that linker, by path
-  and digest (`ld` in the trace), from `cc -print-prog-name=ld`, which is
-  remembered in the store per C compiler, `PATH` and keyed variables. So a
+  which `ld` the C compiler runs: GCC's collect2 looks for it on `PATH`,
+  Apple's clang uses its own by full path. The link key records, by path
+  and digest (`ld` in the trace), the linker `cc -print-prog-name=ld`
+  names, which is remembered in the store per C compiler, `PATH` and keyed
+  variables, and for GCC also the first `ld` on `PATH`: on GitHub's Ubuntu
+  runner GCC names `/usr/bin/x86_64-linux-gnu-ld` and runs the `ld` on
+  `PATH`. So a
   different `ld` first on `PATH` relinks under GCC and changes nothing
   under clang, as `tests/cli` checks against a direct `cc` link. Other
   programs found on `PATH`, such as an assembler, are not recorded.
