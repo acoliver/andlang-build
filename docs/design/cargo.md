@@ -145,8 +145,8 @@ error, not a guess:
   called functions are checked, because weak definitions, such as inline C
   compiled into several objects, are legitimately duplicated.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes twenty
-of the safeguards from the source one at a time and reruns the checks; each
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
+twenty-two of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
 ## Several Cargo packages in one program
@@ -239,7 +239,17 @@ Cargo's target directory is a scratch area of the store,
 - **One Cargo at a time:** a build takes the area's lock before it takes any
   job slot, so a build waiting for the area holds no slot.
 - **Job slots:** Cargo gets `-j N`, where N is the number of slots this
-  build could take at that moment. Under a parent's jobserver N is 1.
+  build could take at that moment. Cargo makes a jobserver of N tokens
+  for the compiles it starts, and rustc's code generation threads and
+  build scripts using the `cc` crate draw on it too.
+- **A parent's jobserver** (under `make -jN`, or a Cargo build script) is
+  passed to Cargo in `CARGO_MAKEFLAGS`, and Cargo takes its jobs from it,
+  ignoring `-j`. This build runs nothing else while Cargo runs, so Cargo's
+  one job without a token is this build's. In `tests/cargo` section 11e,
+  with two tokens in a named pipe Cargo compiled `glue` and `extra` at once
+  in two builds in a row, so no token was lost. With none it compiled one
+  at a time, though the store had free slots. Before this, Cargo got `-j 1`
+  under a parent's jobserver.
 - **Counted and collected:** `cache status` reports scratch bytes. They
   count toward the store's limit, and collection removes scratch areas
   before it evicts any result, since Cargo can make them again. An area in
@@ -281,7 +291,8 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
 - **Tools named in Cargo config.** A `build.rustc`, wrapper or linker set in
   a config file is covered by the config's text, not by that tool's
   contents.
-- **No jobserver offered to Cargo.** Cargo is given `-j`, not a shared pool,
-  so rustc's own threads are not counted against the slots.
+- **Under a parent's jobserver, Cargo holds one store slot.** Its further
+  jobs count against the parent's tokens, not the store's slots, which
+  bound builds that share no parent.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.

@@ -99,6 +99,12 @@ control program-lock-not-compared \
 control missing-program-lock-not-refused \
     'Err(_) => if locked {' \
     'Err(_) => if false {'
+control_in cmd/andlang-build/src/main.and jobserver-not-shared \
+    'Some(t) => Jobs.Shared(t.makeflags()),' \
+    'Some(_) => Jobs.Own(1),'
+control_in cmd/andlang-build/src/main.and jobserver-ignored \
+    'Some(t) => Jobs.Shared(t.makeflags()),' \
+    'Some(_) => Jobs.Own(parallel),'
 
 for rel in $files; do
     cmp "/tmp/control-$(basename "$rel").good" "$root/$rel" && echo "$rel restored"

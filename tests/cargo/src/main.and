@@ -130,6 +130,23 @@ fn at(b: Built, kind: str) -> usize {
     panic("the build has no `{kind}` action: {b.stderr}")
 }
 
+/// The most `start` lines in `file` without a matching `end`.
+fn most_at_once(file: str) -> u64 {
+    var now: u64 = 0
+    var most: u64 = 0
+    for line in read(file).as_str().lines() {
+        if line == "start" {
+            now += 1
+            if now > most {
+                most = now
+            }
+        } else if line == "end" && now > 0 {
+            now -= 1
+        }
+    }
+    most
+}
+
 /// The outcomes as `emit-c=built cargo=hit ...`.
 fn summary(b: Built) -> String {
     if b.status != 0 {
@@ -376,8 +393,12 @@ fn main() {
         // `cargo rustc` holds the directory `cargo-running` while it runs,
         // so two at once in the shared target directory leave a line
         // `cargo overlap` in the log.
+        // With the file `count-crates` present, rustc for glue or extra
+        // waits a second and logs its start and end in `crates.log`, so
+        // the log shows how many Cargo ran at once.
+        const counted = if tool == "rustc" { "if [ -f {work}/count-crates ]; then\n  case \"$*\" in *\"--crate-name glue \"*|*\"--crate-name extra \"*)\n    echo start >> {work}/crates.log\n    sleep 1\n    {real} \"$@\"\n    rc=$?\n    echo end >> {work}/crates.log\n    exit $rc;;\n  esac\nfi\n" } else { String.new() }
         const hold = if tool == "cargo" { "if [ \"$1\" = rustc ]; then\n  mkdir {work}/cargo-running 2>/dev/null || echo 'cargo overlap' >> {log}\n  {real} \"$@\"\n  rc=$?\n  rmdir {work}/cargo-running 2>/dev/null\n  exit $rc\nfi\n" } else { String.new() }
-        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\n{hold}exec {real} \"$@\"\n".as_str())
+        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\n{counted}{hold}exec {real} \"$@\"\n".as_str())
         set_permissions(wrapper.as_str(), 0o755).unwrap()
     }
     const outer = env.get("PATH").unwrap()
@@ -840,6 +861,38 @@ fn main() {
     remove_dir_all("{reg_c}/target".as_str()).unwrap()
     const m2 = build(c, reg_c.as_str(), store.as_str())
     expect(mut failed, m2.status == 0 && m2.outcomes[at(m2, "cargo")].as_str() == "hit" && m2.keys[at(m2, "cargo")] == m1.keys[at(m1, "cargo")], "another checkout with the same andlang.cargo.lock: Cargo does not run ({summary(m2)})")
+
+    println("11e. Cargo shares a parent's jobserver")
+    // glue and extra both wait only for memchr, so Cargo can compile them
+    // at once if it has two jobs. Each run uses a new store, so Cargo
+    // builds everything.
+    const js = "{work}/js"
+    fs.create_dir_all(js.as_str()).unwrap()
+    const js_app = "{js}/app"
+    copy_tree(two_a.as_str(), js_app.as_str())
+    remove_dir_all("{js_app}/target".as_str()).unwrap()
+    write("{work}/count-crates".as_str(), "")
+    for (tokens, label) in [("||", "two"), ("", "none")] {
+        const fifo = "{js}/tokens-{label}"
+        // Two runs in a row: a token lost in the first shows in the second.
+        const script = "mkfifo {fifo} && exec 7<>{fifo} && printf '{tokens}' >&7 && for r in 1 2; do rm -rf {js}/store-{label}-$r {js_app}/target {work}/crates.log; ANDLANG_CACHE_DIR={js}/store-{label}-$r {c.tool} build {js_app} >/dev/null 2>{js}/err-{label}-$r || exit 1; cp {work}/crates.log {js}/crates-{label}-$r; done"
+        const ran = Command.new("/bin/sh").arg("-c").arg(script.as_str())
+            .env("PATH", c.path.as_str()).env("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:{fifo}".as_str())
+            .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("{js}/sh-{label}".as_str()).status().unwrap()
+        const first = if ran.success() { most_at_once("{js}/crates-{label}-1".as_str()) } else { 0 }
+        const second = if ran.success() { most_at_once("{js}/crates-{label}-2".as_str()) } else { 0 }
+        if label == "two" {
+            expect(mut failed, ran.success() && first == 2 && second == 2, "with two tokens in a named pipe, Cargo compiles glue and extra at once, in two builds in a row, so no token is lost (saw {first} and {second})")
+        } else {
+            expect(mut failed, ran.success() && first == 1 && second == 1, "with no token in the pipe, Cargo compiles one at a time: it keeps to the parent's limit, not the store's slots (saw {first} and {second})")
+        }
+        if !ran.success() {
+            const sh_err = read("{js}/sh-{label}".as_str())
+            const build_err = read("{js}/err-{label}-1".as_str())
+            println("    {sh_err}{build_err}")
+        }
+    }
+    remove_file("{work}/count-crates".as_str()).unwrap()
 
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"

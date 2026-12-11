@@ -748,9 +748,9 @@ fn check_self_contained(mut st: Store, pr: Provider) -> Result[String, String] {
 }
 
 /// The provider's static library: from the store, or by running Cargo.
-/// `max_jobs` bounds Cargo's `-j`; that many job slots are held while it
+/// `jobs` bounds Cargo's `-j`, and that many job slots are held while it
 /// runs, as many as are free.
-pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins: str, origin: Instant) -> Result[Provided, Failure] {
+pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str, origin: Instant) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
@@ -812,7 +812,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     }
     var slots = List[Slot].new()
     slots.push(wait_for_slot(st)?)
-    while slots.len() < max_jobs {
+    while slots.len() < jobs.count() {
         match st.try_slot(parallelism()) {
             Ok(Some(s)) => slots.push(take s),
             Ok(None) => break,
@@ -827,7 +827,10 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
         dir: pr.dir.clone(), label: pr.alias.clone(), who: "the Cargo package {pr.dir} (`{pr.alias}`)", features: pr.features.clone(),
         rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs),
     }
-    const made = run_cargo(mut st, plan, release, slots.len(), key.as_str(), area.as_str(), work.as_str(), pins)
+    const made = run_cargo(mut st, plan, release, match jobs {
+        .Own(_) => Jobs.Own(slots.len()),
+        .Shared(f) => Jobs.Shared(f.clone()),
+    }, key.as_str(), area.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
@@ -857,7 +860,24 @@ struct Plan {
     recheck: Inputs?
 }
 
-fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: usize, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
+/// How many jobs Cargo may run: its own pool of `-j N`, or the tokens of the
+/// parent's jobserver, shared through CARGO_MAKEFLAGS. Cargo hands its
+/// pool to rustc's codegen threads and to build scripts (the `cc` crate).
+pub enum Jobs {
+    Own(usize),
+    Shared(String),
+}
+
+impl Jobs {
+    fn count(self) -> usize {
+        match self {
+            .Own(n) => n,
+            .Shared(_) => 1,
+        }
+    }
+}
+
+fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
     const dir = plan.dir.as_str()
     const out = "{work}/messages"
     const errors = "{work}/stderr"
@@ -867,7 +887,11 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: usize, key: str, ar
         .env("CARGO_INCREMENTAL", "0")
         .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
         .arg("--message-format=json").arg("--target-dir").arg("{area}/target".as_str())
-        .arg("-j").arg("{jobs}".as_str())
+    match jobs {
+        .Own(n) => { cmd = cmd.arg("-j").arg("{n}".as_str()) },
+        // Cargo takes its jobs from an inherited jobserver and ignores -j.
+        .Shared(flags) => { cmd = cmd.env("CARGO_MAKEFLAGS", flags.as_str()) },
+    }
     if release {
         cmd = cmd.arg("--release")
     }
@@ -1340,7 +1364,7 @@ fn program_lock_text(entries: [String]) -> String {
 
 /// Several Cargo packages, built together as one static library: from the
 /// store, or by running Cargo. As `provide` for one.
-pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs: usize, pins: str, origin: Instant, program_lock: str, locked: bool) -> Result[Provided, Failure] {
+pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Jobs, pins: str, origin: Instant, program_lock: str, locked: bool) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     var aliases = List[String].new()
     var members = List[Member].new()
@@ -1377,7 +1401,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
         }
     }
     if members.len() == 1 && registry.is_empty() {
-        return provide(mut st, members[0].pr, release, max_jobs, pins, origin)
+        return provide(mut st, members[0].pr, release, jobs, pins, origin)
     }
     // In the order of their digests, so the key and the generated package
     // do not depend on where the packages are.
@@ -1518,7 +1542,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
     }
     var slots = List[Slot].new()
     slots.push(wait_for_slot(st)?)
-    while slots.len() < max_jobs {
+    while slots.len() < jobs.count() {
         match st.try_slot(parallelism()) {
             Ok(Some(s)) => slots.push(take s),
             Ok(None) => break,
@@ -1531,7 +1555,10 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, max_jobs:
         dir: dir.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
         rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None,
     }
-    const made = run_cargo(mut st, plan, release, slots.len(), key.as_str(), area.as_str(), work.as_str(), pins)
+    const made = run_cargo(mut st, plan, release, match jobs {
+        .Own(_) => Jobs.Own(slots.len()),
+        .Shared(f) => Jobs.Shared(f.clone()),
+    }, key.as_str(), area.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }

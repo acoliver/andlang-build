@@ -33,7 +33,7 @@ import build.toolchain.{detect}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
-import build.cargo.{program_providers, provide, provide_together, ARCHIVE}
+import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -538,7 +538,9 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     // A Rust dependency (`provider = "cargo"`), from the store or built by
     // Cargo. It comes after emit-c, so an error in the Andlang code is
     // reported before a Rust build starts. Under a parent's jobserver
-    // Cargo gets one job, the one this build may run without a token.
+    // Cargo shares it: this build runs nothing else meanwhile, so Cargo's
+    // implicit job is this build's, and each further job is a parent's
+    // token. Otherwise Cargo gets -j with the store's slots.
     var ldflags = u.ldflags.clone()
     var archive: (String, String)? = None
     const providers = match program_providers(g) {
@@ -546,7 +548,10 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         Err(e) => return Err(Failure { message: e, status: 2 }),
     }
     if !providers.is_empty() {
-        const cargo_jobs = if tokens is Some(_) { 1 } else { parallel }
+        const cargo_jobs = match tokens {
+            Some(t) => Jobs.Shared(t.makeflags()),
+            None => Jobs.Own(parallel),
+        }
         // A registry crate is always built through a generated package,
         // whose resolved crates the program's andlang.cargo.lock pins.
         var provided = if providers.len() == 1 && !providers[0].is_registry() {
