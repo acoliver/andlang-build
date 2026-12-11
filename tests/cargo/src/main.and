@@ -695,6 +695,28 @@ fn main() {
     write(manifest.as_str(), replaced(manifest_text.as_str(), ", path = \"rust/glue\"", ", package = \"memchr\"").as_str())
     const no_version = build(c, b.as_str(), store.as_str())
     expect(mut failed, no_version.status == 2 && no_version.stderr.as_str().contains("a Cargo package named from the registry needs a `version`"), "a registry package without a version: refused, saying what is needed ({summary(no_version)})")
+    write(manifest.as_str(), manifest_text.as_str())
+    // A Cargo configuration that builds for another target: the library
+    // could not be linked into the program, so Cargo is not started.
+    const target_config = "{b}/rust/glue/.cargo/config.toml"
+    fs.create_dir_all("{b}/rust/glue/.cargo".as_str()).unwrap()
+    write(target_config.as_str(), "[build]\ntarget = \"riscv64gc-unknown-none-elf\"\n")
+    clear_log(c)
+    const foreign = build(c, b.as_str(), store.as_str())
+    expect(mut failed, foreign.status == 2 && foreign.stderr.as_str().contains("is set to build for riscv64gc-unknown-none-elf, by `build.target` in ") && foreign.stderr.as_str().contains("rust/glue/.cargo/config.toml. andlang-build builds programs for this machine") && !rust_tools(c).as_str().contains("cargo rustc"), "a Cargo configuration naming another target: refused before Cargo runs, naming the file ({summary(foreign)})")
+    // The host, named: Cargo builds where the program can link it.
+    const host_out = "{work}/host.stdout"
+    const _ = Command.new("rustc").arg("-vV").env("PATH", c.path.as_str()).stdout_to(host_out.as_str()).stderr_to("/dev/null").status().unwrap()
+    var host = String.new()
+    for line in read(host_out.as_str()).as_str().lines() {
+        if line.starts_with("host: ") {
+            host = line[6..line.len()].to_string()
+        }
+    }
+    write(target_config.as_str(), "[build]\ntarget = \"{host}\"\n".as_str())
+    const named_host = build(c, b.as_str(), store.as_str())
+    expect(mut failed, !host.is_empty() && named_host.status == 0 && run(c, b.as_str()) == "commas: 3", "a Cargo configuration naming the host, {host}: built and linked ({summary(named_host)})")
+    remove_dir_all("{b}/rust/glue/.cargo".as_str()).unwrap()
     // The compiler and this tool must agree on what a provider entry is.
     // An entry the compiler's rules reject (a `version` with a `path`) is
     // the program's error, with the compiler's message and status, and is

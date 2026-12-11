@@ -134,6 +134,15 @@ error, not a guess:
 - **No `Cargo.lock`.** Refused, with the command that makes one.
 - **A registry package without a `version`.** Refused, naming what is
   needed.
+- **Another target.** The program is built for this machine, so its Rust
+  library must be too. If the nearest Cargo configuration that sets
+  `build.target`, in or above the package or in Cargo's home, names any
+  other target, the build fails before Cargo runs, naming the file, the
+  target and the host. Only a file can set it, because Cargo runs without
+  `CARGO_BUILD_TARGET`. Naming the host is accepted. Before this check, a
+  target whose standard library was installed built a library that the
+  link rejected with "found architecture 'x86_64', required architecture
+  'arm64'".
 - **A function defined twice.** If a function the program calls through
   `extern "C"` is defined by more than one member of the Rust library, for
   example by two crates in the Cargo graph that export one name, the build
@@ -146,7 +155,7 @@ error, not a guess:
   compiled into several objects, are legitimately duplicated.
 
 `tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
-twenty-four of the safeguards from the source one at a time and reruns the checks; each
+twenty-five of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
 
 ## Several Cargo packages in one program
@@ -331,7 +340,9 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   for reuse and Cargo runs on every build, as with any build script.
 - **Copies of packages built together are kept** in the scratch area, one
   per distinct version of each package, until collection removes the area.
-- **Host target only.**
+- **Host target only.** A Cargo configuration whose `build.target` names
+  another target is refused before Cargo runs (see "What fails the
+  build"). Cross-compiling needs targets in andlang-build itself first.
 - **Tools named in Cargo config.** A `build.rustc`, wrapper or linker set in
   a config file is covered by the config's text, not by that tool's
   contents.

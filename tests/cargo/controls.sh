@@ -105,6 +105,9 @@ control_in cmd/andlang-build/src/main.and jobserver-not-shared \
 control_in cmd/andlang-build/src/main.and jobserver-ignored \
     'Some(t) => Jobs.Shared(t.makeflags()),' \
     'Some(_) => Jobs.Own(parallel),'
+control foreign-target-not-refused \
+    'if targets.len() == 1 && targets[0] == host {' \
+    'if true {'
 control_in pkgs/build/src/ledger.and duplicate-not-reported \
     '                    if vs.len() > 1 {' \
     '                    if false {'

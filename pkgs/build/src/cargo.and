@@ -58,7 +58,7 @@ import json.{Value, parse}
 import sha256.{Sha256, digest, digest_str, hex}
 import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
-import toml.{quote}
+import toml.{quote, parse as parse_toml}
 import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
@@ -224,6 +224,97 @@ fn cargo_home() -> String? {
         Some(h) => Some("{h}/.cargo"),
         None => None,
     }
+}
+
+/// The Cargo configuration files that apply to a build in `dir`, nearest
+/// first: in `dir` and each directory above it, then Cargo's home. Cargo
+/// takes a setting from the nearest file that has it.
+fn config_files(dir: str) -> List[String] {
+    var out = List[String].new()
+    var at = dir.to_string()
+    loop {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
+            if metadata(file.as_str()) is Ok(_) {
+                out.push(take file)
+            }
+        }
+        const up = match parent_of(at.as_str()) {
+            Some(u) => u.to_string(),
+            None => break,
+        }
+        at = up
+    }
+    if cargo_home() is Some(home) {
+        for name in ["config.toml", "config"] {
+            const file = "{home}/{name}"
+            if metadata(file.as_str()) is Ok(_) {
+                out.push(take file)
+            }
+        }
+    }
+    out
+}
+
+/// The targets `build.target` names for a build in `dir`, and the file
+/// that names them; None if no configuration sets it. Only a file can set
+/// it: the environment Cargo runs in has no CARGO_BUILD_TARGET.
+fn configured_target(dir: str) -> Result[(List[String], String)?, String] {
+    for file in config_files(dir) {
+        const text = match fs.read_to_string(file.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read {file}: {e}"),
+        }
+        const v = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+        }
+        const build = match v.get("build") {
+            Some(b) => b,
+            None => continue,
+        }
+        const target = match build.get("target") {
+            Some(t) => t,
+            None => continue,
+        }
+        var targets = List[String].new()
+        if target.as_str() is Some(t) {
+            targets.push(t.to_string())
+        } else if target.as_array() is Some(list) {
+            for t in list {
+                targets.push(t.as_str().unwrap_or("").to_string())
+            }
+        }
+        return Ok(Some((targets, file.clone())))
+    }
+    Ok(None)
+}
+
+/// The host `rustc` builds for, from `rustc -vV`.
+fn host_triple(mut st: Store, dir: str) -> Result[String, String] {
+    const text = capture(mut st, dir, "rustc", ["-vV"][..])?
+    for line in text.as_str().lines() {
+        if line.starts_with("host: ") {
+            return Ok(line[6..line.len()].trim().to_string())
+        }
+    }
+    Err("`rustc -vV` names no host".to_string())
+}
+
+/// Fails unless Cargo will build for the host: the program is linked for
+/// the host, and a library built for another target cannot be linked into
+/// it. Without this check the link fails, saying nothing of the cause.
+fn check_host_target(mut st: Store, dir: str, who: str) -> Result[(), String] {
+    const (targets, file) = match configured_target(dir)? {
+        Some(t) => t,
+        None => return Ok(()),
+    }
+    const host = host_triple(mut st, dir)?
+    if targets.len() == 1 && targets[0] == host {
+        return Ok(())
+    }
+    const named = targets.join(", ")
+    Err("{who} is set to build for {named}, by `build.target` in {file}. andlang-build builds programs for this machine, {host}, so their Rust libraries must be built for it too: remove the setting, or set it to {host}")
 }
 
 /// What the cargo action reads besides the toolchain.
@@ -929,6 +1020,10 @@ impl Jobs {
 
 fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
     const dir = plan.dir.as_str()
+    match check_host_target(mut st, dir, plan.who.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(usage(take e)),
+    }
     const out = "{work}/messages"
     const errors = "{work}/stderr"
     var cmd = with_env(Command.new("cargo").current_dir(dir))
