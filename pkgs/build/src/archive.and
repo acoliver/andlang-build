@@ -1,0 +1,312 @@
+// The symbol index of a static library (`ar` archive), for one question:
+// does more than one member define a symbol the program calls? Cargo and
+// the linker accept that without a word. The linker takes the first member
+// it finds that defines the symbol, so the program can call a different
+// crate's function than its author meant (acoliver/andlang#21).
+//
+// Two index formats are read, the ones Rust's archive writer produces:
+//
+//   BSD (Apple)  member `__.SYMDEF` or `__.SYMDEF SORTED` under a `#1/N`
+//                name: u32 byte count, (u32 name, u32 member) pairs,
+//                u32 byte count, names; `_64` variants with u64; host
+//                (little-endian) byte order. Symbols carry Mach-O's `_`.
+//   GNU / SysV   member `/`: big-endian u32 count, the members' offsets,
+//                then the names, each ending in NUL; `/SYM64/` with u64.
+//
+// Only the first member is read, so a warm build does not read the whole
+// archive. A weak definition is indexed like any other, which is why only
+// the symbols the program calls are checked: inline C functions compiled
+// into several objects are legitimate duplicates.
+
+import sys.fs.{File, read_bytes}
+
+/// Each defined symbol and the offset of the member defining it, with
+/// Apple's leading `_` removed.
+pub struct Index {
+    pub symbols: List[(String, usize)]
+}
+
+fn read_exact(mut f: File, n: usize, what: str) -> Result[List[u8], String] {
+    var buf = List[u8].new()
+    for _ in 0..n {
+        buf.push(0)
+    }
+    var got: usize = 0
+    while got < n {
+        const k = match f.read(mut buf[got..n]) {
+            Ok(k) => k,
+            Err(e) => return Err("{what}: {e}"),
+        }
+        if k == 0 {
+            return Err("{what}: the archive ends early")
+        }
+        got += k
+    }
+    Ok(buf)
+}
+
+fn ascii(bytes: [u8]) -> String {
+    var s = String.new()
+    for b in bytes {
+        s.push(b as char)
+    }
+    s
+}
+
+fn decimal(text: str) -> usize? {
+    var n: usize = 0
+    var any = false
+    for b in text.bytes() {
+        if b == 0x20 {
+            if any {
+                break
+            }
+            continue
+        }
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        n = n * 10 + (b - 0x30) as usize
+        any = true
+    }
+    if any { Some(n) } else { None }
+}
+
+fn le(bytes: [u8], at: usize, width: usize) -> usize {
+    var n: usize = 0
+    var k = width
+    while k > 0 {
+        k -= 1
+        n = (n << 8) | bytes[at + k] as usize
+    }
+    n
+}
+
+fn be(bytes: [u8], at: usize, width: usize) -> usize {
+    var n: usize = 0
+    for k in 0..width {
+        n = (n << 8) | bytes[at + k] as usize
+    }
+    n
+}
+
+/// The NUL-terminated name at `at` in `bytes`.
+fn c_name(bytes: [u8], at: usize) -> String {
+    var end = at
+    while end < bytes.len() && bytes[end] != 0 {
+        end += 1
+    }
+    ascii(bytes[at..end])
+}
+
+fn bsd(data: [u8], width: usize, path: str) -> Result[Index, String] {
+    const bad = "the symbol index of {path} is malformed"
+    if data.len() < width {
+        return Err(bad)
+    }
+    const pairs = le(data, 0, width)
+    const names_at = width + pairs + width
+    if pairs % (2 * width) != 0 || data.len() < names_at {
+        return Err(bad)
+    }
+    const names_len = le(data, width + pairs, width)
+    if data.len() < names_at + names_len {
+        return Err(bad)
+    }
+    const names = data[names_at..names_at + names_len]
+    var out = List[(String, usize)].new()
+    var k: usize = 0
+    while k < pairs / (2 * width) {
+        const at = width + k * 2 * width
+        const strx = le(data, at, width)
+        if strx >= names.len() {
+            return Err(bad)
+        }
+        var name = c_name(names, strx)
+        if name.as_str().starts_with("_") {
+            name = name.as_str()[1..name.len()].to_string()
+        }
+        out.push((take name, le(data, at + width, width)))
+        k += 1
+    }
+    Ok(Index { symbols: out })
+}
+
+fn gnu(data: [u8], width: usize, path: str) -> Result[Index, String] {
+    const bad = "the symbol index of {path} is malformed"
+    if data.len() < width {
+        return Err(bad)
+    }
+    const count = be(data, 0, width)
+    var at = width + count * width
+    if data.len() < at {
+        return Err(bad)
+    }
+    var out = List[(String, usize)].new()
+    for k in 0..count {
+        if at >= data.len() {
+            return Err(bad)
+        }
+        const name = c_name(data, at)
+        at += name.len() + 1
+        out.push((name, be(data, width + k * width, width)))
+    }
+    Ok(Index { symbols: out })
+}
+
+/// The symbol index of the archive at `path`.
+pub fn index_of(path: str) -> Result[Index, String] {
+    var f = match File.open(path) {
+        Ok(f) => f,
+        Err(e) => return Err("{e}"),
+    }
+    const magic = read_exact(mut f, 8, path)?
+    if ascii(magic[..]).as_str() != "!<arch>\n" {
+        return Err("{path} is not an `ar` archive")
+    }
+    const header = read_exact(mut f, 60, path)?
+    const raw = ascii(header[0..16])
+    const size = match decimal(ascii(header[48..58]).as_str()) {
+        Some(s) => s,
+        None => return Err("the first member of {path} has a malformed size"),
+    }
+    var name = raw.as_str().trim_end().to_string()
+    var data_len = size
+    if name.as_str().starts_with("#1/") {
+        const n = match decimal(name.as_str()[3..name.len()]) {
+            Some(n) => n,
+            None => return Err("the first member of {path} has a malformed name"),
+        }
+        const long = read_exact(mut f, n, path)?
+        name = c_name(long[..], 0)
+        data_len = size - n
+    }
+    const data = read_exact(mut f, data_len, path)?
+    match name.as_str() {
+        "__.SYMDEF" | "__.SYMDEF SORTED" => bsd(data[..], 4, path),
+        "__.SYMDEF_64" | "__.SYMDEF_64 SORTED" => bsd(data[..], 8, path),
+        "/" => gnu(data[..], 4, path),
+        "/SYM64/" => gnu(data[..], 8, path),
+        _ => Err("{path} has no symbol index (its first member is `{name}`); run `ranlib` on it"),
+    }
+}
+
+/// The C names in `c` the program calls through `extern "C"` blocks: the
+/// compiler declares each with `__asm__(AND_SYM("name"))`.
+pub fn foreign_names(c: str, mut out: List[String]) {
+    const marker = "AND_SYM(\""
+    var rest = c
+    while rest.find(marker) is Some(i) {
+        const after = rest[i + marker.len()..rest.len()]
+        match after.find("\"") {
+            Some(j) => {
+                const name = after[0..j]
+                var seen = false
+                for n in out {
+                    if n.as_str() == name {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    out.push(name.to_string())
+                }
+                rest = after[j..after.len()]
+            },
+            None => return,
+        }
+    }
+}
+
+/// The member at byte `offset` of the archive's bytes, by name.
+fn member_name(bytes: [u8], offset: usize, long_names: [u8]) -> String {
+    if offset + 60 > bytes.len() {
+        return "the member at byte {offset}"
+    }
+    const raw = ascii(bytes[offset..offset + 16]).as_str().trim_end().to_string()
+    if raw.as_str().starts_with("#1/") {
+        if decimal(raw.as_str()[3..raw.len()]) is Some(n) {
+            const at = offset + 60
+            if at + n <= bytes.len() {
+                return c_name(bytes[at..at + n], 0)
+            }
+        }
+    } else if raw.as_str().starts_with("/") && raw.len() > 1 {
+        if decimal(raw.as_str()[1..raw.len()]) is Some(n) {
+            var end = n
+            while end < long_names.len() && long_names[end] != 0x2f && long_names[end] != 0x0a {
+                end += 1
+            }
+            if n <= long_names.len() {
+                return ascii(long_names[n..end])
+            }
+        }
+    } else if raw.as_str().ends_with("/") {
+        return raw.as_str()[0..raw.len() - 1].to_string()
+    }
+    raw
+}
+
+/// The GNU long-name table (`//`), if the archive has one.
+fn long_names_of(bytes: [u8]) -> List[u8] {
+    var at: usize = 8
+    while at + 60 <= bytes.len() {
+        const raw = ascii(bytes[at..at + 16])
+        const size = match decimal(ascii(bytes[at + 48..at + 58]).as_str()) {
+            Some(s) => s,
+            None => break,
+        }
+        if raw.as_str().trim_end() == "//" {
+            var out = List[u8].new()
+            for b in bytes[at + 60..at + 60 + size] {
+                out.push(b)
+            }
+            return out
+        }
+        at += 60 + size + size % 2
+    }
+    List.new()
+}
+
+/// Each name in `called` that more than one member of the archive at `path`
+/// defines, with those members' names: (symbol, members).
+pub fn defined_twice(path: str, called: [String]) -> Result[List[(String, List[String])], String] {
+    const idx = index_of(path)?
+    var found = List[(String, List[usize])].new()
+    for name in called {
+        var offsets = List[usize].new()
+        for s in idx.symbols {
+            if s.0 == name {
+                var seen = false
+                for o in offsets {
+                    if o == s.1 {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    offsets.push(s.1)
+                }
+            }
+        }
+        if offsets.len() > 1 {
+            found.push((name.clone(), take offsets))
+        }
+    }
+    if found.is_empty() {
+        return Ok(List.new())
+    }
+    // Only now read the whole archive, to name the members.
+    const bytes = match read_bytes(path) {
+        Ok(b) => b,
+        Err(e) => return Err("{e}"),
+    }
+    const long_names = long_names_of(bytes[..])
+    var out = List[(String, List[String])].new()
+    for f in found {
+        var members = List[String].new()
+        for o in f.1 {
+            members.push(member_name(bytes[..], o, long_names[..]))
+        }
+        out.push((f.0.clone(), take members))
+    }
+    Ok(out)
+}

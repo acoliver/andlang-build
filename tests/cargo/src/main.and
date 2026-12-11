@@ -674,6 +674,30 @@ fn main() {
     write(manifest.as_str(), manifest_text.as_str())
     remove_dir_all("{b}/rust/other".as_str()).unwrap()
 
+    println("11b. A function the program calls is defined twice in the Rust library")
+    // glue links a path crate `twin` that exports `glue_count` too. Cargo
+    // and the linker accept both; the linker would take whichever member
+    // comes first.
+    const dup = "{work}/dup/app"
+    fs.create_dir_all("{work}/dup".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), dup.as_str())
+    const twin = "{dup}/rust/glue/twin"
+    fs.create_dir_all("{twin}/src".as_str()).unwrap()
+    write("{twin}/Cargo.toml".as_str(), "[package]\nname = \"twin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{twin}/src/lib.rs".as_str(), "#[no_mangle]\npub extern \"C\" fn glue_count(_data: *const u8, _len: usize, _needle: u8) -> usize {{ 999 }}\n")
+    const glue_manifest = "{dup}/rust/glue/Cargo.toml"
+    const glue_text = read(glue_manifest.as_str())
+    write(glue_manifest.as_str(), "{glue_text}twin = {{ path = \"twin\" }}\n".as_str())
+    const glue_lib = "{dup}/rust/glue/src/lib.rs"
+    const glue_src = read(glue_lib.as_str())
+    write(glue_lib.as_str(), "{glue_src}\nextern crate twin;\n".as_str())
+    const relock = Command.new("cargo").arg("generate-lockfile").arg("--offline").current_dir("{dup}/rust/glue".as_str())
+        .env("PATH", c.path.as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    expect(mut failed, relock.success(), "the Cargo package with twin locks offline")
+    const twice = build(c, dup.as_str(), store.as_str())
+    expect(mut failed, twice.status == 2 && twice.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue`") && twice.stderr.as_str().contains("twin"), "refused, naming the symbol and both members: {summary(twice)}".as_str())
+    expect(mut failed, fs.exists("{dup}/target/andl/debug/app".as_str()) is Ok(false), "and no program was written")
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()

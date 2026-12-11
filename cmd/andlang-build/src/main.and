@@ -34,6 +34,7 @@ import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNO
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_provider, provide, ARCHIVE}
+import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
@@ -475,6 +476,32 @@ struct Ran {
     view: Made
 }
 
+/// Fails if a function the program calls through `extern "C"` is defined
+/// by more than one member of the Rust library: the linker would take
+/// whichever it finds first, and say nothing.
+fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: str) -> Result[(), Failure] {
+    var called = List[String].new()
+    for b in unit_blobs {
+        match fs.read_to_string(pinned(pins, b.as_str()).as_str()) {
+            Ok(text) => foreign_names(text.as_str(), mut called),
+            Err(e) => return Err(Failure { message: "build store: cannot read a C unit: {e}", status: 2 }),
+        }
+    }
+    const twice = match defined_twice(pinned(pins, archive).as_str(), called[..]) {
+        Ok(t) => t,
+        Err(e) => return Err(Failure { message: "cannot read the Rust library of `{alias}`: {e}", status: 2 }),
+    }
+    if twice.is_empty() {
+        return Ok(())
+    }
+    var message = String.new()
+    for t in twice {
+        const members = t.1.join(", ")
+        message.push_str("`{t.0}`, which this program calls, is defined by {t.1.len()} members of the Rust library of `{alias}` ({members}); the linker would use whichever it finds first. Give each definition its own name\n".as_str())
+    }
+    Err(Failure { message, status: 2 })
+}
+
 /// The actions and the view.
 fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool) -> Result[Ran, Failure] {
     var steps = List[Step].new()
@@ -483,8 +510,10 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
     const u = units_of(c, pins)?
     const common = c.output("common.h").unwrap().to_string()
     var compiles = List[Job].new()
+    var unit_blobs = List[String].new()
     for name in u.units {
         compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..]))
+        unit_blobs.push(c.output(name.as_str()).unwrap().to_string())
     }
     steps.push(take c)
     // A parent make's or Cargo's jobserver limits the compiles as well as
@@ -527,6 +556,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
             eprintln("note: Cargo runs on every build of `{pr.alias}`, because its library is not safe to keep for reuse: {reasons}")
         }
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
+        check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), pr.alias.as_str())?
         // What rustc says a link with the archive needs, in its order and
         // with its repeats, which it warns can matter on some platforms.
         for lib in provided.native_libs {
