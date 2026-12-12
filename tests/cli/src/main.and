@@ -1218,6 +1218,63 @@ fn main() {
     const through = run(c, c.andlang.as_str(), strs(["tree"][..])[..], ex.as_str(), null, claimed[..])
     expect(mut failed, through.status == "exit status 0", "through the dispatcher, the same environment works")
 
+    println("18. package")
+    const pks = "{s}/packaging"
+    fs.create_dir_all(pks.as_str()).unwrap()
+    const _ = via(c, strs(["new", "pk"][..])[..], pks.as_str(), null)
+    const pk = "{pks}/pk"
+    write("{pk}/LICENSE".as_str(), "MIT\n")
+    write("{pk}/README.md".as_str(), "pk\n")
+    write("{pk}/.env".as_str(), "TOKEN=secret\n")
+    var penv = List[(String, String)].new()
+    penv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/package-store"))
+    const pl = run(c, c.andlang.as_str(), strs(["package", "--list"][..])[..], pk.as_str(), null, penv[..])
+    expect(mut failed, pl.status == "exit status 0" && pl.out == "andlang.toml (normalized)\nLICENSE\nREADME.md\nsrc/main.and\nleft out: .env\nleft out: .gitignore\n", "package --list: the manifest, the license, the README and the sources go in; .env and .gitignore do not")
+    const p1 = run(c, c.andlang.as_str(), strs(["package"][..])[..], pk.as_str(), null, penv[..])
+    const tarball = "{pk}/target/andl/package/pk-0.1.0.tar"
+    const listed = run(c, "/usr/bin/tar", strs(["-tf", tarball.as_str()][..])[..], s.as_str(), null, [][..])
+    expect(mut failed, p1.status == "exit status 0" && p1.err.as_str().contains("verified   pk: safe to extract, normalized, reproducible, and it checks") && listed.out == "pk-0.1.0/LICENSE\npk-0.1.0/README.md\npk-0.1.0/andlang.toml\npk-0.1.0/src/main.and\n", "package writes the archive, verifies it, and the system tar lists the same four files")
+    const first = read_bytes(tarball.as_str()).unwrap()
+    // Comments, order and a [workspace] table do not change the archive.
+    write("{pk}/andlang.toml".as_str(), "# packaged\n[workspace]\nmembers = []\n\n[package]\nedition = \"2027\"\nversion = \"0.1.0\"   # first\nname = \"pk\"\n")
+    const p2 = run(c, c.andlang.as_str(), strs(["package"][..])[..], pk.as_str(), null, penv[..])
+    expect(mut failed, p2.status == "exit status 0" && read_bytes(tarball.as_str()).unwrap()[..] == first[..], "a reformatted manifest with the same meaning makes the same bytes")
+    const ins = run(c, c.andlang.as_str(), strs(["package", "inspect", tarball.as_str()][..])[..], s.as_str(), null, penv[..])
+    expect(mut failed, ins.status == "exit status 0" && ins.out.as_str().contains("  pk-0.1.0/src/main.and\n") && ins.out.as_str().contains("archive  {first.len()} bytes, sha256 ".as_str()), "package inspect lists each entry with its digest, and the archive's")
+    fs.remove_file("{pk}/LICENSE".as_str()).unwrap()
+    const nl = run(c, c.andlang.as_str(), strs(["package"][..])[..], pk.as_str(), null, penv[..])
+    const nl2 = run(c, c.andlang.as_str(), strs(["package", "--no-license"][..])[..], pk.as_str(), null, penv[..])
+    expect(mut failed, nl.status == "exit status 2" && nl.err.as_str().contains("has no license file") && nl2.status == "exit status 0", "a package with no license file is refused unless --no-license")
+    write("{pk}/LICENSE".as_str(), "MIT\n")
+    // The archive with its license again, for the checks below.
+    const p3 = run(c, c.andlang.as_str(), strs(["package"][..])[..], pk.as_str(), null, penv[..])
+    expect(mut failed, p3.status == "exit status 0" && read_bytes(tarball.as_str()).unwrap()[..] == first[..], "with the license back, the archive is the first one again, byte for byte")
+    // A path dependency.
+    const _ = via(c, strs(["new", "dep", "--lib"][..])[..], pks.as_str(), null)
+    const _ = via(c, strs(["new", "uses"][..])[..], pks.as_str(), null)
+    const _ = via(c, strs(["add", "--path", "../dep"][..])[..], "{pks}/uses".as_str(), null)
+    const pd = run(c, c.andlang.as_str(), strs(["package", "--no-license"][..])[..], "{pks}/uses".as_str(), null, penv[..])
+    expect(mut failed, pd.status == "exit status 2" && pd.err.as_str().contains("dependency `dep` is a path dependency, which would point outside the archive"), "a path dependency is refused, naming it")
+    // Sources that do not check: packaged without verifying, then verified.
+    const _ = via(c, strs(["new", "broken"][..])[..], pks.as_str(), null)
+    write("{pks}/broken/src/main.and".as_str(), "fn main() {{\n    const x: i32 = \"no\"\n}}\n")
+    const pb = run(c, c.andlang.as_str(), strs(["package", "--no-license", "--no-verify"][..])[..], "{pks}/broken".as_str(), null, penv[..])
+    const vb = run(c, c.andlang.as_str(), strs(["package", "verify", "--no-license", "{pks}/broken/target/andl/package/broken-0.1.0.tar".as_str()][..])[..], s.as_str(), null, penv[..])
+    expect(mut failed, pb.status == "exit status 0" && vb.status == "exit status 1" && vb.err.as_str().contains("the packaged sources do not check"), "verify type-checks what an archive holds")
+    // An archive made by the system tar with a file package leaves out.
+    const other = "{s}/by-hand"
+    fs.create_dir_all("{other}/pk-0.1.0/src".as_str()).unwrap()
+    const _ = run(c, "/usr/bin/tar", strs(["-xf", tarball.as_str(), "-C", other.as_str()][..])[..], s.as_str(), null, [][..])
+    write("{other}/pk-0.1.0/.env".as_str(), "TOKEN=secret\n")
+    const made = run(c, "/usr/bin/tar", strs(["--format", "ustar", "-cf", "{other}/extra.tar".as_str(), "pk-0.1.0/LICENSE", "pk-0.1.0/README.md", "pk-0.1.0/andlang.toml", "pk-0.1.0/src/main.and", "pk-0.1.0/.env"][..])[..], other.as_str(), null, [][..])
+    const ve = run(c, c.andlang.as_str(), strs(["package", "verify", "{other}/extra.tar".as_str()][..])[..], s.as_str(), null, penv[..])
+    expect(mut failed, made.status == "exit status 0" && ve.status == "exit status 2" && ve.err.as_str().contains("the archive holds files a package archive does not: .env"), "verify refuses an archive holding a file package would leave out")
+    const vg = run(c, c.andlang.as_str(), strs(["package", "verify", tarball.as_str()][..])[..], s.as_str(), null, penv[..])
+    expect(mut failed, vg.status == "exit status 0" && vg.err.as_str().contains("verified"), "and verifies the archive package wrote")
+    if ve.status != "exit status 2" || vg.status != "exit status 0" {
+        println("    tar: {made.status} {made.err}\n    extra: {ve.err}\n    own: {vg.err}")
+    }
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

@@ -1,0 +1,620 @@
+// Package archives (docs/design/package.md): what goes in, the normalized
+// manifest, a reproducible ustar archive, and reading one back safely.
+
+import std.env
+import std.fs
+import std.process
+import sys.fs.{symlink_metadata, read_dir, read_bytes, write_bytes}
+import sys.time.{wall_ns}
+import toml.{parse, quote}
+import json.{Value}
+import sha256.{digest, hex}
+
+/// The SHA-256 of `b`, in hex.
+pub fn sha256_hex(b: [u8]) -> String {
+    hex(digest(b)[..])
+}
+
+/// What `package` puts in an archive.
+pub struct Plan {
+    pub name: String
+    pub version: String
+    /// The normalized manifest.
+    pub manifest: String
+    /// Paths inside the package, sorted, other than andlang.toml.
+    pub files: List[String]
+    /// Top-level names and source files left out.
+    pub left_out: List[String]
+    /// Whether a license file is among `files`.
+    pub license: bool
+}
+
+fn upper(s: str) -> String {
+    var out = String.new()
+    for b in s.bytes() {
+        out.push((if b >= 0x61 && b <= 0x7a { b - 0x20 } else { b }) as char)
+    }
+    out
+}
+
+fn is_notice(name: str) -> bool {
+    const u = upper(name)
+    for p in ["README", "LICENSE", "LICENCE", "COPYING", "NOTICE"] {
+        if u.as_str().starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_license(name: str) -> bool {
+    const u = upper(name)
+    u.as_str().starts_with("LICENSE") || u.as_str().starts_with("LICENCE") || u.as_str().starts_with("COPYING")
+}
+
+/// Whether `path` may name an entry: printable ASCII, no empty, `.` or
+/// `..` component, not absolute.
+pub fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    for b in path.bytes() {
+        if b < 0x20 || b > 0x7e || b == 0x5c {
+            return false
+        }
+    }
+    for c in path.split("/") {
+        if c.is_empty() || c == "." || c == ".." {
+            return false
+        }
+    }
+    true
+}
+
+fn strings_of(v: Value, what: str) -> Result[String, String] {
+    match v.as_str() {
+        Some(s) => return Ok(quote(s)),
+        None => {},
+    }
+    match v.as_array() {
+        Some(items) => {
+            var parts = List[String].new()
+            for it in items {
+                match it.as_str() {
+                    Some(s) => parts.push(quote(s)),
+                    None => return Err("`{what}` must be a string or a list of strings"),
+                }
+            }
+            const sep = ", "
+            Ok("[{parts.join(sep)}]")
+        },
+        None => Err("`{what}` must be a string or a list of strings"),
+    }
+}
+
+/// The manifest `text` rewritten from its meaning, with the package's name
+/// and version. `file` names it in messages.
+pub fn normalize_manifest(text: str, file: str) -> Result[(String, String, String), String] {
+    const v = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}: {e}"),
+    }
+    var name = String.new()
+    var version = String.new()
+    var edition = String.new()
+    var kind: String? = None
+    var deps = List[(String, String)].new()
+    for t in v.as_object().unwrap() {
+        const table = t.key.as_str()
+        if table == "workspace" {
+            continue
+        }
+        const members = match t.value.as_object() {
+            Some(m) => m,
+            None => return Err("{file}: `{table}` must be a table"),
+        }
+        if table == "package" {
+            for m in members {
+                const k = m.key.as_str()
+                if k == "kind" {
+                    kind = Some(strings_of(m.value, "package.kind")?)
+                    continue
+                }
+                const s = match m.value.as_str() {
+                    Some(s) => s.to_string(),
+                    None => return Err("{file}: `package.{k}` must be a string"),
+                }
+                if k == "name" {
+                    name = s
+                } else if k == "version" {
+                    version = s
+                } else if k == "edition" {
+                    edition = s
+                } else {
+                    return Err("{file}: unknown key `package.{k}`")
+                }
+            }
+        } else if table == "dependencies" {
+            for m in members {
+                const alias = m.key.as_str()
+                const entry = match m.value.as_object() {
+                    Some(e) => e,
+                    None => return Err("{file}: dependency `{alias}` must be an inline table"),
+                }
+                var fields = List[(String, String)].new()
+                for f in entry {
+                    fields.push((f.key.clone(), strings_of(f.value, "dependencies.{alias}.{f.key}".as_str())?))
+                }
+                var has_path = false
+                var provider = String.new()
+                for f in fields {
+                    if f.0.as_str() == "path" {
+                        has_path = true
+                    }
+                    if f.0.as_str() == "provider" {
+                        provider = f.1.clone()
+                    }
+                }
+                if has_path {
+                    return Err("{file}: dependency `{alias}` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
+                }
+                if provider.as_str() != "\"cargo\"" {
+                    return Err("{file}: dependency `{alias}` is not a Cargo provider dependency on a published crate, the only kind that can be packaged so far")
+                }
+                var line = "{alias} = {{"
+                var first = true
+                for key in ["provider", "package", "version", "features", "import"] {
+                    for f in fields {
+                        if f.0.as_str() == key {
+                            line.push_str(if first { " " } else { ", " })
+                            line.push_str("{key} = {f.1}")
+                            first = false
+                        }
+                    }
+                }
+                for f in fields {
+                    const k = f.0.as_str()
+                    if k != "provider" && k != "package" && k != "version" && k != "features" && k != "import" {
+                        return Err("{file}: unknown key `dependencies.{alias}.{k}`")
+                    }
+                }
+                line.push_str(" }}")
+                deps.push((alias.to_string(), line))
+            }
+        } else {
+            return Err("{file}: the table `[{table}]` cannot be packaged; a package archive takes [package] and [dependencies]")
+        }
+    }
+    for req in [("name", name.as_str()), ("version", version.as_str()), ("edition", edition.as_str())] {
+        if req.1.is_empty() {
+            return Err("{file}: `package.{req.0}` is required to make an archive")
+        }
+    }
+    var out = "[package]\nname = {quote(name.as_str())}\nversion = {quote(version.as_str())}\nedition = {quote(edition.as_str())}\n"
+    if kind is Some(k) {
+        out.push_str("kind = {k}\n")
+    }
+    if !deps.is_empty() {
+        var order = List[String].new()
+        for d in deps {
+            order.push(d.0.clone())
+        }
+        order.sort()
+        out.push_str("\n[dependencies]\n")
+        for a in order {
+            for d in deps {
+                if d.0 == a {
+                    out.push_str("{d.1}\n")
+                }
+            }
+        }
+    }
+    Ok((out, name, version))
+}
+
+fn sources(dir: str, rel: str, mut files: List[String], mut left_out: List[String]) -> Result[(), String] {
+    const here = "{dir}/{rel}"
+    var names = match read_dir(here.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for n in names {
+        const r = "{rel}/{n}"
+        const m = match symlink_metadata("{dir}/{r}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            sources(dir, r.as_str(), mut files, mut left_out)?
+        } else if !m.is_file() {
+            return Err("{r} is not a regular file; an archive holds regular files only")
+        } else if r.as_str().ends_with(".and") {
+            if !safe_path(r.as_str()) {
+                return Err("{r}: a path in an archive must be printable ASCII without a backslash")
+            }
+            files.push(take r)
+        } else {
+            left_out.push(take r)
+        }
+    }
+    Ok(())
+}
+
+/// What `package` would put in an archive of the package in `dir`.
+pub fn plan(dir: str) -> Result[Plan, String] {
+    const file = "{dir}/andlang.toml"
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const (manifest, name, version) = normalize_manifest(text.as_str(), file.as_str())?
+    var files = List[String].new()
+    var left_out = List[String].new()
+    var license = false
+    var top = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    top.sort()
+    for n in top {
+        if n.as_str() == "andlang.toml" {
+            continue
+        }
+        const m = match symlink_metadata("{dir}/{n}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if n.as_str() == "src" && m.is_dir() {
+            sources(dir, "src", mut files, mut left_out)?
+        } else if is_notice(n.as_str()) && !m.is_dir() {
+            if !m.is_file() {
+                return Err("{n} is not a regular file; an archive holds regular files only")
+            }
+            if !safe_path(n.as_str()) {
+                return Err("{n}: a path in an archive must be printable ASCII without a backslash")
+            }
+            if is_license(n.as_str()) {
+                license = true
+            }
+            files.push(n.clone())
+        } else {
+            left_out.push(if m.is_dir() { "{n}/" } else { n.clone() })
+        }
+    }
+    files.sort()
+    Ok(Plan { name, version, manifest, files, left_out, license })
+}
+
+fn put_octal(mut h: List[u8], at: usize, width: usize, n: u64) {
+    // width - 1 digits, then NUL.
+    var k = width - 1
+    var v = n
+    while k > 0 {
+        h[at + k - 1] = (0x30 + (v % 8) as! u8) as u8
+        v = v / 8
+        k -= 1
+    }
+    h[at + width - 1] = 0
+}
+
+fn put_str(mut h: List[u8], at: usize, s: str) {
+    var i: usize = 0
+    for b in s.bytes() {
+        h[at + i] = b
+        i += 1
+    }
+}
+
+/// A ustar header for a regular file at `path`, as `archive` writes it.
+/// Public so tests can make archives `archive` would refuse to write.
+pub fn header(path: str, size: u64) -> Result[List[u8], String] {
+    var h = List[u8].new()
+    var i = 0
+    while i < 512 {
+        h.push(0)
+        i += 1
+    }
+    // A name longer than 100 bytes is split at a `/` into prefix and name.
+    var name_at: usize = 0
+    if path.len() > 100 {
+        var cut: usize = 0
+        var k: usize = 0
+        for b in path.bytes() {
+            if b == 0x2f && k <= 155 && path.len() - k - 1 <= 100 && path.len() - k - 1 > 0 {
+                cut = k
+                break
+            }
+            k += 1
+        }
+        if cut == 0 {
+            return Err("{path} is too long for an archive entry")
+        }
+        put_str(mut h, 345, path[0..cut])
+        name_at = cut + 1
+    }
+    put_str(mut h, 0, path[name_at..path.len()])
+    put_octal(mut h, 100, 8, 0o644)
+    put_octal(mut h, 108, 8, 0)
+    put_octal(mut h, 116, 8, 0)
+    put_octal(mut h, 124, 12, size)
+    put_octal(mut h, 136, 12, 0)
+    h[156] = 0x30
+    put_str(mut h, 257, "ustar")
+    put_str(mut h, 263, "00")
+    // The checksum is taken with its own field as spaces.
+    var k = 148
+    while k < 156 {
+        h[k] = 0x20
+        k += 1
+    }
+    var sum: u64 = 0
+    for b in h {
+        sum += b as u64
+    }
+    put_octal(mut h, 148, 7, sum)
+    h[155] = 0x20
+    Ok(h)
+}
+
+fn pad(mut out: List[u8]) {
+    while out.len() % 512 != 0 {
+        out.push(0)
+    }
+}
+
+/// The archive of `p`, whose files are read from `dir`.
+pub fn archive(p: Plan, dir: str) -> Result[List[u8], String] {
+    const top = "{p.name}-{p.version}"
+    if !safe_path(top.as_str()) || top.as_str().contains("/") {
+        return Err("`{top}` cannot name an archive's directory")
+    }
+    var out = List[u8].new()
+    var entries = List[String].new()
+    entries.push("andlang.toml".to_string())
+    for f in p.files {
+        entries.push(f.clone())
+    }
+    entries.sort()
+    for e in entries {
+        const data = if e.as_str() == "andlang.toml" {
+            var b = List[u8].new()
+            for c in p.manifest.as_str().bytes() {
+                b.push(c)
+            }
+            b
+        } else {
+            match read_bytes("{dir}/{e}".as_str()) {
+                Ok(b) => b,
+                Err(err) => return Err("{err}"),
+            }
+        }
+        for b in header("{top}/{e}".as_str(), data.len() as u64)? {
+            out.push(b)
+        }
+        for b in data {
+            out.push(b)
+        }
+        pad(mut out)
+    }
+    var i = 0
+    while i < 1024 {
+        out.push(0)
+        i += 1
+    }
+    Ok(out)
+}
+
+/// One entry read from an archive.
+pub struct Entry {
+    pub path: String
+    pub data: List[u8]
+}
+
+fn field_str(b: [u8], at: usize, width: usize) -> String {
+    var out = String.new()
+    var i = at
+    while i < at + width && b[i] != 0 {
+        out.push(b[i] as char)
+        i += 1
+    }
+    out
+}
+
+fn field_octal(b: [u8], at: usize, width: usize, what: str) -> Result[u64, String] {
+    var n: u64 = 0
+    var digits = 0
+    var i = at
+    while i < at + width {
+        const c = b[i]
+        if c == 0 || c == 0x20 {
+            if digits > 0 {
+                break
+            }
+        } else if c >= 0x30 && c <= 0x37 {
+            n = n * 8 + (c - 0x30) as u64
+            digits += 1
+        } else {
+            return Err("the {what} field is not an octal number")
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return Err("the {what} field is empty")
+    }
+    Ok(n)
+}
+
+/// The entries of the ustar archive `b`, all under one top directory,
+/// which is returned with them. Anything that could write outside a fresh
+/// directory, or that this tool would not have written, is refused.
+pub fn read_archive(b: [u8]) -> Result[(String, List[Entry]), String] {
+    var entries = List[Entry].new()
+    var top = String.new()
+    var at: usize = 0
+    loop {
+        if at + 512 > b.len() {
+            return Err("the archive ends inside an entry's header, at byte {at}")
+        }
+        var zero = true
+        var i = at
+        while i < at + 512 {
+            if b[i] != 0 {
+                zero = false
+                break
+            }
+            i += 1
+        }
+        if zero {
+            // The end: only zeros may follow.
+            var j = at
+            while j < b.len() {
+                if b[j] != 0 {
+                    return Err("there is data after the end of the archive, at byte {j}")
+                }
+                j += 1
+            }
+            break
+        }
+        const h = b[at..at + 512]
+        const name = field_str(h, 0, 100)
+        const at_entry = if name.is_empty() { "at byte {at}" } else { "`{name}`" }
+        var sum: u64 = 0
+        var k: usize = 0
+        while k < 512 {
+            sum += if k >= 148 && k < 156 { 0x20 } else { h[k] as u64 }
+            k += 1
+        }
+        const recorded = match field_octal(h, 148, 8, "checksum") {
+            Ok(n) => n,
+            Err(e) => return Err("entry {at_entry}: {e}"),
+        }
+        if recorded != sum {
+            return Err("entry {at_entry}: the header checksum does not match")
+        }
+        if field_str(h, 257, 6).as_str() != "ustar" || h[263] != 0x30 || h[264] != 0x30 {
+            return Err("entry {at_entry}: not a POSIX ustar header")
+        }
+        const kind = h[156]
+        const prefix = field_str(h, 345, 155)
+        const path = if prefix.is_empty() { name } else { "{prefix}/{name}" }
+        if kind != 0x30 && kind != 0 {
+            return Err("entry `{path}` is not a regular file (type `{kind as char}`); an archive holds regular files only")
+        }
+        if !safe_path(path.as_str()) {
+            return Err("entry `{path}` could be written outside the directory it is extracted into, or is not printable ASCII")
+        }
+        const size = match field_octal(h, 124, 12, "size") {
+            Ok(n) => n as! usize,
+            Err(e) => return Err("entry `{path}`: {e}"),
+        }
+        const start = at + 512
+        if start + size > b.len() {
+            return Err("entry `{path}` is cut short: the archive ends inside it")
+        }
+        const slash = match path.as_str().find("/") {
+            Some(s) => s,
+            None => return Err("entry `{path}` is not inside the archive's directory"),
+        }
+        const dir = path[0..slash]
+        if top.is_empty() {
+            top = dir.to_string()
+        } else if top.as_str() != dir {
+            return Err("entry `{path}` is not inside `{top}/`, where the others are")
+        }
+        for e in entries {
+            if e.path == path {
+                return Err("entry `{path}` appears twice")
+            }
+        }
+        var data = List[u8].new()
+        var d = start
+        while d < start + size {
+            data.push(b[d])
+            d += 1
+        }
+        entries.push(Entry { path, data })
+        at = start + (size + 511) / 512 * 512
+    }
+    if entries.is_empty() {
+        return Err("the archive is empty".to_string())
+    }
+    Ok((top, entries))
+}
+
+/// A fresh directory for extracting into.
+pub fn fresh_dir() -> Result[String, String] {
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const d = "{base}/andlang-package-{process.id()}-{wall_ns()}"
+    if symlink_metadata(d.as_str()).is_ok() {
+        return Err("{d} already exists")
+    }
+    match fs.create_dir_all(d.as_str()) {
+        Ok(()) => Ok(d),
+        Err(e) => Err("create {d}: {e}"),
+    }
+}
+
+/// Writes `entries` under the fresh directory `into`.
+pub fn extract(entries: [Entry], into: str) -> Result[(), String] {
+    for e in entries {
+        const p = "{into}/{e.path}"
+        var cut: usize = 0
+        var k: usize = 0
+        for b in p.as_str().bytes() {
+            if b == 0x2f {
+                cut = k
+            }
+            k += 1
+        }
+        match fs.create_dir_all(p[0..cut]) {
+            Ok(()) => {},
+            Err(err) => return Err("create {p[0..cut]}: {err}"),
+        }
+        if symlink_metadata(p.as_str()).is_ok() {
+            return Err("{p} exists already")
+        }
+        match write_bytes(p.as_str(), e.data[..]) {
+            Ok(()) => {},
+            Err(err) => return Err("{err}"),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the archive `b` as `package verify` does, short of compiling
+/// it, and extracts it. Returns the package's directory and the temporary
+/// directory to remove afterwards.
+pub fn verify_archive(b: [u8], allow_no_license: bool) -> Result[(String, String), String] {
+    const (top, entries) = read_archive(b)?
+    const tmp = fresh_dir()?
+    extract(entries[..], tmp.as_str())?
+    const dir = "{tmp}/{top}"
+    const text = match fs.read_to_string("{dir}/andlang.toml".as_str()) {
+        Ok(t) => t,
+        Err(_) => return Err("the archive has no `{top}/andlang.toml`"),
+    }
+    const p = plan(dir.as_str())?
+    if p.manifest != text {
+        return Err("`{top}/andlang.toml` is not normalized; `andlang package` writes it in the form described in docs/design/package.md")
+    }
+    const expected = "{p.name}-{p.version}"
+    if top != expected {
+        return Err("the archive's directory is `{top}`, but its manifest names `{expected}`")
+    }
+    if !p.left_out.is_empty() {
+        const sep = ", "
+        return Err("the archive holds files a package archive does not: {p.left_out.join(sep)}")
+    }
+    if !p.license && !allow_no_license {
+        return Err("the archive has no license file (LICENSE*, LICENCE* or COPYING*); --no-license accepts that".to_string())
+    }
+    const again = archive(p, dir.as_str())?
+    if again[..] != b {
+        return Err("the archive is not reproducible: packaging what it holds makes different bytes".to_string())
+    }
+    Ok((dir, tmp))
+}

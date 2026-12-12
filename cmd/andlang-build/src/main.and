@@ -19,7 +19,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, environment}
-import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file}
+import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes}
 import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
@@ -38,6 +38,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env}
+import build.package.{plan, archive, read_archive, verify_archive, sha256_hex}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
 import build.generate.{declaration, generate, materialize_package}
 import build.archive.{foreign_names, defined_twice}
@@ -51,7 +52,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -111,6 +112,10 @@ struct Options {
     list: bool
     /// `uninstall NAME...`.
     names: List[String]
+    /// `package --no-verify`.
+    no_verify: bool
+    /// `package --no-license`, `package verify --no-license`.
+    no_license: bool
 }
 
 /// `o` acting on the package in `dir`.
@@ -128,7 +133,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, no_run: o.no_run, against: match o.against {
             Some(a) => Some(a.clone()),
             None => None,
-        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(),
+        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false,
     }
 }
 
@@ -138,7 +143,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
-        root: None, force: false, debug: false, list: false, names: List.new(),
+        root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false,
     }
     var have_package = false
     var k: usize = 1
@@ -192,6 +197,10 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.debug = true
         } else if a == "--list" {
             o.list = true
+        } else if a == "--no-verify" {
+            o.no_verify = true
+        } else if a == "--no-license" {
+            o.no_license = true
         } else if a == "--root" {
             if k >= args.len() {
                 return Err("`--root` needs a directory".to_string())
@@ -260,6 +269,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.target = Some(a.to_string())
         } else if o.command.as_str() == "uninstall" {
             o.names.push(a.to_string())
+        } else if o.command.as_str() == "package" && o.sub.is_empty() && !have_package && (a == "inspect" || a == "verify") {
+            o.sub = a.to_string()
         } else if o.command.as_str() == "cache" && o.sub.is_empty() {
             o.sub = a.to_string()
         } else if !have_package {
@@ -2042,6 +2053,144 @@ fn uninstall_command(o: Options) -> i32 {
     0
 }
 
+/// Type-checks the package an archive was extracted to, then removes it.
+fn check_extracted(o: Options, dir: str, tmp: str) -> i32 {
+    var po = with_package(o, dir)
+    po.command = "check".to_string()
+    const status = check(po)
+    const _ = remove_dir_all(tmp)
+    if status != 0 {
+        eprintln("andlang-build: the packaged sources do not check")
+    }
+    status
+}
+
+fn read_file(path: str) -> Result[List[u8], i32] {
+    match read_bytes(path) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            Err(2)
+        },
+    }
+}
+
+/// `package`, `package inspect FILE`, `package verify FILE`
+/// (docs/design/package.md).
+fn package_command(o: Options) -> i32 {
+    if o.sub.as_str() == "inspect" || o.sub.as_str() == "verify" {
+        if !o.package_given {
+            eprintln("andlang-build: `package {o.sub}` needs an archive")
+            return 2
+        }
+        const bytes = match read_file(o.package.as_str()) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+        if o.sub.as_str() == "inspect" {
+            match read_archive(bytes[..]) {
+                Ok((_, entries)) => {
+                    for e in entries {
+                        println("{e.data.len()}  {sha256_hex(e.data[..])}  {e.path}")
+                    }
+                    println("archive  {bytes.len()} bytes, sha256 {sha256_hex(bytes[..])}")
+                    return 0
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {o.package}: {m}")
+                    return 2
+                },
+            }
+        }
+        return match verify_archive(bytes[..], o.no_license) {
+            Ok((dir, tmp)) => {
+                const status = check_extracted(o, dir.as_str(), tmp.as_str())
+                if status == 0 {
+                    eprintln("verified   {o.package}: safe to extract, normalized, reproducible, and it checks")
+                }
+                status
+            },
+            Err(m) => {
+                eprintln("andlang-build: {o.package}: {m}")
+                2
+            },
+        }
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    for k in selected {
+        ref mb = ws.members[k]
+        const p = match plan(mb.dir.as_str()) {
+            Ok(p) => p,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        if o.list {
+            println("andlang.toml (normalized)")
+            for f in p.files {
+                println("{f}")
+            }
+            for f in p.left_out {
+                println("left out: {f}")
+            }
+            continue
+        }
+        if !p.license && !o.no_license {
+            eprintln("andlang-build: {mb.name} has no license file (LICENSE*, LICENCE* or COPYING*) to put in the archive; --no-license packages it without one")
+            return 2
+        }
+        const bytes = match archive(p, mb.dir.as_str()) {
+            Ok(b) => b,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const out_dir = "{mb.dir}/target/andl/package"
+        const out = "{out_dir}/{p.name}-{p.version}.tar"
+        match fs.create_dir_all(out_dir.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: create {out_dir}: {e}")
+                return 2
+            },
+        }
+        const temp = "{out}.tmp"
+        const written = match write_bytes(temp.as_str(), bytes[..]) {
+            Ok(()) => rename_file(temp.as_str(), out.as_str()),
+            Err(e) => Err(e),
+        }
+        match written {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        eprintln("package    {mb.name}: {out} ({p.files.len() + 1} files, {bytes.len()} bytes, sha256 {sha256_hex(bytes[..])})")
+        if !o.no_verify {
+            match verify_archive(bytes[..], o.no_license) {
+                Ok((dir, tmp)) => {
+                    const status = check_extracted(o, dir.as_str(), tmp.as_str())
+                    if status != 0 {
+                        return status
+                    }
+                    eprintln("verified   {mb.name}: safe to extract, normalized, reproducible, and it checks")
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {out}: {m}")
+                    return 2
+                },
+            }
+        }
+    }
+    0
+}
+
 /// The tool protocols this program speaks (docs/design/dispatcher.md).
 const PROTOCOLS: [str; 1] = ["1"]
 
@@ -2076,8 +2225,17 @@ fn main() {
         }
     }
     const installing = o.command.as_str() == "install"
-    if (o.force || o.debug || o.list) && !installing {
-        eprintln("andlang-build: `--force`, `--debug` and `--list` apply to install")
+    const packaging = o.command.as_str() == "package"
+    if (o.force || o.debug) && !installing {
+        eprintln("andlang-build: `--force` and `--debug` apply to install")
+        process.exit(2)
+    }
+    if o.list && !installing && !packaging {
+        eprintln("andlang-build: `--list` applies to install and package")
+        process.exit(2)
+    }
+    if (o.no_verify || o.no_license) && !packaging {
+        eprintln("andlang-build: `--no-verify` and `--no-license` apply to package")
         process.exit(2)
     }
     if o.root is Some(_) && !installing && o.command.as_str() != "uninstall" {
@@ -2112,6 +2270,7 @@ fn main() {
         "generate" => generate_command(o),
         "install" => install_command(o),
         "uninstall" => uninstall_command(o),
+        "package" => package_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
             2

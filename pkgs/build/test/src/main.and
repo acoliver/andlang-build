@@ -5,6 +5,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
+import build.package.{normalize_manifest, safe_path, header, read_archive, archive, plan}
 import std.env
 import std.fs
 import std.process
@@ -253,4 +254,134 @@ fn out_is_substituted_wherever_it_appears() {
     assert_eq(substitute("--dir={{out}}/src", "../out"), "--dir=../out/src")
     assert_eq(substitute("plain", "../out"), "plain")
     assert_eq(substitute("{{out}}:{{out}}", "o"), "o:o")
+}
+
+fn normalized(text: str) -> String {
+    match normalize_manifest(text, "m") {
+        Ok((m, _, _)) => m,
+        Err(e) => e,
+    }
+}
+
+@test
+fn a_manifest_is_rewritten_from_its_meaning() {
+    const tidy = "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nedition = \"2027\"\nkind = [\"lib\"]\n\n[dependencies]\na = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\nz = {{ provider = \"cargo\", package = \"serde\", version = \"1\", features = [\"derive\"] }}\n"
+    const messy = "# comment\n[dependencies]\nz = {{ features = [\"derive\"], version = \"1\", package = \"serde\", provider = \"cargo\" }}\na = {{ version = \"2\", provider = \"cargo\", package = \"memchr\" }}\n\n[workspace]\nmembers = [\"x\"]\n\n[package]\nkind = [\"lib\"]\nedition = \"2027\"  # e\nversion = \"0.2.0\"\nname = \"demo\"\n"
+    assert_eq(normalized(messy), tidy)
+    // Normalizing again changes nothing.
+    assert_eq(normalized(tidy), tidy)
+}
+
+@test
+fn what_cannot_be_packaged_is_refused_by_name() {
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[dependencies]\nu = {{ path = \"../u\" }}\n"), "m: dependency `u` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[dependencies]\nr = {{ provider = \"cargo\", path = \"rust\" }}\n"), "m: dependency `r` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
+    assert_eq(normalized("[package]\nname = \"d\"\nedition = \"2027\"\n"), "m: `package.version` is required to make an archive")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[c]\nheaders = []\n"), "m: the table `[c]` cannot be packaged; a package archive takes [package] and [dependencies]")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\nlicense = \"MIT\"\n"), "m: unknown key `package.license`")
+}
+
+@test
+fn entry_paths_are_checked() {
+    for good in ["d-1/src/main.and", "d-1/LICENSE", "d-1/src/a b.and"] {
+        assert(safe_path(good))
+    }
+    for bad in ["", "/etc/passwd", "d-1/../x", "d-1//x", "d-1/./x", "d-1/x/", "d-1/a\\b", "d-1/\u{e9}.and", "d-1/\u{1}"] {
+        assert(!safe_path(bad))
+    }
+}
+
+/// An archive of `entries`, each (path, type, data), with the header's
+/// type byte and checksum set as given.
+fn hand_made(entries: [(str, u8, str)]) -> List[u8] {
+    var out = List[u8].new()
+    for e in entries {
+        var h = header(e.0, e.2.len() as u64).unwrap()
+        h[156] = e.1
+        // Recompute the checksum for the new type.
+        var k = 148
+        while k < 156 {
+            h[k] = 0x20
+            k += 1
+        }
+        var sum: u64 = 0
+        for b in h {
+            sum += b as u64
+        }
+        var digits = 6
+        var v = sum
+        while digits > 0 {
+            h[148 + digits - 1] = (0x30 + (v % 8) as! u8) as u8
+            v = v / 8
+            digits -= 1
+        }
+        h[154] = 0
+        for b in h {
+            out.push(b)
+        }
+        for b in e.2.bytes() {
+            out.push(b)
+        }
+        while out.len() % 512 != 0 {
+            out.push(0)
+        }
+    }
+    var i = 0
+    while i < 1024 {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+fn refusal(b: [u8]) -> String {
+    match read_archive(b) {
+        Ok(_) => "accepted".to_string(),
+        Err(e) => e,
+    }
+}
+
+@test
+fn archives_that_could_escape_or_were_not_made_here_are_refused() {
+    assert_eq(refusal(hand_made([("d-1/a.and", 0x30, "x")][..])[..]), "accepted")
+    assert_eq(refusal(hand_made([("d-1/../../evil", 0x30, "x")][..])[..]), "entry `d-1/../../evil` could be written outside the directory it is extracted into, or is not printable ASCII")
+    assert_eq(refusal(hand_made([("/etc/evil", 0x30, "x")][..])[..]), "entry `/etc/evil` could be written outside the directory it is extracted into, or is not printable ASCII")
+    assert_eq(refusal(hand_made([("d-1/link", 0x32, "")][..])[..]), "entry `d-1/link` is not a regular file (type `2`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/hard", 0x31, "")][..])[..]), "entry `d-1/hard` is not a regular file (type `1`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/dev", 0x33, "")][..])[..]), "entry `d-1/dev` is not a regular file (type `3`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/a", 0x30, "x"), ("e-1/b", 0x30, "y")][..])[..]), "entry `e-1/b` is not inside `d-1/`, where the others are")
+    assert_eq(refusal(hand_made([("d-1/a", 0x30, "x"), ("d-1/a", 0x30, "y")][..])[..]), "entry `d-1/a` appears twice")
+    assert_eq(refusal(hand_made([("toplevel", 0x30, "x")][..])[..]), "entry `toplevel` is not inside the archive's directory")
+    // A flipped byte in a header, a cut, and data after the end.
+    var bad_sum = hand_made([("d-1/a", 0x30, "x")][..])
+    bad_sum[10] = 0x41
+    assert_eq(refusal(bad_sum[..]), "entry `d-1/a`: the header checksum does not match")
+    const whole = hand_made([("d-1/a", 0x30, "hello")][..])
+    assert_eq(refusal(whole[0..515]), "entry `d-1/a` is cut short: the archive ends inside it")
+    var trailing = hand_made([("d-1/a", 0x30, "x")][..])
+    trailing.push(7)
+    assert(refusal(trailing[..]).starts_with("there is data after the end of the archive"))
+    var not_ustar = hand_made([("d-1/a", 0x30, "x")][..])
+    not_ustar[257] = 0x58
+    assert(refusal(not_ustar[..]).contains("checksum") || refusal(not_ustar[..]).contains("not a POSIX ustar header"))
+}
+
+@test
+fn a_long_path_is_split_into_prefix_and_name() {
+    var long = "d-1/src".to_string()
+    var i = 0
+    while i < 12 {
+        long.push_str("/directory{i}")
+        i += 1
+    }
+    long.push_str("/file.and")
+    assert(long.len() > 100)
+    const b = hand_made([(long.as_str(), 0x30, "x")][..])
+    match read_archive(b[..]) {
+        Ok((top, entries)) => {
+            assert_eq(top.as_str(), "d-1")
+            assert(entries[0].path == long)
+        },
+        Err(e) => panic(e.as_str()),
+    }
 }

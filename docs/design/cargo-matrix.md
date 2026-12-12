@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #37. `andlang` is the installed dispatcher
+as of andlang-build main after #38. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -78,7 +78,8 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Why a package is in the graph | `andlang why NAME` | done | cli 4 | Lists every path from each member to it. Cargo has no direct equivalent; `cargo tree -i` is the closest |
 | `cargo metadata` | `andlang metadata` | done | cli 4 | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
-| `cargo package`, `publish` | none | not yet | | Publishing to Cargo is #22 |
+| `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
+| `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation
 
