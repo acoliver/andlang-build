@@ -12,5 +12,6 @@
 //   build.deps       tree, inverse tree, duplicates and why
 //   build.jobserver  tokens from a parent make or Cargo
 //   build.cargo      a Rust dependency built by Cargo
+//   build.generate   a package a declared program writes
 //   build.lock       andlang.lock
 //   build.scaffold   new and init

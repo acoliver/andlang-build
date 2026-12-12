@@ -7,7 +7,9 @@
  * Each iteration copies BINARY to a new file (a new inode, as a build's
  * linker output is), gives it names the way andlang-build does, runs it
  * with no arguments, and records how it ended. It prints how many runs
- * were killed by a signal.
+ * were killed by a signal, and for each the CPU time and peak memory the
+ * kernel reports for the child, beside the least and median of the runs
+ * that were not killed.
  *
  * The names andlang-build gives a program:
  *   blobs/7a/DIGEST.x        the store blob
@@ -29,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/clonefile.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -38,6 +41,15 @@
 static void die(const char *what, const char *path) {
     fprintf(stderr, "%s %s: %s\n", what, path, strerror(errno));
     exit(2);
+}
+
+static long long usec(struct timeval t) {
+    return (long long)t.tv_sec * 1000000 + t.tv_usec;
+}
+
+static int by_value(const void *a, const void *b) {
+    long long x = *(const long long *)a, y = *(const long long *)b;
+    return (x > y) - (x < y);
 }
 
 static void copy_to(const char *bytes, size_t len, const char *path) {
@@ -67,6 +79,8 @@ int main(int argc, char **argv) {
     close(in);
 
     int killed = 0, failed = 0, ok = 0;
+    long long *ok_cpu = calloc((size_t)iterations, sizeof *ok_cpu);
+    long long *ok_rss = calloc((size_t)iterations, sizeof *ok_rss);
     int first_signal = 0;
     char dir[1024], blobs[1100], pins[1100], view[1100];
     char blob[1300], pin[1300], tmp[1300], prog[1300], stage[1300];
@@ -118,13 +132,21 @@ int main(int argc, char **argv) {
             _exit(127);
         }
         int status = 0;
-        waitpid(pid, &status, 0);
+        struct rusage ru;
+        memset(&ru, 0, sizeof ru);
+        wait4(pid, &status, 0, &ru);
+        long long cpu = usec(ru.ru_utime) + usec(ru.ru_stime);
         if (WIFSIGNALED(status)) {
             killed++;
             if (!first_signal) first_signal = WTERMSIG(status);
+            printf("killed: run %d, signal %d, cpu %lld us (user %lld, system %lld), peak memory %ld bytes\n",
+                   i, WTERMSIG(status), cpu, usec(ru.ru_utime), usec(ru.ru_stime), ru.ru_maxrss);
+            fflush(stdout);
         } else if (WEXITSTATUS(status) != 0) {
             failed++;
         } else {
+            ok_cpu[ok] = cpu;
+            ok_rss[ok] = ru.ru_maxrss;
             ok++;
         }
 
@@ -138,5 +160,11 @@ int main(int argc, char **argv) {
     }
     printf("%-9s %d runs: %d ok, %d killed by a signal (first: %d), %d other failures\n",
            variant, iterations, ok, killed, first_signal, failed);
+    if (ok > 0) {
+        qsort(ok_cpu, (size_t)ok, sizeof *ok_cpu, by_value);
+        qsort(ok_rss, (size_t)ok, sizeof *ok_rss, by_value);
+        printf("runs not killed: cpu least %lld us, median %lld us; peak memory least %lld, median %lld bytes\n",
+               ok_cpu[0], ok_cpu[ok / 2], ok_rss[0], ok_rss[ok / 2]);
+    }
     return 0;
 }

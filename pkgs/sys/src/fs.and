@@ -100,6 +100,8 @@ pub copy struct Metadata {
     pub dev: u64
     pub ino: u64
     pub nlink: u64
+    /// The owner's user id.
+    pub uid: u32
     /// Allocated 512-byte blocks.
     pub blocks: u64
     /// Last modification, in nanoseconds since the Unix epoch.
@@ -120,7 +122,7 @@ fn kind_of(mode: u32) -> Kind {
     if t == S_IFREG { Kind.File } else if t == S_IFDIR { Kind.Dir } else if t == S_IFLNK { Kind.Symlink } else { Kind.Other }
 }
 
-fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, size: i64, blocks: i64, sec: i64, nsec: i64) -> Metadata {
+fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, uid: u32, size: i64, blocks: i64, sec: i64, nsec: i64) -> Metadata {
     Metadata {
         kind: kind_of(mode),
         len: size as! u64,
@@ -128,32 +130,33 @@ fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, size: i64, blocks: i64
         dev,
         ino,
         nlink,
+        uid,
         blocks: blocks as! u64,
         modified_ns: sec * 1_000_000_000 + nsec,
     }
 }
 
-// struct stat: dev i32 @0, mode u16 @4, nlink u16 @6, ino @8, mtimespec
-// @48, size @96, blocks @104.
+// struct stat: dev i32 @0, mode u16 @4, nlink u16 @6, ino @8, uid u32
+// @16, mtimespec @48, size @96, blocks @104.
 @cfg(target_os = "macos")
 unsafe fn decode_stat(b: *u64) -> Metadata {
-    metadata_of(read_u16(b, 4) as u32, read_u32(b, 0) as u64, read_u64(b, 8), read_u16(b, 6) as u64,
+    metadata_of(read_u16(b, 4) as u32, read_u32(b, 0) as u64, read_u64(b, 8), read_u16(b, 6) as u64, read_u32(b, 16),
         read_i64(b, 96), read_i64(b, 104), read_i64(b, 48), read_i64(b, 56))
 }
 
-// struct stat: dev @0, ino @8, nlink u64 @16, mode u32 @24, size @48,
-// blocks @64, st_mtim @88.
+// struct stat: dev @0, ino @8, nlink u64 @16, mode u32 @24, uid u32 @28,
+// size @48, blocks @64, st_mtim @88.
 @cfg(all(target_os = "linux", target_arch = "x86_64"))
 unsafe fn decode_stat(b: *u64) -> Metadata {
-    metadata_of(read_u32(b, 24), read_u64(b, 0), read_u64(b, 8), read_u64(b, 16),
+    metadata_of(read_u32(b, 24), read_u64(b, 0), read_u64(b, 8), read_u64(b, 16), read_u32(b, 28),
         read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
 }
 
 // The generic Linux layout: dev @0, ino @8, mode u32 @16, nlink u32 @20,
-// size @48, blocks @64, st_mtim @88.
+// uid u32 @24, size @48, blocks @64, st_mtim @88.
 @cfg(all(target_os = "linux", target_arch = "aarch64"))
 unsafe fn decode_stat(b: *u64) -> Metadata {
-    metadata_of(read_u32(b, 16), read_u64(b, 0), read_u64(b, 8), read_u32(b, 20) as u64,
+    metadata_of(read_u32(b, 16), read_u64(b, 0), read_u64(b, 8), read_u32(b, 20) as u64, read_u32(b, 24),
         read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
 }
 
@@ -483,6 +486,33 @@ pub fn available_space(path: str) -> Result[u64, Error] {
         }
         // struct statfs: f_bsize u32 @0, f_bavail u64 @24.
         Ok(read_u32(buf.as_ptr(), 0) as u64 * read_u64(buf.as_ptr(), 24))
+    }
+}
+
+/// Whether the filesystem holding `path` ignores file ownership, as macOS
+/// can for an external volume ("Owners: Disabled"): every file then
+/// appears to belong to whoever looks, so ownership protects nothing.
+@cfg(target_os = "macos")
+pub fn ignores_ownership(path: str) -> Result[bool, Error] {
+    const c = cpath(path, "statfs")?
+    var buf = [0u64; STATFS_WORDS]
+    unsafe {
+        if statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+            return Err(last_error("statfs {path}"))
+        }
+        // struct statfs: f_flags u32 @64; MNT_IGNORE_OWNERSHIP 0x00200000.
+        Ok((read_u32(buf.as_ptr(), 64) & 0x0020_0000) != 0)
+    }
+}
+
+/// Linux has no such mount flag; a filesystem without owners, such as
+/// FAT, shows the owner its mount options name, which the store's checks
+/// then see.
+@cfg(target_os = "linux")
+pub fn ignores_ownership(path: str) -> Result[bool, Error] {
+    match metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

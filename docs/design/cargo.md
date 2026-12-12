@@ -1,7 +1,7 @@
 # Rust dependencies built by Cargo
 
-Status: first version, for acoliver/andlang#21. One local Cargo package per
-program, on the host target. The code is `pkgs/build/src/cargo.and`, and
+Status: first version, for acoliver/andlang#21. Local Cargo packages and
+packages named from crates.io, any number per program, on the host target. The code is `pkgs/build/src/cargo.and`, and
 `tests/cargo` checks everything this page claims.
 
 ## What a package writes
@@ -22,7 +22,12 @@ Both compilers accept the entry and leave it to the build tool
 The keys may be in any order. An entry the compiler rejects, such as a
 `version` beside a `path`, fails the build before any Rust tool starts.
 `features = [...]` is passed to Cargo. `tree` lists the package marked
-`[cargo]`, and `metadata` lists it under `providers`.
+`[cargo]`, and `metadata` lists it under `providers`. `tree -i ALIAS`
+shows what imports it and what depends on those packages, and `why ALIAS`
+lists the paths to it. Both name it by its alias and identify it by its
+directory, so one Cargo package imported under two aliases is found by
+either, with the other alias shown on its edge. Neither starts a Rust
+tool.
 
 ## The cargo action
 
@@ -33,9 +38,15 @@ emit-c -> cargo -> cc-compile (each unit) -> link
 ```
 
 `cargo` runs `cargo rustc --lib --locked --crate-type staticlib` in the
-package directory. Its outputs are the archive and the list of native
-libraries rustc says a link with it needs. The link takes the archive after
-the program's objects, then those libraries.
+package directory. Its outputs are the archive, the list of native
+libraries rustc says a link with it needs, and rustc's warnings as it
+rendered them. The link takes the archive after the program's objects, then
+those libraries.
+
+The warnings are printed after the step, on a successful build as on a
+failed one. They are stored with the library, so a build that reuses it
+prints them again without starting Cargo, as `check` does with the
+compiler's warnings. Cargo's own warnings about its manifest are not shown.
 
 It comes after `emit-c` so that an error in the Andlang code is reported
 before a Rust build starts.
@@ -51,11 +62,21 @@ Like the other actions, the key holds what the tool reads and no paths.
 | The package | Every file in its directory, by content, except `target` and `.git`. This includes `Cargo.lock`, which pins registry crates by checksum |
 | Cargo settings | Config files in the directories above the package and in Cargo's home |
 | A workspace above | Any `Cargo.toml` in the directories above, since Cargo looks upward for a workspace |
+| The C tools' environment | The variables of `toolchain.CC_KEYED` that are set, such as `MACOSX_DEPLOYMENT_TARGET`, `SDKROOT` and `CPATH` (build-v0.md) |
 
 Cargo runs with a cleared environment. Only `PATH`, the tools' home
 directories, `RUSTUP_TOOLCHAIN`, proxy and certificate settings and `TMPDIR`
 pass through, plus `CARGO_INCREMENTAL=0`. So `RUSTFLAGS` or a `CARGO_*`
 variable in the caller's shell cannot change the result.
+
+The variables that change the C tools' output pass through too, since they
+change rustc's and build scripts' output the same way: rustc reads
+`MACOSX_DEPLOYMENT_TARGET`, and the `cc` crate reads the SDK and `CPATH`.
+Each one set is in the key, and Cargo gets a target directory of its own
+for each such set of values. Cargo decides what is fresh from its own
+records, which leave these out, so in one shared directory it reused
+objects built for macOS 11.0 under a key that said 12.0. `tests/cargo`
+section 11g checks both on macOS.
 
 rustc is told to record the package directory as `.`. Two checkouts of the
 same source then produce byte-identical archives and share one stored
@@ -86,11 +107,15 @@ Andlang edit.
 
 ## Reuse after reviewing host code
 
-For a fixed provider, a developer or CI owner can approve reuse across
+For a single local Cargo provider, a developer or CI owner can approve reuse across
 Andlang edits and checkouts. This requires reviewing the build scripts,
 proc macros and their transitive dependencies. Leave approval unset for
 code whose inputs you cannot account for. The default policy below then
 delegates freshness to Cargo.
+
+Programs with multiple providers or a provider named directly from the
+registry always use ordinary policy. Requesting a digest with `show`
+stops those builds before Cargo runs.
 
 For example, suppose a generator reads `../value.txt` relative to the
 Rust package. From the Andlang application, run
@@ -114,8 +139,8 @@ andlang build
 Keep the approval fixed in CI. Automatically approving whatever digest a
 checkout prints would give new host code the same authority. The digest
 covers package contents including Cargo.lock, the tracked Cargo settings
-and ancestor manifests, profile, requested features and declared input
-names. A mismatch reports the new digest and uses ordinary policy.
+and ancestor manifests, profile, requested features, keyed C tool environment
+and declared input names. A mismatch reports the new digest and uses ordinary policy.
 The archive key also covers the Rust toolchain identity, the contents of
 the declared files and hashes of the environment passed to Cargo. A data
 edit therefore causes a miss under the same review. An Andlang-only edit
@@ -169,7 +194,7 @@ the path scan remains necessary before sharing a result.
 | A proc macro anywhere in the graph | The same |
 | A library that contains its own package directory, as `env!("CARGO_MANIFEST_DIR")` puts it there | Another checkout would be handed this one's path |
 
-The driver compares tracked package files before and after Cargo runs,
+For one local provider, the driver compares tracked package files before and after Cargo runs,
 even on this fallback path. A difference stops the build before linking.
 This comparison cannot detect a change that is reverted between samples.
 Files outside the package still depend on Cargo learning about them.
@@ -202,15 +227,154 @@ error, not a guess:
   Cargo exits. A difference fails the build, since the library may match
   neither version.
 - **No `Cargo.lock`.** Refused, with the command that makes one.
-- **Two Rust providers in one program.** Each Rust static library carries
-  its own copy of Rust's standard library, and two collide at link time.
-  They must be one Cargo package.
-- **A registry package named directly** (`package = "memchr"`). Not built
-  yet; see below.
+- **A registry package without a `version`.** Refused, naming what is
+  needed.
+- **Another target.** The program is built for this machine, so its Rust
+  library must be too. If the nearest Cargo configuration that sets
+  `build.target`, in or above the package or in Cargo's home, names any
+  other target, the build fails before Cargo runs, naming the file, the
+  target and the host. Only a file can set it, because Cargo runs without
+  `CARGO_BUILD_TARGET`. Naming the host is accepted. Before this check, a
+  target whose standard library was installed built a library that the
+  link rejected with "found architecture 'x86_64', required architecture
+  'arm64'".
+- **A function defined twice.** If a function the program calls through
+  `extern "C"` is defined by more than one member of the Rust library, for
+  example by two crates in the Cargo graph that export one name, the build
+  fails and names both members. This applies to every build, stored or not.
+  Cargo and the linker accept the library, and the linker would take
+  whichever member it finds first. The build reads only the archive's symbol
+  index (BSD on macOS, GNU on Linux) and the program's emitted C, where the
+  compiler declares each foreign function with `AND_SYM("name")`. Only
+  called functions are checked, because weak definitions, such as inline C
+  compiled into several objects, are legitimately duplicated.
 
-`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes seven
-of the safeguards from the source one at a time and reruns the checks; each
+`tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
+twenty-seven of the safeguards from the source one at a time and reruns the checks; each
 removal makes at least one check fail.
+
+## Several Cargo packages in one program
+
+A program whose packages depend on more than one Cargo package gets one
+static library holding all of them. Two libraries would each carry Rust's
+standard library and collide at link time. Built together, the program has
+one copy of the standard library, and each registry crate is compiled once.
+A single Cargo package is built in place, as above.
+
+On a miss the build:
+
+1. **Copies each package** into the Cargo scratch area, under a directory
+   named by the digest of its features and files. An unchanged package keeps
+   its directory, so Cargo reuses what it compiled from it. Every file is
+   hashed again as it is copied and must match the key, so an edit during
+   the build fails it.
+2. **Writes a package `andlang-providers`** that depends on the copies by
+   path (`p0 = { package = "glue", path = ..., features = [...] }`) and does
+   nothing else.
+3. **Seeds its `Cargo.lock`** with every `[[package]]` entry of the
+   packages' own locks, then lets Cargo resolve from that. If any registry
+   crate a package locked is not in the result, the build fails and names
+   it: the program would otherwise link a version its package never locked.
+   Locks that pin different versions of one semver-compatible crate cannot
+   both be kept, so they must be brought to the same version.
+4. **Builds it** as in the single case, with
+   `RUSTFLAGS=--remap-path-prefix=<scratch>/src=/andlang-src` so every crate
+   records the same paths from any store. The library is checked for the
+   scratch path before it is stored.
+
+The key is the toolchain, the profile and each package's digest, in digest
+order, so it does not depend on where the packages are or which alias names
+them. Two aliases for byte-identical packages are one crate.
+
+Refused, because Cargo would ignore the setting without a word once the
+package is no longer the one it builds: a `.cargo/config` in or above one of
+the packages, and a `[profile]`, `[patch]` or `[replace]` section in one of
+their manifests. Each message says to move the setting or link one Cargo
+package. A Cargo configuration file above the store is refused too, since it
+would apply without being part of the key.
+
+`tests/cargo` section 11c covers this case. It builds `glue` and `extra`,
+both using `memchr`, into one program and checks its output. A second
+checkout is a hit with the same key. A private edit in `extra` rebuilds the
+library, adds one copy and keeps `glue`'s, and only that checkout's program
+changes; reverting the edit is a hit again. Two locks pinning different
+`memchr` versions are refused, as is a `[profile]` section. Two aliases for
+identical packages build as one.
+
+## Packages named from crates.io
+
+```toml
+[dependencies]
+zlib = { provider = "cargo", package = "libz-sys", version = "1", features = ["static"] }
+```
+
+A package named from the registry is built like several packages together,
+even when it is the only one, since there is no directory to build in. The
+generated package depends on it as `r0 = { package = "libz-sys", version =
+"1", features = [...] }`. Without projected declarations, Andlang code calls
+it through `extern "C"`, so this is for crates that export C functions,
+such as `-sys` crates. `tests/cargo` calls zlib's `crc32` this way.
+
+The crates it resolves to are pinned in `andlang.cargo.lock`, beside the
+program's `andlang.toml`, in Cargo.lock format, holding only the entries
+from a registry. Commit it, as with `andlang.lock`.
+
+- **Written** after Cargo resolves the first time, with `lock wrote`.
+- **Seeds the next resolution**, so the program keeps the crates it pinned.
+  Cargo may drop an entry or add one, for example when a version
+  requirement changes; the file is then rewritten, with `lock updated`.
+- **`--locked`** refuses a missing file, and a file Cargo would change.
+- **In the key:** the registry packages with their versions and features,
+  and the pinned entries, so a build that reuses a stored library is of the
+  crates in the file. Without the file there is no key until Cargo has
+  resolved.
+
+The local packages' own `Cargo.lock` pins must still all be kept, as
+above; a registry package may add crates but not move theirs.
+
+## The dependency ledger
+
+`andlang-build ledger [-p NAME] [--release] [--json]` accounts for the last
+build of a program, by part. It reads the build's trace and the store, and
+starts no tool, so it works the same whether Cargo ran or the library came
+from the store.
+
+```
+ledger     d, debug: the last build succeeded
+native     emit-c: 1 action, 1 built, 85214 bytes of C, CPU 0.038s
+           cc-compile: 1 action, 0 built, 68960 bytes of objects, CPU 0.000s
+rust       glue, old: cargo built, a 19348424-byte library, CPU 0.672s
+           compiled, local: glue 0.1.0
+           compiled, from a registry: libc 0.2.191, memchr 1.0.2, memchr 2.8.4
+           host code: build-script libc
+           duplicated: memchr (1.0.2, 2.8.4)
+glue       no projected adapters, as the boundary is hand-written `extern "C"`; generated packages: andlang-providers
+link       built: a 1594680-byte program from 68960 bytes of objects and a 19348424-byte Rust library, CPU 0.107s
+disk       21097474 bytes in the store for this build's results
+           247939072 bytes of Cargo working files in the store, shared by every program
+           101302272 bytes in Cargo's home for these registry crates, outside the store's limit
+```
+
+- **Rust** lists what Cargo compiled. The cargo action stores this as an
+  output, `crates`, one line per unit: kind, name, version and kind of
+  source, with no paths. It includes crates that only build scripts use,
+  which Cargo's messages do not mark. If the result has been evicted since
+  the build, the ledger says the crates are not known.
+- **Duplicated** names each library compiled in more than one version.
+- **Glue** is empty until D025 generates adapters. The generated package
+  that joins several Cargo packages holds only `extern crate` lines.
+- **Disk** counts this build's results once each. It also counts Cargo's
+  target directories in the store, and the source and `.crate` files Cargo's
+  home holds for the registry crates, which matched `du` on the test
+  machine. Cargo's home is outside the store's limit, and the ledger reports
+  it so that those bytes are not mistaken for savings.
+- **A failed build** is reported with its status and first line, from the
+  trace a failed build now writes.
+
+`tests/cargo` section 11f checks the ledger of a hit with no Rust tool
+started, `--json`, a real duplicate (`memchr` 1 beside 2), and a failed
+build after a successful one. Section 12 checks a program with no Rust
+part.
 
 ## Cargo's working files
 
@@ -223,11 +387,24 @@ Under ordinary policy Cargo's target directory is a scratch area of the store,
 - **One Cargo at a time:** a build takes the area's lock before it takes any
   job slot, so a build waiting for the area holds no slot.
 - **Job slots:** Cargo gets `-j N`, where N is the number of slots this
-  build could take at that moment. Under a parent's jobserver N is 1.
+  build could take at that moment. Cargo makes a jobserver of N tokens
+  for the compiles it starts, and rustc's code generation threads and
+  build scripts using the `cc` crate draw on it too.
+- **A parent's jobserver** (under `make -jN`, or a Cargo build script) is
+  passed to Cargo in `CARGO_MAKEFLAGS`, and Cargo takes its jobs from it,
+  ignoring `-j`. This build runs nothing else while Cargo runs, so Cargo's
+  one job without a token is this build's. In `tests/cargo` section 11e,
+  with two tokens in a named pipe Cargo compiled `glue` and `extra` at once
+  in two builds in a row, so no token was lost. With none it compiled one
+  at a time, though the store had free slots. Before this, Cargo got `-j 1`
+  under a parent's jobserver.
 - **Counted and collected:** `cache status` reports scratch bytes. They
   count toward the store's limit, and collection removes scratch areas
   before it evicts any result, since Cargo can make them again. An area in
-  use is left alone.
+  use is left alone, so while Cargo runs its target directory (about 40 MB
+  for the test fixture) takes its share of the cap and results are evicted
+  to make room. A cap not much larger than that leaves room for little
+  else.
 
 ## Measured costs
 
@@ -250,19 +427,22 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
 
 - **`extern "C"` only.** No Rust API is projected into Andlang, so the
   boundary is hand-written on both sides.
-- **Local packages only.** `package = "name", version = "..."` needs a
-  generated Cargo package and lock, which is not built.
-- **One provider per program.** Several need to be built together as one
-  Cargo graph so they share one copy of Rust's standard library.
-- **Host target only.**
+- **crates.io only.** A package named from another registry, or from git, is
+  not supported.
+- **One `andlang.cargo.lock` per program.** Programs in one workspace can pin
+  different versions of a crate. Cargo would unify them across a workspace.
+- **Most `-sys` crates have build scripts**, so their library is not stored
+  for reuse and Cargo runs on every build, as with any build script.
+- **Copies of packages built together are kept** in the scratch area, one
+  per distinct version of each package, until collection removes the area.
+- **Host target only.** A Cargo configuration whose `build.target` names
+  another target is refused before Cargo runs (see "What fails the
+  build"). Cross-compiling needs targets in andlang-build itself first.
 - **Tools named in Cargo config.** A `build.rustc`, wrapper or linker set in
   a config file is covered by the config's text, not by that tool's
   contents.
-- **No jobserver offered to Cargo.** Cargo is given `-j`, not a shared pool,
-  so rustc's own threads are not counted against the slots.
-- **Rust warnings are not shown** on a successful build.
+- **Under a parent's jobserver, Cargo holds one store slot.** Its further
+  jobs count against the parent's tokens, not the store's slots, which
+  bound builds that share no parent.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.
-- **`andlang.lock` does not record providers.** The Cargo package's own
-  `Cargo.lock` pins its crates, and `--locked` is always passed to Cargo.
-- **`tree -i` and `why` do not answer for Cargo packages.**

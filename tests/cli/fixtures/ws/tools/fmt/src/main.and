@@ -1,3 +1,10 @@
+import u
+
 fn main() {
     println("fmt")
+}
+
+@test
+fn uses_util_alias() {
+    assert_eq(u.twice(4), 8)
 }

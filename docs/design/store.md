@@ -79,10 +79,88 @@ the whole store.
 `--cache-dir` or `ANDLANG_CACHE_DIR` is made absolute against the working
 directory once, so every process in a build uses the same path.
 
+The user setting is one key:
+
+```toml
+# ~/.config/andlang/config.toml
+[store]
+dir = "/Volumes/fast/andlang-store"
+```
+
+- **The file** is `andlang/config.toml` in the user's configuration
+  directory: `$XDG_CONFIG_HOME` if it is absolute, otherwise `~/.config`,
+  on macOS as on Linux, where git and gh also look; `%APPDATA%` on Windows
+  (`sys.dirs.config_dir_for`).
+- **A relative `dir`** is taken relative to the file's directory, so it
+  names the same store from every working directory. Like the other
+  choices it is kept as written, with any `..`, because resolving `..`
+  without the file system can be wrong across a symbolic link.
+- **It is read only when it decides**, that is when neither `--cache-dir`
+  nor `ANDLANG_CACHE_DIR` is set, so a broken file does not stop a build
+  that names its store.
+- **Mistakes fail the build.** An unknown table or key, a `dir` that is not
+  a string or is empty, and a TOML error are reported with the file's path,
+  so that a misspelled setting does not quietly leave the store where it
+  was.
+- **`cache status`** prints what chose the store: `--cache-dir`,
+  `ANDLANG_CACHE_DIR`, the setting and its file, or the default for this
+  user.
+
+## One user per store
+
+#20 asks to "isolate mutually untrusted users". Anyone who can write into
+a store can publish a result for a key someone else will build, and so
+choose the program that person runs. So `Store.open` (`store.private`)
+uses a store only when no other user can change it:
+
+| Checked | Refused when |
+|---|---|
+| every directory above the store, with symbolic links resolved | it belongs to someone other than this user or root, or its group or every user can write to it, unless it is sticky like `/tmp`, where others cannot move what is not theirs |
+| the store's directory and its `v1` | they belong to another user, or anyone else can write to them |
+| the volume | it ignores ownership, as macOS external drives often do ("Owners: Disabled"), since every file then appears to belong to whoever looks |
+
+A new store is created closed to everyone else (0700), so nothing inside
+it can be reached by others, whatever the inner modes. A store made before
+this check, readable by others (0755), is examined first. If nothing in it
+belongs to another user or could be written by one, it is closed. Otherwise
+it is refused, since a result could already have been planted, and the
+message says to remove it, as it is only a cache.
+
+Each refusal names the directory and the reason:
+
+```
+andlang-build: build store: the store at /tmp/st belongs to user 12345,
+and this is user 0. Each user needs a store of their own, since anyone
+who can write to one chooses the programs the others run. Use a store of
+your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR.
+```
+
+The default location is in the user's own cache directory, which passes.
+Root is refused another user's store like anyone else, since that user
+could choose what root runs. A store shared deliberately by a trusted
+group is not supported. It would need a way to say whom to trust, and
+nothing has asked for it yet.
+
+Tested by:
+
+- the store unit tests: a new store, an old readable store closed, a
+  writable store, a writable directory inside an old one, a writable or
+  sticky directory above, and another user's store, which needs root or
+  `sudo -n` and so runs in the Linux container and on CI's Ubuntu runner;
+- `tests/cli` section 13: a writable directory above refused and a sticky
+  one accepted, and on macOS a disk image mounted with `-owners off`.
+
+The disk-full suite now mounts its image with `-owners on`.
+
 ## Eviction (`store.gc`)
 
 - **Recording use.** A lookup that hits sets the result's modification
-  time to now. Eviction removes results in that order, oldest first.
+  time to now, and a build that succeeds sets it again for every result it
+  used. Eviction removes results in that order, oldest first. Without the
+  second, a result a build looked up at its start counts as older than
+  everything stored during the build. Under pressure with 20 checkouts
+  waiting on one Cargo, that evicted the shared Andlang result while the C
+  objects looked up after Cargo survived (`tests/cargo` section 14d).
 - **Scratch areas.** A tool that keeps working files between builds gets a
   directory under `scratch/`, used by one process at a time under its lock.
   Its bytes count toward the cap with the blobs. Collection removes whole
@@ -96,7 +174,13 @@ directory once, so every process in a build uses the same path.
   period.
 - **What goes.** Damaged results always. Then results by least recent use
   until enough bytes are freed, with each blob removed once no remaining
-  result names it. Blobs no result names (left by a producer that died
+  result names it. A result whose every blob is also linked elsewhere is
+  skipped, because evicting it frees nothing: a worktree's view links it,
+  or a running build has pinned it while it waits for a later step. With
+  20 checkouts queued behind one Cargo, each build's Andlang result was
+  otherwise the oldest in the store and was evicted while every build was
+  still using it (`tests/cargo` section 14d). Once the last link is gone,
+  such a result is evicted like any other. Blobs no result names (left by a producer that died
   before publishing) and staging files go once older than the grace period.
 - **Safety.** Collection holds `gc.lock` exclusively. A build holds it
   shared only for short steps, never while compiling: looking a result up
@@ -244,6 +328,28 @@ results and succeeds.
 
 Flags override the environment. A malformed value is an error.
 
+## When live work does not fit
+
+Some of the store cannot be freed while it is in use: a scratch area a
+tool holds, the staging of a running build, and results whose blobs are
+linked outside the store by checkouts' views or a running build's pins.
+When collection cannot reach the cap or the reserve, it frees what it may
+and then says how far short it fell and what holds the rest, largest
+first. `cache gc`, and the collections a build runs, print it:
+
+```
+44256 bytes more could not be freed; held by:
+  45056 bytes: 1 results whose blobs are linked outside the store, by checkouts' views or running builds
+```
+
+The space stays in use until its holders finish, or their checkouts are
+cleaned (`clean`). Collection never takes it from them. A store unit test
+covers all three kinds of holder.
+
+A finishing build marks the results it used before it releases its pins
+(#28). Before that change, a result it had just used looked unpinned and
+old for a moment: under a cap, the first thing to evict.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It
@@ -261,3 +367,145 @@ them then read as damaged, and the next build remakes them.
   it.
 - Offering a jobserver to Cargo when andlang-build runs Cargo for Rust
   dependencies (#21), so Cargo draws from the same slots.
+
+## The variant matrix (`tests/variants`)
+
+Acceptance test 1 of #20, run in CI on macOS and Ubuntu
+(`scripts/variants.sh`). One store serves two git repositories that hold
+the same program, with a library dependency, at different depths.
+
+- **Two repositories:** the second build is all hits with the same keys,
+  and both programs are one file, the store's (one inode, three links).
+- **Unrelated inputs stay hits:** a README, a file outside `src`, a source
+  rewritten with the same bytes, and two unrelated variables.
+- **A second version of the library** (0.2.0, another private value)
+  rebuilds what depends on it. `explain` names its manifest and source.
+  The first repository, still on 0.1.0, stays all hits, and reverting is a
+  hit.
+- **Each variant** is built against the base, explained, and reverted to a
+  hit. Every action it built must have a named reason:
+
+| Variant | Built | Explained by |
+|---|---|---|
+| `--release` (against debug) | 3 | `release: was false, now true` |
+| `--contracts=safety` | 2 | `contracts: was 2, now 1` |
+| the test program (against debug) | 3 | `test: was false, now true` |
+| `CC="cc -mcpu=native"` (`-march` on x86-64) | 2 | `cc_command: added, cc -mcpu=native` |
+| a standard library with one comment added | 1 | `toolchain: changed` |
+| `CPATH` | 2 | `env CPATH: added, /opt/no-such-include` |
+| `SDKROOT` (macOS) | 2 | `env SDKROOT: added` |
+| `MACOSX_DEPLOYMENT_TARGET=12.0` (macOS) | 2 | `env MACOSX_DEPLOYMENT_TARGET: added, 12.0`, and the program says `minos 12.0` |
+
+- **One production per action:** across every build, 23 actions were built
+  and no key was built twice.
+- **Not supported yet:** another target, which `build --target` refuses as
+  an unknown option; and generated headers, since there are no generated
+  actions yet.
+
+Writing this test found that the C tools inherited the environment
+without recording it, so `MACOSX_DEPLOYMENT_TARGET` returned a wrong
+program. It is fixed in [The C tools' environment](build-v0.md). The
+explanations for CPU and another compiler come from the `CC` command,
+which compile and link keys now record whenever it is not plain `cc`.
+
+## Incremental against clean (`tests/incremental`)
+
+Acceptance test 2 of #20, run in CI (`scripts/incremental.sh`). A program
+and its library are edited step by step and built through one store,
+with every function its own C unit (`ANDLANG_SPLIT_FUNCTIONS=0`). After
+each edit the same tree is copied and built from nothing in an empty
+store. The two must agree on exit status, the program's output, the
+compiler's diagnostics, and the bytes of every output. Each step also
+bounds how many units were compiled and whether the program was linked.
+
+| Edit | Incremental build |
+|---|---|
+| cold | emit-c built, 4 of 4 units compiled, link built |
+| one function's body in the library | emit-c built, 1 of 4, link built |
+| that edit reverted | emit-c hit, 0 of 4, link hit |
+| a comment at the end of the library | emit-c built, 0 of 4, link hit |
+| a comment at the top of the library | emit-c built, 1 of 4, link built |
+| a call to a function not defined yet | fails, status 1, `error[E0305]: unknown name` |
+| the function added | emit-c built, 4 of 4, link built |
+| an import the library does not have yet | fails, status 3 |
+| the name added to the library | emit-c built, 4 of 4, link built |
+| the name removed again | fails, status 3; no stored result answers |
+| back to the first program | emit-c hit, 0 of 4, link hit |
+| a signature change | emit-c built, 4 of 4, link built |
+
+- **Comment at the top:** the lines below it move, and the C records
+  source lines for panics, so the library's unit is compiled again.
+- **Adding or removing a function** compiles every unit again, because
+  every unit includes one header with every prototype. That is the
+  compiler's unit design (`emit_split.and`), and narrowing it is #3/#4
+  work.
+- **Not measured:** checks and specializations happen inside the
+  compiler's one emit-c action, so they need the compiler's own counts.
+- **An import the library lacks** gets the compiler's `not yet ported:
+  E0305, E0306 or E0200 for an imported name`, incrementally and from
+  nothing alike.
+
+With the packages left out of the emit-c key, as a negative control, 23
+checks fail: the incremental build reuses C that the clean build does
+not produce, and passes where the clean build fails.
+
+## Faults (`tests/faults`)
+
+Acceptance test 4 of #20, the parts one machine can cause on demand, run
+in CI (`scripts/faults.sh`). After each fault the next build must succeed
+and match a clean build, no partial result may be used, and collection
+must reclaim what the fault left.
+
+- **Kills at 12 points** spread over a cold build's whole run, each with a
+  new private value: the next build succeeded, printed the new answer and
+  made the same bytes as a clean build, and the build after was all hits,
+  12 of 12. Every blob then verified, and `cache gc` removed the staging
+  entries the kills left (6 in one run).
+- **The linker killed** after writing half a program: the build failed, and
+  the next one linked again and ran.
+- **A stored object truncated, or removed**, together with the program, so
+  the link reads it again: the build said the result was unusable, rebuilt
+  it to the same bytes, and the next build was all hits. **A byte flipped
+  in place** is found by `cache verify`, which removes it, and the next
+  build restores it.
+- **The store moved** with `mv`: builds against the new place are all
+  hits and it verifies; a build naming the old place starts a new store.
+- **A source edited while the C is compiled**: that build is of the
+  sources it hashed, the next of the edited ones, matching a clean build.
+  An edit the compiler might read fails the build (tests/first-result).
+
+The truncation found a bug. A rebuilt blob whose digest was already in the
+store, at the wrong size, was taken as stored, because the bytes of one
+digest are the same. So the damaged file stayed, every later lookup found
+it damaged again, and a link that read it failed. Storing a blob now
+replaces, by rename, one that is there with another size. A store unit
+test covers it, and with the old store this suite fails at the
+truncation.
+
+Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
+worktrees (tests/worktrees), a crash of the whole machine, and Windows.
+
+## 20 worktrees (`tests/worktrees`, `tests/diskfull`)
+
+Acceptance test 3 of #20. `tests/worktrees` starts 20 Git worktrees of one
+repository at a barrier, against one store, sampling the bytes of the
+store and the views every 20 ms while they run (the peak). It covers
+identical, divergent and overlapping changes, a store per worktree for
+comparison, builds while `cache gc` evicts in a loop, a kill, a
+corruption and a job limit. Two rounds were added:
+
+- **Independent progress:** in the divergent round, each build's tools are
+  placed on one clock from its trace. At most 16 tools ran at once, and
+  all 20 builds ran a tool while another build's was running.
+- **Overlapping dependency versions:** worktree i uses version `0.(i % 3 +
+  1).0` of the json package. emit-c ran 3 times and the other 17 builds
+  waited for those; 3 new blobs were stored, for 3 versions and 20
+  worktrees. The three versions make the same C here, so one compile and
+  one link served all of them.
+
+`tests/diskfull` adds a round of 8 divergent builds at once on its 32 MiB
+volume, filled to 2 MiB free with a 1 MiB reserve, while `cache gc` runs
+in a loop: in one run all 8 succeeded with 33 collections meanwhile. Any
+failure must be a full disk, every blob must verify, and with room again
+every build succeeds.
+

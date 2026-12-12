@@ -2,6 +2,27 @@
 
 extern "C" {
     fn strerror(code: i32) -> *u8
+    fn geteuid() -> u32
+    fn setenv(name: *u8, value: *u8, overwrite: i32) -> i32
+}
+
+/// Sets `name` to `value` in this process's environment, which the
+/// processes it starts inherit. For a program's own settings at startup,
+/// before any other thread runs.
+pub fn set_env(name: str, value: str) -> Result[(), Error] {
+    const n = cpath(name, "setenv")?
+    const v = cpath(value, "setenv")?
+    unsafe {
+        if setenv(n.as_ptr(), v.as_ptr(), 1) != 0 {
+            return Err(last_error("setenv {name}"))
+        }
+    }
+    Ok(())
+}
+
+/// The user this process acts as, for file access.
+pub fn effective_uid() -> u32 {
+    unsafe { geteuid() }
 }
 
 @cfg(target_os = "macos")

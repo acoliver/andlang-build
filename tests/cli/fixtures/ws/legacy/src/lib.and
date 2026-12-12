@@ -1,6 +1,1 @@
 pub fn old() -> i32 { 0 }
-
-@test
-fn old_is_zero() {
-    assert_eq(old(), 0)
-}

@@ -1,0 +1,9 @@
+[package]
+name = "build_test"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+build = { path = ".." }
+json = { path = "../../json" }
+sys = { path = "../../sys" }

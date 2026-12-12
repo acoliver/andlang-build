@@ -1,0 +1,74 @@
+# Reference machines
+
+Acceptance test 5 of acoliver/andlang#20: "Demonstrate receipts and
+measurements on Linux, macOS and Windows as support lands. Publish
+unsupported cases. Run quick invariants in PR CI and the complete
+20-worktree gate on documented reference machines."
+
+Every job in CI starts with `scripts/machine.sh`, which prints the
+machine it ran on: OS, CPU, cores, memory, C compiler, free space and
+load. A measurement in this repository should be read with that
+record.
+
+## The machines
+
+As `scripts/machine.sh` recorded them on 2026-12-12 (andlang-build #30):
+
+| Machine | Where | OS and CPU | Cores | Memory | C compiler | Load average at start |
+|---|---|---|---|---|---|---|
+| GitHub `macos-latest` | CI, every PR and push to main | macOS 26.7.3, Apple M1 (Virtual), arm64 | 3 | 7 GiB | Apple clang 21.0.0 | 77 to 102 |
+| GitHub `ubuntu-latest` | CI, every PR and push to main | Ubuntu 26.04.1, AMD EPYC 7763 or Intel Xeon 6975P-C, x86-64 | 4 | 15 GiB | GCC 15.2.0 | under 1 |
+| The development Mac | by hand, before each PR | macOS 26.4, Apple M4 Max, arm64 | 16 | 128 GiB | Apple clang 17.0.0 | 8 to 37 while measuring |
+| The Linux container | by hand, before each PR | Debian 13 (`rust:1` image), aarch64, Docker on the development Mac | 16 | 7 GiB | GCC 14.2.0 | the host's |
+
+The runners change: the two Ubuntu jobs of one run got different CPUs,
+and GitHub updates the images. So the table is a sample, and the record
+at the top of each job's log is the one that applies to that job. The
+macOS runner was heavily loaded when its jobs started, and neither the
+development Mac nor the runners are ever idle. Timings in this
+repository therefore show scale only, and each PR states the load it
+was measured under.
+
+## What runs where
+
+| Suite | What it checks | CI macOS | CI Ubuntu | Dev Mac | Container |
+|---|---|---|---|---|---|
+| `scripts/test.sh` | every package's unit tests | yes | yes | yes | yes |
+| `scripts/first-result.sh` | #18's first result, two checkouts, one store | yes | yes | yes | yes |
+| `scripts/variants.sh` | #20 acceptance 1, the variant matrix | yes, 24 checks | yes, 20 (no SDK checks) | yes | yes |
+| `scripts/incremental.sh` | #20 acceptance 2, incremental against clean | yes | yes | yes | yes |
+| `scripts/worktrees.sh 20` | #20 acceptance 3, the complete 20-worktree gate | yes | yes | yes | yes |
+| `scripts/faults.sh` | #20 acceptance 4, kills, damage, a moved store | yes | yes | yes | yes |
+| `scripts/diskfull.sh` | #20 acceptance 3 and 4, a full disk | yes, a disk image | yes, a tmpfs | yes | only `--privileged` |
+| `scripts/cli.sh` | #19, the installed `andlang` | yes | yes | yes | yes |
+| `scripts/cargo.sh` | #21, Rust dependencies | yes | yes | yes | yes |
+
+CI runs every suite on both platforms, with the pinned compiler and
+again with andlang `main`. So the 20-worktree gate runs complete on
+every PR, not a reduced quick version. In the run above it took 34
+seconds on Ubuntu and 48 seconds on macOS, and the Cargo suite took 3 and
+3.5 minutes. The CI runners are the reference machines for pass or fail. The
+development Mac and the container are where the numbers in the design
+notes come from.
+
+## Unsupported, and published as such
+
+- **Windows.** andlang-build does not build or run there. The store
+  relies on hard links, `flock`, POSIX permissions and process groups,
+  and the compiler's runtime is POSIX only. No Windows job runs.
+- **Another target.** `build --target` is refused as an unknown option.
+  The build is for the machine it runs on (`tests/variants` section 9).
+- **Generated headers.** Generated actions write Andlang packages only
+  (`generated.md`), and the compiler cannot import a C header, so no
+  variant of a generated header can be made (`tests/variants` section 9).
+- **A crash of the whole machine.** Killing every build process is
+  tested, but a power loss in the middle of a write is not, since it
+  needs a VM. Blobs and results are synced and renamed into place, so a
+  crash should leave the old file or the new one whole.
+- **Checks and specializations inside the compiler.** These are not
+  counted, because the compiler runs them inside its single emit-c
+  action (`tests/incremental`).
+- **macOS refusing to start a new program.** This happens occasionally
+  under load and cannot be caused on demand. `run` and `test` retry it
+  once when the kernel logs a refusal of that process. The retry itself
+  is not tested end to end (`docs/notes/macos-exec-kills.md`).

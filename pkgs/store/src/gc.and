@@ -57,6 +57,24 @@ pub struct Report {
     pub removed_scratch_bytes: u64
     /// Results removed because they could not be read as results.
     pub damaged: List[String]
+    /// Bytes collection was asked to free and could not: past the cap or
+    /// under the reserve with nothing more it may remove. Zero when the
+    /// limits were met.
+    pub short_bytes: u64
+    /// When `short_bytes` is not zero, what holds the space it could not
+    /// free, largest first: a scratch area its tool is using, staging of a
+    /// running process, results whose blobs are linked outside the store.
+    pub holders: List[Holder]
+}
+
+/// Space collection could not free, and why.
+pub struct Holder {
+    pub bytes: u64
+    pub what: String
+}
+
+fn by_size(a: Holder, b: Holder) -> Ordering {
+    if a.bytes > b.bytes { Ordering.Less } else if a.bytes < b.bytes { Ordering.Greater } else { compare_str(a.what.as_str(), b.what.as_str()) }
 }
 
 struct ResultInfo {
@@ -197,7 +215,7 @@ fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
 
 /// The scratch areas: each one's name and allocated bytes. Lock files beside
 /// them are not areas.
-fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
+pub fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
     var out = List[(String, u64)].new()
     const root = "{s.dir}/scratch"
     for name in listing(root.as_str())? {
@@ -221,7 +239,9 @@ fn present(take r: Result[Metadata, Error]) -> Result[Metadata?, Error] {
     }
 }
 
-fn allocated_under(path: str) -> Result[u64, Error] {
+/// The bytes allocated to `path` and, for a directory, everything under
+/// it; 0 if it does not exist. Links are not followed.
+pub fn allocated_under(path: str) -> Result[u64, Error] {
     const m = match present(symlink_metadata(path))? {
         Some(m) => m,
         None => return Ok(0),
@@ -283,6 +303,23 @@ pub fn collect_if_due(s: Store, policy: Policy, interval_ns: i64, now_ns: i64) -
     Ok(Some(report?))
 }
 
+/// Whether evicting result `r` can free space now. A result whose every
+/// blob is also linked elsewhere frees nothing: by a worktree's view, or
+/// by a running build's pin while it waits for a later step. Evicting it
+/// would only make the next build redo it. A blob missing from the store
+/// makes the result useless, so that one goes.
+fn frees_space(r: ResultInfo, blobs: [BlobInfo]) -> bool {
+    for d in r.digests {
+        match find(blobs, d.as_str()) {
+            Some(i) => if !blobs[i].shared {
+                return true
+            },
+            None => return true,
+        }
+    }
+    r.digests.is_empty()
+}
+
 fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
@@ -292,7 +329,9 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     var report = Report {
         before, evicted_results: 0, removed_blobs: 0, freed_bytes: 0, still_linked_bytes: 0,
         removed_staging: 0, removed_scratch_bytes: 0, damaged: List.new(),
+        short_bytes: 0, holders: List.new(),
     }
+    var holders = List[Holder].new()
     for r in results {
         for d in r.digests {
             if find(blobs[..], d.as_str()) is Some(i) {
@@ -323,6 +362,7 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         }
         var lock = File.append("{s.dir}/scratch/{a.0}.lock".as_str())?
         if !lock.try_lock_exclusive()? {
+            holders.push(Holder { bytes: a.1, what: "scratch area {a.0}, in use by its tool" })
             continue
         }
         report.removed_scratch_bytes += a.1
@@ -340,7 +380,7 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
 
     var k: usize = 0
     while k < results.len() {
-        const evict = results[k].damaged || report.freed_bytes < need
+        const evict = results[k].damaged || (report.freed_bytes < need && frees_space(results[k], blobs[..]))
         if evict {
             if results[k].damaged {
                 report.damaged.push(results[k].key.clone())
@@ -362,6 +402,25 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         }
         k += 1
     }
+    // What the eviction could not reach: results whose every blob is
+    // linked outside the store, by a view or a running build's pins.
+    if report.freed_bytes < need {
+        var linked: u64 = 0
+        var n = 0
+        for r in results {
+            if !frees_space(r, blobs[..]) {
+                for d in r.digests {
+                    if find(blobs[..], d.as_str()) is Some(i) {
+                        linked += blobs[i].bytes
+                    }
+                }
+                n += 1
+            }
+        }
+        if linked > 0 {
+            holders.push(Holder { bytes: linked, what: "{n} results whose blobs are linked outside the store, by checkouts' views or running builds" })
+        }
+    }
     // Blobs no result names: left by a producer that died before
     // publishing, or by results removed outside the store.
     for b in blobs {
@@ -372,7 +431,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     for t in staging {
         // A staging entry is named `<pid>-...` by the process that made it.
         // One whose process still runs may be a compile in progress.
-        if now_ns - t.2 >= policy.grace_ns && !is_alive(owner_of(t.0.as_str())) {
+        const owner = owner_of(t.0.as_str())
+        if is_alive(owner) && report.freed_bytes < need {
+            holders.push(Holder { bytes: t.1, what: "staging of process {owner}, still running" })
+        }
+        if now_ns - t.2 >= policy.grace_ns && !is_alive(owner) {
             report.removed_staging += 1
             if !dry_run {
                 match remove_dir_all(t.0.as_str()) {
@@ -383,6 +446,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
                 }
             }
         }
+    }
+    if report.freed_bytes < need {
+        report.short_bytes = need - report.freed_bytes
+        holders.sort_by(by_size)
+        report.holders = holders
     }
     Ok(report)
 }

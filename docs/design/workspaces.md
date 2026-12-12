@@ -25,9 +25,10 @@ default-members = ["app"]              # optional
 - **Package kind** is decided as the compiler decides it. A member is a
   library if its `[package] kind` lists no `bin`, or if it gives no `kind`
   and has `src/lib.and` and no `src/main.and`. Anything else is a program.
-- **No package at the root yet.** The compilers read past a `[workspace]`
-  table now, so this is a limit of this tool: selection does not know a
-  root package.
+- **A package at the root.** The root manifest may also have a
+  `[package]` table, as in Cargo. That package is the first member, and
+  is keyed `.` in the lock and in `tree`. Listing `.` in `members` as well
+  adds nothing.
 
 ## Finding the workspace
 
@@ -46,8 +47,16 @@ Most specific first:
    the members.
 2. `--workspace`: every member. Combining it with `-p` is an error.
 3. The member containing the starting directory, including from `src/`.
-4. `default-members`.
+   A root package does not count here: where the root manifest is the
+   nearest one (the root, or below it in no other member), selection goes
+   on to the next rule, as in Cargo.
+4. `default-members`, or the root package if there is one and no
+   `default-members`.
 5. Every member.
+
+Without rule 3's exception, `default-members` could never apply in a
+workspace whose root is a package, since the root package contains every
+directory below it.
 
 ## What each command does with the selection
 
@@ -92,6 +101,9 @@ a test of it) or `src/lib.and`, and `.gitignore` with `/target/`
   not exist yet.
 - **Libraries:** `--lib` notes that a library has no program to build or
   run, and that `test` runs its tests.
+  When testing a member, only its own entry-module tests run. A library
+  it imports is compiled without its tests, including when the member
+  imports it under an alias.
 
 ## add and remove
 
@@ -135,6 +147,16 @@ dependencies = { "base" = "shared/base", "u" = "util" }
 
 - **Keys:** packages are keyed by directory relative to the lock and
   sorted, because two directories can provide packages with the same name.
+- **Cargo dependencies:** a `provider = "cargo"` dependency is a
+  `providers` edge on the declaring package, with its directory and Cargo
+  features, and the Cargo package has its own `[cargo."DIR"]` entry holding
+  the SHA-256 of its `Cargo.lock`. That digest changes when the Rust graph
+  does, so `--locked` refuses a changed `Cargo.lock`, and an ordinary Rust
+  edit leaves `andlang.lock` alone. A missing `Cargo.lock` stops the build
+  here, saying how to make one ([cargo.md](cargo.md)).
+  A package named from crates.io is recorded as `{ package, version,
+  features }`; the crates it resolves to are pinned per program in
+  `andlang.cargo.lock`, beside that program's manifest.
 - **Contents:** no absolute paths and no source digests. Moving or copying
   the checkout, or editing code, leaves the lock unchanged. Only a
   manifest that changes the graph changes it.
@@ -151,12 +173,6 @@ Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 ## Not yet
 
 
-- A root that is also a package.
-- Testing a program whose library has tests. The compiler refuses a
-  `@test` outside the package's root module even when it is in a
-  dependency, so a library with tests stops `test` for every package that
-  depends on it (acoliver/andlang#64). `emit-c --test` gives the same
-  error, so this tool cannot work around it.
 - `--exclude`, globs other than a trailing `/*`, and inheriting settings
   from the workspace.
 - Git dependencies, `--offline`, `update`, `fetch` and `vendor`.

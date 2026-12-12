@@ -18,10 +18,14 @@ cd andlang-build
 scripts/test.sh
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
+scripts/variants.sh       # the variant matrix: repositories, versions, flags, CPU, toolchain, environment (#20)
+scripts/incremental.sh    # each edit built incrementally and from nothing, compared (#20)
+scripts/faults.sh         # builds killed, blobs damaged, the store moved, sources edited mid-build (#20)
 scripts/diskfull.sh       # a full disk under the store (#20); mounts a small volume
 scripts/cli.sh            # the installed `andlang` against the compiler (#19)
 scripts/cargo.sh          # an Andlang program linking a Rust crate (#21); needs cargo and rustc
 scripts/install.sh PREFIX # install the toolchain: PREFIX/bin/andlang and PREFIX/lib/andlang
+scripts/machine.sh        # the machine a run is on (docs/design/reference-machines.md)
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
@@ -54,9 +58,9 @@ docs/notes/   working notes: CLI baseline, standard library requests, compiler g
 | `json` | action protocol, traces, machine-readable output | done; exact i64, ordered members |
 | `toml` | `andlang.toml`: the TOML subset the manifest uses; anything else is a named error | done |
 | `store` | shared store: immutable blobs by SHA-256, action results, one producer lock per action ([design](docs/design/store.md)) | blobs, results, locks, pins, LRU eviction, verify; checked with 20 concurrent worktrees |
-| `build` | the driver over today's compiler: package graph, toolchain identity, emit-c, cc-compile and link actions, worktree views ([design](docs/design/build-v0.md)); Rust dependencies built by Cargo ([design](docs/design/cargo.md)) | v0 done; one local Cargo package per program |
+| `build` | the driver over today's compiler: package graph, toolchain identity, emit-c, cc-compile and link actions, worktree views ([design](docs/design/build-v0.md)); Rust dependencies built by Cargo ([design](docs/design/cargo.md)) | v0 done; local and registry Cargo packages |
 
-For a fixed Rust graph with build scripts or proc macros, the default
+For a single local Cargo provider with build scripts or proc macros, the default
 asks Cargo to check freshness on each build. Developers who have reviewed
 the host code can [declare inputs and approve reuse](docs/design/cargo.md#reuse-after-reviewing-host-code).
 The [measurements](docs/results/cargo-review.md) cover warm builds,
@@ -90,5 +94,6 @@ The shared store (#20) defaults to the platform's per-user cache directory:
 | Linux and BSD | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
 | Windows | `%LOCALAPPDATA%\andlang\cache` |
 
-`--cache-dir`, then `ANDLANG_CACHE_DIR`, then the user configuration
-override it, in that order.
+`--cache-dir`, then `ANDLANG_CACHE_DIR`, then `dir` in the `[store]` table
+of `~/.config/andlang/config.toml` override it, in that order.
+`andlang-build cache status` says which one chose the store.

@@ -59,9 +59,36 @@ as hard links.
 
 ## What the tool does
 
-When a test program cannot list its tests, the error now gives how the
-program ended and what it printed. Before, it said only that the program
-failed, which is why the first occurrences could not be explained.
+When a test program cannot list its tests, the error gives how the program
+ended and what it printed. Before, it said only that the program failed,
+which is why the first occurrences could not be explained.
 
-The tool does not retry. A retry would also hide a program that is killed
-for a real reason, such as running out of memory.
+A program this build made, run by `run` or `test` (the listing and each
+test), that ends with SIGKILL is run once more only if the system log
+names its process in a refusal (`build.launch`). The build looks for
+`ASP: Security policy would not allow process: PID,` with `log show
+--last 5m`, twice, a second apart, since the line can arrive just after
+the process is reaped. It then prints:
+
+```
+note: macOS refused to start PROGRAM (the system log has "Security policy would not allow process: PID"); running it again
+```
+
+A program killed for any other reason has no such line, so it is not run
+again, and its status is passed on (`run` exits 128 + 9). A retry on every
+SIGKILL would also hide a program killed for a real reason, such as
+running out of memory. On Linux nothing is looked up.
+
+- **Tested:** the matching is unit-tested on the line the kernel logged for
+  the `tests/cli` failure of 2026-12-11, and on pids that share a prefix.
+  `tests/cli` runs a program that kills itself before printing. It runs
+  once and `run` exits 137. With the log condition removed by hand, it ran
+  twice, with a false note.
+- **Not tested end to end:** the retry after a real refusal, since the
+  kernel's refusal cannot be caused on demand. After a load of 26 to 47 it
+  was seen 2 times in 150 builds. At a load of 12 to 22, `hardlink-exec`
+  saw no kill in 20000 runs. It now prints the CPU time and peak memory of
+  each killed run; normal runs of a small C program used at least 1.3 ms
+  and 1.4 MB. The retry does not depend on those numbers.
+- **Cost:** reporting a real SIGKILL on macOS takes about 3.5 s longer,
+  for the log queries; a run that does not end that way is unaffected.

@@ -7,10 +7,13 @@ import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
 import store.gc.{Policy, usage, collect, verify, collect_if_due}
-import store.location.{choose_root}
+import store.location.{choose_root, setting_in, Setting, Choice}
+import sys.dirs.{config_dir_for, canonical}
 import sys.time.{wall_ns}
 import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
+import sys.os.{effective_uid}
+import store.private.{octal}
 import sha256.{digest, digest_str, hex}
 
 fn main() {}
@@ -124,6 +127,26 @@ fn results_round_trip_and_misses_are_explained() {
     remove_dir_all(root.as_str()).unwrap()
 }
 
+@test
+fn a_damaged_blob_is_replaced_when_its_bytes_are_stored_again() {
+    const root = scratch("replace")
+    var s = Store.open(root.as_str()).unwrap()
+    const d = s.put_bytes(hello()[..]).unwrap()
+    const blob = s.blob_path(d.as_str())
+    // Cut short behind the store's back, as a crash or a full disk might.
+    set_permissions(blob.as_str(), 0o644).unwrap()
+    write_bytes(blob.as_str(), [0x68u8, 0x65][..]).unwrap()
+    assert_eq(s.put_bytes(hello()[..]).unwrap(), d.clone())
+    assert_eq(read_bytes(blob.as_str()).unwrap().len(), hello().len())
+    assert_eq(metadata(blob.as_str()).unwrap().permissions, 0o444)
+    assert(read_dir("{root}/v1/tmp".as_str()).unwrap().is_empty())
+    // A blob of the right size is the same bytes, and is left alone.
+    const before = metadata(blob.as_str()).unwrap().ino
+    assert_eq(s.put_bytes(hello()[..]).unwrap(), d.clone())
+    assert_eq(metadata(blob.as_str()).unwrap().ino, before)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
 @test(should_panic)
 fn publishing_before_outputs_exist_is_a_bug() {
     const root = scratch("early")
@@ -199,23 +222,70 @@ fn concurrent_writers_of_one_blob_agree() {
 
 fn s(v: str) -> String? { Some(v.to_string()) }
 
-fn root_of(take r: Result[String, String]) -> String {
+fn root_of(take r: Result[Choice, String]) -> String {
     match take r {
-        Ok(p) => p,
+        Ok(c) => "{c.root} ({c.from})",
         Err(e) => "error: {e}",
     }
+}
+
+fn cfg() -> Setting? {
+    Some(Setting { dir: "/cfg".to_string(), file: "/home/a/.config/andlang/config.toml".to_string() })
 }
 
 @test
 fn store_location_precedence() {
     const cwd = "/work/tree"
-    assert_eq(root_of(choose_root(s("/flag"), s("/env"), s("/cfg"), s("/cache"), cwd)), "/flag")
-    assert_eq(root_of(choose_root(None, s("/env"), s("/cfg"), s("/cache"), cwd)), "/env")
-    assert_eq(root_of(choose_root(s(""), s(""), s("/cfg"), s("/cache"), cwd)), "/cfg")
-    assert_eq(root_of(choose_root(None, None, None, s("/home/a/.cache"), cwd)), "/home/a/.cache/andlang")
+    assert_eq(root_of(choose_root(s("/flag"), s("/env"), cfg(), s("/cache"), cwd)), "/flag (--cache-dir)")
+    assert_eq(root_of(choose_root(None, s("/env"), cfg(), s("/cache"), cwd)), "/env (ANDLANG_CACHE_DIR)")
+    assert_eq(root_of(choose_root(s(""), s(""), cfg(), s("/cache"), cwd)), "/cfg (`dir` in the [store] table of /home/a/.config/andlang/config.toml)")
+    assert_eq(root_of(choose_root(None, None, None, s("/home/a/.cache"), cwd)), "/home/a/.cache/andlang (the default for this user)")
     // Relative choices are fixed against the working directory once.
-    assert_eq(root_of(choose_root(None, s(".andlang-cache"), None, None, cwd)), "/work/tree/.andlang-cache")
+    assert_eq(root_of(choose_root(None, s(".andlang-cache"), None, None, cwd)), "/work/tree/.andlang-cache (ANDLANG_CACHE_DIR)")
     assert_eq(root_of(choose_root(None, None, None, None, cwd)), "error: no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME")
+}
+
+fn setting_of(text: str) -> String {
+    match setting_in(text, "/home/a/.config/andlang/config.toml") {
+        Ok(Some(st)) => st.dir.clone(),
+        Ok(None) => "none".to_string(),
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn store_setting_is_read() {
+    assert_eq(setting_of("[store]\ndir = \"/Volumes/fast/andlang\"\n"), "/Volumes/fast/andlang")
+    // Relative to the file's directory, whatever the working directory.
+    assert_eq(setting_of("[store]\ndir = \"store\"\n"), "/home/a/.config/andlang/store")
+    assert_eq(setting_of(""), "none")
+    assert_eq(setting_of("[store]\n"), "none")
+}
+
+@test
+fn store_setting_mistakes_are_errors() {
+    assert_eq(setting_of("[store]\npath = \"/x\"\n"), "error: /home/a/.config/andlang/config.toml: unknown setting `store.path`; the settings are `dir` in the [store] table")
+    assert_eq(setting_of("[stor]\ndir = \"/x\"\n"), "error: /home/a/.config/andlang/config.toml: unknown setting `stor`; the settings are `dir` in the [store] table")
+    assert_eq(setting_of("[store]\ndir = 3\n"), "error: /home/a/.config/andlang/config.toml: `store.dir` must be a string")
+    assert_eq(setting_of("[store]\ndir = \"\"\n"), "error: /home/a/.config/andlang/config.toml: `store.dir` is empty; give a directory, or remove it")
+    assert(setting_of("[store\n").starts_with("error: /home/a/.config/andlang/config.toml:1:"))
+}
+
+fn config_of(os: str, home: String?, xdg: String?, app_data: String?) -> String {
+    match config_dir_for(os, home, xdg, app_data) {
+        Some(d) => d,
+        None => "none".to_string(),
+    }
+}
+
+@test
+fn configuration_directory() {
+    assert_eq(config_of("macos", s("/Users/a"), None, None), "/Users/a/.config")
+    assert_eq(config_of("linux", s("/home/a"), s("/xdg"), None), "/xdg")
+    // The XDG spec says to ignore a relative value.
+    assert_eq(config_of("linux", s("/home/a"), s("rel"), None), "/home/a/.config")
+    assert_eq(config_of("windows", s("/home/a"), None, s("C:\\Users\\a\\AppData\\Roaming")), "C:\\Users\\a\\AppData\\Roaming")
+    assert_eq(config_of("linux", None, None, None), "none")
 }
 
 fn publish_blob(mut st: Store, name: str, size: usize) -> String {
@@ -295,13 +365,20 @@ fn gc_spares_young_blobs_and_counts_shared_ones() {
     assert(st.has_blob(orphan.as_str()))
     assert(r1.before.shared_bytes > 0)
 
-    // Without one, the orphan goes; evicting the viewed result removes the
-    // store's name but frees nothing while the view still links it.
+    // Without one, the orphan goes. The viewed result stays: evicting it
+    // would free nothing while the view still links its blob.
     const r2 = collect(st, policy(1), false, wall_ns()).unwrap()
     assert(!st.has_blob(orphan.as_str()))
-    assert(!st.has_blob(kept.as_str()))
-    assert(r2.still_linked_bytes > 0)
+    assert(st.has_blob(kept.as_str()))
+    assert(st.lookup(key("viewed").as_str()).unwrap() is .Hit(_))
+    assert_eq(r2.still_linked_bytes, 0)
     assert_eq(metadata(view.as_str()).unwrap().len, 10006)
+
+    // Once the view is gone, it is evicted like any other.
+    remove_file(view.as_str()).unwrap()
+    const r3 = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(!st.has_blob(kept.as_str()))
+    assert(r3.freed_bytes > 0)
     remove_dir_all(root.as_str()).unwrap()
 }
 
@@ -483,4 +560,167 @@ fn scratch_areas_are_counted_and_collected_before_results() {
     assert(last.removed_scratch_bytes >= 50000)
     assert(metadata(b.as_str()) is Err(_))
     assert_eq(usage(st).unwrap().scratch_bytes, 0)
+}
+
+@test
+fn a_shortfall_names_what_holds_the_space() {
+    const root = scratch("shortfall")
+    var st = Store.open(root.as_str()).unwrap()
+    const area = st.scratch_area("tool").unwrap()
+    write_bytes("{area}/big".as_str(), filler(200000)[..]).unwrap()
+    // A result whose blob a checkout's view links, so evicting it frees
+    // nothing.
+    const linked = publish_blob(mut st, "linked", 60000)
+    hard_link(st.blob_path(linked.as_str()).as_str(), "{root}/view".as_str()).unwrap()
+    // Staging of this process, which is running.
+    const staged = st.scratch_path(".work")
+    fs.create_dir_all(staged.as_str()).unwrap()
+    write_bytes("{staged}/part".as_str(), filler(30000)[..]).unwrap()
+
+    // The area in use, a cap of one byte: nothing it may remove is left.
+    const held = st.lock_area("tool").unwrap()
+    const r = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(r.short_bytes >= 200000)
+    assert_eq(r.holders.len(), 3)
+    assert_eq(r.holders[0].what.as_str(), "scratch area tool, in use by its tool")
+    assert(r.holders[0].bytes >= 200000)
+    assert_eq(r.holders[1].what.as_str(), "1 results whose blobs are linked outside the store, by checkouts' views or running builds")
+    assert(r.holders[2].what.as_str().starts_with("staging of process "))
+    assert(r.holders[2].bytes >= 30000)
+
+    // Within the limits there is no shortfall, and no holders are named.
+    const u = usage(st).unwrap()
+    const fine = collect(st, policy(u.blob_bytes + u.scratch_bytes), false, wall_ns()).unwrap()
+    assert_eq(fine.short_bytes, 0)
+    assert(fine.holders.is_empty())
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+fn mode_of(dir: str) -> u32 {
+    metadata(dir).unwrap().permissions
+}
+
+/// What opening the store at `root` says, with `root` written as R.
+fn opened(root: str) -> String {
+    match Store.open(root) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => {
+            var out = String.new()
+            var rest = e.as_str()
+            loop {
+                match rest.find(root) {
+                    Some(at) => {
+                        out.push_str(rest[0..at])
+                        out.push_str("R")
+                        rest = rest[at + root.len()..rest.len()]
+                    },
+                    None => {
+                        out.push_str(rest)
+                        return out
+                    },
+                }
+            }
+        },
+    }
+}
+
+@test
+fn modes_are_written_in_octal() {
+    assert_eq(octal(0o700), "0700")
+    assert_eq(octal(0o1777), "1777")
+    assert_eq(octal(0o2775), "2775")
+}
+
+@test
+fn a_new_store_is_closed_to_other_users() {
+    // The scratch directory is the parent; a real path so the messages
+    // name what the check saw.
+    const base = canonical(scratch("private-new").as_str()).unwrap()
+    const root = "{base}/store"
+    assert_eq(opened(root.as_str()), "ok")
+    assert_eq(mode_of(root.as_str()), 0o700)
+    assert_eq(mode_of("{root}/v1".as_str()), 0o700)
+    assert_eq(metadata(root.as_str()).unwrap().uid, effective_uid())
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_store_others_could_only_read_is_closed() {
+    const base = canonical(scratch("private-legacy").as_str()).unwrap()
+    const root = "{base}/store"
+    var st = Store.open(root.as_str()).unwrap()
+    const _ = st.put_bytes(hello()[..]).unwrap()
+    // As stores made before the check were.
+    set_permissions(root.as_str(), 0o755).unwrap()
+    set_permissions("{root}/v1".as_str(), 0o755).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    assert_eq(mode_of(root.as_str()), 0o700)
+    assert_eq(mode_of("{root}/v1".as_str()), 0o700)
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_store_others_could_write_is_refused() {
+    const base = canonical(scratch("private-open").as_str()).unwrap()
+    const root = "{base}/store"
+    const _ = Store.open(root.as_str()).unwrap()
+    set_permissions("{root}/v1".as_str(), 0o775).unwrap()
+    assert_eq(opened(root.as_str()), "R/v1 can be written by its group (mode 0775), so the results in the store at R cannot be trusted. It is a cache: remove it and build again.")
+    // Readable by others, with a directory inside that its group could
+    // write: someone could have put a result there.
+    set_permissions("{root}/v1".as_str(), 0o755).unwrap()
+    const bucket = "{root}/v1/actions/ab"
+    fs.create_dir_all(bucket.as_str()).unwrap()
+    set_permissions(bucket.as_str(), 0o777).unwrap()
+    assert_eq(opened(root.as_str()), "R/v1/actions/ab can be written by every user (mode 0777), so the results in the store at R cannot be trusted. It is a cache: remove it and build again.")
+    set_permissions(bucket.as_str(), 0o755).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_directory_above_the_store_must_not_be_open_to_writers() {
+    const base = canonical(scratch("private-above").as_str()).unwrap()
+    const shared = "{base}/shared"
+    fs.create_dir_all(shared.as_str()).unwrap()
+    const root = "{shared}/store"
+    assert_eq(opened(root.as_str()), "ok")
+    set_permissions(shared.as_str(), 0o777).unwrap()
+    const expected = "{shared} can be written by every user (mode 0777), so another user could replace the store at {root} with one of their own. Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR."
+    match Store.open(root.as_str()) {
+        Ok(_) => assert(false),
+        Err(e) => assert_eq(e, expected),
+    }
+    // Sticky, like /tmp: others cannot move what is not theirs.
+    set_permissions(shared.as_str(), 0o1777).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    set_permissions(shared.as_str(), 0o755).unwrap()
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+/// `chown`, as root or through sudo without a password; false if neither
+/// is available, as on a developer's machine.
+fn give_away(dir: str, uid: str) -> bool {
+    const direct = effective_uid() == 0
+    var cmd = if direct { Command.new("chown") } else { Command.new("sudo").arg("-n").arg("chown") }
+    match cmd.arg(uid).arg(dir).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status() {
+        Ok(e) => e.success(),
+        Err(_) => false,
+    }
+}
+
+@test
+fn another_users_store_is_refused() {
+    const base = canonical(scratch("private-other").as_str()).unwrap()
+    const root = "{base}/store"
+    const _ = Store.open(root.as_str()).unwrap()
+    if !give_away(root.as_str(), "12345") {
+        println("    skipped: changing an owner needs root or sudo -n")
+        remove_dir_all(base.as_str()).unwrap()
+        return
+    }
+    const said = opened(root.as_str())
+    const _ = give_away(root.as_str(), "{effective_uid()}".as_str())
+    remove_dir_all(base.as_str()).unwrap()
+    assert_eq(said, "the store at R belongs to user 12345, and this is user {effective_uid()}. Each user needs a store of their own, since anyone who can write to one chooses the programs the others run. Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR.")
 }

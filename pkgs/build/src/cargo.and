@@ -47,28 +47,40 @@
 // once there for all of them. It counts against the store's limit and is
 // the first thing collection removes.
 //
-// Limits of this first version: one provider per program, local packages
-// only, the host target only. See docs/design/cargo.md.
+// Several Cargo packages in one program are built together as one static
+// library; see "several, built together" at the end of this file. Limits of
+// this first version: local packages only, the host target only. See
+// docs/design/cargo.md.
 
 import std.env
 import std.fs
+import std.process
 import json.{Value, parse}
 import sha256.{Sha256, digest, digest_str, hex}
-import store.{Store, Output, Lookup, Slot}
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, remove_file, remove_dir_all, write_atomic_str}
+import store.{Store, Output, Lookup, Slot, ProducerLock}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
+import toml.{quote, parse as parse_toml}
+import self.toolchain.{keyed_environment, find_on_path}
 import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
-import self.actions.{Step, Failure, Produced, fail, key_of, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
+import self.actions.{Step, Failure, Produced, fail, key_of, key_of_text, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
 
 /// Bump when the meaning of the cargo key's inputs or Cargo's command line
 /// changes.
-const CARGO_SCHEMA: i64 = 1
+// 2: a result also stores rustc's warnings, so a build that reuses it shows
+// them again.
+const CARGO_SCHEMA: i64 = 3
 
 /// The outputs of the cargo action.
 pub const ARCHIVE: str = "provider.a"
 const NATIVE_LIBS: str = "native-libs"
+const WARNINGS: str = "warnings"
+/// What Cargo compiled, one unit a line: `KIND NAME VERSION SOURCE`, where
+/// KIND is lib, build-script or proc-macro and SOURCE is registry, git,
+/// path or generated. No paths, since the result is shared.
+pub const CRATES: str = "crates"
 
 /// The environment Cargo runs with, taken from the caller's: where the
 /// tools and their homes are, which toolchain rustup selects, how to reach
@@ -87,35 +99,73 @@ fn with_env(take cmd: Command) -> Command {
             c = c.env(name, v.as_str())
         }
     }
+    // What changes the C tools' output changes rustc's and build scripts'
+    // too (the `cc` crate reads CPATH and the SDK; rustc reads
+    // MACOSX_DEPLOYMENT_TARGET), so Cargo gets those, and its key records
+    // them (`keyed`).
+    for kv in keyed_environment() {
+        c = c.env(kv.0.as_str(), kv.1.as_str())
+    }
     c
+}
+
+/// The target directory Cargo uses for `toolchain` and the C tools'
+/// environment. Cargo decides what is fresh from its own records, which do
+/// not include variables such as MACOSX_DEPLOYMENT_TARGET: in a shared
+/// directory it would reuse objects built without them. With none set the
+/// name is the toolchain's alone, as before.
+fn area_for(toolchain: str) -> String {
+    const set = keyed_environment()
+    if set.is_empty() {
+        return "cargo-{toolchain[0..12]}"
+    }
+    var text = String.new()
+    for kv in set {
+        text.push_str("{kv.0}={kv.1}\n".as_str())
+    }
+    const d = hex(digest_str(text.as_str())[..])
+    "cargo-{toolchain[0..12]}-{d[0..12]}"
+}
+
+/// `v` with the C tools' environment as `env`, when any of it is set, so
+/// that keys made without any are unchanged.
+fn keyed(mut v: Value) {
+    const set = keyed_environment()
+    if set.is_empty() {
+        return
+    }
+    var ev = Value.array()
+    for kv in set {
+        var pair = Value.array()
+        pair.push(Value.str(kv.0.as_str()))
+        pair.push(Value.str(kv.1.as_str()))
+        ev.push(take pair)
+    }
+    v.set("env", take ev)
 }
 
 // ------------------------------------------------------------ the program
 
-/// The one Cargo package the program of `g` links, if any. Each Rust
-/// static library carries its own copy of Rust's standard library, so two
-/// in one program collide; they must be one Cargo package.
-pub fn program_provider(g: Graph) -> Result[Provider?, String] {
-    var found: Provider? = None
+/// The Cargo packages the program of `g` links, each directory once. One
+/// is built where it is; several are built together as one static library
+/// (`provide_together`), because each Rust static library carries its own
+/// copy of Rust's standard library and two in one program collide.
+pub fn program_providers(g: Graph) -> Result[List[Provider], String] {
+    var found = List[Provider].new()
     for pk in g.packages {
         for pr in pk.providers {
             var same = false
-            var conflict: String? = None
-            if found is Some(f) {
-                if f.dir.as_str() != pr.dir.as_str() {
-                    conflict = Some("this program has two Rust providers, `{f.alias}` ({f.dir}) and `{pr.alias}` ({pr.dir}); andlang-build links one per program so far, because each brings its own copy of Rust's standard library. Combine them in one Cargo package")
-                } else if f.features.join(",") != pr.features.join(",") {
-                    const (one, other) = (f.features.join(", "), pr.features.join(", "))
-                    conflict = Some("the Cargo package {pr.dir} is used with features [{one}] and [{other}]; give every use the same features")
-                } else {
+            for f in found {
+                if f.dir.as_str() == pr.dir.as_str() {
+                    if f.features.join(",") != pr.features.join(",") {
+                        const (one, other) = (f.features.join(", "), pr.features.join(", "))
+                        return Err("the Cargo package {pr.dir} is used with features [{one}] and [{other}]; give every use the same features")
+                    }
                     same = true
                 }
             }
-            if conflict is Some(c) {
-                return Err(c.clone())
-            }
             if !same {
-                found = Some(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone() })
+                found.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
             }
         }
     }
@@ -220,6 +270,97 @@ fn cargo_home() -> String? {
     }
 }
 
+/// The Cargo configuration files that apply to a build in `dir`, nearest
+/// first: in `dir` and each directory above it, then Cargo's home. Cargo
+/// takes a setting from the nearest file that has it.
+fn config_files(dir: str) -> List[String] {
+    var out = List[String].new()
+    var at = dir.to_string()
+    loop {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
+            if metadata(file.as_str()) is Ok(_) {
+                out.push(take file)
+            }
+        }
+        const up = match parent_of(at.as_str()) {
+            Some(u) => u.to_string(),
+            None => break,
+        }
+        at = up
+    }
+    if cargo_home() is Some(home) {
+        for name in ["config.toml", "config"] {
+            const file = "{home}/{name}"
+            if metadata(file.as_str()) is Ok(_) {
+                out.push(take file)
+            }
+        }
+    }
+    out
+}
+
+/// The targets `build.target` names for a build in `dir`, and the file
+/// that names them; None if no configuration sets it. Only a file can set
+/// it: the environment Cargo runs in has no CARGO_BUILD_TARGET.
+fn configured_target(dir: str) -> Result[(List[String], String)?, String] {
+    for file in config_files(dir) {
+        const text = match fs.read_to_string(file.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read {file}: {e}"),
+        }
+        const v = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+        }
+        const build = match v.get("build") {
+            Some(b) => b,
+            None => continue,
+        }
+        const target = match build.get("target") {
+            Some(t) => t,
+            None => continue,
+        }
+        var targets = List[String].new()
+        if target.as_str() is Some(t) {
+            targets.push(t.to_string())
+        } else if target.as_array() is Some(list) {
+            for t in list {
+                targets.push(t.as_str().unwrap_or("").to_string())
+            }
+        }
+        return Ok(Some((targets, file.clone())))
+    }
+    Ok(None)
+}
+
+/// The host `rustc` builds for, from `rustc -vV`.
+fn host_triple(mut st: Store, dir: str) -> Result[String, String] {
+    const text = capture(mut st, dir, "rustc", ["-vV"][..])?
+    for line in text.as_str().lines() {
+        if line.starts_with("host: ") {
+            return Ok(line[6..line.len()].trim().to_string())
+        }
+    }
+    Err("`rustc -vV` names no host".to_string())
+}
+
+/// Fails unless Cargo will build for the host: the program is linked for
+/// the host, and a library built for another target cannot be linked into
+/// it. Without this check the link fails, saying nothing of the cause.
+fn check_host_target(mut st: Store, dir: str, who: str) -> Result[(), String] {
+    const (targets, file) = match configured_target(dir)? {
+        Some(t) => t,
+        None => return Ok(()),
+    }
+    const host = host_triple(mut st, dir)?
+    if targets.len() == 1 && targets[0] == host {
+        return Ok(())
+    }
+    const named = targets.join(", ")
+    Err("{who} is set to build for {named}, by `build.target` in {file}. andlang-build builds programs for this machine, {host}, so their Rust libraries must be built for it too: remove the setting, or set it to {host}")
+}
+
 /// What the cargo action reads besides the toolchain.
 struct Inputs {
     files: List[(String, String)]
@@ -256,8 +397,7 @@ fn package_inputs(dir: str) -> Result[Inputs, String] {
 // The operator reviews host code and declares additional data files.
 // Bind approval to the exact code, configuration, feature selection and
 // input names. Data contents can change without changing the approval.
-fn inputs_of(pr: Provider, release: bool, report: bool) -> Result[Inputs, String] {
-    const dir = pr.dir.as_str()
+fn inputs_of(dir: str, label: str, features: [String], release: bool, report: bool) -> Result[Inputs, String] {
     var inputs = package_inputs(dir)?
     const approval = env.get("ANDLANG_CARGO_REVIEW").unwrap_or(String.new())
     if approval.is_empty() {
@@ -267,10 +407,10 @@ fn inputs_of(pr: Provider, release: bool, report: bool) -> Result[Inputs, String
     // Reuse the action encoding with a separate domain in place of
     // toolchain identity. The actual toolchain still keys the artifact.
     const declaration = "host review v1\n{extra}"
-    const review = cargo_key(declaration.as_str(), release, pr.features[..], inputs)
+    const review = key_of_text(cargo_inputs(declaration.as_str(), release, features, inputs).as_str())
     if approval.as_str() != review.as_str() {
         if report {
-            eprintln("Cargo review digest for {pr.alias}: {review}")
+            eprintln("Cargo review digest for {label}: {review}")
             if approval.as_str() == "show" {
                 return Err("review requested, stopping before Cargo runs".to_string())
             }
@@ -334,7 +474,7 @@ fn first_difference(a: [(String, String)], b: [(String, String)]) -> String? {
     None
 }
 
-fn cargo_key(toolchain: str, release: bool, features: [String], inputs: Inputs) -> String {
+fn cargo_inputs(toolchain: str, release: bool, features: [String], inputs: Inputs) -> String {
     var files = Value.array()
     for f in inputs.files {
         var pair = Value.array()
@@ -358,24 +498,12 @@ fn cargo_key(toolchain: str, release: bool, features: [String], inputs: Inputs) 
     v.set("features", take fv)
     v.set("files", take files)
     v.set("above", take above)
-    key_of(v)
+    keyed(mut v)
+    v.to_json()
 }
 
 // -------------------------------------------------------------- toolchain
 
-fn find_on_path(program: str) -> String? {
-    const p = env.get("PATH")?
-    for d in p.as_str().split(":") {
-        if d.is_empty() {
-            continue
-        }
-        const candidate = "{d}/{program}"
-        if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
-            return Some(candidate)
-        }
-    }
-    None
-}
 
 /// A file's identity: a file with the same path, device, inode, size and
 /// modification time is taken to have the same contents, as for the other
@@ -531,6 +659,10 @@ struct Messages {
     opaque: List[String]
     /// Its errors and warnings, as rustc renders them.
     rendered: String
+    /// Its warnings alone, shown on a successful build and stored with it.
+    warnings: String
+    /// What it compiled, as stored in `CRATES`.
+    units: List[String]
 }
 
 /// The string member `key` of the JSON object `v`, or the empty string.
@@ -580,8 +712,12 @@ fn read_artifact(mut m: Messages, v: Value) {
         Some(a) => a,
         None => return,
     }
+    const (name, version, from) = package_of(text_of(v, "package_id").as_str())
+    const source = if name.as_str() == "andlang-providers" && from.as_str() == "path" { "generated".to_string() } else { from }
     for kind in kinds {
         const k = kind.as_str().unwrap_or("")
+        const unit = if k == "custom-build" { "build-script" } else if k == "proc-macro" { "proc-macro" } else { "lib" }
+        push_once(mut m.units, "{unit} {name} {version} {source}".as_str())
         if k == "staticlib" {
             if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
                 for f in list {
@@ -621,12 +757,15 @@ fn read_diagnostic(mut m: Messages, v: Value) {
     if level.as_str() == "error" || level.as_str() == "warning" {
         if message.get("rendered") is Some(r) && r.as_str() is Some(shown) {
             m.rendered.push_str(shown)
+            if level.as_str() == "warning" {
+                m.warnings.push_str(shown)
+            }
         }
     }
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new() }
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -644,7 +783,47 @@ fn messages_of(text: str) -> Messages {
     }
     // Cargo reports artifacts in the order they finish.
     m.opaque.sort()
+    m.units.sort()
     m
+}
+
+/// The name, version and kind of source of a Cargo package id. Cargo has
+/// written two forms: `registry+URL#name@1.0.0` (or `path+URL#1.0.0`, with
+/// the name taken from the URL), and before that `name 1.0.0 (registry+URL)`.
+pub fn package_of(id: str) -> (String, String, String) {
+    if id.find("#") is Some(hash) {
+        const url = id[0..hash]
+        const rest = id[hash + 1..id.len()]
+        const source = match url.find("+") {
+            Some(p) => url[0..p].to_string(),
+            None => "unknown".to_string(),
+        }
+        if rest.find("@") is Some(at) {
+            return (rest[0..at].to_string(), rest[at + 1..rest.len()].to_string(), source)
+        }
+        var last: usize = 0
+        var i: usize = 0
+        for b in url.bytes() {
+            i += 1
+            if b == 0x2f {
+                last = i
+            }
+        }
+        return (url[last..url.len()].to_string(), rest.to_string(), source)
+    }
+    var words = List[str].new()
+    for w in id.split(" ") {
+        words.push(w)
+    }
+    if words.len() >= 3 && words[2].starts_with("(") {
+        const s = words[2][1..words[2].len()]
+        const source = match s.find("+") {
+            Some(p) => s[0..p].to_string(),
+            None => "unknown".to_string(),
+        }
+        return (words[0].to_string(), words[1].to_string(), source)
+    }
+    (id.to_string(), String.new(), "unknown".to_string())
 }
 
 /// The files a dep-info file lists after its target: `target: a b\ c`,
@@ -680,7 +859,7 @@ fn dep_info_files(text: str) -> List[String] {
 }
 
 /// Find a dependency outside the package, declared inputs and fresh target.
-fn untracked_file(dep_info: str, dir: str, inputs: Inputs, generated: str) -> Result[String?, String] {
+fn untracked_file(dep_info: str, dir: str, recheck: Inputs?, generated: str) -> Result[String?, String] {
     const text = match fs.read_to_string(dep_info) {
         Ok(t) => t,
         Err(e) => return Err("cannot read Cargo's dep-info {dep_info}: {e}"),
@@ -694,7 +873,7 @@ fn untracked_file(dep_info: str, dir: str, inputs: Inputs, generated: str) -> Re
             Ok(r) => r,
             Err(e) => return Err("{e}"),
         }
-        if inputs.reviewed {
+        if recheck is Some(inputs) && inputs.reviewed {
             // This target was empty at entry. Generated inputs belong to
             // this build and disappear with it.
             if real.as_str().starts_with(generated) {
@@ -756,6 +935,8 @@ pub struct Provided {
     pub native_libs: List[String]
     /// Why Cargo runs on every build of this provider, if it does.
     pub every_build: List[String]
+    /// rustc's warnings from the build that made the library, as rendered.
+    pub warnings: String
 }
 
 fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
@@ -769,11 +950,23 @@ fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
     }
 }
 
-fn stored(pr: Provider, key: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
+fn warnings_of(step: Step, pins: str) -> Result[String, Failure] {
+    const blob = match step.output(WARNINGS) {
+        Some(b) => b,
+        None => return Err(fail("the cargo result has no `{WARNINGS}`")),
+    }
+    match fs.read_to_string(pinned(pins, blob).as_str()) {
+        Ok(t) => Ok(t),
+        Err(e) => Err(fail("cannot read the cargo result's {WARNINGS}: {e}")),
+    }
+}
+
+fn stored(label: str, key: str, key_inputs: str, outcome: str, take outputs: List[Output], pins: str, origin: Instant, asked: u64) -> Result[Provided, Failure] {
     const now = origin.elapsed_ns()
-    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs }
+    const step = Step { kind: "cargo".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs, inputs: key_inputs.to_string() }
     const native_libs = native_libs_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build: List.new() })
+    const warnings = warnings_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build: List.new(), warnings })
 }
 
 fn usage(take message: String) -> Failure {
@@ -783,7 +976,7 @@ fn usage(take message: String) -> Failure {
 /// The package must be the root of its own Cargo workspace. One that is a
 /// member of a workspace above it is built with that workspace's manifest
 /// and lock, which are outside the directory the key covers.
-fn check_self_contained(mut st: Store, pr: Provider) -> Result[(), String] {
+fn check_self_contained(mut st: Store, pr: Provider) -> Result[String, String] {
     const text = capture(mut st, pr.dir.as_str(), "cargo", ["metadata", "--no-deps", "--format-version", "1"][..])?
     const v = match parse(text.as_str()) {
         Ok(v) => v,
@@ -797,17 +990,19 @@ fn check_self_contained(mut st: Store, pr: Provider) -> Result[(), String] {
     if real.as_str() != pr.dir.as_str() {
         return Err("the Cargo package {pr.dir} (`{pr.alias}`) belongs to the Cargo workspace at {real}; andlang-build builds only a package that is its own workspace so far, because the workspace's manifest and lock are outside the directory it tracks")
     }
-    Ok(())
+    if v.get("packages") is Some(ps) && ps.as_array() is Some(list) && !list.is_empty() {
+        return Ok(text_of(list[0], "name"))
+    }
+    Err("`cargo metadata` names no package in {pr.dir}")
 }
 
-fn validate_inputs(pr: Provider, release: bool, inputs: Inputs) -> Result[(), Failure] {
-    const dir = pr.dir.as_str()
-    const after = match inputs_of(pr, release, false) {
+fn validate_inputs(dir: str, label: str, features: [String], release: bool, inputs: Inputs) -> Result[(), Failure] {
+    const after = match inputs_of(dir, label, features, release, false) {
         Ok(i) => i,
         Err(e) => return Err(usage(take e)),
     }
     if first_difference(inputs.files[..], after.files[..]) is Some(changed) {
-        const why = "{dir}/{changed} changed while Cargo was building `{pr.alias}`, so the library may match neither version; build again"
+        const why = "{dir}/{changed} changed while Cargo was building `{label}`, so the library may match neither version; build again"
         return Err(usage(take why))
     }
     if inputs.reviewed != after.reviewed || inputs.above != after.above || inputs.external != after.external {
@@ -817,15 +1012,15 @@ fn validate_inputs(pr: Provider, release: bool, inputs: Inputs) -> Result[(), Fa
 }
 
 /// The provider's static library: from the store, or by running Cargo.
-/// `max_jobs` bounds Cargo's `-j`; that many job slots are held while it
+/// `jobs` bounds Cargo's `-j`, and that many job slots are held while it
 /// runs, as many as are free.
-pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins: str, origin: Instant) -> Result[Provided, Failure] {
+pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str, origin: Instant) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
         return Err(usage(take why))
     }
-    const inputs = match inputs_of(pr, release, true) {
+    const inputs = match inputs_of(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, true) {
         Ok(i) => i,
         Err(e) => return Err(usage(take e)),
     }
@@ -834,12 +1029,13 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
         Err(e) => return Err(usage(take e)),
     }
     var toolchain = remembered_toolchain.clone()
-    var key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+    var key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
+    var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
         .Hit(m) => {
-            if inputs.reviewed { validate_inputs(pr, release, inputs)? }
-            return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked)
+            if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
+            return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked)
         },
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -852,12 +1048,13 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        key = cargo_key(toolchain.as_str(), release, pr.features[..], inputs)
+        key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
+        key = key_of_text(key_inputs.as_str())
         damaged = None
         match lookup_and_pin(st, key.as_str(), pins)? {
             .Hit(m) => {
-                if inputs.reviewed { validate_inputs(pr, release, inputs)? }
-                return stored(pr, key.as_str(), "hit", take m.outputs, pins, origin, asked)
+                if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
+                return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked)
             },
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
@@ -869,16 +1066,16 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         // Another builder may have held this lock through a full Rust build.
-        if inputs.reviewed { validate_inputs(pr, release, inputs)? }
-        return stored(pr, key.as_str(), "waited", take m.outputs, pins, origin, asked)
+        if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
+        return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     match check_self_contained(mut st, pr) {
-        Ok(()) => {},
+        Ok(_) => {},
         Err(e) => return Err(usage(take e)),
     }
     // One Cargo at a time in the shared target directory. The area is
     // taken before any job slot, so a build waiting for it holds none.
-    const area_name = "cargo-{toolchain.as_str()[0..12]}"
+    const area_name = area_for(toolchain.as_str())
     const area_lock = match st.lock_area(area_name.as_str()) {
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
@@ -889,7 +1086,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     }
     var slots = List[Slot].new()
     slots.push(wait_for_slot(st)?)
-    while slots.len() < max_jobs {
+    while slots.len() < jobs.count() {
         match st.try_slot(parallelism()) {
             Ok(Some(s)) => slots.push(take s),
             Ok(None) => break,
@@ -898,16 +1095,68 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, max_jobs: usize, pins
     }
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
-    const made = run_cargo(mut st, pr, release, slots.len(), key.as_str(), inputs, area.as_str(), work.as_str(), pins)
+    var root_args = List[String].new()
+    root_args.push("--remap-path-prefix={pr.dir}=.")
+    const plan = Plan {
+        dir: pr.dir.clone(), label: pr.alias.clone(), who: "the Cargo package {pr.dir} (`{pr.alias}`)", features: pr.features.clone(),
+        rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs),
+    }
+    const made = run_cargo(mut st, plan, release, match jobs {
+        .Own(_) => Jobs.Own(slots.len()),
+        .Shared(f) => Jobs.Shared(f.clone()),
+    }, key.as_str(), area.as_str(), work.as_str(), pins)
     const _ = remove_dir_all(work.as_str())
     const (outputs, used, every_build) = made?
-    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs }
+    const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build })
+    const warnings = warnings_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build, warnings })
 }
 
-fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, inputs: Inputs, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
-    const dir = pr.dir.as_str()
+/// One Cargo build: where it runs, and what its result must not depend on.
+struct Plan {
+    /// The directory Cargo runs in.
+    dir: String
+    /// What messages call the build: the alias, or the aliases.
+    label: String
+    /// What messages call the Rust code, as the subject of a sentence.
+    who: String
+    features: List[String]
+    /// `RUSTFLAGS`, which reach every crate, or empty.
+    rustflags: String
+    /// For the root crate only, after `--`.
+    root_args: List[String]
+    /// A path the library must not contain to be stored for reuse.
+    needle: String
+    /// Every local file Cargo reads must be under this directory.
+    read_root: String
+    /// Hashed again after Cargo exits; a difference fails the build.
+    recheck: Inputs?
+}
+
+/// How many jobs Cargo may run: its own pool of `-j N`, or the tokens of the
+/// parent's jobserver, shared through CARGO_MAKEFLAGS. Cargo hands its
+/// pool to rustc's codegen threads and to build scripts (the `cc` crate).
+pub enum Jobs {
+    Own(usize),
+    Shared(String),
+}
+
+impl Jobs {
+    fn count(self) -> usize {
+        match self {
+            .Own(n) => n,
+            .Shared(_) => 1,
+        }
+    }
+}
+
+fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
+    const dir = plan.dir.as_str()
+    match check_host_target(mut st, dir, plan.who.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(usage(take e)),
+    }
     const out = "{work}/messages"
     const errors = "{work}/stderr"
     // Cargo may miss an input that the review declares. On a changed
@@ -916,23 +1165,38 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
         Ok(path) => path,
         Err(e) => return Err(fail("Cargo work directory: {e}")),
     }
-    const target = if inputs.reviewed { "{build_root}/target" } else { "{area}/target" }
+    const reviewed = match plan.recheck {
+        Some(inputs) => inputs.reviewed,
+        None => false,
+    }
+    const target = if reviewed { "{build_root}/target" } else { "{area}/target" }
     var cmd = with_env(Command.new("cargo").current_dir(dir))
         // Incremental compilation would make the archive depend on the
         // edits that came before, and grows the target directory.
         .env("CARGO_INCREMENTAL", "0")
         .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
         .arg("--message-format=json").arg("--target-dir").arg(target.as_str())
-        .arg("-j").arg("{jobs}".as_str())
+    match jobs {
+        .Own(n) => { cmd = cmd.arg("-j").arg("{n}".as_str()) },
+        // Cargo takes its jobs from an inherited jobserver and ignores -j.
+        .Shared(flags) => { cmd = cmd.env("CARGO_MAKEFLAGS", flags.as_str()) },
+    }
     if release {
         cmd = cmd.arg("--release")
     }
-    if !pr.features.is_empty() {
-        cmd = cmd.arg("--features").arg(pr.features.join(",").as_str())
+    if !plan.features.is_empty() {
+        cmd = cmd.arg("--features").arg(plan.features.join(",").as_str())
     }
-    // For the package's own crate: say what a link needs, and record its
-    // directory as `.`, so the archive is the same from every checkout.
-    cmd = cmd.arg("--").arg("--print=native-static-libs").arg("--remap-path-prefix={dir}=.".as_str())
+    if !plan.rustflags.is_empty() {
+        cmd = cmd.env("RUSTFLAGS", plan.rustflags.as_str())
+    }
+    // For the root crate: say what a link needs, and, for one package,
+    // record its directory as `.`, so the archive is the same from every
+    // checkout.
+    cmd = cmd.arg("--").arg("--print=native-static-libs")
+    for a in plan.root_args {
+        cmd = cmd.arg(a.as_str())
+    }
     const exit = match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(errors.as_str()).status() {
         Ok(e) => e,
         Err(e) => return Err(fail("cannot run `cargo`: {e}")),
@@ -958,7 +1222,7 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
     // Why this result cannot be kept for reuse, if it cannot: host code
     // in the graph, or a library that holds this checkout's directory and
     // so is not the one another checkout would build.
-    var reasons = if inputs.reviewed { List[String].new() } else { m.opaque.clone() }
+    var reasons = if reviewed { List[String].new() } else { m.opaque.clone() }
     // A build script or proc macro already requires Cargo on the next
     // build. Only scan for checkout paths if reuse is still possible.
     if reasons.is_empty() {
@@ -967,10 +1231,10 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
             Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
         }
         var needle = List[u8].new()
-        for b in dir.bytes() {
+        for b in plan.needle.bytes() {
             needle.push(b)
         }
-        if inputs.reviewed {
+        if reviewed {
             var scratch = List[u8].new()
             for b in build_root.as_str().bytes() {
                 scratch.push(b)
@@ -994,13 +1258,13 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
             Ok(t) => "{t}/",
             Err(e) => return Err(fail("Cargo target: {e}")),
         }
-        match untracked_file(dep_info.as_str(), dir, inputs, generated.as_str()) {
+        match untracked_file(dep_info.as_str(), plan.read_root.as_str(), plan.recheck, generated.as_str()) {
             Ok(None) => {},
             Ok(Some(file)) => {
-                if inputs.reviewed {
+                if reviewed {
                     return Err(usage("Cargo reads {file} outside the reviewed inputs. Declare it in ANDLANG_CARGO_INPUTS and review again"))
                 }
-                const why = "the Cargo package {dir} (`{pr.alias}`) reads {file}, which andlang-build does not track: only files in the package's directory, outside its `target` and `.git`, are part of the build's key, so a change to that file would go unnoticed. Move it into the package"
+                const why = "{plan.who} reads {file}, which andlang-build does not track: only files in the package's directory, outside its `target` and `.git`, are part of the build's key, so a change to that file would go unnoticed. Move it into the package"
                 return Err(usage(take why))
             },
             Err(e) => return Err(fail(e.as_str())),
@@ -1008,7 +1272,9 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
     }
     // Even an uncached archive is about to be linked. Reject a change
     // to a tracked package file while Cargo was running in either case.
-    validate_inputs(pr, release, inputs)?
+    if plan.recheck is Some(inputs) {
+        validate_inputs(dir, plan.label.as_str(), plan.features[..], release, inputs)?
+    }
     const libs = "{work}/{NATIVE_LIBS}"
     var listed = String.new()
     for l in m.native_libs {
@@ -1018,13 +1284,608 @@ fn run_cargo(mut st: Store, pr: Provider, release: bool, jobs: usize, key: str, 
         Ok(()) => {},
         Err(e) => return Err(fail("build store: write {libs}: {e}")),
     }
+    const crates = "{work}/{CRATES}"
+    var compiled = String.new()
+    for u in m.units {
+        compiled.push_str("{u}\n".as_str())
+    }
+    match fs.write_file(crates.as_str(), compiled.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {crates}: {e}")),
+    }
+    const warned = "{work}/{WARNINGS}"
+    match fs.write_file(warned.as_str(), m.warnings.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {warned}: {e}")),
+    }
     var files = List[Produced].new()
     files.push(Produced { name: ARCHIVE.to_string(), path: archive, executable: false })
     files.push(Produced { name: NATIVE_LIBS.to_string(), path: libs, executable: false })
+    files.push(Produced { name: WARNINGS.to_string(), path: warned, executable: false })
+    files.push(Produced { name: CRATES.to_string(), path: crates, executable: false })
     var publish_as: str? = None
     if reasons.is_empty() {
         publish_as = Some(key)
     }
     const outputs = store_outputs(mut st, publish_as, files[..], pins)?
     Ok((outputs, exit, reasons))
+}
+
+// ------------------------------------------------- several, built together
+
+// Several Cargo packages in one program are built as one static library:
+// one copy of Rust's standard library, and each registry crate compiled
+// once. On a miss, each package is copied into the Cargo scratch area under
+// a directory named by its own inputs, so an unchanged package keeps its
+// path and Cargo reuses what it compiled. A generated package depends on the
+// copies by path and is built as the static library. Its Cargo.lock starts
+// as the union of the packages' own locks; Cargo resolves from that, and a
+// resolution that changes any pinned crate fails the build, so the program
+// links the crates each package locked. A constant `--remap-path-prefix` in
+// RUSTFLAGS records the copies under `/andlang-src`, so the library is the
+// same from every checkout. A single package is built in place, as before.
+
+/// One of several packages built together.
+struct Member {
+    pr: Provider
+    inputs: Inputs
+    /// The digest of its features and inputs: its key within the build, and
+    /// the name of its copy.
+    digest: String
+}
+
+fn member_digest(pr: Provider, inputs: Inputs) -> String {
+    var files = Value.array()
+    for f in inputs.files {
+        var pair = Value.array()
+        pair.push(Value.str(f.0.as_str()))
+        pair.push(Value.str(f.1.as_str()))
+        files.push(take pair)
+    }
+    var above = Value.array()
+    for a in inputs.above {
+        above.push(Value.str(a.as_str()))
+    }
+    var fv = Value.array()
+    for f in pr.features {
+        fv.push(Value.str(f.as_str()))
+    }
+    var v = Value.object()
+    v.set("features", take fv)
+    v.set("files", take files)
+    v.set("above", take above)
+    key_of(v)
+}
+
+fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String]) -> String {
+    var ds = Value.array()
+    for m in members {
+        ds.push(Value.str(m.digest.as_str()))
+    }
+    var rs = Value.array()
+    for r in registry {
+        const features = r.features.join(",")
+        rs.push(Value.str("{r.package} {r.version} [{features}]".as_str()))
+    }
+    var ps = Value.array()
+    for e in pinned {
+        ps.push(Value.str(e.as_str()))
+    }
+    var v = Value.object()
+    v.set("registry", take rs)
+    v.set("pinned", take ps)
+    v.set("schema", Value.Int(CARGO_SCHEMA))
+    v.set("kind", Value.str("cargo-together"))
+    v.set("toolchain", Value.str(toolchain))
+    v.set("release", Value.Bool(release))
+    v.set("members", take ds)
+    keyed(mut v)
+    v.to_json()
+}
+
+/// What a package built together with others must not rely on: Cargo
+/// applies configuration and these manifest sections only where it runs,
+/// so they would be ignored without a word.
+fn combinable(pr: Provider, inputs: Inputs) -> Result[(), String] {
+    const whose = "the Cargo package {pr.dir} (`{pr.alias}`)"
+    const together = "this program links several Cargo packages, which are built together as one, in the build store"
+    for a in inputs.above {
+        if a.as_str().starts_with("config ") {
+            return Err("{whose} has a Cargo configuration file in a directory above it; {together}, where that file does not apply. Move the setting into Cargo's home, or link one Cargo package")
+        }
+    }
+    for f in inputs.files {
+        if f.0.as_str() == ".cargo/config.toml" || f.0.as_str() == ".cargo/config" {
+            return Err("{whose} has its own {f.0}; {together}, where Cargo reads only the configuration above the package it builds. Move the setting into Cargo's home, or link one Cargo package")
+        }
+        if f.0.as_str() == "rust-toolchain.toml" || f.0.as_str() == "rust-toolchain" {
+            return Err("{whose} has its own {f.0}; {together}, where rustup does not see it. Select the toolchain with RUSTUP_TOOLCHAIN or rustup's default, or link one Cargo package")
+        }
+    }
+    const manifest = match fs.read_to_string("{pr.dir}/Cargo.toml".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {pr.dir}/Cargo.toml: {e}"),
+    }
+    for line in manifest.as_str().lines() {
+        const t = line.trim()
+        for section in ["[profile", "[patch", "[replace"] {
+            if t.starts_with(section) {
+                return Err("{whose} has a `{t}` section; {together}, and Cargo takes `[profile]`, `[patch]` and `[replace]` only from the package it builds. Move it, or link one Cargo package")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies `m`'s package to `to`, or keeps a copy already there with the
+/// same files. Each file read must still hash to what the key recorded.
+fn place_copy(m: Member, to: str) -> Result[(), String] {
+    if metadata(to) is Ok(_) {
+        var have = List[(String, String)].new()
+        if crate_files(to, "", mut have) is Ok(()) && first_difference(have[..], m.inputs.files[..]) is None {
+            return Ok(())
+        }
+        match remove_dir_all(to) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    const partial = "{to}.partial"
+    if metadata(partial.as_str()) is Ok(_) {
+        match remove_dir_all(partial.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    for f in m.inputs.files {
+        if f.1.as_str().starts_with("link to ") {
+            return Err("the Cargo package {m.pr.dir} (`{m.pr.alias}`) has the {f.1} {f.0}; packages built together are copied, and a link to a directory cannot be. Replace it with the files, or link one Cargo package")
+        }
+        const bytes = match read_bytes("{m.pr.dir}/{f.0}".as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err("{e}"),
+        }
+        if hex(digest(bytes[..])[..]) != f.1 {
+            return Err("{m.pr.dir}/{f.0} changed while andlang-build was building `{m.pr.alias}`, so the library may match neither version; build again")
+        }
+        const target = "{partial}/{f.0}"
+        if parent_of(target.as_str()) is Some(d) {
+            match fs.create_dir_all(d) {
+                Ok(()) => {},
+                Err(e) => return Err("create {d}: {e}"),
+            }
+        }
+        match write_bytes(target.as_str(), bytes[..]) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    match rename_file(partial.as_str(), to) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The `[[package]]` entries of a Cargo.lock, each as its text, and the
+/// lines before them.
+fn lock_entries(text: str) -> (String, List[String]) {
+    var header = String.new()
+    var entries = List[String].new()
+    for block in text.split("\n\n") {
+        const b = block.trim()
+        if b.starts_with("[[package]]") {
+            entries.push(b.to_string())
+        } else if header.is_empty() && !b.is_empty() {
+            header = b.to_string()
+        }
+    }
+    (header, entries)
+}
+
+/// A TOML string value without its quotes.
+fn unquoted(v: str) -> String {
+    if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+        return v[1..v.len() - 1].to_string()
+    }
+    v.to_string()
+}
+
+/// `name version from source` of each registry entry, sorted.
+fn registry_pins(entries: [String]) -> List[String] {
+    var out = List[String].new()
+    for e in entries {
+        var (name, version, source) = (String.new(), String.new(), String.new())
+        for line in e.as_str().lines() {
+            if line.starts_with("name = ") {
+                name = unquoted(line[7..line.len()])
+            } else if line.starts_with("version = ") {
+                version = unquoted(line[10..line.len()])
+            } else if line.starts_with("source = ") {
+                source = unquoted(line[9..line.len()])
+            }
+        }
+        if !source.is_empty() {
+            push_once(mut out, "{name} {version} from {source}".as_str())
+        }
+    }
+    var i: usize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 && out[j].as_str() < out[j - 1].as_str() {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Writes the generated package for `members` under `src` and resolves its
+/// lock: the directory Cargo runs in.
+/// The generated package's directory, and the registry entries of its
+/// resolved Cargo.lock, sorted: what the program's andlang.cargo.lock holds.
+struct Prepared {
+    dir: String
+    registry_entries: List[String]
+}
+
+fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], key: str, label: str) -> Result[Prepared, String] {
+    var deps = String.new()
+    var lib = String.new()
+    var header = String.new()
+    var pinned_entries = List[String].new()
+    for (k, r) in registry.enumerate() {
+        var features = String.new()
+        for (i, f) in r.features.enumerate() {
+            features.push_str(if i == 0 { "" } else { ", " })
+            features.push_str(quote(f.as_str()).as_str())
+        }
+        deps.push_str("r{k} = {{ package = {quote(r.package.as_str())}, version = {quote(r.version.as_str())}, features = [{features}] }}\n".as_str())
+        lib.push_str("extern crate r{k};\n".as_str())
+    }
+    for (k, m) in members.enumerate() {
+        const copied = "{src}/{m.digest.as_str()[0..16]}"
+        place_copy(m, copied.as_str())?
+        var features = String.new()
+        for (i, f) in m.pr.features.enumerate() {
+            features.push_str(if i == 0 { "" } else { ", " })
+            features.push_str(quote(f.as_str()).as_str())
+        }
+        deps.push_str("p{k} = {{ package = {quote(names[k].as_str())}, path = {quote(copied.as_str())}, features = [{features}] }}\n".as_str())
+        lib.push_str("extern crate p{k};\n".as_str())
+        const text = match fs.read_to_string("{copied}/Cargo.lock".as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read the Cargo.lock of `{m.pr.alias}`: {e}"),
+        }
+        const (h, es) = lock_entries(text.as_str())
+        if header.is_empty() {
+            header = h
+        }
+        for e in es {
+            push_once(mut pinned_entries, e.as_str())
+        }
+    }
+    // Only this build's generated package is kept: the others are small,
+    // and are made again from the copies when their key is next a miss.
+    const dir = "{src}/together-{key[0..16]}"
+    for name in match read_dir(src) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    } {
+        if name.as_str().starts_with("together-") {
+            match remove_dir_all("{src}/{name}".as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("{e}"),
+            }
+        }
+    }
+    match fs.create_dir_all(dir.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {dir}: {e}"),
+    }
+    if !files_up(dir.as_str(), [".cargo/config.toml", ".cargo/config"][..], false).is_empty() {
+        return Err("a Cargo configuration file in a directory above the build store ({src}) would apply to the Cargo packages built together, without being part of their key; move it, or the store")
+    }
+    const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}\n[workspace]\n"
+    // The program's own pins seed the lock too, but only the local
+    // packages' pins must be kept: the program's lock is rewritten to
+    // whatever Cargo resolves, unless --locked forbids it.
+    var seeds = List[String].new()
+    for e in pinned_entries {
+        seeds.push(e.clone())
+    }
+    for e in program_lock {
+        push_once(mut seeds, e.as_str())
+    }
+    if header.is_empty() {
+        header = "version = 4".to_string()
+    }
+    var seeded = header.clone()
+    for e in seeds {
+        seeded.push_str("\n\n")
+        seeded.push_str(e.as_str())
+    }
+    seeded.push_str("\n")
+    for (name, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str()), ("Cargo.lock", seeded.as_str())] {
+        match fs.write_file("{dir}/{name}".as_str(), text) {
+            Ok(()) => {},
+            Err(e) => return Err("write {dir}/{name}: {e}"),
+        }
+    }
+    // Resolve from the union: Cargo keeps every pinned crate it can. Not
+    // offline, because it reads the manifest of every crate in the graph,
+    // and on a new machine those are not downloaded yet; `cargo rustc`
+    // below would download them anyway.
+    const said = capture(mut st, dir.as_str(), "cargo", ["metadata", "--format-version", "1"][..])
+    const resolved = match fs.read_to_string("{dir}/Cargo.lock".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read the generated Cargo.lock: {e}"),
+    }
+    if said is Err(e) {
+        return Err("Cargo cannot resolve {label} as one Cargo graph, which is how several Cargo packages in one program are built:\n{e}")
+    }
+    // Every crate a local package locked must still be there. Registry
+    // packages named directly add crates of their own, which is expected.
+    const wanted = registry_pins(pinned_entries[..])
+    const got = registry_pins(lock_entries(resolved.as_str()).1[..])
+    var dropped = List[String].new()
+    for w in wanted {
+        var kept = false
+        for g in got {
+            if g == w {
+                kept = true
+            }
+        }
+        if !kept {
+            dropped.push(w.clone())
+        }
+    }
+    if !dropped.is_empty() {
+        const which = dropped.join("; ")
+        return Err("the Cargo.lock files of {label} do not make one Cargo graph: Cargo could not keep {which}. Several Cargo packages in one program are built together, with one version of each compatible crate; give them the same versions (`cargo update -p NAME --precise VERSION` in each)")
+    }
+    Ok(Prepared { dir, registry_entries: sourced(lock_entries(resolved.as_str()).1[..]) })
+}
+
+/// The entries that come from a registry or another source, not a local
+/// path, sorted.
+fn sourced(entries: [String]) -> List[String] {
+    var out = List[String].new()
+    for e in entries {
+        if e.as_str().contains("\nsource = ") {
+            out.push(e.clone())
+        }
+    }
+    var i: usize = 1
+    while i < out.len() {
+        var j = i
+        while j > 0 && out[j].as_str() < out[j - 1].as_str() {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// The text of a program's andlang.cargo.lock holding `entries`.
+fn program_lock_text(entries: [String]) -> String {
+    var out = "# Written by andlang-build: the registry crates this program's Cargo\n# packages resolve to. Commit it beside andlang.toml.\nversion = 4\n".to_string()
+    for e in entries {
+        out.push_str("\n")
+        out.push_str(e.as_str())
+        out.push_str("\n")
+    }
+    out
+}
+
+/// Several Cargo packages, built together as one static library: from the
+/// store, or by running Cargo. As `provide` for one.
+pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Jobs, pins: str, origin: Instant, program_lock: str, locked: bool) -> Result[Provided, Failure] {
+    const asked = origin.elapsed_ns()
+    if env.get("ANDLANG_CARGO_REVIEW").unwrap_or(String.new()).as_str() == "show" {
+        return Err(usage("Cargo review requires a single local provider".to_string()))
+    }
+    var aliases = List[String].new()
+    var members = List[Member].new()
+    var registry = List[Provider].new()
+    for pr in prs {
+        aliases.push(pr.alias.clone())
+        if pr.is_registry() {
+            registry.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
+            continue
+        }
+        if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
+            const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
+            return Err(usage(take why))
+        }
+        const inputs = match package_inputs(pr.dir.as_str()) {
+            Ok(i) => i,
+            Err(e) => return Err(usage(take e)),
+        }
+        match combinable(pr, inputs) {
+            Ok(()) => {},
+            Err(e) => return Err(usage(take e)),
+        }
+        const d = member_digest(pr, inputs)
+        // Two directories with the same files and features are the same
+        // crate: built once, and serving both aliases.
+        var known = false
+        for m in members {
+            if m.digest == d {
+                known = true
+            }
+        }
+        if !known {
+            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new() }, inputs, digest: d })
+        }
+    }
+    if members.len() == 1 && registry.is_empty() {
+        return provide(mut st, members[0].pr, release, jobs, pins, origin)
+    }
+    // In the order of their digests, so the key and the generated package
+    // do not depend on where the packages are.
+    var i: usize = 1
+    while i < members.len() {
+        var j = i
+        while j > 0 && members[j].digest.as_str() < members[j - 1].digest.as_str() {
+            members.swap(j, j - 1)
+            j -= 1
+        }
+        i += 1
+    }
+    var r: usize = 1
+    while r < registry.len() {
+        var j = r
+        while j > 0 && registry[j].dir.as_str() < registry[j - 1].dir.as_str() {
+            registry.swap(j, j - 1)
+            j -= 1
+        }
+        r += 1
+    }
+    // The program's pins for registry crates. Without the file there is
+    // nothing to key on yet: Cargo resolves first, and the file is written.
+    var have_lock = false
+    var pinned = List[String].new()
+    if registry.len() > 0 {
+        match fs.read_to_string(program_lock) {
+            Ok(t) => {
+                have_lock = true
+                pinned = sourced(lock_entries(t.as_str()).1[..])
+            },
+            Err(_) => if locked {
+                const why = "{program_lock} does not exist, and --locked forbids writing it; build once without --locked and commit the file"
+                return Err(usage(take why))
+            },
+        }
+    }
+    const label = aliases.join(", ")
+    // Cargo runs in the build store, so that is where rustup chooses the
+    // toolchain.
+    const probe_dir = match st.scratch_area("") {
+        Ok(d) => d,
+        Err(e) => return Err(store_error(e)),
+    }
+    const remembered_toolchain = match rust_toolchain(mut st, probe_dir.as_str(), false) {
+        Ok(t) => t,
+        Err(e) => return Err(usage(take e)),
+    }
+    var toolchain = remembered_toolchain.clone()
+    var key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+    var key = key_of_text(key_inputs.as_str())
+    var damaged: String? = None
+    if have_lock || registry.is_empty() {
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
+    }
+    const asked_toolchain = match rust_toolchain(mut st, probe_dir.as_str(), true) {
+        Ok(t) => t,
+        Err(e) => return Err(usage(take e)),
+    }
+    if asked_toolchain.as_str() != toolchain.as_str() {
+        toolchain = asked_toolchain
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+        key = key_of_text(key_inputs.as_str())
+        damaged = None
+        if have_lock || registry.is_empty() {
+            match lookup_and_pin(st, key.as_str(), pins)? {
+                .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
+                .Miss => {},
+                .Damaged(why) => { damaged = Some(why) },
+            }
+        }
+    }
+    const lock = match st.lock(key.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
+    }
+    var names = List[String].new()
+    for m in members {
+        match check_self_contained(mut st, m.pr) {
+            Ok(n) => names.push(take n),
+            Err(e) => return Err(usage(take e)),
+        }
+    }
+    const area_name = area_for(toolchain.as_str())
+    const area_lock = match st.lock_area(area_name.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    const area = match st.scratch_area(area_name.as_str()) {
+        Ok(a) => match canonical(a.as_str()) {
+            Ok(c) => c,
+            Err(e) => return Err(fail("{e}")),
+        },
+        Err(e) => return Err(store_error(e)),
+    }
+    const src = "{area}/src"
+    match fs.create_dir_all(src.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("create {src}: {e}")),
+    }
+    const prepared = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], key.as_str(), label.as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err(usage(take e)),
+    }
+    const dir = prepared.dir.clone()
+    // The program's registry pins are what Cargo resolved. If they moved,
+    // the file is rewritten, unless --locked forbids it, and the key with
+    // them.
+    var key_lock: ProducerLock? = None
+    if !registry.is_empty() && (!have_lock || prepared.registry_entries.join("\n") != pinned.join("\n")) {
+        if locked {
+            const why = "{program_lock} does not match what Cargo resolves for {label}, and --locked forbids updating it"
+            return Err(usage(take why))
+        }
+        const temp = "{program_lock}.tmp{process.id()}"
+        match write_atomic_str(program_lock, temp.as_str(), program_lock_text(prepared.registry_entries[..]).as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("cannot write {program_lock}: {e}")),
+        }
+        const verb = if have_lock { "updated" } else { "wrote" }
+        eprintln("lock       {verb} {program_lock}")
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], prepared.registry_entries[..])
+        key = key_of_text(key_inputs.as_str())
+        damaged = None
+        key_lock = Some(match st.lock(key.as_str()) {
+            Ok(l) => l,
+            Err(e) => return Err(store_error(e)),
+        })
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked),
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
+    }
+    var slots = List[Slot].new()
+    slots.push(wait_for_slot(st)?)
+    while slots.len() < jobs.count() {
+        match st.try_slot(parallelism()) {
+            Ok(Some(s)) => slots.push(take s),
+            Ok(None) => break,
+            Err(e) => return Err(store_error(e)),
+        }
+    }
+    const begin = origin.elapsed_ns()
+    const work = work_dir(mut st)?
+    const plan = Plan {
+        dir: dir.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
+        rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None,
+    }
+    const made = run_cargo(mut st, plan, release, match jobs {
+        .Own(_) => Jobs.Own(slots.len()),
+        .Shared(f) => Jobs.Shared(f.clone()),
+    }, key.as_str(), area.as_str(), work.as_str(), pins)
+    const _ = remove_dir_all(work.as_str())
+    const (outputs, used, every_build) = made?
+    const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
+    const native_libs = native_libs_of(step, pins)?
+    const warnings = warnings_of(step, pins)?
+    Ok(Provided { step, native_libs, every_build, warnings })
 }

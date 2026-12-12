@@ -7,3 +7,4 @@ edition = "2027"
 sys = { path = "../sys" }
 sha256 = { path = "../sha256" }
 json = { path = "../json" }
+toml = { path = "../toml" }

@@ -1,0 +1,557 @@
+// Generated actions (docs/design/generated.md): a program that writes an
+// Andlang package from declared inputs. The declaration is `generate.toml`
+// in the generator's directory. The program runs in a work directory that
+// holds copies of the declared inputs and nothing else, with a cleared
+// environment, and its output is validated whole before anything is
+// stored.
+
+import std.fs
+import std.env
+import std.path
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file}
+import sys.proc.{Command, Exit}
+import sys.time.{Instant}
+import sha256.{digest, hex}
+import json.{Value}
+import toml.{parse}
+import store.{Store, Output, Lookup}
+import self.actions.{Step, Failure, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
+import self.toolchain.{find_on_path, tool_digest}
+import self.view.{materialize}
+
+/// Bump when the meaning of a generate key's inputs changes.
+const GENERATE_SCHEMA: i64 = 1
+
+/// What `generate.toml` declares.
+pub struct Generator {
+    /// The directory holding `generate.toml`; not part of any key.
+    pub dir: String
+    /// The program, as written: a name found on PATH, or a path relative
+    /// to `dir`.
+    pub program: String
+    pub args: List[String]
+    /// Globs relative to `dir`.
+    pub files: List[String]
+    /// Variables passed to the program and recorded in the key.
+    pub env: List[String]
+    /// The name the output package must have.
+    pub package: String
+    /// False for a generator whose inputs cannot be declared: it runs on
+    /// every build and its result is never stored.
+    pub cache: bool
+}
+
+fn strings(v: Value, what: str, file: str) -> Result[List[String], String] {
+    const items = match v.as_array() {
+        Some(a) => a,
+        None => return Err("{file}: `{what}` must be an array of strings"),
+    }
+    var out = List[String].new()
+    for i in items {
+        match i.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => return Err("{file}: `{what}` must be an array of strings"),
+        }
+    }
+    Ok(out)
+}
+
+fn string(v: Value, what: str, file: str) -> Result[String, String] {
+    match v.as_str() {
+        Some(s) => if s.is_empty() { Err("{file}: `{what}` must not be empty") } else { Ok(s.to_string()) },
+        None => Err("{file}: `{what}` must be a string"),
+    }
+}
+
+/// Reads `dir/generate.toml`. Every table and key must be one this
+/// version knows, since a misspelled input would otherwise leave a file
+/// out of the key without a word.
+pub fn declaration(dir: str) -> Result[Generator, String] {
+    const file = "{dir}/generate.toml"
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}: {e}"),
+    }
+    var g = Generator { dir: dir.to_string(), program: String.new(), args: List.new(), files: List.new(), env: List.new(), package: String.new(), cache: true }
+    for t in v.as_object().unwrap() {
+        const table = match t.value.as_object() {
+            Some(m) => m,
+            None => return Err("{file}: `{t.key}` must be a table: [tool], [inputs] or [outputs]"),
+        }
+        for m in table {
+            const k = "{t.key}.{m.key}"
+            if k.as_str() == "tool.program" {
+                g.program = string(m.value, k.as_str(), file.as_str())?
+            } else if k.as_str() == "tool.package" {
+                return Err("{file}: a `package` tool, an Andlang program built for the host, is not supported yet; use `program`")
+            } else if k.as_str() == "tool.args" {
+                g.args = strings(m.value, k.as_str(), file.as_str())?
+            } else if k.as_str() == "tool.cache" {
+                g.cache = match m.value.as_bool() {
+                    Some(b) => b,
+                    None => return Err("{file}: `tool.cache` must be true or false"),
+                }
+            } else if k.as_str() == "inputs.files" {
+                g.files = strings(m.value, k.as_str(), file.as_str())?
+            } else if k.as_str() == "inputs.env" {
+                g.env = strings(m.value, k.as_str(), file.as_str())?
+            } else if k.as_str() == "outputs.package" {
+                g.package = string(m.value, k.as_str(), file.as_str())?
+            } else {
+                return Err("{file}: unknown key `{k}`; generate.toml takes tool.program, tool.args, tool.cache, inputs.files, inputs.env and outputs.package")
+            }
+        }
+    }
+    if g.program.is_empty() {
+        return Err("{file}: `tool.program` is required")
+    }
+    if g.package.is_empty() {
+        return Err("{file}: `outputs.package` is required")
+    }
+    for f in g.files {
+        var up = f.as_str().starts_with("/")
+        for part in f.as_str().split("/") {
+            if part == ".." {
+                up = true
+            }
+        }
+        if up {
+            return Err("{file}: input `{f}` must be relative to {dir}, without `..`")
+        }
+    }
+    Ok(g)
+}
+
+/// Whether `name` from byte `n` matches the glob segment `pattern` from
+/// byte `p`: `*` is any run of characters, `?` one character.
+fn segment_matches(pattern: str, p: usize, name: str, n: usize) -> bool {
+    if p == pattern.len() {
+        return n == name.len()
+    }
+    if pattern.byte_at(p) == b'*' {
+        var i = n
+        while i <= name.len() {
+            if segment_matches(pattern, p + 1, name, i) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if n == name.len() {
+        return false
+    }
+    if pattern.byte_at(p) == b'?' || pattern.byte_at(p) == name.byte_at(n) {
+        return segment_matches(pattern, p + 1, name, n + 1)
+    }
+    false
+}
+
+/// Whether the path `parts` matches the glob `pattern`, where `**` is
+/// any number of directories, none included.
+pub fn path_matches(pattern: [str], parts: [str]) -> bool {
+    if pattern.is_empty() {
+        return parts.is_empty()
+    }
+    if pattern[0] == "**" {
+        var i: usize = 0
+        while i <= parts.len() {
+            if path_matches(pattern[1..pattern.len()], parts[i..parts.len()]) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if parts.is_empty() {
+        return false
+    }
+    segment_matches(pattern[0], 0, parts[0], 0) && path_matches(pattern[1..pattern.len()], parts[1..parts.len()])
+}
+
+/// The regular files under `base`, as paths relative to it, skipping
+/// `target`, where outputs are materialized.
+fn files_under(base: str, rel: str, mut out: List[String]) -> Result[(), String] {
+    const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
+    var names = match read_dir(dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for name in names {
+        const r = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        if r.as_str() == "target" {
+            continue
+        }
+        const m = match symlink_metadata("{base}/{r}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            files_under(base, r.as_str(), mut out)?
+        } else {
+            out.push(take r)
+        }
+    }
+    Ok(())
+}
+
+fn file_digest(path: str) -> Result[String, String] {
+    match read_bytes(path) {
+        Ok(b) => Ok(hex(digest(b[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+fn by_path(a: (String, String), b: (String, String)) -> Ordering {
+    const (x, y) = (a.0.as_str(), b.0.as_str())
+    var i: usize = 0
+    while i < x.len() && i < y.len() {
+        if x.byte_at(i) != y.byte_at(i) {
+            return if x.byte_at(i) < y.byte_at(i) { Ordering.Less } else { Ordering.Greater }
+        }
+        i += 1
+    }
+    if x.len() < y.len() { Ordering.Less } else if x.len() > y.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// `arg` with each `{out}` replaced by `out`.
+pub fn substitute(arg: str, out: str) -> String {
+    const marker = "{{out}}"
+    var result = String.new()
+    var rest = arg
+    loop {
+        match rest.find(marker) {
+            Some(at) => {
+                result.push_str(rest[0..at])
+                result.push_str(out)
+                rest = rest[at + marker.len()..rest.len()]
+            },
+            None => {
+                result.push_str(rest)
+                return result
+            },
+        }
+    }
+}
+
+/// The declared input files and their digests, in path order. A glob
+/// that matches nothing is an error, so a typo is not an empty input.
+pub fn inputs_of(g: Generator) -> Result[List[(String, String)], String] {
+    var all = List[String].new()
+    files_under(g.dir.as_str(), "", mut all)?
+    var out = List[(String, String)].new()
+    for pattern in g.files {
+        var segments = List[str].new()
+        for s in pattern.as_str().split("/") {
+            segments.push(s)
+        }
+        var matched = false
+        for f in all {
+            var parts = List[str].new()
+            for s in f.as_str().split("/") {
+                parts.push(s)
+            }
+            if path_matches(segments[..], parts[..]) {
+                matched = true
+                var seen = false
+                for o in out {
+                    if o.0 == f {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    const full = "{g.dir}/{f}"
+                    if !(symlink_metadata(full.as_str()) is Ok(m) && m.is_file()) {
+                        return Err("{g.dir}/generate.toml: input {f} is not a regular file")
+                    }
+                    out.push((f.clone(), file_digest(full.as_str())?))
+                }
+            }
+        }
+        if !matched {
+            return Err("{g.dir}/generate.toml: input `{pattern}` matches no file")
+        }
+    }
+    out.sort_by(by_path)
+    Ok(out)
+}
+
+/// The program's path: on PATH for a bare name, else relative to the
+/// declaration's directory.
+fn program_path(g: Generator) -> Result[String, String] {
+    if g.program.as_str().contains("/") {
+        const p = "{g.dir}/{g.program}"
+        if metadata(p.as_str()) is Ok(m) && m.is_file() {
+            return Ok(p)
+        }
+        return Err("{g.dir}/generate.toml: program {g.program} is not a file in {g.dir}")
+    }
+    match find_on_path(g.program.as_str()) {
+        Some(p) => Ok(p),
+        None => Err("{g.dir}/generate.toml: program `{g.program}` is not on PATH"),
+    }
+}
+
+/// The JSON a generate key is the digest of.
+pub fn generate_inputs(g: Generator, tool: str, inputs: [(String, String)]) -> String {
+    var v = Value.object()
+    v.set("schema", Value.Int(GENERATE_SCHEMA))
+    v.set("kind", Value.str("generate"))
+    var tv = Value.object()
+    // A program inside the declaration's directory is named as written;
+    // one from PATH by its digest only, so checkouts agree.
+    tv.set("program", Value.str(if g.program.as_str().contains("/") { g.program.as_str() } else { "" }))
+    tv.set("digest", Value.str(tool))
+    var av = Value.array()
+    for a in g.args {
+        av.push(Value.str(a.as_str()))
+    }
+    tv.set("args", take av)
+    v.set("tool", take tv)
+    var files = Value.array()
+    for i in inputs {
+        var pair = Value.array()
+        pair.push(Value.str(i.0.as_str()))
+        pair.push(Value.str(i.1.as_str()))
+        files.push(take pair)
+    }
+    v.set("inputs", take files)
+    var ev = Value.array()
+    for name in g.env {
+        var pair = Value.array()
+        pair.push(Value.str(name.as_str()))
+        pair.push(match env.get(name.as_str()) {
+            Some(val) => Value.str(val.as_str()),
+            None => Value.Null,
+        })
+        ev.push(take pair)
+    }
+    v.set("env", take ev)
+    v.set("package", Value.str(g.package.as_str()))
+    // Host and target are one machine until `--target` exists; the roles
+    // are recorded so that results made for one are never taken for the
+    // other once it does.
+    v.set("roles", Value.str("tool=host output=target target=host"))
+    v.to_json()
+}
+
+/// Checks `out` holds exactly a leaf package named `package`: its
+/// manifest and `src/**/*.and`, regular files only. Returns its files
+/// relative to `out`, in path order.
+pub fn validate_output(out: str, package: str) -> Result[List[String], String] {
+    var files = List[String].new()
+    match files_under(out, "", mut files) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot read the generator's output: {e}"),
+    }
+    var sources = 0
+    for f in files {
+        const m = symlink_metadata("{out}/{f}".as_str()).unwrap()
+        if !m.is_file() {
+            return Err("the generator wrote {f}, which is not a regular file")
+        }
+        if f.as_str() == "andlang.toml" {
+            continue
+        }
+        if !(f.as_str().starts_with("src/") && f.as_str().ends_with(".and")) {
+            return Err("the generator wrote {f}; a generated package holds andlang.toml and src/**/*.and only")
+        }
+        sources += 1
+    }
+    if !files.contains("andlang.toml".to_string()) {
+        return Err("the generator wrote no andlang.toml".to_string())
+    }
+    if sources == 0 {
+        return Err("the generator wrote no src/**/*.and file".to_string())
+    }
+    const text = fs.read_to_string("{out}/andlang.toml".as_str()).unwrap()
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("the generated andlang.toml: {e}"),
+    }
+    for t in v.as_object().unwrap() {
+        if t.key.as_str() == "dependencies" && t.value.as_object() is Some(d) && !d.is_empty() {
+            return Err("the generated andlang.toml has dependencies; a generated package is a leaf".to_string())
+        }
+        if t.key.as_str() != "package" && t.key.as_str() != "dependencies" {
+            return Err("the generated andlang.toml has a [{t.key}] table; it may have [package] only")
+        }
+    }
+    const name = match v.get("package") {
+        Some(p) => match p.get("name") {
+            Some(n) => n.as_str().unwrap_or("").to_string(),
+            None => String.new(),
+        },
+        None => String.new(),
+    }
+    if name.as_str() != package {
+        return Err("the generated package is named `{name}`; generate.toml declares `{package}`")
+    }
+    Ok(files)
+}
+
+fn step_of(key: str, inputs: str, outcome: str, label: str, take damaged: String?, asked: u64, begin: u64, end: u64, used: Exit?, take outputs: List[Output]) -> Step {
+    const (cpu, rss) = match used {
+        Some(e) => (e.user_ns + e.system_ns, e.max_rss_bytes),
+        None => (0, 0),
+    }
+    Step { kind: "generate".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: end, cpu_ns: cpu, max_rss_bytes: rss, outputs, inputs: inputs.to_string() }
+}
+
+/// Runs the generator declared in `g`, or takes its stored result. The
+/// outputs are named by their paths in the package.
+pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Instant) -> Result[Step, Failure] {
+    const asked = origin.elapsed_ns()
+    const program = match program_path(g) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(e.as_str())),
+    }
+    const tool = match tool_digest(mut st, program.as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err(fail("cannot read the generator {program}: {e}")),
+    }
+    const inputs = match inputs_of(g) {
+        Ok(i) => i,
+        Err(e) => return Err(fail(e.as_str())),
+    }
+    const key_inputs = generate_inputs(g, tool.as_str(), inputs[..])
+    const key = key_of_text(key_inputs.as_str())
+    var damaged: String? = None
+    if g.cache {
+        match lookup_and_pin(st, key.as_str(), pins)? {
+            .Hit(m) => {
+                const now = origin.elapsed_ns()
+                return Ok(step_of(key.as_str(), key_inputs.as_str(), "hit", label, None, asked, now, now, None, take m.outputs))
+            },
+            .Miss => {},
+            .Damaged(why) => { damaged = Some(why) },
+        }
+    }
+    const lock = match st.lock(key.as_str()) {
+        Ok(l) => l,
+        Err(e) => return Err(store_error(e)),
+    }
+    if g.cache && lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        const now = origin.elapsed_ns()
+        return Ok(step_of(key.as_str(), key_inputs.as_str(), "waited", label, None, asked, now, now, None, take m.outputs))
+    }
+    const slot = wait_for_slot(st)?
+    const begin = origin.elapsed_ns()
+    const work = work_dir(mut st)?
+    const ran = run_generator(mut st, g, program.as_str(), inputs[..], key.as_str(), work.as_str(), pins)
+    const _ = remove_dir_all(work.as_str())
+    const (outputs, used) = ran?
+    Ok(step_of(key.as_str(), key_inputs.as_str(), "built", label, take damaged, asked, begin, origin.elapsed_ns(), Some(used), take outputs))
+}
+
+fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, String)], key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
+    // The generator gets copies taken now, each checked against the
+    // digest in the key, so an edit made while it runs cannot mix two
+    // versions: the result is the one for the inputs the key names.
+    for i in inputs {
+        const bytes = match read_bytes("{g.dir}/{i.0}".as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err(fail("cannot read the generator's input {g.dir}/{i.0}: {e}")),
+        }
+        if hex(digest(bytes[..])[..]) != i.1 {
+            return Err(fail("{g.dir}/{i.0} changed while the build was reading it; build again"))
+        }
+        const to = "{work}/in/{i.0}"
+        if path.parent(to.as_str()) is Some(d) {
+            match fs.create_dir_all(d) {
+                Ok(()) => {},
+                Err(e) => return Err(fail("build store: create {d}: {e}")),
+            }
+        }
+        match write_bytes(to.as_str(), bytes[..]) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("build store: write {to}: {e}")),
+        }
+    }
+    for d in ["{work}/in", "{work}/out"] {
+        match fs.create_dir_all(d.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("build store: create {d}: {e}")),
+        }
+    }
+    // A program inside the declaration's directory runs from its copy,
+    // which is an input like any other.
+    const run = if g.program.as_str().contains("/") { "{work}/in/{g.program}" } else { program.to_string() }
+    var cmd = Command.new(run.as_str()).current_dir("{work}/in".as_str()).env_clear()
+    for a in g.args {
+        cmd = cmd.arg(substitute(a.as_str(), "../out").as_str())
+    }
+    for name in ["PATH", "HOME", "TMPDIR"] {
+        if env.get(name) is Some(v) {
+            cmd = cmd.env(name, v.as_str())
+        }
+    }
+    for name in g.env {
+        if env.get(name.as_str()) is Some(v) {
+            cmd = cmd.env(name.as_str(), v.as_str())
+        }
+    }
+    const errors = "{work}/stderr"
+    const exit = match cmd.stdin_from("/dev/null").stdout_to(errors.as_str()).stderr_to(errors.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => return Err(fail("cannot run the generator {program}: {e}")),
+    }
+    if !exit.success() {
+        const said = fs.read_to_string(errors.as_str()).unwrap_or(String.new())
+        return Err(Failure { message: "the generator in {g.dir} failed ({exit}):\n{said}", status: 2 })
+    }
+    const out = "{work}/out"
+    const files = match validate_output(out.as_str(), g.package.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err(fail("{g.dir}: {e}")),
+    }
+    // Reported, not fatal: the result matches the inputs the generator
+    // read, and the next build picks up the edit.
+    for i in inputs {
+        if file_digest("{g.dir}/{i.0}".as_str()) is Ok(now) && now != i.1 {
+            eprintln("generate   {g.dir}/{i.0} changed while the generator ran; this build used the version from before")
+        }
+    }
+    var produced = List[Produced].new()
+    for f in files {
+        produced.push(Produced { name: f.clone(), path: "{out}/{f}", executable: false })
+    }
+    const publish_as = if g.cache { Some(key) } else { None }
+    const outputs = store_outputs(mut st, publish_as, produced[..], pins)?
+    Ok((outputs, exit))
+}
+
+/// Lays out the generated package at `dest` from the pinned blobs, and
+/// removes any file there the package no longer has.
+pub fn materialize_package(step: Step, pins: str, dest: str) -> Result[(), String] {
+    var wanted = List[String].new()
+    for o in step.outputs {
+        const to = "{dest}/{o.name}"
+        if path.parent(to.as_str()) is Some(d) {
+            match fs.create_dir_all(d) {
+                Ok(()) => {},
+                Err(e) => return Err("create {d}: {e}"),
+            }
+        }
+        materialize(pinned(pins, o.digest.as_str()).as_str(), to.as_str())?
+        wanted.push(o.name.clone())
+    }
+    var present = List[String].new()
+    if metadata(dest) is Ok(_) {
+        files_under(dest, "", mut present)?
+    }
+    for f in present {
+        if !wanted.contains(f) {
+            match remove_file("{dest}/{f}".as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("remove {dest}/{f}: {e}"),
+            }
+        }
+    }
+    Ok(())
+}

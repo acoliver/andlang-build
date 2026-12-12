@@ -40,6 +40,15 @@ pub enum Auth {
 }
 
 impl Auth {
+    /// MAKEFLAGS naming this jobserver, for a child that is to share it.
+    /// Both spellings of the descriptors, for clients that know only one.
+    pub fn makeflags(self) -> String {
+        match self {
+            .Fds(r, w) => "-j --jobserver-auth={r},{w} --jobserver-fds={r},{w}",
+            .Fifo(p) => "-j --jobserver-auth=fifo:{p}",
+        }
+    }
+
     /// The helper's arguments after `__jobserver-take`.
     fn args(self) -> List[String] {
         var out = List[String].new()
@@ -166,6 +175,13 @@ pub struct Tokens {
 impl Tokens {
     pub fn new(take auth: Auth, exe: str, out: str) -> Tokens {
         Tokens { auth, exe: exe.to_string(), out: out.to_string(), helper: None, free: List.new(), last: None, in_use: List.new() }
+    }
+
+    /// MAKEFLAGS for a child that takes its own tokens from the parent's
+    /// jobserver while this build runs nothing else, so the child's
+    /// implicit job is this build's.
+    pub fn makeflags(self) -> String {
+        self.auth.makeflags()
     }
 
     /// A token now, if one is held or the helper has read one; otherwise

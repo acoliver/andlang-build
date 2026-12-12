@@ -1,0 +1,322 @@
+// Acceptance test 2 of acoliver/andlang#20, as an executable check.
+// A program and its library are edited step by step and built
+// incrementally through one store. After each edit the same tree is
+// copied and built from nothing in an empty store, the oracle. The two
+// must agree on status, the program's output, the diagnostics, and every
+// output's bytes. Each step also counts what the incremental build ran,
+// and a step that ran more than its edit needs fails. Every function is
+// its own C unit here (ANDLANG_SPLIT_FUNCTIONS=0), so reuse is visible
+// per function. Exits 1 if an expectation fails.
+//
+//   incremental TOOL
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/incremental.sh does this).
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{metadata, read_dir, remove_dir_all}
+import sys.proc.{Command}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+/// `text` with the first `from` replaced by `to`; `from` must be there.
+fn replaced(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(i) => i,
+        None => panic("`{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap()
+}
+
+const MANIFEST: str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n"
+const LIB_MANIFEST: str = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+
+const LIB: str = "pub fn double(x: i32) -> i32 {{\n    x * 2\n}}\n\npub fn triple(x: i32) -> i32 {{\n    x * 3\n}}\n\n/// How many items there are, for any item type.\npub fn length[T](items: [T]) -> usize {{\n    items.len()\n}}\n"
+
+const MAIN: str = "import lib.{{double, triple, length}}\n\nfn greet(name: str) -> String {{\n    \"hello {{name}}\"\n}}\n\nfn main() {{\n    const g = greet(\"w\")\n    const n = length([1, 5, 2][..])\n    println(\"{{g}} {{double(3)}} {{triple(2)}} {{n}}\")\n}}\n"
+
+/// What one build did and made.
+struct Built {
+    status: i32
+    /// The compiler's diagnostics: stderr lines that name a source file.
+    diagnostics: String
+    output: String
+    /// `kind label` and outcome of each action.
+    names: List[String]
+    outcomes: List[String]
+    /// `kind label output` and blob of every output.
+    outputs: List[(String, String)]
+}
+
+impl Built {
+    fn outcome(self, kind: str) -> String {
+        var i: usize = 0
+        while i < self.names.len() {
+            if self.names[i].as_str() == kind || self.names[i].as_str().starts_with("{kind} ".as_str()) {
+                return self.outcomes[i].clone()
+            }
+            i += 1
+        }
+        "none".to_string()
+    }
+
+    /// How many actions of `kind` ran, and how many there were.
+    fn units(self, kind: str) -> (usize, usize) {
+        var (built, all) = (0usize, 0usize)
+        var i: usize = 0
+        while i < self.names.len() {
+            if self.names[i].as_str().starts_with("{kind} ".as_str()) || self.names[i].as_str() == kind {
+                all += 1
+                if self.outcomes[i].as_str() == "built" {
+                    built += 1
+                }
+            }
+            i += 1
+        }
+        (built, all)
+    }
+
+    fn counts(self) -> String {
+        if self.status != 0 {
+            return "failed with status {self.status}"
+        }
+        const (units, all) = self.units("cc-compile")
+        const (emit, link) = (self.outcome("emit-c"), self.outcome("link"))
+        "emit-c {emit}, {units} of {all} units compiled, link {link}"
+    }
+}
+
+fn field(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// What the build printed besides its own account of each step: the
+/// compiler's diagnostics.
+fn diagnostics_of(stderr: str) -> String {
+    var out = String.new()
+    for line in stderr.lines() {
+        var own = false
+        for step in ["inputs ", "tools ", "emit-c ", "cc-compile ", "link ", "view ", "lock ", "gc "] {
+            if line.starts_with(step) {
+                own = true
+            }
+        }
+        if !own {
+            out.push_str(line)
+            out.push('\n')
+        }
+    }
+    out
+}
+
+fn build(c: Ctx, app: str, store: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store).env("ANDLANG_SPLIT_FUNCTIONS", "0")
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    const stderr = read(err.as_str())
+    var b = Built { status: exit.code.unwrap_or(-1), diagnostics: diagnostics_of(stderr.as_str()), output: String.new(), names: List.new(), outcomes: List.new(), outputs: List.new() }
+    if b.status != 0 {
+        return b
+    }
+    const out = "{c.work}/run.stdout"
+    const _ = Command.new("{app}/target/andl/debug/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    b.output = read(out.as_str())
+    const trace = parse(read("{app}/target/andl/debug/build.json".as_str()).as_str()).unwrap()
+    const steps = trace.get("steps").unwrap()
+    for s in steps.as_array().unwrap() {
+        const label = field(s, "label")
+        const kind = field(s, "kind")
+        const name = if label.is_empty() { kind } else { "{kind} {label}" }
+        const outputs = s.get("outputs").unwrap()
+        for o in outputs.as_array().unwrap() {
+            const output_name = field(o, "name")
+            b.outputs.push(("{name} {output_name}", field(o, "blob")))
+        }
+        b.names.push(take name)
+        b.outcomes.push(field(s, "outcome"))
+    }
+    b
+}
+
+/// The outputs of `a` that differ from `b`'s, by name.
+fn differing(a: Built, b: Built) -> List[String] {
+    var out = List[String].new()
+    for x in a.outputs {
+        var same = false
+        for y in b.outputs {
+            if x.0 == y.0 && x.1 == y.1 {
+                same = true
+            }
+        }
+        if !same {
+            out.push(x.0.clone())
+        }
+    }
+    if a.outputs.len() != b.outputs.len() {
+        out.push("{a.outputs.len()} outputs against {b.outputs.len()}")
+    }
+    out
+}
+
+/// Copies the tree at `from` to `to`, leaving out `target`.
+fn copy_tree(from: str, to: str) {
+    fs.create_dir_all(to).unwrap()
+    for name in read_dir(from).unwrap() {
+        if name.as_str() == "target" {
+            continue
+        }
+        const f = "{from}/{name}"
+        if metadata(f.as_str()).unwrap().is_file() {
+            fs.write_file("{to}/{name}".as_str(), read(f.as_str()).as_str()).unwrap()
+        } else {
+            copy_tree(f.as_str(), "{to}/{name}".as_str())
+        }
+    }
+}
+
+/// One edit: build it incrementally, build a copy from nothing, compare,
+/// and hold the incremental build to `most_units` compiled units and to
+/// `link` (`built` or `hit`). Returns the incremental build.
+fn step(c: Ctx, mut failed: u64, mut k: usize, app: str, what: str, most_units: usize, link: str) -> Built {
+    k += 1
+    println("{k}. {what}")
+    const inc = build(c, app, "{c.work}/store".as_str())
+    const fresh_app = "{c.work}/oracle-{k}/app"
+    copy_tree(app, fresh_app.as_str())
+    const fresh = build(c, fresh_app.as_str(), "{c.work}/oracle-{k}/store".as_str())
+    expect(mut failed, inc.status == fresh.status && inc.output == fresh.output && inc.diagnostics == fresh.diagnostics, "the same status ({inc.status}), output and diagnostics as a clean build")
+    if inc.status == 0 {
+        const differ = differing(inc, fresh)
+        const listed = differ.join(", ")
+        expect(mut failed, differ.is_empty(), "every output the same bytes as the clean build's ({listed})")
+        const (units, _) = inc.units("cc-compile")
+        expect(mut failed, units <= most_units && inc.outcome("link") == link, "ran no more than the edit needs: {inc.counts()}; at most {most_units} units, link {link}")
+    } else {
+        expect(mut failed, !inc.diagnostics.is_empty(), "the failure is the compiler's diagnostic:\n{inc.diagnostics}")
+    }
+    inc
+}
+
+fn main() {
+    const args = env.args()
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{base}/andlang-incremental-{process.id()}"
+    if metadata(work.as_str()) is Ok(_) {
+        remove_dir_all(work.as_str()).unwrap()
+    }
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    var failed: u64 = 0
+    var k: usize = 0
+    const app = "{work}/app"
+    const lib = "{app}/lib/src/lib.and"
+    const main_file = "{app}/src/main.and"
+    write("{app}/andlang.toml".as_str(), MANIFEST)
+    write("{app}/lib/andlang.toml".as_str(), LIB_MANIFEST)
+    write(lib.as_str(), LIB)
+    write(main_file.as_str(), MAIN)
+    var table = List[String].new()
+
+    const b0 = step(c, mut failed, mut k, app.as_str(), "a cold build", 99, "built")
+    const (_, all_units) = b0.units("cc-compile")
+    table.push("cold                              {b0.counts()}")
+
+    write(lib.as_str(), replaced(LIB, "x * 3\n", "x * 3 + 0\n").as_str())
+    const b1 = step(c, mut failed, mut k, app.as_str(), "a body edit in one library function", 1, "built")
+    table.push("one function's body               {b1.counts()}")
+
+    write(lib.as_str(), LIB)
+    const b2 = step(c, mut failed, mut k, app.as_str(), "the edit reverted", 0, "hit")
+    expect(mut failed, b2.outcome("emit-c").as_str() == "hit", "the reverted tree is a hit from emit-c on ({b2.counts()})")
+    table.push("reverted                          {b2.counts()}")
+
+    write(lib.as_str(), "{LIB}// a comment at the end\n".as_str())
+    const b3 = step(c, mut failed, mut k, app.as_str(), "a comment at the end of the library", 0, "hit")
+    table.push("comment at the end                {b3.counts()}")
+
+    // Moving lines moves the source locations panics report, which the
+    // C records, so the library's unit is compiled again.
+    write(lib.as_str(), "// a comment at the top\n{LIB}".as_str())
+    const b4 = step(c, mut failed, mut k, app.as_str(), "a comment at the top of the library", 1, "built")
+    table.push("comment at the top                {b4.counts()}")
+
+    // A function of the program's own that does not exist yet, then does.
+    write(lib.as_str(), LIB)
+    const calls_helper = replaced(MAIN, "    println(", "    helper()\n    println(")
+    write(main_file.as_str(), calls_helper.as_str())
+    const m1 = step(c, mut failed, mut k, app.as_str(), "a call to a function the program does not have yet", 0, "none")
+    expect(mut failed, m1.diagnostics.as_str().contains("src/main.and:"), "the diagnostic names the call's place:\n{m1.diagnostics}")
+    table.push("missing function                  {m1.counts()}")
+    write(main_file.as_str(), "{calls_helper}\nfn helper() {{}}\n".as_str())
+    const m2 = step(c, mut failed, mut k, app.as_str(), "the function added", all_units + 1, "built")
+    table.push("missing function added            {m2.counts()}")
+
+    // A name imported from the library that it does not have yet.
+    write(main_file.as_str(), replaced(replaced(MAIN, "import lib.{{double, triple, length}}", "import lib.{{double, triple, length, quadruple}}").as_str(), "{{triple(2)}}", "{{triple(2)}} {{quadruple(1)}}").as_str())
+    const b5 = step(c, mut failed, mut k, app.as_str(), "a call to a name the library does not have yet", 0, "none")
+    table.push("missing name                      {b5.counts()}")
+
+    write(lib.as_str(), "{LIB}\npub fn quadruple(x: i32) -> i32 {{\n    x * 4\n}}\n".as_str())
+    const b6 = step(c, mut failed, mut k, app.as_str(), "the name added to the library", all_units + 1, "built")
+    expect(mut failed, b6.output.as_str().trim() == "hello w 6 6 4 3", "the program calls it: {b6.output}")
+    table.push("missing name added                {b6.counts()}")
+
+    write(lib.as_str(), LIB)
+    const b7 = step(c, mut failed, mut k, app.as_str(), "the name removed again", 0, "none")
+    expect(mut failed, b7.status != 0, "no stored result answers for a name that is gone")
+    table.push("name removed again                {b7.counts()}")
+
+    write(main_file.as_str(), MAIN)
+    const b8 = step(c, mut failed, mut k, app.as_str(), "back to the first program", 0, "hit")
+    table.push("back to the start                 {b8.counts()}")
+
+    write(lib.as_str(), replaced(LIB, "pub fn double(x: i32) -> i32 {{", "pub fn double(x: i64) -> i64 {{").as_str())
+    const b9 = step(c, mut failed, mut k, app.as_str(), "a signature change", all_units, "built")
+    table.push("a signature                       {b9.counts()}")
+
+    println("\nWhat each edit ran (incremental build, {all_units} units in all)")
+    for line in table {
+        println("  {line}")
+    }
+    println("\nNot measured here: checks and specializations inside emit-c, which is")
+    println("one action of the compiler's; they need the compiler's own counts (#3, #4).")
+    remove_dir_all(work.as_str()).unwrap()
+    if failed > 0 {
+        println("\n{failed} expectations failed")
+        process.exit(1)
+    }
+    println("\nall expectations held")
+}

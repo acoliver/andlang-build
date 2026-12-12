@@ -1,27 +1,49 @@
 // Where the store lives: `--cache-dir`, then `ANDLANG_CACHE_DIR`, then
-// the user's configured directory, then the platform cache directory plus
-// `andlang` (macOS `~/Library/Caches/andlang`, Linux
-// `$XDG_CACHE_HOME/andlang` or `~/.cache/andlang`, Windows
-// `%LOCALAPPDATA%\andlang`). A relative choice is taken relative to the
-// working directory, so every process of a build agrees on one path.
+// the user's setting, then the platform cache directory plus `andlang`
+// (macOS `~/Library/Caches/andlang`, Linux `$XDG_CACHE_HOME/andlang` or
+// `~/.cache/andlang`, Windows `%LOCALAPPDATA%\andlang`). A relative
+// `--cache-dir` or `ANDLANG_CACHE_DIR` is taken relative to the working
+// directory, so every process of a build agrees on one path.
+//
+// The user's setting is `dir` in the `[store]` table of
+// `andlang/config.toml` in the per-user configuration directory
+// (`sys.dirs.config_dir_for`). A relative `dir` is taken relative to the
+// file's directory, so it means the same from any working directory. The
+// file is read only when neither the flag nor the variable is set.
 
 import std.env
-import sys.dirs.{user_cache_dir, current_dir, absolute}
+import std.fs
+import sys.dirs.{user_cache_dir, user_config_dir, current_dir, absolute}
+import sys.fs.{metadata}
+import toml.{parse}
+
+/// The user's store setting: the directory, made absolute, and the file
+/// that set it.
+pub struct Setting {
+    pub dir: String
+    pub file: String
+}
+
+/// The store's root and what chose it, as `cache status` shows it.
+pub struct Choice {
+    pub root: String
+    pub from: String
+}
 
 /// The store root from the candidates, in precedence order. Empty values
 /// count as unset. `Err` explains what to set when nothing applies.
-pub fn choose_root(flag: String?, env_value: String?, configured: String?, user_cache: String?, cwd: str) -> Result[String, String] {
+pub fn choose_root(flag: String?, env_value: String?, setting: Setting?, user_cache: String?, cwd: str) -> Result[Choice, String] {
     if chosen(flag, cwd) is Some(p) {
-        return Ok(p)
+        return Ok(Choice { root: p, from: "--cache-dir".to_string() })
     }
     if chosen(env_value, cwd) is Some(p) {
-        return Ok(p)
+        return Ok(Choice { root: p, from: "ANDLANG_CACHE_DIR".to_string() })
     }
-    if chosen(configured, cwd) is Some(p) {
-        return Ok(p)
+    if setting is Some(s) {
+        return Ok(Choice { root: s.dir.clone(), from: "`dir` in the [store] table of {s.file}" })
     }
     match user_cache {
-        Some(dir) => Ok("{dir}/andlang"),
+        Some(dir) => Ok(Choice { root: "{dir}/andlang", from: "the default for this user".to_string() }),
         None => Err("no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME".to_string()),
     }
 }
@@ -33,11 +55,96 @@ fn chosen(candidate: String?, cwd: str) -> String? {
     }
 }
 
-/// The store root for this process.
-pub fn default_root(flag: String?, configured: String?) -> Result[String, String] {
+/// The directory holding `file`.
+fn dir_of(file: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in file.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == 0 { "/".to_string() } else { file[0..cut].to_string() }
+}
+
+/// The store setting in `text`, the contents of `file`, if it has one. A
+/// key this tool does not know is an error, so that a misspelled setting
+/// does not quietly leave the store where it was.
+pub fn setting_in(text: str, file: str) -> Result[Setting?, String] {
+    const v = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+    }
+    const members = match v.as_object() {
+        Some(m) => m,
+        None => return Ok(None),
+    }
+    var dir: String? = None
+    for m in members {
+        if m.key.as_str() != "store" {
+            return Err("{file}: unknown setting `{m.key}`; the settings are `dir` in the [store] table")
+        }
+        const store = match m.value.as_object() {
+            Some(s) => s,
+            None => return Err("{file}: `store` must be a table, as in [store]"),
+        }
+        for k in store {
+            if k.key.as_str() != "dir" {
+                return Err("{file}: unknown setting `store.{k.key}`; the settings are `dir` in the [store] table")
+            }
+            match k.value.as_str() {
+                Some(d) => {
+                    if d.is_empty() {
+                        return Err("{file}: `store.dir` is empty; give a directory, or remove it")
+                    }
+                    dir = Some(absolute(d, dir_of(file).as_str()))
+                },
+                None => return Err("{file}: `store.dir` must be a string"),
+            }
+        }
+    }
+    match dir {
+        Some(d) => Ok(Some(Setting { dir: d.clone(), file: file.to_string() })),
+        None => Ok(None),
+    }
+}
+
+/// The user's store setting, from `andlang/config.toml` in their
+/// configuration directory, if the file exists and sets one.
+pub fn user_setting() -> Result[Setting?, String] {
+    const config = match user_config_dir() {
+        Some(d) => d,
+        None => return Ok(None),
+    }
+    const file = "{config}/andlang/config.toml"
+    match metadata(file.as_str()) {
+        Ok(_) => {},
+        Err(e) => return if e.is_not_found() { Ok(None) } else { Err("cannot read {file}: {e}") },
+    }
+    match fs.read_to_string(file.as_str()) {
+        Ok(text) => setting_in(text.as_str(), file.as_str()),
+        Err(e) => Err("cannot read {file}: {e}"),
+    }
+}
+
+/// The store root for this process, and what chose it.
+pub fn default_root(flag: String?) -> Result[Choice, String] {
     const cwd = match current_dir() {
         Ok(d) => d,
         Err(e) => return Err("cannot find the working directory: {e}"),
     }
-    choose_root(flag, env.get("ANDLANG_CACHE_DIR"), configured, user_cache_dir(), cwd.as_str())
+    const env_value = env.get("ANDLANG_CACHE_DIR")
+    // The file is read only when it decides: a broken setting must not
+    // stop a build that names its store.
+    const flag_set = match flag {
+        Some(f) => !f.is_empty(),
+        None => false,
+    }
+    const env_set = match env_value {
+        Some(v) => !v.is_empty(),
+        None => false,
+    }
+    const setting = if flag_set || env_set { None } else { user_setting()? }
+    choose_root(flag, env_value, setting, user_cache_dir(), cwd.as_str())
 }

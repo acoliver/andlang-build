@@ -1,3 +1,8 @@
 import base
 
 pub fn twice(n: i32) -> i32 { n * 2 * base.one() }
+
+@test
+fn twice_doubles() {
+    assert_eq(twice(4), 8)
+}

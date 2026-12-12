@@ -13,7 +13,8 @@ mkdir -p "$vol"
 case "$(uname -s)" in
 Darwin)
     hdiutil create -quiet -size 32m -fs HFS+ -volname andl-diskfull -o "$work/vol.dmg"
-    hdiutil attach -quiet -nobrowse -mountpoint "$vol" "$work/vol.dmg"
+    # -owners on: the store refuses a volume that ignores ownership.
+    hdiutil attach -quiet -nobrowse -owners on -mountpoint "$vol" "$work/vol.dmg"
     cleanup() { hdiutil detach -quiet "$vol" || hdiutil detach -quiet -force "$vol"; rm -rf "$work"; }
     ;;
 Linux)

@@ -1,0 +1,17 @@
+// Records that it ran, in the directory named by its argument, then ends
+// itself with SIGKILL before printing anything: a real kill, which must be
+// reported as it is, not taken for macOS refusing to start the program.
+import std.env
+import std.fs
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32
+    fn getpid() -> i32
+}
+
+fn main() {
+    const args = env.args()
+    const pid = unsafe { getpid() }
+    fs.write_file("{args[1]}/ran-{pid}".as_str(), "").unwrap()
+    const _ = unsafe { kill(pid, 9) }
+}

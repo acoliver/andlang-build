@@ -14,9 +14,50 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 | Action | Key inputs | Output |
 |---|---|---|
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
-| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT` | `unit-NNNN.o` |
-| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags` | `program`, stored executable |
+| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
+| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; the C tools' environment, when any of it is set | `program`, stored executable |
 | `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
+
+### The C tools' environment
+
+The C compiler, the linker and dsymutil run with a cleared environment.
+They get `PATH`, `HOME` and `TMPDIR`, which they need to run and which do
+not change their output. They also get these variables, when set, and
+each one set is recorded by name and value in the key of every compile,
+link and dsym (`toolchain.CC_KEYED`):
+
+| Variables | Why |
+|---|---|
+| `SDKROOT`, `DEVELOPER_DIR`, `MACOSX_DEPLOYMENT_TARGET` | which SDK and tools, and the oldest macOS the program runs on |
+| `CPATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`, `COMPILER_PATH`, `GCC_EXEC_PREFIX` | where headers, libraries and GCC's own programs are found |
+| `LD_LIBRARY_PATH` | which shared libraries the tools load |
+| `SOURCE_DATE_EPOCH`, `CCC_OVERRIDE_OPTIONS` | timestamps in objects, and options Clang adds to every run |
+
+Any other variable does not reach them, so it cannot make a stored result
+wrong, and setting it leaves every result a hit. Before this, the tools
+inherited everything and no key recorded it: a build with
+`MACOSX_DEPLOYMENT_TARGET=12.0` took from the store the program linked for
+macOS 26.0. `explain` names a variable that changed, such as `env
+MACOSX_DEPLOYMENT_TARGET: added, 12.0`.
+
+Known limits:
+
+- **`PATH`** is not in the key as such. What it changes for a link is
+  which `ld` the C compiler runs: GCC's collect2 looks for it on `PATH`,
+  Apple's clang uses its own by full path. The link key records, by path
+  and digest (`ld` in the trace), the linker `cc -print-prog-name=ld`
+  names, which is remembered in the store per C compiler, `PATH` and keyed
+  variables, and for GCC also the first `ld` on `PATH`: on GitHub's Ubuntu
+  runner GCC names `/usr/bin/x86_64-linux-gnu-ld` and runs the `ld` on
+  `PATH`. So a
+  different `ld` first on `PATH` relinks under GCC and changes nothing
+  under clang, as `tests/cli` checks against a direct `cc` link. Other
+  programs found on `PATH`, such as an assembler, are not recorded.
+- **Cargo** gets these too, in its key and in a target directory per set
+  of values (`cargo.md`).
+- **A variable not in the list** that a C tool needs is not passed. Such a
+  build fails, or ignores the variable, and is never silently mixed with
+  another.
 
 `check` runs the compiler's `check` and nothing else: no C, no C compiler,
 no view, no trace file, and nothing written into the package.
@@ -97,8 +138,43 @@ The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,
 replacing any previous view by rename. Across filesystems it is cloned,
 then copied; a copy is reported because its bytes belong to the worktree.
 `build.json` beside it records the store, every action's key, outcome
-and output blobs, and how the view was made. `andlang-build explain`
-prints it.
+and output blobs, and how the view was made. A build that fails
+replaces it with a trace that holds only `failed`, its status and
+message, so nothing describes a program the build did not make.
+
+### Explaining a build
+
+Each step also records `inputs`: the JSON its key is the SHA-256 of, so
+`key` can be checked against it. A successful build first renames the
+variant's previous successful trace to `build.prev.json`. A variant is
+the program or the test program, in debug or release, each with its own
+directory under `target/andl/`.
+
+`andlang-build explain [--release] [--tests]` compares the two traces.
+For each action that ran, it says why:
+
+```
+debug: 3 actions, 2 built, compared with the build before it
+  emit-c: built
+    contracts: was 2, now 0
+  cc-compile unit-0000.c: built
+    args 8: was -DAND_CONTRACTS=2, now -DAND_CONTRACTS=0
+  link: hit, from the store
+```
+
+- **Inputs that differ** are named. Lists of `[name, blob]` pairs, such as
+  source files and a job's input files, are compared by name, so a file
+  added or removed is named as such. Short values show both sides.
+  Digests are only named.
+- **The same inputs as before** mean the result had left the store, or was
+  never kept, as with a Rust library whose build is not reusable.
+- **A damaged stored result** gives the store's reason.
+- **Actions new to this build** are said to be new, and ones that are gone
+  are listed.
+
+`explain --json` prints the trace as written. For andlang-build itself,
+44 actions, the trace is 49 KB, 54% of it inputs. The dispatcher sends
+`andlang explain` and `andlang ledger` to the build tool.
 
 Each action carries three offsets from the start of the build (schema 2):
 

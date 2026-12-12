@@ -1,0 +1,288 @@
+// `andlang install` and `uninstall` (docs/design/install.md): programs
+// copied into ROOT/bin, and a record of what was put there, so a file this
+// tool did not write, or that changed since, is never replaced or removed
+// without being asked.
+
+import std.env
+import std.fs
+import sys.fs.{File, metadata, symlink_metadata, read_bytes, write_bytes, write_atomic_str, rename_file, remove_file, set_permissions}
+import sys.dirs.{absolute, current_dir}
+import sha256.{digest, hex}
+import json.{Value, parse}
+
+const RECORD: str = ".andlang-installs.json"
+const LOCK: str = ".andlang-installs.lock"
+const RECORD_VERSION: i64 = 1
+
+/// One installed program.
+pub struct Entry {
+    pub name: String
+    /// The package directory it was built from.
+    pub source: String
+    /// SHA-256 of the program as installed.
+    pub digest: String
+    /// `release` or `debug`.
+    pub profile: String
+}
+
+/// The install root: `--root`, then ANDLANG_INSTALL_ROOT, then
+/// `~/.andlang`; made absolute against the working directory.
+pub fn install_root(flag: str?) -> Result[String, String] {
+    const chosen = match flag {
+        Some(r) => r.to_string(),
+        None => match env.get("ANDLANG_INSTALL_ROOT") {
+            Some(r) if !r.is_empty() => r,
+            _ => match env.get("HOME") {
+                Some(h) if !h.is_empty() => "{h}/.andlang",
+                _ => return Err("no install root: HOME is not set; pass --root or set ANDLANG_INSTALL_ROOT".to_string()),
+            },
+        },
+    }
+    const cwd = match current_dir() {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    Ok(absolute(chosen.as_str(), cwd.as_str()))
+}
+
+/// Holds the root's lock while alive.
+pub struct RootLock {
+    file: File
+}
+
+/// Creates `root/bin` and takes the root's lock, so installs into one
+/// root do not lose each other's entries.
+pub fn lock_root(root: str) -> Result[RootLock, String] {
+    match fs.create_dir_all("{root}/bin".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {root}/bin: {e}"),
+    }
+    const path = "{root}/{LOCK}"
+    var f = match File.append(path.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err("{e}"),
+    }
+    match f.lock_exclusive() {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    Ok(RootLock { file: f })
+}
+
+/// The record in `root`; empty if there is none yet.
+pub fn read_record(root: str) -> Result[List[Entry], String] {
+    const path = "{root}/{RECORD}"
+    var entries = List[Entry].new()
+    const text = match fs.read_to_string(path.as_str()) {
+        Ok(t) => t,
+        Err(_) => {
+            if metadata(path.as_str()).is_err() {
+                return Ok(entries)
+            }
+            return Err("cannot read {path}")
+        },
+    }
+    const bad = "{path} is not an install record; move it aside to start a new one"
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{bad}: {e}"),
+    }
+    if v.get("version") is Some(ver) && ver.as_i64() == Some(RECORD_VERSION) {} else {
+        return Err("{bad}: version {RECORD_VERSION} expected")
+    }
+    const pv = match v.get("programs") {
+        Some(p) => p,
+        None => return Err(bad),
+    }
+    const programs = match pv.as_object() {
+        Some(m) => m,
+        None => return Err(bad),
+    }
+    for m in programs {
+        var fields = List[String].new()
+        for key in ["source", "digest", "profile"] {
+            match m.value.get(key) {
+                Some(f) => match f.as_str() {
+                    Some(s) => fields.push(s.to_string()),
+                    None => return Err("{bad}: `{m.key}.{key}` is not a string"),
+                },
+                None => return Err("{bad}: `{m.key}` has no `{key}`"),
+            }
+        }
+        entries.push(Entry { name: m.key.clone(), source: fields[0].clone(), digest: fields[1].clone(), profile: fields[2].clone() })
+    }
+    Ok(entries)
+}
+
+/// The record as JSON, entries by name.
+pub fn record_json(entries: [Entry]) -> String {
+    var order = List[usize].new()
+    var k: usize = 0
+    while k < entries.len() {
+        var j = order.len()
+        order.push(k)
+        while j > 0 && entries[order[j]].name.as_str() < entries[order[j - 1]].name.as_str() {
+            const t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+        k += 1
+    }
+    var programs = Value.object()
+    for i in order {
+        ref e = entries[i]
+        var ev = Value.object()
+        ev.set("source", Value.str(e.source.as_str()))
+        ev.set("digest", Value.str(e.digest.as_str()))
+        ev.set("profile", Value.str(e.profile.as_str()))
+        programs.set(e.name.as_str(), take ev)
+    }
+    var v = Value.object()
+    v.set("version", Value.Int(RECORD_VERSION))
+    v.set("programs", take programs)
+    "{v.to_json()}\n"
+}
+
+fn write_record(root: str, entries: [Entry]) -> Result[(), String] {
+    const path = "{root}/{RECORD}"
+    match write_atomic_str(path.as_str(), "{path}.tmp".as_str(), record_json(entries).as_str()) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{e}"),
+    }
+}
+
+fn file_digest(path: str) -> Result[String, String] {
+    match read_bytes(path) {
+        Ok(b) => Ok(hex(digest(b[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+fn find(entries: [Entry], name: str) -> usize? {
+    var k: usize = 0
+    while k < entries.len() {
+        if entries[k].name.as_str() == name {
+            return Some(k)
+        }
+        k += 1
+    }
+    None
+}
+
+/// Why `ROOT/bin/NAME` may not be replaced by the program from `source`,
+/// if it may not.
+pub fn collision(entries: [Entry], name: str, source: str, dest: str) -> Result[String?, String] {
+    const exists = symlink_metadata(dest).is_ok()
+    match find(entries, name) {
+        None => {
+            if exists {
+                return Ok(Some("{dest} exists and was not installed by andlang"))
+            }
+            Ok(None)
+        },
+        Some(k) => {
+            ref e = entries[k]
+            if !exists {
+                return Ok(None)
+            }
+            if file_digest(dest)? != e.digest {
+                return Ok(Some("{dest} was changed after andlang installed it"))
+            }
+            if e.source != source {
+                return Ok(Some("{dest} was installed from {e.source}, not {source}"))
+            }
+            Ok(None)
+        },
+    }
+}
+
+/// Copies the program `exe`, built from `source`, to `ROOT/bin/name` and
+/// records it. The caller holds the root's lock.
+pub fn install_program(root: str, name: str, source: str, exe: str, profile: str, force: bool) -> Result[String, String] {
+    var entries = read_record(root)?
+    const dest = "{root}/bin/{name}"
+    if collision(entries[..], name, source, dest.as_str())? is Some(why) {
+        if !force {
+            return Err("{why}; --force replaces it")
+        }
+    }
+    const bytes = match read_bytes(exe) {
+        Ok(b) => b,
+        Err(e) => return Err("{e}"),
+    }
+    const sum = hex(digest(bytes[..])[..])
+    // A new file renamed into place: a running copy of the old program
+    // keeps its own, and macOS never sees a signed binary rewritten.
+    const temp = "{root}/bin/.{name}.installing"
+    const _ = remove_file(temp.as_str())
+    match write_bytes(temp.as_str(), bytes[..]) {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    match set_permissions(temp.as_str(), 0o755) {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    match rename_file(temp.as_str(), dest.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    const entry = Entry { name: name.to_string(), source: source.to_string(), digest: sum, profile: profile.to_string() }
+    match find(entries[..], name) {
+        Some(k) => {
+            entries[k] = take entry
+        },
+        None => {
+            entries.push(take entry)
+        },
+    }
+    write_record(root, entries[..])?
+    Ok(dest)
+}
+
+/// Removes `ROOT/bin/name` if andlang installed it and it is unchanged,
+/// and its entry. The caller holds the root's lock.
+pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
+    var entries = read_record(root)?
+    const dest = "{root}/bin/{name}"
+    const k = match find(entries[..], name) {
+        Some(k) => k,
+        None => {
+            if symlink_metadata(dest.as_str()).is_ok() {
+                return Err("{dest} was not installed by andlang; remove it yourself if you mean to")
+            }
+            return Err("`{name}` is not installed in {root}")
+        },
+    }
+    var said = "removed {dest}"
+    if symlink_metadata(dest.as_str()).is_ok() {
+        if file_digest(dest.as_str())? != entries[k].digest {
+            return Err("{dest} was changed after andlang installed it; nothing removed. Remove it yourself if you mean to")
+        }
+        match remove_file(dest.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    } else {
+        said = "{dest} was already gone; forgot it"
+    }
+    const _ = entries.remove(k)
+    write_record(root, entries[..])?
+    Ok(said)
+}
+
+/// Whether `dir` is one of PATH's entries.
+pub fn on_path(dir: str) -> bool {
+    match env.get("PATH") {
+        Some(p) => {
+            for d in p.as_str().split(":") {
+                if d == dir || (d.ends_with("/") && d[0..d.len() - 1] == dir) {
+                    return true
+                }
+            }
+            false
+        },
+        None => false,
+    }
+}

@@ -1,0 +1,94 @@
+# Cargo use cases and their Andlang commands
+
+acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
+Andlang commands, intentional differences and tested status". This is it,
+as of andlang-build main after #35. `andlang` is the installed dispatcher
+(`dispatcher.md`), which sends each command to the compiler or to
+andlang-build.
+
+Status is one of:
+
+- **done**: implemented and checked by the named suite;
+- **partial**: what is missing is said;
+- **not yet**: planned in #19, #20, #22 or #23;
+- **by design**: deliberately different from Cargo, with the reason.
+
+Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
+
+## Projects
+
+| Cargo | Andlang | Status | Tested | Difference |
+|---|---|---|---|---|
+| `cargo new`, `cargo new --lib`, `--name` | `andlang new DIR [--lib] [--name NAME]` | done | cli 6 | Refuses an existing directory and invalid names, creating nothing |
+| `cargo init` | `andlang init [DIR] [--lib]` | done | cli 6 | Keeps an existing `src/main.and`; refuses a directory with a manifest |
+| `cargo add --path` | `andlang add --path DIR [--rename ALIAS] [-p NAME]` | done | cli 8 | Writes one line, keeps comments and spacing, rolls back a cycle |
+| `cargo add NAME`, `--git` | none | not yet | | No registry or Git dependencies yet (#19 C) |
+| `cargo remove` | `andlang remove ALIAS` | done | cli 8 | Restores the manifest exactly as it was written |
+| Workspaces: members, globs, `exclude`, `default-members`, root package | `[workspace]` in `andlang.toml` | done | cli 4 | Only a trailing `/*` glob. A package below a workspace that does not list it is an error, not silently separate (`workspaces.md`) |
+| `-p`, `--workspace`, nearest package | the same | done | cli 4 | |
+| Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | |
+
+## Building and running
+
+| Cargo | Andlang | Status | Tested | Difference |
+|---|---|---|---|---|
+| `cargo build` | `andlang build` | done | cli 2, 4; first-result | Every action is cached in one store per user, shared by all checkouts (`store.md`) |
+| `cargo build --release` | `--release` | done | cli 6, 11; variants | |
+| `--profile NAME`, custom profiles | none | not yet | | Debug and release only |
+| Contract levels | `--contracts=all\|safety\|none` | done | variants | Andlang only |
+| `cargo check` | `andlang check` | done | cli 11 | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
+| `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2 | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
+| `--bin`, `--example`, `examples/` | none | not yet | | One program per package |
+| `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
+| `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
+| `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5 | The lock records the package graph, without digests. Source edits do not change it |
+| `--offline` | not needed | by design | | Path dependencies need no network. Cargo providers run with Cargo's own `--locked` (`cargo.md`) |
+| `--timings` | `--timings`, and `target/andl/*/build.json` | done | cli 7 | Per action: wait, run, CPU, peak memory, outcome |
+| Why something rebuilt | `andlang explain [--release] [--tests] [--against V]` | done | cli 2; variants | Names the input that changed for each rebuilt action |
+| `--message-format=json` | `--error-format=short` | partial | cli 11 | The compiler has not ported other formats; they are refused, naming the one there is |
+| `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6 | Removes the worktree's views only. The shared store and other checkouts stay usable |
+| Shared cache across projects (sccache) | built in | done | worktrees; first-result | |
+| `CARGO_TARGET_DIR` | `--cache-dir`, `ANDLANG_CACHE_DIR`, the user setting | done | cli 2 | Selects the store. Views always go under `target/andl` |
+| `build.rs`, code generation | `andlang generate DIR`, `generate.toml` | partial | cli 12 | Declared tools, inputs and outputs only. `build` does not run generators yet (acoliver/andlang#112) (`generated.md`) |
+| `cargo build` of Rust dependencies | `provider = "cargo"` dependencies | done | cargo | Static libraries through `extern "C"`, host target only (`cargo.md`) |
+| Split debug info (`split-debuginfo`) | `--dsym` on macOS | done | cli 9 | |
+
+## Testing and documentation
+
+| Cargo | Andlang | Status | Tested | Difference |
+|---|---|---|---|---|
+| `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4 | `@test` functions in the entry module. A filter that matches nothing is an error |
+| Integration tests in `tests/` | none | not yet | | |
+| Doc tests | none | not yet | | |
+| `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
+| `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
+| `cargo bench` | none | not yet | | |
+| `cargo doc` | none | not yet | | |
+
+## Dependencies and the graph
+
+| Cargo | Andlang | Status | Tested | Difference |
+|---|---|---|---|---|
+| Path dependencies, renamed dependencies | `ALIAS = { path = "..." }`: the key is the name it is imported by | done | cli 4 | Cargo renames with `package = "..."`; here any key may name any package |
+| Git dependencies | none | not yet | | Waits on the compiler reading them (#19 C) |
+| Registry dependencies, version ranges | none | by design for now | | Deferred until needed (#19 C) |
+| Features | none | by design | | §9.5 restricts native features. Cargo features belong to Cargo providers |
+| `[patch]`, `[replace]` | none | not yet | | |
+| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4 | Packages are named by directory, so two packages with one name are told apart |
+| Why a package is in the graph | `andlang why NAME` | done | cli 4 | Lists every path from each member to it. Cargo has no direct equivalent; `cargo tree -i` is the closest |
+| `cargo metadata` | `andlang metadata` | done | cli 4 | JSON, version 1 |
+| `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
+| `cargo package`, `publish` | none | not yet | | Publishing to Cargo is #22 |
+
+## Tools and installation
+
+| Cargo | Andlang | Status | Tested | Difference |
+|---|---|---|---|---|
+| Installing the toolchain (rustup) | `scripts/install.sh PREFIX` | done | cli (every run installs into a fresh prefix) | Built from the C seed with only a C compiler |
+| `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16 | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
+| External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang` and `PATH`; never the working directory; built-ins cannot be shadowed |
+| `cargo --version` | `andlang --version` | done | cli 2 | Names the compiler and build tool revisions |
+| `cargo fmt` | `andlang fmt [--check]` | done | cli 1 | The compiler's own formatter |
+| `cargo clippy` | none | not yet | | #23 |
+| Cache status and cleanup (`cargo cache`, `cargo-sweep`) | `andlang cache status\|gc\|verify`, `ledger` | done | faults; diskfull; cli 2 | Size cap, free-space reserve, verification |
+| Windows | none | not yet | reference-machines | macOS and Linux only |

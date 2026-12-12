@@ -38,6 +38,32 @@ fn nonempty(v: String?) -> String? {
     }
 }
 
+/// The per-user configuration directory for `os`, or `None` if the
+/// environment values do not determine one.
+///
+/// - macOS, Linux and other Unix: `$XDG_CONFIG_HOME` if absolute,
+///   otherwise `$HOME/.config`. On macOS this is where command-line tools
+///   such as git and gh look, not `~/Library/Application Support`.
+/// - Windows: `%APPDATA%`
+pub fn config_dir_for(os: str, home: String?, xdg_config_home: String?, app_data: String?) -> String? {
+    if os == "windows" {
+        return nonempty(app_data)
+    }
+    if nonempty(xdg_config_home) is Some(x) && x.as_str().starts_with("/") {
+        return Some(x.clone())
+    }
+    const h = nonempty(home)?
+    if !h.as_str().starts_with("/") {
+        return None
+    }
+    Some("{h}/.config")
+}
+
+/// This user's configuration directory on this machine.
+pub fn user_config_dir() -> String? {
+    config_dir_for(env.target_os().as_str(), env.get("HOME"), env.get("XDG_CONFIG_HOME"), env.get("APPDATA"))
+}
+
 /// This user's cache directory on this machine.
 pub fn user_cache_dir() -> String? {
     cache_dir_for(env.target_os().as_str(), env.get("HOME"), env.get("XDG_CACHE_HOME"), env.get("LOCALAPPDATA"))

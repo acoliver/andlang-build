@@ -16,8 +16,9 @@
 import std.env
 import std.fs
 import std.process
-import sys.fs.{metadata, remove_dir_all, remove_file, set_permissions, symlink_to}
-import sys.proc.{Command}
+import sys.fs.{metadata, read_dir, remove_dir_all, remove_file, set_permissions, symlink_to}
+import sys.proc.{Command, Child}
+import sys.time.{sleep_ns}
 import json.{Value, parse}
 
 struct Ctx {
@@ -90,6 +91,49 @@ fn field(v: Value, k: str) -> String {
     f.as_str().unwrap().to_string()
 }
 
+/// `build`, with `name` set to `value` for andlang-build.
+fn build_env(c: Ctx, app: str, store: str, name: str, value: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(app)
+        .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str()).env(name, value)
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    read_built(app, exit.code.unwrap_or(-1), read(err.as_str()).as_str())
+}
+
+/// The blob of the cargo step's library in `b`.
+fn library_of(b: Built) -> String {
+    var i: usize = 0
+    while i < b.kinds.len() {
+        if b.kinds[i].as_str() == "cargo" {
+            return b.blobs[i].clone()
+        }
+        i += 1
+    }
+    String.new()
+}
+
+/// The oldest macOS the objects of `glue` in the stored library `blob`
+/// were built for, from `otool`.
+fn glue_minos(c: Ctx, store: str, blob: str) -> String {
+    const dir = "{c.work}/ar-{blob[0..12]}"
+    fs.create_dir_all(dir.as_str()).unwrap()
+    const _ = Command.new("ar").arg("x").arg("{store}/v1/blobs/{blob[0..2]}/{blob}".as_str()).current_dir(dir.as_str())
+        .env("PATH", c.path.as_str()).stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    for name in read_dir(dir.as_str()).unwrap() {
+        if name.as_str().starts_with("glue-") {
+            const out = "{c.work}/otool.out"
+            const _ = Command.new("otool").arg("-l").arg("{dir}/{name}".as_str()).env("PATH", c.path.as_str())
+                .stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+            for line in read(out.as_str()).as_str().lines() {
+                if line.trim().starts_with("minos ") {
+                    return line.trim()[6..line.trim().len()].to_string()
+                }
+            }
+        }
+    }
+    String.new()
+}
+
 fn build(c: Ctx, app: str, store: str) -> Built {
     configured(c, app, store, "", "")
 }
@@ -110,7 +154,12 @@ fn configured(c: Ctx, app: str, store: str, review: str, extra: str) -> Built {
         .env("ANDLANG_CARGO_REVIEW", review).env("ANDLANG_CARGO_INPUTS", extra)
         .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
-    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
+    read_built(app, exit.code.unwrap_or(-1), read(err.as_str()).as_str())
+}
+
+/// The build of `app` that ended with `status`, from its trace.
+fn read_built(app: str, status: i32, stderr: str) -> Built {
+    var b = Built { status, stderr: stderr.to_string(), kinds: List.new(), outcomes: List.new(), keys: List.new(), blobs: List.new() }
     if b.status != 0 {
         return b
     }
@@ -137,6 +186,35 @@ fn at(b: Built, kind: str) -> usize {
         i += 1
     }
     panic("the build has no `{kind}` action: {b.stderr}")
+}
+
+/// What `ledger` prints for the program in `app`, with `--json` if asked.
+fn ledger_of(c: Ctx, app: str, store: str, json: bool) -> String {
+    const out = "{c.work}/ledger.stdout"
+    var cmd = Command.new(c.tool.as_str()).arg("ledger").arg(app)
+    if json {
+        cmd = cmd.arg("--json")
+    }
+    const _ = cmd.env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    read(out.as_str())
+}
+
+/// The most `start` lines in `file` without a matching `end`.
+fn most_at_once(file: str) -> u64 {
+    var now: u64 = 0
+    var most: u64 = 0
+    for line in read(file).as_str().lines() {
+        if line == "start" {
+            now += 1
+            if now > most {
+                most = now
+            }
+        } else if line == "end" && now > 0 {
+            now -= 1
+        }
+    }
+    most
 }
 
 /// The outcomes as `emit-c=built cargo=hit ...`.
@@ -170,6 +248,17 @@ fn tool_output(c: Ctx, dir: str, command: str) -> String {
     read(out.as_str())
 }
 
+/// What `TOOL ARGS...` prints, run in `dir`.
+fn tool_lines(c: Ctx, dir: str, args: [str]) -> String {
+    const out = "{c.work}/tool.stdout"
+    var cmd = Command.new(c.tool.as_str()).current_dir(dir).env("PATH", c.path.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    const _ = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    read(out.as_str())
+}
+
 /// The Rust tools started since the log was last cleared, one per line.
 fn rust_tools(c: Ctx) -> String {
     fs.read_to_string(c.log.as_str()).unwrap_or(String.new())
@@ -192,8 +281,13 @@ fn cache(c: Ctx, store: str, args: [str]) -> String {
 
 /// The number on the `scratch` line of `cache status`.
 fn scratch_bytes(status: str) -> u64 {
+    status_bytes(status, "scratch")
+}
+
+/// The first number on the line of `cache status` that starts with `label`.
+fn status_bytes(status: str, label: str) -> u64 {
     for line in status.lines() {
-        if line.starts_with("scratch") {
+        if line.starts_with(label) {
             var n: u64 = 0
             for b in line.bytes() {
                 if b >= 0x30 && b <= 0x39 {
@@ -207,6 +301,139 @@ fn scratch_bytes(status: str) -> u64 {
     }
     0
 }
+
+/// One build in each of `dirs`, all released at once against `store`.
+/// Each build's stderr is kept beside its directory.
+fn together(c: Ctx, dirs: [String], store: str) -> List[Built] {
+    const barrier = "{c.work}/barrier"
+    const _ = remove_file(barrier.as_str())
+    const script = "while [ ! -e \"$1\" ]; do sleep 0.01; done; exec \"$2\" build \"$3\""
+    var children = List[Child].new()
+    for d in dirs {
+        children.push(Command.new("/bin/sh").arg("-c").arg(script).arg("sh").arg(barrier.as_str()).arg(c.tool.as_str()).arg(d.as_str())
+            .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+            .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("{d}.stderr".as_str()).spawn().unwrap())
+    }
+    sleep_ns(200_000_000)
+    write(barrier.as_str(), "")
+    var out = List[Built].new()
+    var k: usize = 0
+    while k < children.len() {
+        const e = children[k].wait().unwrap()
+        const err = read("{dirs[k]}.stderr".as_str())
+        out.push(read_built(dirs[k].as_str(), e.code.unwrap_or(-1), err.as_str()))
+        k += 1
+    }
+    out
+}
+
+/// How many actions of `kind` across `bs` had `outcome`.
+fn outcomes_of(bs: [Built], kind: str, outcome: str) -> usize {
+    var n: usize = 0
+    for b in bs {
+        var i: usize = 0
+        while i < b.kinds.len() {
+            if b.kinds[i].as_str() == kind && b.outcomes[i].as_str() == outcome {
+                n += 1
+            }
+            i += 1
+        }
+    }
+    n
+}
+
+/// Whether the build compiled Andlang or C instead of reusing it.
+fn compiled_native(b: Built) -> bool {
+    var i: usize = 0
+    while i < b.kinds.len() {
+        const k = b.kinds[i].as_str()
+        if (k == "emit-c" || k == "cc-compile") && b.outcomes[i].as_str() != "hit" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether any build in `bs` compiled Andlang or C instead of reusing it.
+fn native_rebuilt(bs: [Built]) -> bool {
+    for b in bs {
+        if compiled_native(b) {
+            return true
+        }
+    }
+    false
+}
+
+/// The distinct cargo outputs across `bs`.
+fn distinct_libraries(bs: [Built]) -> usize {
+    var seen = List[String].new()
+    for b in bs {
+        const blob = b.blobs[at(b, "cargo")].clone()
+        var have = false
+        for s in seen {
+            if s == blob {
+                have = true
+            }
+        }
+        if !have {
+            seen.push(take blob)
+        }
+    }
+    seen.len()
+}
+
+/// How many `cargo rustc` builds the log shows.
+fn cargo_builds(c: Ctx) -> usize {
+    var n: usize = 0
+    for line in rust_tools(c).as_str().lines() {
+        if line.starts_with("cargo rustc ") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Whether every build succeeded and each program prints `commas: N`
+/// with N from `expected`.
+fn all_print(c: Ctx, dirs: [String], bs: [Built], expected: [usize]) -> String {
+    var k: usize = 0
+    while k < dirs.len() {
+        if bs[k].status != 0 {
+            return "{dirs[k]}: {summary(bs[k])}"
+        }
+        const got = run(c, dirs[k].as_str())
+        if got != "commas: {expected[k]}" {
+            return "{dirs[k]} printed `{got}`, expected commas: {expected[k]}"
+        }
+        k += 1
+    }
+    String.new()
+}
+
+/// The sum of the first number on each line of `text` containing `marker`.
+fn summed(text: str, marker: str) -> u64 {
+    var total: u64 = 0
+    for line in text.lines() {
+        if !line.contains(marker) {
+            continue
+        }
+        var n: u64 = 0
+        var digits = false
+        for b in line.bytes() {
+            if b >= 0x30 && b <= 0x39 {
+                n = n * 10 + (b - 0x30) as u64
+                digits = true
+            } else if digits {
+                break
+            }
+        }
+        total += n
+    }
+    total
+}
+
+const MANY: usize = 20
 
 const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
 const ALL_HIT: str = "emit-c=hit cargo=hit cc-compile=hit link=hit"
@@ -233,7 +460,15 @@ fn main() {
         // With the file `edit-during-build` present, naming a source file,
         // the wrapper changes that file once, after andlang-build has
         // hashed it and before Cargo reads it.
-        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\nexec {real} \"$@\"\n".as_str())
+        // `cargo rustc` holds the directory `cargo-running` while it runs,
+        // so two at once in the shared target directory leave a line
+        // `cargo overlap` in the log.
+        // With the file `count-crates` present, rustc for glue or extra
+        // waits a second and logs its start and end in `crates.log`, so
+        // the log shows how many Cargo ran at once.
+        const counted = if tool == "rustc" { "if [ -f {work}/count-crates ]; then\n  case \"$*\" in *\"--crate-name glue \"*|*\"--crate-name extra \"*)\n    echo start >> {work}/crates.log\n    sleep 1\n    {real} \"$@\"\n    rc=$?\n    echo end >> {work}/crates.log\n    exit $rc;;\n  esac\nfi\n" } else { String.new() }
+        const hold = if tool == "cargo" { "if [ \"$1\" = rustc ]; then\n  mkdir {work}/cargo-running 2>/dev/null || echo 'cargo overlap' >> {log}\n  {real} \"$@\"\n  rc=$?\n  rmdir {work}/cargo-running 2>/dev/null\n  exit $rc\nfi\n" } else { String.new() }
+        write(wrapper.as_str(), "#!/bin/sh\necho \"{tool} $*\" >> {log}\nif [ \"$1\" = rustc ] && [ -f {work}/edit-during-build ]; then\n  f=$(cat {work}/edit-during-build)\n  rm {work}/edit-during-build\n  echo '// changed while Cargo ran' >> \"$f\"\nfi\n{counted}{hold}exec {real} \"$@\"\n".as_str())
         set_permissions(wrapper.as_str(), 0o755).unwrap()
     }
     const outer = env.get("PATH").unwrap()
@@ -260,6 +495,75 @@ fn main() {
     }
     const meta = tool_output(c, a.as_str(), "metadata")
     expect(mut failed, meta.as_str().contains("\"providers\":[{{\"alias\":\"glue\",\"provider\":\"cargo\",\"dir\":\"") && meta.as_str().contains("/rust/glue\",\"features\":[]}}]"), "metadata lists it under the package's providers")
+
+    clear_log(c)
+    const inverted = tool_lines(c, a.as_str(), ["tree", "-i", "glue"][..])
+    expect(mut failed, inverted == "glue (rust/glue) [cargo]\n└── app (.)\n", "tree -i names the Rust package by its alias and shows what imports it")
+    if inverted != "glue (rust/glue) [cargo]\n└── app (.)\n" {
+        println("    got: {inverted}")
+    }
+    expect(mut failed, tool_lines(c, a.as_str(), ["why", "glue"][..]) == "app -> glue\n", "why finds the path to the Rust package")
+    // One Cargo package imported under two aliases, one of them through a
+    // library: tree -i and why follow Andlang dependents past it. Neither
+    // command builds anything.
+    const deep = "{work}/deep/app"
+    fs.create_dir_all("{work}/deep".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), deep.as_str())
+    fs.create_dir_all("{deep}/mid/src".as_str()).unwrap()
+    write("{deep}/mid/andlang.toml".as_str(), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ng = {{ provider = \"cargo\", path = \"../rust/glue\" }}\n")
+    write("{deep}/mid/src/lib.and".as_str(), "pub fn one() -> i32 {{ 1 }}\n")
+    const deep_manifest = "{deep}/andlang.toml"
+    const app_manifest = read(deep_manifest.as_str())
+    write(deep_manifest.as_str(), "{app_manifest}mid = {{ path = \"mid\" }}\n".as_str())
+    const both_aliases = "glue (rust/glue) [cargo]\n├── app (.)\n└── mid (mid) imports it as g\n    └── app (.)\n"
+    const deep_inverted = tool_lines(c, deep.as_str(), ["tree", "-i", "glue"][..])
+    expect(mut failed, deep_inverted == both_aliases, "tree -i: one Cargo package under two aliases, then what depends on the library importing it")
+    if deep_inverted != both_aliases {
+        println("    got: {deep_inverted}")
+    }
+    const by_other = "g (rust/glue) [cargo]\n├── app (.) imports it as glue\n└── mid (mid)\n    └── app (.)\n"
+    const deep_g = tool_lines(c, deep.as_str(), ["tree", "-i", "g"][..])
+    expect(mut failed, deep_g == by_other, "tree -i by the other alias finds the same package")
+    if deep_g != by_other {
+        println("    got: {deep_g}")
+    }
+    expect(mut failed, tool_lines(c, deep.as_str(), ["why", "glue"][..]) == "app -> glue\n" && tool_lines(c, deep.as_str(), ["why", "g"][..]) == "app -> mid -> g\n", "why follows Andlang dependencies to a Rust package under each alias")
+    expect(mut failed, rust_tools(c).is_empty(), "tree -i and why start no Rust tool: {rust_tools(c)}")
+
+    println("1b. andlang.lock records the Rust dependency")
+    const lockcheck = "{work}/lockcheck/app"
+    fs.create_dir_all("{work}/lockcheck".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), lockcheck.as_str())
+    const l1 = build(c, lockcheck.as_str(), store.as_str())
+    const lock_path = "{lockcheck}/andlang.lock"
+    const lock1 = read(lock_path.as_str())
+    const edge = "providers = {{ \"glue\" = {{ path = \"rust/glue\", features = [] }} }}\n"
+    expect(mut failed, l1.status == 0 && lock1.as_str().contains(edge) && lock1.as_str().contains("\n[cargo.\"rust/glue\"]\ncargo-lock = \"sha256:"), "the lock names the Rust package on app's entry and holds the digest of its Cargo.lock")
+    if !lock1.as_str().contains(edge) {
+        println("    got:\n{lock1}")
+    }
+    // A value no later section builds, so their store lookups miss as
+    // they expect.
+    edit("{lockcheck}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = 0;", "const BONUS: usize = 41;")
+    const l2 = build(c, lockcheck.as_str(), store.as_str())
+    expect(mut failed, l2.status == 0 && read(lock_path.as_str()) == lock1 && !l2.stderr.as_str().contains("lock       updated"), "an ordinary Rust edit leaves the lock as it was")
+    const cargo_lock = "{lockcheck}/rust/glue/Cargo.lock"
+    const cargo_lock_text = read(cargo_lock.as_str())
+    write(cargo_lock.as_str(), "{cargo_lock_text}\n".as_str())
+    const locked_err = "{work}/locked.stderr"
+    const locked = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(lockcheck.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(locked_err.as_str()).status().unwrap()
+    const said = read(locked_err.as_str())
+    expect(mut failed, locked.code == Some(2) && said.as_str().contains("changed cargo rust/glue") && said.as_str().contains("--locked forbids updating it"), "a changed Cargo.lock is a change to the graph: --locked refuses, naming the Rust package")
+    if !said.as_str().contains("changed cargo rust/glue") {
+        println("    got {locked}: {said}")
+    }
+    write(cargo_lock.as_str(), cargo_lock_text.as_str())
+    const l3 = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(lockcheck.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    expect(mut failed, l3.success() && read(lock_path.as_str()) == lock1, "with the Cargo.lock restored, --locked builds and the lock is unchanged")
 
     println("2. Build A again with nothing changed")
     clear_log(c)
@@ -311,6 +615,28 @@ fn main() {
     expect(mut failed, o.blobs[at(o, "cargo")] == b3.blobs[at(b3, "cargo")], "the same library bytes as the warm build, from another target directory")
     expect(mut failed, o.blobs[at(o, "link")] == b3.blobs[at(b3, "link")], "the same executable bytes")
     expect(mut failed, run(c, b.as_str()) == "commas: 3", "and the same behavior")
+
+    println("7b. rustc's warnings are shown, and shown again from the store")
+    const rust_clean = read(b_rust.as_str())
+    write(b_rust.as_str(), "{rust_clean}\nfn glue_never_called() {{}}\n".as_str())
+    const warning = "function `glue_never_called` is never used"
+    clear_log(c)
+    const w1 = build(c, b.as_str(), store.as_str())
+    // An unused private function is not compiled, so the library and the
+    // link may well be the same as before; only Cargo running is asserted.
+    expect(mut failed, w1.status == 0 && w1.outcomes[at(w1, "cargo")] == "built" && w1.stderr.as_str().contains(warning), "a successful build that runs Cargo shows rustc's warning ({summary(w1)})")
+    if !w1.stderr.as_str().contains(warning) {
+        println("    got: {w1.stderr}")
+    }
+    clear_log(c)
+    const w2 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(w2) == ALL_HIT && rust_tools(c).is_empty() && w2.stderr.as_str().contains(warning), "reusing that library starts no Rust tool and shows the same warning ({summary(w2)})")
+    if !w2.stderr.as_str().contains(warning) {
+        println("    got: {w2.stderr}")
+    }
+    write(b_rust.as_str(), rust_clean.as_str())
+    const w3 = build(c, b.as_str(), store.as_str())
+    expect(mut failed, summary(w3) == ALL_HIT && !w3.stderr.as_str().contains(warning), "the library without the warning is reused, and does not show it ({summary(w3)})")
 
     println("8. The Rust package reads a file outside its directory")
     write("{b}/rust/outside.txt".as_str(), "outside\n")
@@ -431,13 +757,42 @@ fn main() {
     write(lock.as_str(), lock_text.as_str())
     const manifest = "{b}/andlang.toml"
     const manifest_text = read(manifest.as_str())
+    // A second package, `other`, that is glue under another name: built
+    // together with glue, it defines `glue_count` a second time.
     copy_tree("{b}/rust/glue".as_str(), "{b}/rust/other".as_str())
+    edit("{b}/rust/other/Cargo.toml".as_str(), "name = \"glue\"", "name = \"other\"")
+    edit("{b}/rust/other/Cargo.lock".as_str(), "name = \"glue\"", "name = \"other\"")
     write(manifest.as_str(), "{manifest_text}other = {{ provider = \"cargo\", path = \"rust/other\" }}\n".as_str())
+    clear_log(c)
+    const combined_review = configured(c, b.as_str(), store.as_str(), "show", "")
+    expect(mut failed, combined_review.status == 2 && combined_review.stderr.as_str().contains("Cargo review requires a single local provider") && rust_tools(c).is_empty(), "review of multiple providers stops before Cargo runs")
     const two = build(c, b.as_str(), store.as_str())
-    expect(mut failed, two.status == 2 && two.stderr.as_str().contains("has two Rust providers, `glue`") && two.stderr.as_str().contains("Combine them in one Cargo package"), "two Rust providers in one program: refused, saying why")
-    write(manifest.as_str(), replaced(manifest_text.as_str(), "path = \"rust/glue\"", "package = \"memchr\", version = \"2\"").as_str())
-    const registry = build(c, b.as_str(), store.as_str())
-    expect(mut failed, registry.status == 2 && registry.stderr.as_str().contains("builds only local Cargo packages so far"), "a registry package named directly: refused, saying what is supported")
+    expect(mut failed, two.status == 2 && two.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue, other`"), "two Rust packages that export one function: refused, naming it ({summary(two)})")
+    write(manifest.as_str(), replaced(manifest_text.as_str(), ", path = \"rust/glue\"", ", package = \"memchr\"").as_str())
+    const no_version = build(c, b.as_str(), store.as_str())
+    expect(mut failed, no_version.status == 2 && no_version.stderr.as_str().contains("a Cargo package named from the registry needs a `version`"), "a registry package without a version: refused, saying what is needed ({summary(no_version)})")
+    write(manifest.as_str(), manifest_text.as_str())
+    // A Cargo configuration that builds for another target: the library
+    // could not be linked into the program, so Cargo is not started.
+    const target_config = "{b}/rust/glue/.cargo/config.toml"
+    fs.create_dir_all("{b}/rust/glue/.cargo".as_str()).unwrap()
+    write(target_config.as_str(), "[build]\ntarget = \"riscv64gc-unknown-none-elf\"\n")
+    clear_log(c)
+    const foreign = build(c, b.as_str(), store.as_str())
+    expect(mut failed, foreign.status == 2 && foreign.stderr.as_str().contains("is set to build for riscv64gc-unknown-none-elf, by `build.target` in ") && foreign.stderr.as_str().contains("rust/glue/.cargo/config.toml. andlang-build builds programs for this machine") && !rust_tools(c).as_str().contains("cargo rustc"), "a Cargo configuration naming another target: refused before Cargo runs, naming the file ({summary(foreign)})")
+    // The host, named: Cargo builds where the program can link it.
+    const host_out = "{work}/host.stdout"
+    const _ = Command.new("rustc").arg("-vV").env("PATH", c.path.as_str()).stdout_to(host_out.as_str()).stderr_to("/dev/null").status().unwrap()
+    var host = String.new()
+    for line in read(host_out.as_str()).as_str().lines() {
+        if line.starts_with("host: ") {
+            host = line[6..line.len()].to_string()
+        }
+    }
+    write(target_config.as_str(), "[build]\ntarget = \"{host}\"\n".as_str())
+    const named_host = build(c, b.as_str(), store.as_str())
+    expect(mut failed, !host.is_empty() && named_host.status == 0 && run(c, b.as_str()) == "commas: 3", "a Cargo configuration naming the host, {host}: built and linked ({summary(named_host)})")
+    remove_dir_all("{b}/rust/glue/.cargo".as_str()).unwrap()
     // The compiler and this tool must agree on what a provider entry is.
     // An entry the compiler's rules reject (a `version` with a `path`) is
     // the program's error, with the compiler's message and status, and is
@@ -454,6 +809,242 @@ fn main() {
     write(manifest.as_str(), manifest_text.as_str())
     remove_dir_all("{b}/rust/other".as_str()).unwrap()
 
+    println("11b. A function the program calls is defined twice in the Rust library")
+    // glue links a path crate `twin` that exports `glue_count` too. Cargo
+    // and the linker accept both; the linker would take whichever member
+    // comes first.
+    const dup = "{work}/dup/app"
+    fs.create_dir_all("{work}/dup".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), dup.as_str())
+    const twin = "{dup}/rust/glue/twin"
+    fs.create_dir_all("{twin}/src".as_str()).unwrap()
+    write("{twin}/Cargo.toml".as_str(), "[package]\nname = \"twin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{twin}/src/lib.rs".as_str(), "#[no_mangle]\npub extern \"C\" fn glue_count(_data: *const u8, _len: usize, _needle: u8) -> usize {{ 999 }}\n")
+    const glue_manifest = "{dup}/rust/glue/Cargo.toml"
+    const glue_text = read(glue_manifest.as_str())
+    write(glue_manifest.as_str(), "{glue_text}twin = {{ path = \"twin\" }}\n".as_str())
+    const glue_lib = "{dup}/rust/glue/src/lib.rs"
+    const glue_src = read(glue_lib.as_str())
+    write(glue_lib.as_str(), "{glue_src}\nextern crate twin;\n".as_str())
+    const relock = Command.new("cargo").arg("generate-lockfile").arg("--offline").current_dir("{dup}/rust/glue".as_str())
+        .env("PATH", c.path.as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    expect(mut failed, relock.success(), "the Cargo package with twin locks offline")
+    const twice = build(c, dup.as_str(), store.as_str())
+    expect(mut failed, twice.status == 2 && twice.stderr.as_str().contains("`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue`") && twice.stderr.as_str().contains("twin"), "refused, naming the symbol and both members: {summary(twice)}".as_str())
+    expect(mut failed, fs.exists("{dup}/target/andl/debug/app".as_str()) is Ok(false), "and no program was written")
+
+    println("11c. Two Rust packages in one program are built together")
+    // rust/extra exports `extra_last` and uses memchr, as glue does.
+    const two_a = "{work}/two/a"
+    fs.create_dir_all("{work}/two".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), two_a.as_str())
+    copy_tree("{args[2]}/extra".as_str(), "{two_a}/rust/extra".as_str())
+    const two_manifest = "{two_a}/andlang.toml"
+    write(two_manifest.as_str(), "{read(two_manifest.as_str())}extra = {{ provider = \"cargo\", path = \"rust/extra\" }}\n".as_str())
+    const two_main = "{two_a}/src/main.and"
+    edit(two_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn extra_last(data: *u8, len: usize, needle: u8) -> usize\n")
+    edit(two_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const last = unsafe {{ extra_last(text.as_ptr(), text.len(), 0x2c) }}\n    println(\"{{label()}}: {{n}}, last at {{last}}\")")
+    const t1 = build(c, two_a.as_str(), store.as_str())
+    expect(mut failed, t1.status == 0 && t1.outcomes[at(t1, "cargo")].as_str() == "built" && run(c, two_a.as_str()) == "commas: 3, last at 5", "one cargo action builds both, and the program calls each: {summary(t1)}".as_str())
+    const lock_two = read("{two_a}/andlang.lock".as_str())
+    expect(mut failed, lock_two.as_str().contains("[cargo.\"rust/extra\"]") && lock_two.as_str().contains("[cargo.\"rust/glue\"]"), "andlang.lock holds both Cargo packages")
+    // Another checkout of the same sources: the library does not hold any
+    // checkout's path, or the store's, so it was stored and is reused.
+    const two_b = "{work}/two/b"
+    copy_tree(two_a.as_str(), two_b.as_str())
+    remove_dir_all("{two_b}/target".as_str()).unwrap()
+    const t2 = build(c, two_b.as_str(), store.as_str())
+    expect(mut failed, t2.status == 0 && t2.outcomes[at(t2, "cargo")].as_str() == "hit" && t2.keys[at(t2, "cargo")] == t1.keys[at(t1, "cargo")] && run(c, two_b.as_str()) == "commas: 3, last at 5", "the same sources in another directory: Cargo does not run ({summary(t2)})")
+    // A private edit in one package. The other keeps its copy in the
+    // store, so Cargo can reuse what it compiled from it.
+    var copies_before = List[String].new()
+    for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
+        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+            for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
+                if !d.as_str().starts_with("together-") {
+                    copies_before.push(d.clone())
+                }
+            }
+        }
+    }
+    edit("{two_b}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 0;", "const OFFSET: usize = 10;")
+    const t3 = build(c, two_b.as_str(), store.as_str())
+    var copies_after = List[String].new()
+    for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
+        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+            for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
+                if !d.as_str().starts_with("together-") {
+                    copies_after.push(d.clone())
+                }
+            }
+        }
+    }
+    var kept = 0
+    for d in copies_before {
+        for e in copies_after {
+            if d == e {
+                kept += 1
+            }
+        }
+    }
+    expect(mut failed, t3.status == 0 && t3.outcomes[at(t3, "cargo")].as_str() == "built" && run(c, two_b.as_str()) == "commas: 3, last at 15" && run(c, two_a.as_str()) == "commas: 3, last at 5", "a private edit in extra rebuilds the library, and only that checkout's program changes ({summary(t3)})")
+    expect(mut failed, copies_after.len() == copies_before.len() + 1 && kept == copies_before.len(), "the store gains one copy, of the edited package; the unchanged one keeps its copy ({copies_before.len()} before, {copies_after.len()} after)")
+    edit("{two_b}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 10;", "const OFFSET: usize = 0;")
+    const t4 = build(c, two_b.as_str(), store.as_str())
+    expect(mut failed, t4.status == 0 && t4.outcomes[at(t4, "cargo")].as_str() == "hit" && run(c, two_b.as_str()) == "commas: 3, last at 5", "reverting the edit is a hit on the first library ({summary(t4)})")
+    // A package whose Cargo.lock pins another version of a crate glue
+    // locks: Cargo keeps one, so the program would not get the crate one
+    // of them locked.
+    const two_c = "{work}/two/c"
+    copy_tree(two_a.as_str(), two_c.as_str())
+    remove_dir_all("{two_c}/target".as_str()).unwrap()
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "version = \"2.8.4\"", "version = \"2.7.4\"")
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3")
+    const t5 = build(c, two_c.as_str(), store.as_str())
+    expect(mut failed, t5.status == 2 && t5.stderr.as_str().contains("do not make one Cargo graph: Cargo could not keep memchr ") && t5.stderr.as_str().contains("cargo update -p NAME --precise VERSION"), "two locks pinning different memchr versions: refused, naming the one Cargo could not keep ({summary(t5)})")
+    // Cargo takes [profile] only from the package it builds, which is not
+    // extra once the two are built together.
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "version = \"2.7.4\"", "version = \"2.8.4\"")
+    edit("{two_c}/rust/extra/Cargo.lock".as_str(), "78ca9ab1a0babb1e7d5695e3530886289c18cf2f87ec19a575a0abdce112e3a3", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36")
+    const extra_manifest = "{two_c}/rust/extra/Cargo.toml"
+    write(extra_manifest.as_str(), "{read(extra_manifest.as_str())}\n[profile.release]\nopt-level = 1\n".as_str())
+    const t6 = build(c, two_c.as_str(), store.as_str())
+    expect(mut failed, t6.status == 2 && t6.stderr.as_str().contains("has a `[profile.release]` section"), "a [profile] section in one of them: refused, since it would be ignored ({summary(t6)})")
+    // Two aliases for byte-identical packages are one crate.
+    const two_d = "{work}/two/d"
+    copy_tree("{args[2]}/app".as_str(), two_d.as_str())
+    copy_tree("{two_d}/rust/glue".as_str(), "{two_d}/rust/same".as_str())
+    const same_manifest = "{two_d}/andlang.toml"
+    const same_text = read(same_manifest.as_str())
+    write(same_manifest.as_str(), "{same_text}same = {{ provider = \"cargo\", path = \"rust/same\" }}\n".as_str())
+    const t7 = build(c, two_d.as_str(), store.as_str())
+    expect(mut failed, t7.status == 0 && run(c, two_d.as_str()) == "commas: 3", "two aliases for identical packages: built once, as one ({summary(t7)})")
+
+    println("11d. A Cargo package named from the registry")
+    // libz-sys, a C library through Cargo: its `crc32` is called from
+    // Andlang. It has a build script, so Cargo runs on every build.
+    const reg = "{work}/reg/a"
+    fs.create_dir_all("{work}/reg".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), reg.as_str())
+    const reg_manifest = "{reg}/andlang.toml"
+    const reg_text = read(reg_manifest.as_str())
+    write(reg_manifest.as_str(), "{reg_text}zlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\", features = [\"static\"] }}\n".as_str())
+    const reg_main = "{reg}/src/main.and"
+    edit(reg_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn crc32(crc: u64, buf: *u8, len: u32) -> u64\n")
+    edit(reg_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const crc = unsafe {{ crc32(0, text.as_ptr(), text.len() as! u32) }}\n    println(\"{{label()}}: {{n}}, crc {{crc}}\")")
+    const program_lock = "{reg}/andlang.cargo.lock"
+    const r1 = build(c, reg.as_str(), store.as_str())
+    // zlib.crc32(b"a,b,,c") in Python.
+    expect(mut failed, r1.status == 0 && run(c, reg.as_str()) == "commas: 3, crc 1000956953", "the program calls zlib from crates.io, built with glue as one library ({summary(r1)})")
+    const pins1 = read(program_lock.as_str())
+    expect(mut failed, r1.stderr.as_str().contains("lock       wrote ") && r1.stderr.as_str().contains("reg/a/andlang.cargo.lock\n") && pins1.as_str().contains("\nname = \"libz-sys\"\n") && pins1.as_str().contains("\nname = \"memchr\"\n"), "andlang.cargo.lock is written beside the manifest, pinning libz-sys and glue's memchr")
+    expect(mut failed, read("{reg}/andlang.lock".as_str()).as_str().contains("\"zlib\" = {{ package = \"libz-sys\", version = \"1\", features = [\"static\"] }}"), "andlang.lock records the registry dependency")
+    expect(mut failed, tool_output(c, reg.as_str(), "tree").as_str().contains("zlib (crates.io libz-sys 1) [cargo]"), "tree shows it")
+    const r2 = build(c, reg.as_str(), store.as_str())
+    expect(mut failed, r2.status == 0 && read(program_lock.as_str()) == pins1 && !r2.stderr.as_str().contains("andlang.cargo.lock"), "the next build keeps andlang.cargo.lock as it is ({summary(r2)})")
+    // An entry Cargo would drop: --locked refuses, a plain build rewrites.
+    write(program_lock.as_str(), "{pins1}\n[[package]]\nname = \"unused-crate\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n".as_str())
+    const stale_err = "{work}/stale.stderr"
+    const stale = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(reg.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(stale_err.as_str()).status().unwrap()
+    expect(mut failed, stale.code == Some(2) && read(stale_err.as_str()).as_str().contains("does not match what Cargo resolves for glue, zlib, and --locked forbids updating it"), "an andlang.cargo.lock Cargo would change: --locked refuses")
+    const r3 = build(c, reg.as_str(), store.as_str())
+    expect(mut failed, r3.status == 0 && r3.stderr.as_str().contains("lock       updated ") && r3.stderr.as_str().contains("reg/a/andlang.cargo.lock\n") && read(program_lock.as_str()) == pins1, "without --locked it is rewritten to what Cargo resolves ({summary(r3)})")
+    remove_file(program_lock.as_str()).unwrap()
+    const missing_err = "{work}/missing.stderr"
+    const missing = Command.new(c.tool.as_str()).arg("build").arg("--locked").arg(reg.as_str())
+        .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(missing_err.as_str()).status().unwrap()
+    expect(mut failed, missing.code == Some(2) && read(missing_err.as_str()).as_str().contains("andlang.cargo.lock does not exist, and --locked forbids writing it"), "no andlang.cargo.lock: --locked refuses to write one")
+    // memchr from the registry beside glue: no build script anywhere, so
+    // the library is stored, and another checkout reuses it.
+    const reg_b = "{work}/reg/b"
+    copy_tree("{args[2]}/app".as_str(), reg_b.as_str())
+    const reg_b_manifest = "{reg_b}/andlang.toml"
+    const reg_b_text = read(reg_b_manifest.as_str())
+    write(reg_b_manifest.as_str(), "{reg_b_text}m = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n".as_str())
+    const m1 = build(c, reg_b.as_str(), store.as_str())
+    expect(mut failed, m1.status == 0 && m1.outcomes[at(m1, "cargo")].as_str() == "built" && run(c, reg_b.as_str()) == "commas: 3" && !m1.stderr.as_str().contains("note: Cargo runs on every build"), "memchr named from the registry: built, and kept for reuse ({summary(m1)})")
+    const reg_c = "{work}/reg/c"
+    copy_tree(reg_b.as_str(), reg_c.as_str())
+    remove_dir_all("{reg_c}/target".as_str()).unwrap()
+    const m2 = build(c, reg_c.as_str(), store.as_str())
+    expect(mut failed, m2.status == 0 && m2.outcomes[at(m2, "cargo")].as_str() == "hit" && m2.keys[at(m2, "cargo")] == m1.keys[at(m1, "cargo")], "another checkout with the same andlang.cargo.lock: Cargo does not run ({summary(m2)})")
+
+    println("11f. The dependency ledger")
+    // reg_c: glue and memchr from crates.io, the last build a hit.
+    clear_log(c)
+    const lg = ledger_of(c, reg_c.as_str(), store.as_str(), false)
+    expect(mut failed, rust_tools(c).is_empty() && lg.as_str().contains("rust       glue, m: cargo hit, a ") && lg.as_str().contains("compiled, local: glue 0.1.0\n") && lg.as_str().contains("compiled, from a registry: memchr 2.8.4\n") && lg.as_str().contains("host code: none\n") && lg.as_str().contains("duplicated: none\n") && lg.as_str().contains("generated packages: andlang-providers\n"), "the ledger of a program with a local and a registry Cargo package names each, from the store, without Cargo: {lg}")
+    expect(mut failed, lg.as_str().contains("in Cargo's home for these registry crates, outside the store's limit") && !lg.as_str().contains("\n           0 bytes in Cargo's home"), "and counts the bytes Cargo's home holds for them")
+    const lj = parse(ledger_of(c, reg_c.as_str(), store.as_str(), true).as_str()).unwrap()
+    const lj_rust = lj.get("rust").unwrap()
+    expect(mut failed, lj_rust.get("crates").unwrap().as_array().unwrap().len() == 3 && lj.get("link").unwrap().get("program_bytes").unwrap().as_i64().unwrap() > 0 && lj.get("failed").unwrap().is_null(), "--json gives the same as JSON: three crates, the program's size, no failure")
+    // memchr 1 from crates.io beside glue's memchr 2: two versions.
+    const reg_d = "{work}/reg/d"
+    copy_tree("{args[2]}/app".as_str(), reg_d.as_str())
+    const reg_d_manifest = "{reg_d}/andlang.toml"
+    const reg_d_text = read(reg_d_manifest.as_str())
+    write(reg_d_manifest.as_str(), "{reg_d_text}old = {{ provider = \"cargo\", package = \"memchr\", version = \"1\" }}\n".as_str())
+    const d1 = build(c, reg_d.as_str(), store.as_str())
+    const ld = ledger_of(c, reg_d.as_str(), store.as_str(), false)
+    expect(mut failed, d1.status == 0 && ld.as_str().contains("duplicated: memchr (1.") && ld.as_str().contains(", 2.8.4)"), "a crate in two versions is listed as duplicated ({summary(d1)}): {ld}")
+    // A failed build replaces the trace, and the ledger says so.
+    const reg_d_main = "{reg_d}/src/main.and"
+    const reg_d_source = read(reg_d_main.as_str())
+    write(reg_d_main.as_str(), "{reg_d_source}fn broken( {{\n".as_str())
+    const d2 = build(c, reg_d.as_str(), store.as_str())
+    const lf = ledger_of(c, reg_d.as_str(), store.as_str(), false)
+    expect(mut failed, d2.status == 1 && lf.as_str().contains("the last build failed, with status 1: src/main.and:") && !lf.as_str().contains("rust "), "after a failed build the ledger names the failure, not the last success: {lf}")
+    write(reg_d_main.as_str(), reg_d_source.as_str())
+
+    println("11e. Cargo shares a parent's jobserver")
+    // glue and extra both wait only for memchr, so Cargo can compile them
+    // at once if it has two jobs. Each run uses a new store, so Cargo
+    // builds everything.
+    const js = "{work}/js"
+    fs.create_dir_all(js.as_str()).unwrap()
+    const js_app = "{js}/app"
+    copy_tree(two_a.as_str(), js_app.as_str())
+    remove_dir_all("{js_app}/target".as_str()).unwrap()
+    write("{work}/count-crates".as_str(), "")
+    for (tokens, label) in [("||", "two"), ("", "none")] {
+        const fifo = "{js}/tokens-{label}"
+        // Two runs in a row: a token lost in the first shows in the second.
+        const script = "mkfifo {fifo} && exec 7<>{fifo} && printf '{tokens}' >&7 && for r in 1 2; do rm -rf {js}/store-{label}-$r {js_app}/target {work}/crates.log; ANDLANG_CACHE_DIR={js}/store-{label}-$r {c.tool} build {js_app} >/dev/null 2>{js}/err-{label}-$r || exit 1; cp {work}/crates.log {js}/crates-{label}-$r; done"
+        const ran = Command.new("/bin/sh").arg("-c").arg(script.as_str())
+            .env("PATH", c.path.as_str()).env("CARGO_MAKEFLAGS", "-j --jobserver-auth=fifo:{fifo}".as_str())
+            .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("{js}/sh-{label}".as_str()).status().unwrap()
+        const first = if ran.success() { most_at_once("{js}/crates-{label}-1".as_str()) } else { 0 }
+        const second = if ran.success() { most_at_once("{js}/crates-{label}-2".as_str()) } else { 0 }
+        if label == "two" {
+            expect(mut failed, ran.success() && first == 2 && second == 2, "with two tokens in a named pipe, Cargo compiles glue and extra at once, in two builds in a row, so no token is lost (saw {first} and {second})")
+        } else {
+            expect(mut failed, ran.success() && first == 1 && second == 1, "with no token in the pipe, Cargo compiles one at a time: it keeps to the parent's limit, not the store's slots (saw {first} and {second})")
+        }
+        if !ran.success() {
+            const sh_err = read("{js}/sh-{label}".as_str())
+            const build_err = read("{js}/err-{label}-1".as_str())
+            println("    {sh_err}{build_err}")
+        }
+    }
+    remove_file("{work}/count-crates".as_str()).unwrap()
+
+    if env.target_os().as_str() == "macos" {
+        println("11g. The C tools' environment reaches Cargo, and its key")
+        // reg_c's library, built without MACOSX_DEPLOYMENT_TARGET, then with
+        // it: a new library whose objects say so, then the old one again.
+        const g0 = build(c, reg_c.as_str(), store.as_str())
+        const g1 = build_env(c, reg_c.as_str(), store.as_str(), "MACOSX_DEPLOYMENT_TARGET", "12.0")
+        const g2 = build(c, reg_c.as_str(), store.as_str())
+        const (lib0, lib1, lib2) = (library_of(g0), library_of(g1), library_of(g2))
+        const minos1 = glue_minos(c, store.as_str(), lib1.as_str())
+        const minos0 = glue_minos(c, store.as_str(), lib0.as_str())
+        expect(mut failed, g1.status == 0 && lib1 != lib0 && minos1 == "12.0" && minos0 != "12.0", "MACOSX_DEPLOYMENT_TARGET=12.0 builds a new Rust library for macOS 12.0 (it was {minos0}, now {minos1})")
+        expect(mut failed, g2.status == 0 && lib2 == lib0 && g2.stderr.as_str().contains("cargo      hit"), "without it, the first library again, from the store ({summary(g2)})")
+    }
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()
@@ -463,6 +1054,8 @@ fn main() {
     const p1 = build(c, plain.as_str(), store.as_str())
     expect(mut failed, summary(p1) == "emit-c=built cc-compile=built link=built", "has no cargo action ({summary(p1)})")
     expect(mut failed, run(c, plain.as_str()) == "plain" && rust_tools(c).is_empty(), "and starts no cargo or rustc process, on a cold build")
+    const lp = ledger_of(c, plain.as_str(), store.as_str(), false)
+    expect(mut failed, lp.as_str().contains("rust       none\n") && lp.as_str().contains("cc-compile: 1 action, 1 built") && rust_tools(c).is_empty(), "its ledger has no Rust part, and still no Rust tool ran: {lp}")
 
     println("13. Cargo's working files are counted and collected")
     const before = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
@@ -471,10 +1064,107 @@ fn main() {
     const after = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
     expect(mut failed, collected.as_str().contains("bytes of scratch") && after == 0, "collection over the limit removes it ({after} bytes left)")
     const b8 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, summary(b8) == ALL_BUILT && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again: commas: 3 ({summary(b8)})")
+    // The link result stays: B's view still links its program, so
+    // evicting it would free nothing.
+    expect(mut failed, summary(b8) == "emit-c=built cargo=built cc-compile=built link=hit" && run(c, b.as_str()) == "commas: 3", "and the next build makes everything again except the program B's view still links: commas: 3 ({summary(b8)})")
     expect(mut failed, b8.blobs[at(b8, "cargo")] == b1.blobs[at(b1, "cargo")], "with the same library bytes as the first build")
 
-    println("14. A proc macro reads a tracked file outside the Rust package")
+    println("14. {MANY} checkouts with the Rust dependency, built together against one store")
+    const many_store = "{work}/many-store"
+    fs.create_dir_all("{work}/many".as_str()).unwrap()
+    var dirs = List[String].new()
+    var i: usize = 0
+    while i < MANY {
+        const d = "{work}/many/wt{i}"
+        copy_tree("{args[2]}/app".as_str(), d.as_str())
+        dirs.push(take d)
+        i += 1
+    }
+    var expected = List[usize].new()
+    for _ in dirs {
+        expected.push(3)
+    }
+    clear_log(c)
+    const same = together(c, dirs[..], many_store.as_str())
+    const same_bad = all_print(c, dirs[..], same[..], expected[..])
+    expect(mut failed, same_bad.is_empty(), "all {MANY} builds succeed and print commas: 3 {same_bad}".as_str())
+    const same_built = outcomes_of(same[..], "cargo", "built")
+    const same_waited = outcomes_of(same[..], "cargo", "waited")
+    expect(mut failed, same_built == 1 && cargo_builds(c) == 1, "Cargo built the library once for all {MANY}: {same_built} built, {same_waited} waited for it, {MANY - same_built - same_waited} found it stored".as_str())
+    expect(mut failed, distinct_libraries(same[..]) == 1, "every checkout links the same library bytes")
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once in the shared target directory")
+
+    println("14b. Each of the {MANY} changes the Rust library differently")
+    i = 0
+    while i < MANY {
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = 0;", "const BONUS: usize = {i + 1};".as_str())
+        expected[i] = 3 + i + 1
+        i += 1
+    }
+    clear_log(c)
+    const div = together(c, dirs[..], many_store.as_str())
+    const div_bad = all_print(c, dirs[..], div[..], expected[..])
+    expect(mut failed, div_bad.is_empty(), "each prints its own result {div_bad}".as_str())
+    expect(mut failed, outcomes_of(div[..], "cargo", "built") == MANY && cargo_builds(c) == MANY && distinct_libraries(div[..]) == MANY, "Cargo built {MANY} different libraries, one per checkout ({cargo_builds(c)} cargo builds)".as_str())
+    expect(mut failed, !native_rebuilt(div[..]), "no Andlang or C was compiled again: the Rust changes touched no native result")
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "and no two Cargo builds ran at once")
+
+    println("14c. Checkouts i and i+{MANY / 2} make the same change")
+    i = 0
+    while i < MANY {
+        const bonus = 100 + i % (MANY / 2)
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = {i + 1};".as_str(), "const BONUS: usize = {bonus};".as_str())
+        expected[i] = 3 + bonus
+        i += 1
+    }
+    clear_log(c)
+    const half = together(c, dirs[..], many_store.as_str())
+    const half_bad = all_print(c, dirs[..], half[..], expected[..])
+    expect(mut failed, half_bad.is_empty(), "each prints its own result {half_bad}".as_str())
+    const half_built = outcomes_of(half[..], "cargo", "built")
+    expect(mut failed, half_built == MANY / 2 && cargo_builds(c) == MANY / 2 && distinct_libraries(half[..]) == MANY / 2, "Cargo built {MANY / 2} libraries, and the other {MANY / 2} checkouts used them ({half_built} built, {cargo_builds(c)} cargo builds)".as_str())
+    expect(mut failed, !native_rebuilt(half[..]) && !rust_tools(c).as_str().contains("cargo overlap"), "no native work was redone, and no two Cargo builds ran at once")
+
+    // Two parts of the store count toward the cap but cannot be freed
+    // during this round: Cargo's target directory while Cargo uses it, and
+    // the programs each checkout's view still links. Both differ by
+    // platform (the target directory is about 40 MB on macOS and 80 MB on
+    // Linux). The cap leaves the same room beside them on each, about four
+    // libraries of 19 MB once collection has brought the store down to 80%
+    // of the cap. A cap that left no room would rightly evict everything.
+    const status = cache(c, many_store.as_str(), ["status"][..])
+    const in_use = scratch_bytes(status.as_str())
+    const linked = status_bytes(status.as_str(), "also linked")
+    const cap = (in_use + linked + 80 * 1024 * 1024) * 100 / 80
+    println("14d. All {MANY} change again while `cache gc` evicts to {cap / (1024 * 1024)} MB ({in_use / (1024 * 1024)} MB of Cargo scratch, {linked / (1024 * 1024)} MB linked by views), repeatedly")
+    i = 0
+    while i < MANY {
+        const before_bonus = 100 + i % (MANY / 2)
+        edit("{dirs[i]}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = {before_bonus};".as_str(), "const BONUS: usize = {200 + i};".as_str())
+        expected[i] = 203 + i
+        i += 1
+    }
+    const stop = "{work}/gc-stop"
+    const gc_log = "{work}/gc.log"
+    const gc_loop = "while [ ! -e \"$1\" ]; do \"$2\" cache gc --max-bytes \"$4\" --grace-seconds 0 >> \"$3\" 2>&1; sleep 0.05; done"
+    var gc = Command.new("/bin/sh").arg("-c").arg(gc_loop).arg("sh").arg(stop.as_str()).arg(c.tool.as_str()).arg(gc_log.as_str()).arg("{cap}".as_str())
+        .env("ANDLANG_CACHE_DIR", many_store.as_str()).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").spawn().unwrap()
+    clear_log(c)
+    const pressed = together(c, dirs[..], many_store.as_str())
+    write(stop.as_str(), "")
+    const gc_exit = gc.wait().unwrap()
+    const collected = read(gc_log.as_str())
+    const pressed_bad = all_print(c, dirs[..], pressed[..], expected[..])
+    expect(mut failed, gc_exit.success() && pressed_bad.is_empty(), "every build succeeds and prints its own result {pressed_bad}".as_str())
+    const evicted = summed(collected.as_str(), "staging files")
+    const scratch_removed = summed(collected.as_str(), "bytes of scratch")
+    expect(mut failed, evicted > 0 && scratch_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch removed".as_str())
+    expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once")
+    const after = build(c, dirs[0].as_str(), many_store.as_str())
+    expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())
+
+    println("15. A proc macro reads a tracked file outside the Rust package")
     const app = "{work}/macro-app"
     copy_tree("{args[2]}/app".as_str(), app.as_str())
     const glue = "{app}/rust/glue"
@@ -497,7 +1187,7 @@ fn main() {
     const interrupted = build(c, app.as_str(), store.as_str())
     expect(mut failed, interrupted.status == 2 && interrupted.stderr.as_str().contains("src/lib.rs changed while Cargo was building"), "reject a mid-build edit even when Cargo runs every time")
 
-    println("15. Review the macro and name its external input")
+    println("16. Review the macro and name its external input")
     const extra = "../bonus.txt"
     const review = review_digest(configured(c, app.as_str(), store.as_str(), "show", extra))
     const approved = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
