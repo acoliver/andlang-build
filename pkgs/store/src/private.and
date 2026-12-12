@@ -86,7 +86,7 @@ fn first_exposed(dir: str, me: u32) -> Result[String?, String] {
 
 /// Checks that the store at `root`, with its layout directory named
 /// `layout`, is this user's alone, closing it to others when that is
-/// safe. Both directories exist.
+/// safe. `root` exists; the layout directory may not yet.
 pub fn make_private(root: str, layout: str) -> Result[(), String] {
     const real = match canonical(root) {
         Ok(r) => r,
@@ -114,7 +114,11 @@ pub fn make_private(root: str, layout: str) -> Result[(), String] {
     }
     const layout_real = "{real}/{layout}"
     var open_to_others = false
+    const has_layout = symlink_metadata(layout_real.as_str()).is_ok()
     for dir in [real.as_str(), layout_real.as_str()] {
+        if dir == layout_real.as_str() && !has_layout {
+            continue
+        }
         const m = match symlink_metadata(dir) {
             Ok(m) => m,
             Err(e) => return Err("{e}"),
@@ -134,10 +138,13 @@ pub fn make_private(root: str, layout: str) -> Result[(), String] {
     }
     // Readable by others, as stores made before this check are. Close it
     // if nothing inside was theirs or writable by them.
-    if first_exposed(layout_real.as_str(), me)? is Some(why) {
+    if has_layout && first_exposed(layout_real.as_str(), me)? is Some(why) {
         return Err("{why}, so the results in the store at {real} cannot be trusted. It is a cache: remove it and build again.")
     }
     for dir in [real.as_str(), layout_real.as_str()] {
+        if dir == layout_real.as_str() && !has_layout {
+            continue
+        }
         match set_permissions(dir, 0o700) {
             Ok(()) => {},
             Err(e) => return Err("{e}"),

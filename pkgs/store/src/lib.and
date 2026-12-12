@@ -134,7 +134,15 @@ impl Store {
     /// refuses it if another user could change what it holds
     /// (`private.and`).
     pub fn open(root: str) -> Result[Store, String] {
+        // Checked before anything is made inside: another user's store
+        // may not even be open to this one.
+        match mkdirs(root) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+        make_private(root, LAYOUT)?
         const dir = "{root}/{LAYOUT}"
+        const new_layout = metadata(dir.as_str()).is_err()
         for sub in ["blobs", "actions", "locks", "tmp", "scratch"] {
             const d = "{dir}/{sub}"
             match mkdirs(d.as_str()) {
@@ -142,7 +150,12 @@ impl Store {
                 Err(e) => return Err("{e}"),
             }
         }
-        make_private(root, LAYOUT)?
+        if new_layout {
+            match set_permissions(dir.as_str(), 0o700) {
+                Ok(()) => {},
+                Err(e) => return Err("{e}"),
+            }
+        }
         Ok(Store { dir, seq: 0 })
     }
 
