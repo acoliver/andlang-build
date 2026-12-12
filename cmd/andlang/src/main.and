@@ -53,7 +53,7 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 15] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package"]
+const OWN_COMMANDS: [str; 16] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.
@@ -206,7 +206,7 @@ fn main() {
     }
     // Only in a package or workspace, here or above: elsewhere the
     // compiler's own usage error stands.
-    if (command == "build" || command == "run" || command == "test" || command == "check") && !names_a_file(args) && in_package() {
+    if (command == "build" || command == "run" || command == "test" || command == "check" || command == "fmt") && !names_a_file(args) && in_package() {
         exec(l, "{l.lib}/andlang-build".as_str(), args)
     }
     if OWN_COMMANDS[..].contains(command) {

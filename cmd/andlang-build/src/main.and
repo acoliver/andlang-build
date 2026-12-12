@@ -19,7 +19,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, environment}
-import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes}
+import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file}
 import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
@@ -38,6 +38,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env}
+import build.metrics.{read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, archive, read_archive, verify_archive, sha256_hex}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
 import build.generate.{declaration, generate, materialize_package}
@@ -52,7 +53,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -2191,6 +2192,221 @@ fn package_command(o: Options) -> i32 {
     0
 }
 
+/// `fmt [--check]` on every source of the selected packages, by the
+/// compiler's own formatter.
+fn fmt_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose formatter to run")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    var files = List[String].new()
+    for k in selected {
+        ref mb = ws.members[k]
+        match sources_under(mb.dir.as_str()) {
+            Ok(list) => {
+                for f in list {
+                    files.push("{mb.dir}/{f}")
+                }
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    var cmd = Command.new(compiler.as_str()).arg("fmt")
+    if o.twice {
+        cmd = cmd.arg("--check")
+    }
+    match cmd.args(files[..]).status() {
+        Ok(e) => e.code.unwrap_or(1),
+        Err(e) => {
+            eprintln("andlang-build: cannot run {compiler}: {e}")
+            2
+        },
+    }
+}
+
+/// `metrics` (docs/design/lint.md): each function's complexity, from the
+/// compiler's parse, against the budgets in andlang-lint.toml.
+fn metrics_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose parser to use")
+            return 2
+        },
+    }
+    var before: List[(String, List[u64])]? = None
+    if o.against is Some(path) {
+        const text = match fs.read_to_string(path.as_str()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln("andlang-build: cannot read {path}: {e}")
+                return 2
+            },
+        }
+        const parsed = match parse(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln("andlang-build: {path}: {e}")
+                return 2
+            },
+        }
+        before = match report_functions(parsed) {
+            Ok(f) => Some(f),
+            Err(m) => {
+                eprintln("andlang-build: {path}: {m}")
+                return 2
+            },
+        }
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dump = "{tmp}/andlang-metrics-{process.id()}.dump"
+    var report = Value.object()
+    report.set("version", Value.Int(1))
+    var packages = Value.array()
+    var text = String.new()
+    var over_count = 0
+    var unparsed = 0
+    for k in selected {
+        ref mb = ws.members[k]
+        var b = Budgets { limits: List.new(), allow: List.new() }
+        if ws.root is Some(r) && r != mb.dir {
+            match read_budgets(r.as_str(), mut b) {
+                Ok(()) => {},
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+        }
+        match read_budgets(mb.dir.as_str(), mut b) {
+            Ok(()) => {},
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var used = List[bool].new()
+        for _ in b.allow {
+            used.push(false)
+        }
+        const files = match sources_under(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var names = List[String].new()
+        var functions = Value.array()
+        var lines = List[String].new()
+        for f in files {
+            const path = "{mb.dir}/{f}"
+            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
+            if ran is Err(e) {
+                eprintln("andlang-build: cannot run {compiler}: {e}")
+                return 2
+            }
+            const source = fs.read_to_string(path.as_str()).unwrap_or(String.new())
+            const out = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
+            const nodes = match read_dump(out.as_str()) {
+                Ok(n) => n,
+                Err((code, at)) => {
+                    var line = 1
+                    var i: usize = 0
+                    for ch in source.as_str().bytes() {
+                        if i >= at {
+                            break
+                        }
+                        if ch == 0x0a {
+                            line += 1
+                        }
+                        i += 1
+                    }
+                    eprintln("andlang-build: {path}:{line}: does not parse (error {code}), so it cannot be measured; `andlang check` says why")
+                    unparsed += 1
+                    continue
+                },
+            }
+            for m in measure_file(source.as_str(), nodes[..]) {
+                const v = judge(m, b, mut used)
+                var row = "  {f}:{m.line} {m.name}  cyclomatic {m.cyclomatic}  cognitive {m.cognitive}  nesting {m.nesting}  length {m.length}  params {m.params}"
+                for x in v.over {
+                    row.push_str("  over: {x.0} {x.1} > {x.2}")
+                    over_count += 1
+                }
+                for a in v.allowed {
+                    row.push_str("  allowed: {a.0} ({a.1})")
+                }
+                lines.push(take row)
+                names.push(m.name.clone())
+                functions.push(entry_json(f.as_str(), m, v))
+            }
+        }
+        text.push_str("{mb.name}: {names.len()} functions in {files.len()} files\n")
+        for l in lines {
+            text.push_str("{l}\n")
+        }
+        var j: usize = 0
+        while j < b.allow.len() {
+            if !used[j] && !has(names[..], b.allow[j].function.as_str()) {
+                eprintln("note       {b.allow[j].from}: the `allow` entry for `{b.allow[j].function}` matches no function; remove it")
+            }
+            j += 1
+        }
+        var pv = Value.object()
+        pv.set("name", Value.str(mb.name.as_str()))
+        pv.set("dir", Value.str(mb.dir.as_str()))
+        pv.set("functions", take functions)
+        packages.push(take pv)
+    }
+    const _ = remove_file(dump.as_str())
+    report.set("packages", take packages)
+    if o.json {
+        println("{report.to_json()}")
+    } else {
+        print(text)
+    }
+    if before is Some(old) {
+        const now = report_functions(report).unwrap()
+        const diff = changes(old[..], now[..])
+        if !o.json {
+            const since = match o.against {
+                Some(a) => a.clone(),
+                None => String.new(),
+            }
+            println("changes since {since}: {diff.len()}")
+            for d in diff {
+                println(d)
+            }
+        }
+    }
+    if unparsed > 0 {
+        return 1
+    }
+    if over_count > 0 {
+        eprintln("metrics    {over_count} over budget")
+        return 1
+    }
+    0
+}
+
 /// The tool protocols this program speaks (docs/design/dispatcher.md).
 const PROTOCOLS: [str; 1] = ["1"]
 
@@ -2271,6 +2487,8 @@ fn main() {
         "install" => install_command(o),
         "uninstall" => uninstall_command(o),
         "package" => package_command(o),
+        "metrics" => metrics_command(o),
+        "fmt" => fmt_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
             2

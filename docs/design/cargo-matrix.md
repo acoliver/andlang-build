@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #38. `andlang` is the installed dispatcher
+as of andlang-build main after #39. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -89,7 +89,8 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16 | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
 | External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang` and `PATH`; never the working directory; built-ins cannot be shadowed |
 | `cargo --version` | `andlang --version` | done | cli 2, 17 | Names the compiler and build tool, and the tool protocol. A tool from another installation refuses to run, naming both protocols (`dispatcher.md`) |
-| `cargo fmt` | `andlang fmt [--check]` | done | cli 1 | The compiler's own formatter |
-| `cargo clippy` | none | not yet | | #23 |
+| `cargo fmt`, `--check`, `-p`, `--all` | `andlang fmt [--check]`, with files or for the selected packages | done | cli 1, 19 | The compiler's own formatter |
+| Complexity budgets (clippy's `cognitive_complexity`, `too_many_arguments`, `too_many_lines`) | `andlang metrics` | done | cli 19 | Five metrics per function from the compiler's own parse, budgets in `andlang-lint.toml` with explained suppressions, `--json` and `--against` (`lint.md`) |
+| `cargo clippy` | `andlang lint` | not yet | | #23: ast-grep with the tree-sitter grammar |
 | Cache status and cleanup (`cargo cache`, `cargo-sweep`) | `andlang cache status\|gc\|verify`, `ledger` | done | faults; diskfull; cli 2 | Size cap, free-space reserve, verification |
 | Windows | none | not yet | reference-machines | macOS and Linux only |

@@ -64,6 +64,54 @@ fn expect(mut failed: u64, ok: bool, what: str) {
     }
 }
 
+/// The scores the fixture's comments give each function: for `fn NAME(`,
+/// the numbers after `c`, `g`, `n`, `l` and `p` in the comments above it.
+fn scored_comments(source: str) -> List[(String, List[u64])] {
+    var out = List[(String, List[u64])].new()
+    var comment = String.new()
+    for line in source.lines() {
+        const t = line.trim()
+        if t.starts_with("//") {
+            comment.push_str(" ")
+            comment.push_str(t)
+            continue
+        }
+        if t.starts_with("fn ") {
+            const rest = t[3..t.len()]
+            const name = match rest.find("(") {
+                Some(at) => rest[0..at].to_string(),
+                None => rest.to_string(),
+            }
+            var values = List[u64].new()
+            for key in ["c", "g", "n", "l", "p"] {
+                var prev = String.new()
+                for w in comment.as_str().split(" ") {
+                    if prev.as_str() == key {
+                        var n: u64 = 0
+                        var digits = 0
+                        for b in w.bytes() {
+                            if b >= 0x30 && b <= 0x39 {
+                                n = n * 10 + (b - 0x30) as u64
+                                digits += 1
+                            }
+                        }
+                        if digits > 0 {
+                            values.push(n)
+                            break
+                        }
+                    }
+                    prev = w.to_string()
+                }
+            }
+            out.push((name, values))
+        }
+        if !t.is_empty() {
+            comment = String.new()
+        }
+    }
+    out
+}
+
 fn strs(items: [str]) -> List[String] {
     var out = List[String].new()
     for i in items {
@@ -1274,6 +1322,83 @@ fn main() {
     if ve.status != "exit status 2" || vg.status != "exit status 0" {
         println("    tar: {made.status} {made.err}\n    extra: {ve.err}\n    own: {vg.err}")
     }
+
+    println("19. metrics and fmt")
+    const mx = "{s}/metrics"
+    const _ = run(c, "/bin/cp", strs(["-R", "{s}/metrics".as_str(), "{s}/metrics-copy".as_str()][..])[..], s.as_str(), null, [][..])
+    // A C compiler that leaves a mark: metrics must never run one.
+    const cc_mark = "{s}/cc-ran"
+    write("{s}/cc-log".as_str(), "#!/bin/sh\necho ran >> \"{cc_mark}\"\nexit 1\n".as_str())
+    set_permissions("{s}/cc-log".as_str(), 0o755).unwrap()
+    var menv = List[(String, String)].new()
+    menv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/metrics-store"))
+    menv.push(("CC".to_string(), "{s}/cc-log"))
+    const m1 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], mx.as_str(), null, menv[..])
+    const expected = scored_comments(fs.read_to_string("{mx}/src/main.and".as_str()).unwrap().as_str())
+    var matched = 0
+    var mismatched = List[String].new()
+    for e in expected {
+        var found = false
+        for line in m1.out.as_str().lines() {
+            const want = "{e.0}  cyclomatic {e.1[0]}  cognitive {e.1[1]}  nesting {e.1[2]}  length {e.1[3]}  params {e.1[4]}"
+            if line.ends_with(want.as_str()) {
+                found = true
+            }
+        }
+        if found && e.1.len() == 5 {
+            matched += 1
+        } else {
+            mismatched.push(e.0.clone())
+        }
+    }
+    const sep = ", "
+    expect(mut failed, m1.status == "exit status 0" && expected.len() == 11 && matched == 11, "every scored example gets the scores its comment works out by hand: {matched} of {expected.len()} functions, all five metrics")
+    if !mismatched.is_empty() {
+        println("    differ: {mismatched.join(sep)}")
+    }
+    expect(mut failed, m1.out.as_str().contains(" Counter.get  "), "a method is named by its type")
+    // Budgets, an explained suppression, and a stale one.
+    write("{mx}/andlang-lint.toml".as_str(), "[metrics]\ncyclomatic = 3\nallow = [\n    {{ function = \"logic\", metrics = [\"cyclomatic\"], reason = \"a truth table\" }},\n    {{ function = \"gone\", reason = \"removed long ago\" }},\n]\n")
+    const m2 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, m2.status == "exit status 1" && m2.out.as_str().contains(" nested  cyclomatic 4  cognitive 6  nesting 3  length 12  params 1  over: cyclomatic 4 > 3") && m2.out.as_str().contains(" classify  cyclomatic 4  cognitive 2  nesting 1  length 7  params 1  over: cyclomatic 4 > 3") && m2.out.as_str().contains(" logic  cyclomatic 6  cognitive 4  nesting 1  length 6  params 3  allowed: cyclomatic (a truth table)") && m2.err.as_str().contains("metrics    2 over budget"), "a budget: functions over it are named with value and budget, exit 1; an explained suppression is shown with its reason")
+    expect(mut failed, m2.err.as_str().contains("the `allow` entry for `gone` matches no function; remove it"), "a suppression that matches no function is reported")
+    write("{mx}/andlang-lint.toml".as_str(), "[metrics]\nallow = [{{ function = \"logic\" }}]\n")
+    const m3 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, m3.status == "exit status 2" && m3.err.as_str().contains("the `allow` entry for `logic` needs a `reason`: a suppression must say why"), "a suppression without a reason is refused")
+    write("{mx}/andlang-lint.toml".as_str(), "[metrics]\ncyclomtic = 3\n")
+    const m4 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, m4.status == "exit status 2" && m4.err.as_str().contains("unknown key `metrics.cyclomtic`"), "a misspelled budget is refused, naming it")
+    fs.remove_file("{mx}/andlang-lint.toml".as_str()).unwrap()
+    expect(mut failed, !fs.exists(cc_mark.as_str()).unwrap() && !fs.exists("{mx}/target".as_str()).unwrap(), "metrics and budget edits ran no C compiler and wrote nothing into the package")
+    // Inheritance: a workspace root's budgets, overridden by a member's.
+    const wsm = "{s}/metrics-ws"
+    fs.create_dir_all(wsm.as_str()).unwrap()
+    const _ = run(c, "/bin/cp", strs(["-R", "{s}/metrics-copy".as_str(), "{wsm}/m".as_str()][..])[..], s.as_str(), null, [][..])
+    write("{wsm}/andlang.toml".as_str(), "[workspace]\nmembers = [\"m\"]\n")
+    write("{wsm}/andlang-lint.toml".as_str(), "[metrics]\ncyclomatic = 3\nparams = 2\n")
+    write("{wsm}/m/andlang-lint.toml".as_str(), "[metrics]\ncyclomatic = 5\n")
+    const m5 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], wsm.as_str(), null, menv[..])
+    expect(mut failed, m5.status == "exit status 1" && m5.out.as_str().contains(" logic  cyclomatic 6  cognitive 4  nesting 1  length 6  params 3  over: cyclomatic 6 > 5  over: params 3 > 2") && !m5.out.as_str().contains("over: cyclomatic 4 > "), "a member's budget overrides the root's, and the root's other budgets still apply")
+    // A report, an edit, and the changes.
+    const m6 = run(c, c.andlang.as_str(), strs(["metrics", "--json"][..])[..], mx.as_str(), null, menv[..])
+    write("{s}/metrics-before.json".as_str(), m6.out.as_str())
+    const parsed6 = parse(m6.out.as_str())
+    expect(mut failed, m6.status == "exit status 0" && parsed6.is_ok() && m6.out.as_str().starts_with("{{\"version\":1,\"packages\":[{{\"name\":\"scored\""), "--json prints the report, version 1")
+    const src_mx = fs.read_to_string("{mx}/src/main.and".as_str()).unwrap()
+    write("{mx}/src/main.and".as_str(), "{src_mx}\nfn added(x: i32) -> i32 {{\n    if x > 1 {{\n        return 2\n    }}\n    x\n}}\n".as_str())
+    const m7 = run(c, c.andlang.as_str(), strs(["metrics", "--against", "{s}/metrics-before.json".as_str()][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, m7.status == "exit status 0" && m7.out.as_str().contains("changes since {s}/metrics-before.json: 1\n  + scored src/main.and added (new)\n".as_str()), "--against lists what changed since a report")
+    // A file that does not parse.
+    write("{mx}/src/broken.and".as_str(), "fn broken( {{\n")
+    const m8 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, m8.status == "exit status 1" && m8.err.as_str().contains("{mx}/src/broken.and:1: does not parse".as_str()), "a file that does not parse is named, and the run fails")
+    fs.remove_file("{mx}/src/broken.and".as_str()).unwrap()
+    // fmt over a package's sources.
+    write("{mx}/src/ugly.and".as_str(), fs.read_to_string("{s}/ugly.and".as_str()).unwrap().as_str())
+    const f1 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], mx.as_str(), null, menv[..])
+    const f2 = run(c, c.andlang.as_str(), strs(["fmt"][..])[..], mx.as_str(), null, menv[..])
+    const f3 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], mx.as_str(), null, menv[..])
+    expect(mut failed, f1.status == "exit status 1" && f1.out == "{mx}/src/ugly.and\n" && f2.status == "exit status 0" && f3.status == "exit status 0", "fmt --check in a package lists the one file it would change; fmt formats it; then --check passes")
 
     if failed == 0 {
         println("\nall expectations met")
