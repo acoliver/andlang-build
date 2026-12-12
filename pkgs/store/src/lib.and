@@ -10,6 +10,7 @@ import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
 import json.{Value, parse}
+import self.private.{make_private}
 
 const LAYOUT: str = "v1"
 const CHUNK: usize = 65536
@@ -129,13 +130,19 @@ fn mkdirs(d: str) -> Result[(), Error] {
 }
 
 impl Store {
-    /// Opens the store under `root`, creating its directories.
-    pub fn open(root: str) -> Result[Store, Error] {
+    /// Opens the store under `root`, creating its directories, and
+    /// refuses it if another user could change what it holds
+    /// (`private.and`).
+    pub fn open(root: str) -> Result[Store, String] {
         const dir = "{root}/{LAYOUT}"
         for sub in ["blobs", "actions", "locks", "tmp", "scratch"] {
             const d = "{dir}/{sub}"
-            mkdirs(d.as_str())?
+            match mkdirs(d.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("{e}"),
+            }
         }
+        make_private(root, LAYOUT)?
         Ok(Store { dir, seq: 0 })
     }
 

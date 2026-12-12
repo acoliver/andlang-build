@@ -13,7 +13,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata}
 import json.{Value, parse}
 
 struct Ran {
@@ -1029,6 +1029,35 @@ fn main() {
     write("{gd}/generate.toml".as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.tsv\"]\n\n[outputs]\npackage = \"tables\"\n")
     const ge3 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
     expect(mut failed, ge3.status == "exit status 2" && ge3.err.as_str().contains("input `data/*.tsv` matches no file"), "a declared input that matches no file is an error")
+
+    println("13. A store of one's own")
+    // Whoever can write into a store chooses the programs its users run,
+    // so a store others could write to, or replace, is refused.
+    const open_dir = "{s}/open-to-all"
+    fs.create_dir_all(open_dir.as_str()).unwrap()
+    set_permissions(open_dir.as_str(), 0o777).unwrap()
+    var in_open = List[(String, String)].new()
+    in_open.push(("ANDLANG_CACHE_DIR".to_string(), "{open_dir}/store"))
+    const p1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, in_open[..])
+    expect(mut failed, p1.status == "exit status 2" && p1.err.as_str().contains("{open_dir} can be written by every user (mode 0777), so another user could replace the store at {open_dir}/store with one of their own.".as_str()), "a store in a directory every user can write is refused, naming the directory")
+    set_permissions(open_dir.as_str(), 0o1777).unwrap()
+    const p2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, in_open[..])
+    const store_mode = metadata("{open_dir}/store".as_str()).unwrap().permissions
+    expect(mut failed, p2.status == "exit status 0" && store_mode == 0o700, "made sticky, like /tmp, it is accepted, and the store is closed to others")
+    if env.target_os().as_str() == "macos" {
+        // An image mounted with ownership ignored, as external drives
+        // often are: every file appears to belong to whoever looks.
+        const image = "{s}/owners-off.dmg"
+        const mount = "{s}/owners-off"
+        fs.create_dir_all(mount.as_str()).unwrap()
+        const made = run(c, "/usr/bin/hdiutil", strs(["create", "-quiet", "-size", "8m", "-fs", "HFS+", "-volname", "andl-owners-off", "-o", image.as_str()][..])[..], s.as_str(), null, [][..])
+        const attached = run(c, "/usr/bin/hdiutil", strs(["attach", "-quiet", "-nobrowse", "-owners", "off", "-mountpoint", mount.as_str(), image.as_str()][..])[..], s.as_str(), null, [][..])
+        var on_volume = List[(String, String)].new()
+        on_volume.push(("ANDLANG_CACHE_DIR".to_string(), "{mount}/store"))
+        const p3 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, on_volume[..])
+        const _ = run(c, "/usr/bin/hdiutil", strs(["detach", "-quiet", "-force", mount.as_str()][..])[..], s.as_str(), null, [][..])
+        expect(mut failed, made.status == "exit status 0" && attached.status == "exit status 0" && p3.status == "exit status 2" && p3.err.as_str().contains("is on a volume that ignores ownership, so any user of this machine could change the results it holds"), "a store on a volume that ignores ownership is refused")
+    }
 
     if failed == 0 {
         println("\nall expectations met")

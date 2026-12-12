@@ -1,0 +1,147 @@
+// Keeping a store to its user (acoliver/andlang#20: "Isolate mutually
+// untrusted users"). Whoever can write into a store can publish a result
+// for a key another user will build, and so choose the program that user
+// runs. So a store is used only when no one else can write into it, or
+// replace it:
+//
+// - every directory above it belongs to this user or to root, and no one
+//   else can write to it, unless it is sticky like /tmp, where others
+//   cannot rename or remove what is not theirs;
+// - the store's directory and its layout directory belong to this user,
+//   and are closed to everyone else (0700), so nothing inside can be
+//   reached by others whatever its own mode;
+// - its volume keeps ownership.
+//
+// A store made before this check may be open to others for reading
+// (0755). If nothing in it belongs to someone else or can be written by
+// others, it is closed to them; otherwise it is refused.
+
+import std.path
+import sys.fs.{Metadata, symlink_metadata, read_dir, set_permissions, ignores_ownership}
+import sys.os.{effective_uid}
+import sys.dirs.{canonical}
+
+/// `mode` in octal, as `ls` and `chmod` write it.
+pub fn octal(mode: u32) -> String {
+    var out = String.new()
+    var shift: u32 = 9
+    loop {
+        out.push((b'0' + ((mode >> shift) & 7) as! u8) as char)
+        if shift == 0 {
+            return out
+        }
+        shift -= 3
+    }
+}
+
+/// Who besides the owner can write to a directory with mode `mode`.
+fn other_writers(mode: u32) -> str? {
+    if (mode & 0o002) != 0 {
+        Some("every user")
+    } else if (mode & 0o020) != 0 {
+        Some("its group")
+    } else {
+        None
+    }
+}
+
+/// Why another user could change what the directory `dir` holds, if one
+/// could.
+fn exposed(dir: str, m: Metadata, me: u32, root_may_own: bool, sticky_ok: bool) -> String? {
+    if m.uid != me && !(root_may_own && m.uid == 0) {
+        return Some("{dir} belongs to user {m.uid}, and this is user {me}")
+    }
+    if other_writers(m.permissions) is Some(who) {
+        if !(sticky_ok && (m.permissions & 0o1000) != 0) {
+            return Some("{dir} can be written by {who} (mode {octal(m.permissions)})")
+        }
+    }
+    None
+}
+
+/// The first directory under `dir`, included, that another user could
+/// write to or that is theirs.
+fn first_exposed(dir: str, me: u32) -> Result[String?, String] {
+    const m = match symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    if !m.is_dir() {
+        return Ok(None)
+    }
+    if exposed(dir, m, me, false, false) is Some(why) {
+        return Ok(Some(why))
+    }
+    const names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        if first_exposed("{dir}/{name}".as_str(), me)? is Some(why) {
+            return Ok(Some(why))
+        }
+    }
+    Ok(None)
+}
+
+/// Checks that the store at `root`, with its layout directory named
+/// `layout`, is this user's alone, closing it to others when that is
+/// safe. Both directories exist.
+pub fn make_private(root: str, layout: str) -> Result[(), String] {
+    const real = match canonical(root) {
+        Ok(r) => r,
+        Err(e) => return Err("{e}"),
+    }
+    const me = effective_uid()
+    const fix = "Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR."
+    match ignores_ownership(real.as_str()) {
+        Ok(true) => return Err("the store at {real} is on a volume that ignores ownership, so any user of this machine could change the results it holds. {fix}"),
+        Ok(false) => {},
+        Err(e) => return Err("{e}"),
+    }
+    // Every directory above it: another user who could write there could
+    // move the store aside and put their own in its place.
+    var above = path.parent(real.as_str())
+    while above is Some(dir) {
+        const m = match symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if exposed(dir, m, me, true, true) is Some(why) {
+            return Err("{why}, so another user could replace the store at {real} with one of their own. {fix}")
+        }
+        above = if dir == "/" { None } else { path.parent(dir) }
+    }
+    const layout_real = "{real}/{layout}"
+    var open_to_others = false
+    for dir in [real.as_str(), layout_real.as_str()] {
+        const m = match symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.uid != me {
+            return Err("the store at {real} belongs to user {m.uid}, and this is user {me}. Each user needs a store of their own, since anyone who can write to one chooses the programs the others run. {fix}")
+        }
+        if exposed(dir, m, me, false, false) is Some(why) {
+            return Err("{why}, so the results in the store at {real} cannot be trusted. It is a cache: remove it and build again.")
+        }
+        if (m.permissions & 0o077) != 0 {
+            open_to_others = true
+        }
+    }
+    if !open_to_others {
+        return Ok(())
+    }
+    // Readable by others, as stores made before this check are. Close it
+    // if nothing inside was theirs or writable by them.
+    if first_exposed(layout_real.as_str(), me)? is Some(why) {
+        return Err("{why}, so the results in the store at {real} cannot be trusted. It is a cache: remove it and build again.")
+    }
+    for dir in [real.as_str(), layout_real.as_str()] {
+        match set_permissions(dir, 0o700) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(())
+}

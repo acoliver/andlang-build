@@ -106,6 +106,52 @@ dir = "/Volumes/fast/andlang-store"
   `ANDLANG_CACHE_DIR`, the setting and its file, or the default for this
   user.
 
+## One user per store
+
+#20 asks to "isolate mutually untrusted users". Anyone who can write into
+a store can publish a result for a key someone else will build, and so
+choose the program that person runs. So `Store.open` (`store.private`)
+uses a store only when no other user can change it:
+
+| Checked | Refused when |
+|---|---|
+| every directory above the store, with symbolic links resolved | it belongs to someone other than this user or root, or its group or every user can write to it, unless it is sticky like `/tmp`, where others cannot move what is not theirs |
+| the store's directory and its `v1` | they belong to another user, or anyone else can write to them |
+| the volume | it ignores ownership, as macOS external drives often do ("Owners: Disabled"), since every file then appears to belong to whoever looks |
+
+A new store is created closed to everyone else (0700), so nothing inside
+it can be reached by others, whatever the inner modes. A store made before
+this check, readable by others (0755), is examined first. If nothing in it
+belongs to another user or could be written by one, it is closed. Otherwise
+it is refused, since a result could already have been planted, and the
+message says to remove it, as it is only a cache.
+
+Each refusal names the directory and the reason:
+
+```
+andlang-build: build store: the store at /tmp/st belongs to user 12345,
+and this is user 0. Each user needs a store of their own, since anyone
+who can write to one chooses the programs the others run. Use a store of
+your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR.
+```
+
+The default location is in the user's own cache directory, which passes.
+Root is refused another user's store like anyone else, since that user
+could choose what root runs. A store shared deliberately by a trusted
+group is not supported. It would need a way to say whom to trust, and
+nothing has asked for it yet.
+
+Tested by:
+
+- the store unit tests: a new store, an old readable store closed, a
+  writable store, a writable directory inside an old one, a writable or
+  sticky directory above, and another user's store, which needs root or
+  `sudo -n` and so runs in the Linux container and on CI's Ubuntu runner;
+- `tests/cli` section 13: a writable directory above refused and a sticky
+  one accepted, and on macOS a disk image mounted with `-owners off`.
+
+The disk-full suite now mounts its image with `-owners on`.
+
 ## Eviction (`store.gc`)
 
 - **Recording use.** A lookup that hits sets the result's modification

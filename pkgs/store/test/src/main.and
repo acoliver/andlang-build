@@ -8,10 +8,12 @@ import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
 import store.gc.{Policy, usage, collect, verify, collect_if_due}
 import store.location.{choose_root, setting_in, Setting, Choice}
-import sys.dirs.{config_dir_for}
+import sys.dirs.{config_dir_for, canonical}
 import sys.time.{wall_ns}
 import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
+import sys.os.{effective_uid}
+import store.private.{octal}
 import sha256.{digest, digest_str, hex}
 
 fn main() {}
@@ -592,4 +594,133 @@ fn a_shortfall_names_what_holds_the_space() {
     assert_eq(fine.short_bytes, 0)
     assert(fine.holders.is_empty())
     remove_dir_all(root.as_str()).unwrap()
+}
+
+fn mode_of(dir: str) -> u32 {
+    metadata(dir).unwrap().permissions
+}
+
+/// What opening the store at `root` says, with `root` written as R.
+fn opened(root: str) -> String {
+    match Store.open(root) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => {
+            var out = String.new()
+            var rest = e.as_str()
+            loop {
+                match rest.find(root) {
+                    Some(at) => {
+                        out.push_str(rest[0..at])
+                        out.push_str("R")
+                        rest = rest[at + root.len()..rest.len()]
+                    },
+                    None => {
+                        out.push_str(rest)
+                        return out
+                    },
+                }
+            }
+        },
+    }
+}
+
+@test
+fn modes_are_written_in_octal() {
+    assert_eq(octal(0o700), "0700")
+    assert_eq(octal(0o1777), "1777")
+    assert_eq(octal(0o2775), "2775")
+}
+
+@test
+fn a_new_store_is_closed_to_other_users() {
+    // The scratch directory is the parent; a real path so the messages
+    // name what the check saw.
+    const base = canonical(scratch("private-new").as_str()).unwrap()
+    const root = "{base}/store"
+    assert_eq(opened(root.as_str()), "ok")
+    assert_eq(mode_of(root.as_str()), 0o700)
+    assert_eq(mode_of("{root}/v1".as_str()), 0o700)
+    assert_eq(metadata(root.as_str()).unwrap().uid, effective_uid())
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_store_others_could_only_read_is_closed() {
+    const base = canonical(scratch("private-legacy").as_str()).unwrap()
+    const root = "{base}/store"
+    var st = Store.open(root.as_str()).unwrap()
+    const _ = st.put_bytes(hello()[..]).unwrap()
+    // As stores made before the check were.
+    set_permissions(root.as_str(), 0o755).unwrap()
+    set_permissions("{root}/v1".as_str(), 0o755).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    assert_eq(mode_of(root.as_str()), 0o700)
+    assert_eq(mode_of("{root}/v1".as_str()), 0o700)
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_store_others_could_write_is_refused() {
+    const base = canonical(scratch("private-open").as_str()).unwrap()
+    const root = "{base}/store"
+    const _ = Store.open(root.as_str()).unwrap()
+    set_permissions("{root}/v1".as_str(), 0o775).unwrap()
+    assert_eq(opened(root.as_str()), "R/v1 can be written by its group (mode 0775), so the results in the store at R cannot be trusted. It is a cache: remove it and build again.")
+    // Readable by others, with a directory inside that its group could
+    // write: someone could have put a result there.
+    set_permissions("{root}/v1".as_str(), 0o755).unwrap()
+    const bucket = "{root}/v1/actions/ab"
+    fs.create_dir_all(bucket.as_str()).unwrap()
+    set_permissions(bucket.as_str(), 0o777).unwrap()
+    assert_eq(opened(root.as_str()), "R/v1/actions/ab can be written by every user (mode 0777), so the results in the store at R cannot be trusted. It is a cache: remove it and build again.")
+    set_permissions(bucket.as_str(), 0o755).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+@test
+fn a_directory_above_the_store_must_not_be_open_to_writers() {
+    const base = canonical(scratch("private-above").as_str()).unwrap()
+    const shared = "{base}/shared"
+    fs.create_dir_all(shared.as_str()).unwrap()
+    const root = "{shared}/store"
+    assert_eq(opened(root.as_str()), "ok")
+    set_permissions(shared.as_str(), 0o777).unwrap()
+    const expected = "{shared} can be written by every user (mode 0777), so another user could replace the store at {root} with one of their own. Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR."
+    match Store.open(root.as_str()) {
+        Ok(_) => assert(false),
+        Err(e) => assert_eq(e, expected),
+    }
+    // Sticky, like /tmp: others cannot move what is not theirs.
+    set_permissions(shared.as_str(), 0o1777).unwrap()
+    assert_eq(opened(root.as_str()), "ok")
+    set_permissions(shared.as_str(), 0o755).unwrap()
+    remove_dir_all(base.as_str()).unwrap()
+}
+
+/// `chown`, as root or through sudo without a password; false if neither
+/// is available, as on a developer's machine.
+fn give_away(dir: str, uid: str) -> bool {
+    const direct = effective_uid() == 0
+    var cmd = if direct { Command.new("chown") } else { Command.new("sudo").arg("-n").arg("chown") }
+    match cmd.arg(uid).arg(dir).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status() {
+        Ok(e) => e.success(),
+        Err(_) => false,
+    }
+}
+
+@test
+fn another_users_store_is_refused() {
+    const base = canonical(scratch("private-other").as_str()).unwrap()
+    const root = "{base}/store"
+    const _ = Store.open(root.as_str()).unwrap()
+    if !give_away(root.as_str(), "12345") {
+        println("    skipped: changing an owner needs root or sudo -n")
+        remove_dir_all(base.as_str()).unwrap()
+        return
+    }
+    const said = opened(root.as_str())
+    const _ = give_away(root.as_str(), "{effective_uid()}".as_str())
+    remove_dir_all(base.as_str()).unwrap()
+    assert_eq(said, "the store at R belongs to user 12345, and this is user {effective_uid()}. Each user needs a store of their own, since anyone who can write to one chooses the programs the others run. Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR.")
 }

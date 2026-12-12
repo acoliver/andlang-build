@@ -2,6 +2,12 @@
 
 extern "C" {
     fn strerror(code: i32) -> *u8
+    fn geteuid() -> u32
+}
+
+/// The user this process acts as, for file access.
+pub fn effective_uid() -> u32 {
+    unsafe { geteuid() }
 }
 
 @cfg(target_os = "macos")
