@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
       # Only the system C compiler, git and shell tools: no Rust, Cargo or
       # Python, as #18 requires for a pure build.
       - run: env PATH=/usr/bin:/bin scripts/test.sh
@@ -46,6 +47,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
       - run: cargo -vV && rustc -vV
       - run: scripts/cargo.sh
 
@@ -61,6 +63,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
       - run: git -C third_party/andlang fetch --depth 1 origin main && git -C third_party/andlang checkout FETCH_HEAD
       - run: env PATH=/usr/bin:/bin scripts/test.sh
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh

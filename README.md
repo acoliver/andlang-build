@@ -25,6 +25,7 @@ scripts/diskfull.sh       # a full disk under the store (#20); mounts a small vo
 scripts/cli.sh            # the installed `andlang` against the compiler (#19)
 scripts/cargo.sh          # an Andlang program linking a Rust crate (#21); needs cargo and rustc
 scripts/install.sh PREFIX # install the toolchain: PREFIX/bin/andlang and PREFIX/lib/andlang
+scripts/machine.sh        # the machine a run is on (docs/design/reference-machines.md)
 ```
 
 `scripts/bootstrap.sh` compiles `third_party/andlang/bootstrap/andlang.c`
