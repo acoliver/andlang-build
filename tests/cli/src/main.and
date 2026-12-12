@@ -1071,6 +1071,47 @@ fn main() {
     const j2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, two[..])
     expect(mut failed, j2.status == "exit status 0", "ANDLANG_JOBS=2 builds")
 
+    println("15. -j and test --no-run")
+    // The tests in tpkg fail on purpose, so a run would exit 1.
+    const nr_pkg = "{s}/tpkg"
+    var nr_env = List[(String, String)].new()
+    nr_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/no-run-store"))
+    const nr = run(c, c.andlang.as_str(), strs(["test", "--no-run"][..])[..], nr_pkg.as_str(), null, nr_env[..])
+    const nr_exe = nr.out.as_str().trim().to_string()
+    expect(mut failed, nr.status == "exit status 0" && nr_exe.as_str().ends_with("/target/andl/debug-test/tpkg") && metadata(nr_exe.as_str()).is_ok() && !nr.out.as_str().contains("test result"), "test --no-run builds the test program, prints its path, and does not run it")
+    const nr_build = run(c, c.andlang.as_str(), strs(["build", "--no-run"][..])[..], nr_pkg.as_str(), null, nr_env[..])
+    expect(mut failed, nr_build.status == "exit status 2" && nr_build.err.as_str().contains("`--no-run` applies to test"), "--no-run on build is a usage error")
+    const bad_j = run(c, c.andlang.as_str(), strs(["build", "-j", "two"][..])[..], nr_pkg.as_str(), null, nr_env[..])
+    expect(mut failed, bad_j.status == "exit status 2" && bad_j.err.as_str().contains("`-j` must be a positive number, not `two`"), "-j two is a usage error naming -j")
+    // -j 1 on a program split into several units: no two compiles overlap,
+    // even with ANDLANG_JOBS asking for more.
+    var split = List[(String, String)].new()
+    split.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/jobs-store"))
+    split.push(("ANDLANG_SPLIT_FUNCTIONS".to_string(), "1".to_string()))
+    split.push(("ANDLANG_JOBS".to_string(), "8".to_string()))
+    const one_job = run(c, c.andlang.as_str(), strs(["build", "-j", "1"][..])[..], nr_pkg.as_str(), null, split[..])
+    const jt = parse(fs.read_to_string("{nr_pkg}/target/andl/debug/build.json".as_str()).unwrap().as_str()).unwrap()
+    const js = jt.get("steps").unwrap()
+    var spans = List[(i64, i64)].new()
+    for st in js.as_array().unwrap() {
+        if st.get("kind").unwrap().as_str() == Some("cc-compile") && st.get("outcome").unwrap().as_str() == Some("built") {
+            spans.push((st.get("begin_ns").unwrap().as_i64().unwrap(), st.get("end_ns").unwrap().as_i64().unwrap()))
+        }
+    }
+    var overlaps = 0
+    var x: usize = 0
+    while x < spans.len() {
+        var y = x + 1
+        while y < spans.len() {
+            if spans[x].0 < spans[y].1 && spans[y].0 < spans[x].1 {
+                overlaps += 1
+            }
+            y += 1
+        }
+        x += 1
+    }
+    expect(mut failed, one_job.status == "exit status 0" && spans.len() >= 2 && overlaps == 0, "-j 1 over ANDLANG_JOBS=8: {spans.len()} compiles, {overlaps} overlapping")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

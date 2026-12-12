@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main `1a87993`. `andlang` is the installed dispatcher
+as of andlang-build main after #34. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -40,7 +40,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2 | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
 | `--bin`, `--example`, `examples/` | none | not yet | | One program per package |
 | `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
-| `-j N` | `ANDLANG_JOBS`, or a parent's jobserver | partial | cli 10, 14 | No `-j` flag. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
+| `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
 | `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5 | The lock records the package graph, without digests. Source edits do not change it |
 | `--offline` | not needed | by design | | Path dependencies need no network. Cargo providers run with Cargo's own `--locked` (`cargo.md`) |
 | `--timings` | `--timings`, and `target/andl/*/build.json` | done | cli 7 | Per action: wait, run, CPU, peak memory, outcome |
@@ -60,7 +60,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4 | `@test` functions in the entry module. A filter that matches nothing is an error |
 | Integration tests in `tests/` | none | not yet | | |
 | Doc tests | none | not yet | | |
-| `--no-run` | none | not yet | | |
+| `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
 | `cargo bench` | none | not yet | | |
 | `cargo doc` | none | not yet | | |

@@ -52,7 +52,7 @@ const OWN_COMMANDS: [str; 12] = ["cache", "metadata", "tree", "why", "new", "ini
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.
-const VALUE_OPTIONS: [str; 6] = ["-o", "-p", "--package", "--path", "--rename", "--name"]
+const VALUE_OPTIONS: [str; 8] = ["-o", "-p", "--package", "--path", "--rename", "--name", "-j", "--jobs"]
 
 struct Layout {
     lib: String
