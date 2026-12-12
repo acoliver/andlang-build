@@ -12,17 +12,22 @@ record.
 
 ## The machines
 
-| Machine | Where | OS and architecture | Cores | Memory | C compiler | Load |
-|---|---|---|---|---|---|---|
-| GitHub `macos-latest` | CI, every PR and push to main | macOS on arm64, image `macos-26-arm64` | 3 | 7 GiB | Apple clang | the runner's own |
-| GitHub `ubuntu-latest` | CI, every PR and push to main | Ubuntu on x86-64, image `ubuntu-26.04` | 4 | 16 GiB | GCC, Ubuntu's | the runner's own |
-| The development Mac | by hand, before each PR | macOS 26.4 on Apple M4 Max | 16 | 128 GiB | Apple clang 17 | shared; 8 to 37 while measuring |
-| The Linux container | by hand, before each PR | Debian 13 `rust:1` image, aarch64, in Docker on the development Mac | 16 | 8 GiB | GCC 14 (Debian) | the host's |
+As `scripts/machine.sh` recorded them on 2026-12-12 (andlang-build #30):
 
-The CI rows give the runners' published sizes. `scripts/machine.sh`
-prints the actual ones at the top of each job's log. The development Mac
-is never idle, so its timings show scale only, and each PR states the
-load average it was measured under.
+| Machine | Where | OS and CPU | Cores | Memory | C compiler | Load average at start |
+|---|---|---|---|---|---|---|
+| GitHub `macos-latest` | CI, every PR and push to main | macOS 26.7.3, Apple M1 (Virtual), arm64 | 3 | 7 GiB | Apple clang 21.0.0 | 77 to 102 |
+| GitHub `ubuntu-latest` | CI, every PR and push to main | Ubuntu 26.04.1, AMD EPYC 7763 or Intel Xeon 6975P-C, x86-64 | 4 | 15 GiB | GCC 15.2.0 | under 1 |
+| The development Mac | by hand, before each PR | macOS 26.4, Apple M4 Max, arm64 | 16 | 128 GiB | Apple clang 17.0.0 | 8 to 37 while measuring |
+| The Linux container | by hand, before each PR | Debian 13 (`rust:1` image), aarch64, Docker on the development Mac | 16 | 7 GiB | GCC 14.2.0 | the host's |
+
+The runners change: the two Ubuntu jobs of one run got different CPUs,
+and GitHub updates the images. So the table is a sample, and the record
+at the top of each job's log is the one that applies to that job. The
+macOS runner was heavily loaded when its jobs started, and neither the
+development Mac nor the runners are ever idle. Timings in this
+repository therefore show scale only, and each PR states the load it
+was measured under.
 
 ## What runs where
 
@@ -40,8 +45,9 @@ load average it was measured under.
 
 CI runs every suite on both platforms, with the pinned compiler and
 again with andlang `main`. So the 20-worktree gate runs complete on
-every PR, not a reduced quick version. It takes about two minutes on a
-runner. The CI runners are the reference machines for pass or fail. The
+every PR, not a reduced quick version. In the run above it took 34
+seconds on Ubuntu and 48 seconds on macOS, and the Cargo suite took 3 and
+3.5 minutes. The CI runners are the reference machines for pass or fail. The
 development Mac and the container are where the numbers in the design
 notes come from.
 
