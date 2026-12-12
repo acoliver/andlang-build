@@ -1059,6 +1059,18 @@ fn main() {
         expect(mut failed, made.status == "exit status 0" && attached.status == "exit status 0" && p3.status == "exit status 2" && p3.err.as_str().contains("is on a volume that ignores ownership, so any user of this machine could change the results it holds"), "a store on a volume that ignores ownership is refused")
     }
 
+    println("14. ANDLANG_JOBS")
+    for bad in ["0", "two", "-1", "", "99999999999999999999"] {
+        var jobs = List[(String, String)].new()
+        jobs.push(("ANDLANG_JOBS".to_string(), bad.to_string()))
+        const j = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, jobs[..])
+        expect(mut failed, j.status == "exit status 2" && j.err.as_str().contains("ANDLANG_JOBS must be a positive number, not `{bad}`".as_str()), "ANDLANG_JOBS=`{bad}` is a usage error, before any work: {j.status}")
+    }
+    var two = List[(String, String)].new()
+    two.push(("ANDLANG_JOBS".to_string(), "2".to_string()))
+    const j2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, two[..])
+    expect(mut failed, j2.status == "exit status 0", "ANDLANG_JOBS=2 builds")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

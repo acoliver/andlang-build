@@ -30,7 +30,7 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
 import build.toolchain.{detect}
-import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, pinned}
+import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
@@ -1858,6 +1858,10 @@ fn main() {
             eprintln("andlang-build: {e}\n\n{USAGE}")
             process.exit(2)
         },
+    }
+    if jobs_setting() is Err(e) {
+        eprintln("andlang-build: {e}")
+        process.exit(2)
     }
     if o.command.as_str() == "cache" && (o.workspace || !o.packages.is_empty()) {
         eprintln("andlang-build: `-p` and `--workspace` do not apply to cache")

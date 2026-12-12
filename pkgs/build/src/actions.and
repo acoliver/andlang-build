@@ -992,28 +992,43 @@ fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[O
     store_and_publish(mut st, j.key.as_str(), files[..], pins)
 }
 
+/// `ANDLANG_JOBS`, if set: a positive number of tools to run at once.
+/// `andlang-build` checks it at startup, so a bad value is a usage error
+/// before any work starts.
+pub fn jobs_setting() -> Result[usize?, String] {
+    const v = match env.get("ANDLANG_JOBS") {
+        Some(v) => v,
+        None => return Ok(None),
+    }
+    var n: usize = 0
+    var digits = 0
+    for b in v.as_str().bytes() {
+        if b < 0x30 || b > 0x39 || digits >= 6 {
+            return Err("ANDLANG_JOBS must be a positive number, not `{v}`")
+        }
+        n = n * 10 + (b - 0x30) as usize
+        digits += 1
+    }
+    if n == 0 {
+        return Err("ANDLANG_JOBS must be a positive number, not `{v}`")
+    }
+    Ok(Some(n))
+}
+
 /// How many tools run at once across every build sharing the store:
 /// `ANDLANG_JOBS`, or the number of processors. Builds that share a store
 /// should agree on it; slots are files `0` to `N - 1`, so a build with a
 /// larger number can use the extra ones.
 pub fn parallelism() -> usize {
-    if env.get("ANDLANG_JOBS") is Some(v) {
-        var n: usize = 0
-        var digits = 0
-        for b in v.as_str().bytes() {
-            if b < 0x30 || b > 0x39 {
-                panic("ANDLANG_JOBS must be a positive number, not `{v}`")
-            }
-            n = n * 10 + (b - 0x30) as usize
-            digits += 1
-        }
-        if digits == 0 || n == 0 {
-            panic("ANDLANG_JOBS must be a positive number, not `{v}`")
-        }
-        return n
+    match jobs_setting() {
+        Ok(Some(n)) => n,
+        Ok(None) => {
+            const n = env.available_parallelism()
+            if n == 0 { 1 } else { n }
+        },
+        // Checked at startup.
+        Err(e) => panic(e.as_str()),
     }
-    const n = env.available_parallelism()
-    if n == 0 { 1 } else { n }
 }
 
 /// A job slot, waiting for one to come free.
