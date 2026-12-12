@@ -423,10 +423,23 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     }
     // Blobs no result names: left by a producer that died before
     // publishing, or by results removed outside the store.
+    var young: u64 = 0
+    var young_n = 0
     for b in blobs {
-        if !b.removed && b.refs == 0 && now_ns - b.modified_ns >= policy.grace_ns {
-            remove_blob(mut report, b, dry_run)?
+        if !b.removed && b.refs == 0 {
+            if now_ns - b.modified_ns >= policy.grace_ns {
+                remove_blob(mut report, b, dry_run)?
+            } else {
+                young += b.bytes
+                young_n += 1
+            }
         }
+    }
+    if young > 0 {
+        holders.push(Holder { bytes: young, what: "{young_n} blobs no result names, younger than the grace period of {policy.grace_ns / 1_000_000_000}s, kept in case a build is about to publish them; --grace-seconds 0 removes them" })
+    }
+    if report.still_linked_bytes > 0 {
+        holders.push(Holder { bytes: report.still_linked_bytes, what: "blobs removed from the store but still linked by checkouts' views; cleaning those checkouts frees them".to_string() })
     }
     for t in staging {
         // A staging entry is named `<pid>-...` by the process that made it.

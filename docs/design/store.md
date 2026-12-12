@@ -330,9 +330,18 @@ Flags override the environment. A malformed value is an error.
 
 ## When live work does not fit
 
-Some of the store cannot be freed while it is in use: a scratch area a
-tool holds, the staging of a running build, and results whose blobs are
-linked outside the store by checkouts' views or a running build's pins.
+Some of the store cannot be freed yet:
+
+- a scratch area a tool holds;
+- the staging of a running build;
+- results whose blobs are linked outside the store by checkouts' views or
+  a running build's pins;
+- blobs no result names that are younger than the grace period, which a
+  build may be about to publish, including the blobs of results this
+  collection just evicted;
+- blobs removed from the store whose space a view still holds through a
+  hard link.
+
 When collection cannot reach the cap or the reserve, it frees what it may
 and then says how far short it fell and what holds the rest, largest
 first. `cache gc`, and the collections a build runs, print it:
@@ -342,9 +351,11 @@ first. `cache gc`, and the collections a build runs, print it:
   45056 bytes: 1 results whose blobs are linked outside the store, by checkouts' views or running builds
 ```
 
-The space stays in use until its holders finish, or their checkouts are
-cleaned (`clean`). Collection never takes it from them. A store unit test
-covers all three kinds of holder.
+The space stays in use until its holders finish, their checkouts are
+cleaned (`clean`), or the grace period passes (`--grace-seconds 0` for a
+collection that does not wait). Collection never takes it from them. Two
+store unit tests cover every kind of holder. Until #36 the last two kinds
+were not named, so a collection could report a shortfall held by nothing.
 
 A finishing build marks the results it used before it releases its pins
 (#28). Before that change, a result it had just used looked unpinned and
