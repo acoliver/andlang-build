@@ -38,6 +38,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env}
+import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
 import build.generate.{declaration, generate, materialize_package}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
@@ -50,7 +51,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -100,6 +101,16 @@ struct Options {
     name: String?
     /// Whether a directory was given.
     package_given: bool
+    /// `install --root`, `uninstall --root`.
+    root: String?
+    /// `install --force`: replace a program andlang did not install.
+    force: bool
+    /// `install --debug`: the debug build rather than release.
+    debug: bool
+    /// `install --list`.
+    list: bool
+    /// `uninstall NAME...`.
+    names: List[String]
 }
 
 /// `o` acting on the package in `dir`.
@@ -117,7 +128,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, no_run: o.no_run, against: match o.against {
             Some(a) => Some(a.clone()),
             None => None,
-        }, dsym: o.dsym, dep_path: None, rename: None,
+        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(),
     }
 }
 
@@ -127,6 +138,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
+        root: None, force: false, debug: false, list: false, names: List.new(),
     }
     var have_package = false
     var k: usize = 1
@@ -174,6 +186,18 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.tests = true
         } else if a == "--no-run" {
             o.no_run = true
+        } else if a == "--force" {
+            o.force = true
+        } else if a == "--debug" {
+            o.debug = true
+        } else if a == "--list" {
+            o.list = true
+        } else if a == "--root" {
+            if k >= args.len() {
+                return Err("`--root` needs a directory".to_string())
+            }
+            o.root = Some(args[k].clone())
+            k += 1
         } else if a == "-j" || a == "--jobs" {
             if k >= args.len() {
                 return Err("`{a}` needs a number of tools to run at once")
@@ -234,6 +258,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.command = a.to_string()
         } else if (o.command.as_str() == "why" || o.command.as_str() == "remove") && o.target is None {
             o.target = Some(a.to_string())
+        } else if o.command.as_str() == "uninstall" {
+            o.names.push(a.to_string())
         } else if o.command.as_str() == "cache" && o.sub.is_empty() {
             o.sub = a.to_string()
         } else if !have_package {
@@ -1869,6 +1895,153 @@ fn cache(o: Options) -> i32 {
     2
 }
 
+fn root_of(o: Options) -> Result[String, i32] {
+    const flag: str? = match o.root {
+        Some(r) => Some(r.as_str()),
+        None => None,
+    }
+    match install_root(flag) {
+        Ok(r) => Ok(r),
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            Err(2)
+        },
+    }
+}
+
+/// `install`: build each selected program and copy it into ROOT/bin
+/// (docs/design/install.md).
+fn install_command(o: Options) -> i32 {
+    const root = match root_of(o) {
+        Ok(r) => r,
+        Err(s) => return s,
+    }
+    if o.list {
+        if o.package_given || o.workspace || !o.packages.is_empty() {
+            eprintln("andlang-build: `install --list` takes no package")
+            return 2
+        }
+        match read_record(root.as_str()) {
+            Ok(entries) => {
+                for e in entries {
+                    println("{e.name}  {e.profile}  {e.source}")
+                }
+                return 0
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    match update_lock(ws, o) {
+        Ok(()) => {},
+        Err(s) => return s,
+    }
+    var programs = List[usize].new()
+    for k in selected {
+        ref mb = ws.members[k]
+        if mb.kind is .Bin {
+            programs.push(k)
+        } else {
+            eprintln("skip       {mb.name}: a library has no program to install")
+        }
+    }
+    if programs.is_empty() {
+        eprintln("andlang-build: nothing to install: the selected packages are libraries, which have no program")
+        return 2
+    }
+    const profile = if o.debug { "debug" } else { "release" }
+    for k in programs {
+        ref mb = ws.members[k]
+        const dest = "{root}/bin/{mb.name}"
+        // Refused before building, and checked again under the lock.
+        if !o.force {
+            const entries = match read_record(root.as_str()) {
+                Ok(e) => e,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            match collision(entries[..], mb.name.as_str(), mb.dir.as_str(), dest.as_str()) {
+                Ok(None) => {},
+                Ok(Some(why)) => {
+                    eprintln("andlang-build: {why}; --force replaces it")
+                    return 2
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+        }
+        var po = with_package(o, mb.dir.as_str())
+        po.release = !o.debug
+        const exe = match build(po) {
+            Ok(e) => e,
+            Err(s) => return s,
+        }
+        const held = match lock_root(root.as_str()) {
+            Ok(l) => l,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        match install_program(root.as_str(), mb.name.as_str(), mb.dir.as_str(), exe.as_str(), profile, o.force) {
+            Ok(d) => eprintln("install    {mb.name}: {d} ({profile})"),
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const _ = held
+    }
+    if !on_path("{root}/bin".as_str()) {
+        eprintln("note       {root}/bin is not on PATH; add it to run installed programs by name")
+    }
+    0
+}
+
+/// `uninstall NAME...`: remove programs andlang installed, if unchanged.
+fn uninstall_command(o: Options) -> i32 {
+    if o.names.is_empty() {
+        eprintln("andlang-build: `uninstall` needs the name of an installed program\n\n{USAGE}")
+        return 2
+    }
+    if o.workspace || !o.packages.is_empty() {
+        eprintln("andlang-build: uninstall takes program names, not -p or --workspace")
+        return 2
+    }
+    const root = match root_of(o) {
+        Ok(r) => r,
+        Err(s) => return s,
+    }
+    const held = match lock_root(root.as_str()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    for name in o.names {
+        match uninstall_program(root.as_str(), name.as_str()) {
+            Ok(said) => eprintln("uninstall  {name}: {said}"),
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    const _ = held
+    0
+}
+
 fn main() {
     const args = env.args()
     if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
@@ -1890,6 +2063,15 @@ fn main() {
                 process.exit(2)
             },
         }
+    }
+    const installing = o.command.as_str() == "install"
+    if (o.force || o.debug || o.list) && !installing {
+        eprintln("andlang-build: `--force`, `--debug` and `--list` apply to install")
+        process.exit(2)
+    }
+    if o.root is Some(_) && !installing && o.command.as_str() != "uninstall" {
+        eprintln("andlang-build: `--root` applies to install and uninstall")
+        process.exit(2)
     }
     if o.no_run && o.command.as_str() != "test" {
         eprintln("andlang-build: `--no-run` applies to test")
@@ -1917,6 +2099,8 @@ fn main() {
         "why" => why_command(o),
         "cache" => cache(o),
         "generate" => generate_command(o),
+        "install" => install_command(o),
+        "uninstall" => uninstall_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
             2

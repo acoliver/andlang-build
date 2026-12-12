@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #34. `andlang` is the installed dispatcher
+as of andlang-build main after #35. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -85,7 +85,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
 | Installing the toolchain (rustup) | `scripts/install.sh PREFIX` | done | cli (every run installs into a fresh prefix) | Built from the C seed with only a C compiler |
-| `cargo install`, `uninstall` | none | not yet | | |
+| `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16 | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
 | External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang` and `PATH`; never the working directory; built-ins cannot be shadowed |
 | `cargo --version` | `andlang --version` | done | cli 2 | Names the compiler and build tool revisions |
 | `cargo fmt` | `andlang fmt [--check]` | done | cli 1 | The compiler's own formatter |

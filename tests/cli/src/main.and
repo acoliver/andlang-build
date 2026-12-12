@@ -1112,6 +1112,67 @@ fn main() {
     }
     expect(mut failed, one_job.status == "exit status 0" && spans.len() >= 2 && overlaps == 0, "-j 1 over ANDLANG_JOBS=8: {spans.len()} compiles, {overlaps} overlapping")
 
+    println("16. install and uninstall")
+    // Its own store, since this section collects it.
+    var ienv = List[(String, String)].new()
+    ienv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/install-store"))
+    const iroot = "{s}/install-root"
+    const ihello = "{made}/hello"
+    const in1 = run(c, c.andlang.as_str(), strs(["install", "--root", iroot.as_str()][..])[..], ihello.as_str(), null, ienv[..])
+    const installed = "{iroot}/bin/hello"
+    const ir1 = run(c, installed.as_str(), [][..], s.as_str(), null, [][..])
+    expect(mut failed, in1.status == "exit status 0" && ir1.out == "Hello, world!\n" && in1.err.as_str().contains("(release)") && in1.err.as_str().contains("{iroot}/bin is not on PATH".as_str()), "install builds the release program into ROOT/bin, and says ROOT/bin is not on PATH")
+    const il = run(c, c.andlang.as_str(), strs(["install", "--list", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, il.status == "exit status 0" && il.out.as_str().starts_with("hello  release  ") && il.out.as_str().ends_with("/made/hello\n"), "install --list names it, its profile and its source")
+    const before = read_bytes(installed.as_str()).unwrap()
+    const in2 = run(c, c.andlang.as_str(), strs(["install", "--root", iroot.as_str()][..])[..], ihello.as_str(), null, ienv[..])
+    expect(mut failed, in2.status == "exit status 0", "installing the same package again replaces it")
+    var envroot = List[(String, String)].new()
+    envroot.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/install-store"))
+    envroot.push(("ANDLANG_INSTALL_ROOT".to_string(), "{s}/env-root"))
+    const in3 = run(c, c.andlang.as_str(), strs(["install"][..])[..], ihello.as_str(), null, envroot[..])
+    expect(mut failed, in3.status == "exit status 0" && fs.exists("{s}/env-root/bin/hello".as_str()).unwrap(), "without --root, ANDLANG_INSTALL_ROOT chooses the root")
+    // Another package with the same name.
+    const elsewhere = "{s}/elsewhere"
+    fs.create_dir_all(elsewhere.as_str()).unwrap()
+    const _ = via(c, strs(["new", "hello"][..])[..], elsewhere.as_str(), null)
+    const in4 = run(c, c.andlang.as_str(), strs(["install", "--root", iroot.as_str()][..])[..], "{elsewhere}/hello".as_str(), null, ienv[..])
+    const after_refusal = read_bytes(installed.as_str()).unwrap()
+    expect(mut failed, in4.status == "exit status 2" && in4.err.as_str().contains("was installed from") && in4.err.as_str().contains("--force replaces it") && !in4.err.as_str().contains("emit-c") && after_refusal[..] == read_bytes(installed.as_str()).unwrap()[..] && before.len() == after_refusal.len(), "a program of the same name from another package is refused before building, and the installed one is untouched")
+    // A file someone else put there.
+    const sroot = "{s}/stranger-root"
+    fs.create_dir_all("{sroot}/bin".as_str()).unwrap()
+    write("{sroot}/bin/hello".as_str(), "mine\n")
+    const in5 = run(c, c.andlang.as_str(), strs(["install", "--root", sroot.as_str()][..])[..], ihello.as_str(), null, ienv[..])
+    expect(mut failed, in5.status == "exit status 2" && in5.err.as_str().contains("exists and was not installed by andlang") && fs.read_to_string("{sroot}/bin/hello".as_str()).unwrap() == "mine\n", "a file andlang did not install is not replaced")
+    write("{sroot}/bin/other".as_str(), "mine too\n")
+    const un1 = run(c, c.andlang.as_str(), strs(["uninstall", "other", "--root", sroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, un1.status == "exit status 2" && un1.err.as_str().contains("was not installed by andlang") && fs.read_to_string("{sroot}/bin/other".as_str()).unwrap() == "mine too\n", "nor removed by uninstall")
+    const in6 = run(c, c.andlang.as_str(), strs(["install", "--root", sroot.as_str(), "--force"][..])[..], ihello.as_str(), null, ienv[..])
+    const ir6 = run(c, "{sroot}/bin/hello".as_str(), [][..], s.as_str(), null, [][..])
+    expect(mut failed, in6.status == "exit status 0" && ir6.out == "Hello, world!\n", "--force replaces it, and the program is then andlang's")
+    // Cleaning the package and emptying the store leave it working.
+    const _ = run(c, c.andlang.as_str(), strs(["clean"][..])[..], ihello.as_str(), null, ienv[..])
+    const gc = run(c, c.andlang.as_str(), strs(["cache", "gc", "--max-bytes", "0", "--grace-seconds", "0"][..])[..], s.as_str(), null, ienv[..])
+    // metadata follows links: a link into the worktree would dangle now.
+    const still = metadata(installed.as_str()).is_ok()
+    const ran7 = still && run(c, installed.as_str(), [][..], s.as_str(), null, [][..]).out == "Hello, world!\n"
+    expect(mut failed, gc.status == "exit status 0" && ran7, "after clean and collecting the store, the installed program still runs")
+    const lib = run(c, c.andlang.as_str(), strs(["install", "--root", iroot.as_str()][..])[..], "{made}/mylib".as_str(), null, ienv[..])
+    expect(mut failed, lib.status == "exit status 2" && lib.err.as_str().contains("nothing to install"), "a library is not installed")
+    const misuse = run(c, c.andlang.as_str(), strs(["build", "--force"][..])[..], ihello.as_str(), null, ienv[..])
+    expect(mut failed, misuse.status == "exit status 2" && misuse.err.as_str().contains("apply to install"), "--force on build is a usage error")
+    // Changed after install: uninstall leaves it.
+    write(installed.as_str(), "edited\n")
+    const un2 = run(c, c.andlang.as_str(), strs(["uninstall", "hello", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, un2.status == "exit status 2" && un2.err.as_str().contains("was changed after andlang installed it; nothing removed") && fs.read_to_string(installed.as_str()).unwrap() == "edited\n", "a program changed after install is not removed")
+    const _ = run(c, c.andlang.as_str(), strs(["install", "--root", iroot.as_str(), "--force"][..])[..], ihello.as_str(), null, ienv[..])
+    const un3 = run(c, c.andlang.as_str(), strs(["uninstall", "hello", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    const il2 = run(c, c.andlang.as_str(), strs(["install", "--list", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, un3.status == "exit status 0" && !fs.exists(installed.as_str()).unwrap() && il2.out.is_empty(), "uninstall removes it and its entry")
+    const un4 = run(c, c.andlang.as_str(), strs(["uninstall", "hello", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, un4.status == "exit status 2" && un4.err.as_str().contains("is not installed in"), "uninstalling it again says it is not installed")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)
