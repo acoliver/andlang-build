@@ -8,8 +8,8 @@ echo "machine    $(uname -srm)"
 case "$(uname -s)" in
 Darwin)
     echo "os         macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
-    echo "cpu        $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores"
-    echo "memory     $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
+    echo "cpu        $(/usr/sbin/sysctl -n machdep.cpu.brand_string), $(/usr/sbin/sysctl -n hw.ncpu) cores"
+    echo "memory     $(( $(/usr/sbin/sysctl -n hw.memsize) / 1073741824 )) GiB"
     ;;
 Linux)
     . /etc/os-release 2>/dev/null && echo "os         ${PRETTY_NAME:-Linux}"
