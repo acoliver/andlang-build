@@ -58,8 +58,9 @@ notes come from.
   and the compiler's runtime is POSIX only. No Windows job runs.
 - **Another target.** `build --target` is refused as an unknown option.
   The build is for the machine it runs on (`tests/variants` section 9).
-- **Generated headers.** There are no generated actions yet, so no
-  variant of one can be made (`tests/variants` section 9).
+- **Generated headers.** Generated actions write Andlang packages only
+  (`generated.md`), and the compiler cannot import a C header, so no
+  variant of a generated header can be made (`tests/variants` section 9).
 - **A crash of the whole machine.** Killing every build process is
   tested, but a power loss in the middle of a write is not, since it
   needs a VM. Blobs and results are synced and renamed into place, so a

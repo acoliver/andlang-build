@@ -1,6 +1,9 @@
 # Generated actions
 
-Status: proposal, for acoliver/andlang#20 (compiler side: acoliver/andlang#112): "Support generated actions with
+Status: the action and `andlang generate` are built
+(`pkgs/build/src/generate.and`, checked by `tests/cli` section 12). The
+dependency entry waits on the compiler (acoliver/andlang#112). For
+acoliver/andlang#20: "Support generated actions with
 declared tools, inputs, environment, directory membership, outputs and
 host/target roles. Isolate or rerun uncontrolled actions. Detect changed
 inputs during a build. Publish immutable results transactionally after
@@ -27,9 +30,9 @@ package's `Cargo.toml`:
 
 ```toml
 [tool]
-program = "python3"                 # found on PATH, or
-# package = "tools/tablegen"        # an Andlang package, built for the host
+program = "python3"                 # on PATH, or a path inside this directory
 args = ["gen.py", "data", "{out}"]
+# cache = false                     # for a generator whose inputs cannot be declared
 
 [inputs]
 files = ["gen.py", "data/**/*.csv"] # relative to this directory
@@ -39,21 +42,26 @@ env = ["TABLES_LOCALE"]             # passed to the tool, and in the key
 package = "tables"                  # {out} must become an Andlang package of this name
 ```
 
-`{out}` is the only substitution. Each part of #20's sentence maps to
-one field:
+`{out}` is the only substitution. Unknown tables and keys are errors,
+since a misspelled input would otherwise leave a file out of the key
+without a word. Each part of #20's sentence maps to one field:
 
 | #20 asks for | Where |
 |---|---|
-| declared tools | `[tool]`: a program on `PATH` identified by its digest, or an Andlang package in the workspace |
+| declared tools | `[tool]`: a program on `PATH`, or a file in the directory, identified by its digest. An Andlang package as the tool is not supported yet |
 | inputs | `[inputs] files`: globs, expanded and hashed before the tool runs |
 | environment | `[inputs] env`: the only variables the tool gets, besides `PATH`, `HOME` and `TMPDIR` |
-| directory membership | the tool runs in a directory holding only the declared input files |
+| directory membership | the tool runs in a directory holding copies of the declared input files only |
 | outputs | `[outputs]`: what `{out}` must contain, and nothing else |
-| host/target roles | `[tool]` is a host role. A `package` tool is built for the host, and the output is consumed for the target |
+| host/target roles | the tool runs on the host and the output is for the target. The key records both, which are the same machine until `--target` exists |
 
 ## The generate action
 
-It runs before `emit-c`, and once per generated package the build reaches:
+Today `andlang generate DIR` runs it and lays the package out at
+`DIR/target/andl/gen/NAME`, which a program can name as an ordinary path
+dependency. Once the compiler accepts the `generate` provider, `build`
+runs it itself, before `emit-c`, once per generated package the build
+reaches:
 
 ```
 generate (each) -> emit-c -> cargo -> cc-compile (each unit) -> link
@@ -62,8 +70,8 @@ generate (each) -> emit-c -> cargo -> cc-compile (each unit) -> link
 Its key holds:
 
 - the key schema;
-- the tool's identity: the program's path and digest, or the host build's
-  link key for a `package` tool;
+- the tool's identity: its digest, and its path only when it is a file
+  inside the declaration's directory;
 - the arguments;
 - each input file's path relative to the declaration, with its digest;
 - each declared variable's name and value (unset ones as unset);
@@ -77,22 +85,26 @@ Running it:
 
 1. **Expand and hash the inputs**, and fail if a declared glob matches
    nothing, so a typo is not an empty input set.
-2. **Make a work directory** in the store's staging. Hard-link in only the
-   declared inputs, at their relative paths, and create an empty `out`.
+2. **Make a work directory** in the store's staging. Copy in only the
+   declared inputs, at their relative paths, checking each copy against
+   the digest in the key, and create an empty `out`. Copies rather than
+   links, so an edit made while the tool runs cannot reach it.
 3. **Run the tool** there with the declared environment and `{out}`
-   replaced by `out`, taking a job slot like any compile.
+   replaced by the path of `out`, taking a job slot like any compile.
 4. **Validate the whole output before storing anything.** `out` must hold
    `andlang.toml` naming the declared package, `src/**/*.and` and nothing
    else, with no links and no files outside `src` except the manifest. The
    manifest must be one the compiler accepts, with no `[dependencies]`
    of its own (a generated package is a leaf, for now).
-5. **Hash the inputs again.** If one changed while the tool ran, fail with
-   its name, as `emit-c` does for sources, and store nothing.
+5. **Hash the inputs again.** If one changed while the tool ran, say so.
+   The result still matches the key, since the tool read the copies, and
+   the next build picks the edit up.
 6. **Store each output file as a blob, then publish the result's manifest**
    in one rename, so a result is either complete or absent.
 
 A hit materializes the package as a view under
-`target/andl/gen/<alias>`, linked from the store like the program.
+`target/andl/gen/<name>`, linked from the store like the program. Files
+the package no longer has are removed from the view.
 
 ## Uncontrolled actions
 
@@ -104,9 +116,30 @@ alike without root. So:
 
 - `cache = false` in `[tool]` marks a generator whose inputs cannot be
   declared. It runs on every build and its result is never stored.
-- `andlang-build generate --check` runs a generator twice in separate work
-  directories and compares the outputs, so a nondeterministic tool is
-  found before its results are shared.
+- `andlang generate DIR --check` runs a generator twice in separate work
+  directories, stores neither, and fails naming the files that differ, so
+  a nondeterministic tool is found before its results are shared.
+
+## What the tests show
+
+`tests/cli` section 12 uses a shell generator over CSV files:
+
+- the package it writes is laid out, and a program uses it as a dependency;
+- a repeat and an edit to an undeclared file are hits, and an edit to a
+  declared input runs it again;
+- a declared variable is in the key, and another variable is not;
+- an input edited while the generator runs is reported, the result is the
+  one for what it read, and the next run uses the edit;
+- `--check` passes a deterministic generator and names the file a
+  nondeterministic one changed;
+- reading an undeclared file fails, because it is not in the work
+  directory;
+- a stray output file is refused, and so is a declared input that
+  matches nothing.
+
+Two negative controls fail these checks. Leaving the variables out of the
+key fails two of them, and accepting any output file fails the stray-file
+check.
 
 ## What the compiler must do
 
@@ -138,3 +171,5 @@ Two things are needed from the compiler (acoliver/andlang):
   above.
 - **Another target.** The roles are recorded, but host and target are the
   same machine until `--target` exists.
+- **An Andlang program as the tool**, built for the host by the same
+  build. `tool.package` is refused, naming this.

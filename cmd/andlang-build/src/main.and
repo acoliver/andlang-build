@@ -37,6 +37,7 @@ import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
+import build.generate.{declaration, generate, materialize_package}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -48,7 +49,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -59,6 +60,8 @@ struct Options {
     max_bytes: u64?
     grace_seconds: u64?
     dry_run: bool
+    /// `generate --check`: run the generator twice and compare.
+    twice: bool
     run_args: List[String]
     /// 0 none, 1 safety, 2 all; the compiler's default for the profile if unset.
     contracts: i32?
@@ -101,7 +104,7 @@ fn with_package(o: Options, dir: str) -> Options {
             Some(c) => Some(c.clone()),
             None => None,
         },
-        package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run,
+        package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run, twice: o.twice,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
         target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, against: match o.against {
             Some(a) => Some(a.clone()),
@@ -113,7 +116,7 @@ fn with_package(o: Options, dir: str) -> Options {
 fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, cache_dir: None, package: ".".to_string(),
-        max_bytes: None, grace_seconds: None, dry_run: false, run_args: List.new(), contracts: None,
+        max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, against: None, dsym: false, dep_path: None, rename: None,
     }
@@ -187,6 +190,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             }
             o.packages.push(args[k].clone())
             k += 1
+        } else if a == "--check" {
+            o.twice = true
         } else if a == "--dry-run" {
             o.dry_run = true
         } else if a == "--cache-dir" || a == "--max-bytes" || a == "--grace-seconds" {
@@ -1610,6 +1615,101 @@ fn ledger_command(o: Options) -> i32 {
     0
 }
 
+/// `generate [DIR] [--check]`: runs the generator declared in
+/// DIR/generate.toml, or takes its stored result, and lays the package
+/// out at DIR/target/andl/gen/NAME. `--check` runs it twice, unstored, and
+/// fails if the two outputs differ, so a generator that is not
+/// deterministic is found before its results are shared.
+fn generate_command(o: Options) -> i32 {
+    var g = match declaration(o.package.as_str()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const pins = st.scratch_path(".pins")
+    match fs.create_dir_all(pins.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: build store: create {pins}: {e}")
+            return 2
+        },
+    }
+    const origin = Instant.now()
+    const label = g.package.clone()
+    if o.twice {
+        g.cache = false
+    }
+    const first = generate(mut st, g, label.as_str(), pins.as_str(), origin)
+    const status = match take first {
+        Err(f) => {
+            eprintln("{f.message}")
+            f.status
+        },
+        Ok(step) => {
+            show_step(step)
+            if o.twice {
+                match generate(mut st, g, label.as_str(), pins.as_str(), origin) {
+                    Err(f) => {
+                        eprintln("{f.message}")
+                        f.status
+                    },
+                    Ok(again) => {
+                        show_step(again)
+                        var differ = List[String].new()
+                        for a in step.outputs {
+                            if again.output(a.name.as_str()) != Some(a.digest.as_str()) {
+                                differ.push(a.name.clone())
+                            }
+                        }
+                        for b in again.outputs {
+                            if step.output(b.name.as_str()) is None {
+                                differ.push(b.name.clone())
+                            }
+                        }
+                        if differ.is_empty() {
+                            eprintln("generate   the two runs wrote the same {step.outputs.len()} files")
+                            0
+                        } else {
+                            var names = String.new()
+                            for d in differ {
+                                if !names.is_empty() {
+                                    names.push_str(", ")
+                                }
+                                names.push_str(d.as_str())
+                            }
+                            eprintln("andlang-build: the generator in {g.dir} wrote different output on two runs: {names}")
+                            1
+                        }
+                    },
+                }
+            } else {
+                const dest = "{o.package}/target/andl/gen/{g.package}"
+                match materialize_package(step, pins.as_str(), dest.as_str()) {
+                    Ok(()) => {
+                        eprintln("view       {dest}")
+                        0
+                    },
+                    Err(e) => {
+                        eprintln("andlang-build: {e}")
+                        2
+                    },
+                }
+            }
+        },
+    }
+    const _ = remove_dir_all(pins.as_str())
+    status
+}
+
 /// `explain [--release] [--tests] [--json]`: why the last build of one
 /// variant built what it built, against the build of that variant before
 /// it. `--json` prints the trace as written.
@@ -1773,6 +1873,7 @@ fn main() {
         "clean" => clean(o),
         "why" => why_command(o),
         "cache" => cache(o),
+        "generate" => generate_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
             2

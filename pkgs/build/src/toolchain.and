@@ -128,7 +128,7 @@ fn digest_of(path: str) -> Result[String, String] {
 /// to have the same contents, as ccache's default `compiler_check` does.
 /// Tools are replaced, not edited in place, so a new tool has a new
 /// identity. The memo lives in the store, so every worktree shares it.
-fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
+pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
     const m = match metadata(path) {
         Ok(m) => m,
         Err(e) => return Err("{e}"),

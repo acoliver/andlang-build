@@ -6,3 +6,4 @@ edition = "2027"
 [dependencies]
 build = { path = ".." }
 json = { path = "../../json" }
+sys = { path = "../../sys" }

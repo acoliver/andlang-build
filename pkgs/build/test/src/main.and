@@ -4,6 +4,12 @@ import build.cargo.{package_of}
 import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
+import build.generate.{path_matches, declaration, validate_output, substitute}
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{remove_dir_all}
 
 fn main() {}
 
@@ -132,4 +138,119 @@ fn a_failed_build_is_reported() {
 fn an_added_environment_names_each_variable() {
     assert_eq(diff("{{\"cc\":\"x\"}}", "{{\"cc\":\"x\",\"env\":[[\"MACOSX_DEPLOYMENT_TARGET\",\"12.0\"],[\"SDKROOT\",\"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform\"]]}}"), "env MACOSX_DEPLOYMENT_TARGET: added, 12.0; env SDKROOT: added")
     assert_eq(diff("{{\"env\":[[\"CPATH\",\"/opt/inc\"]]}}", "{{}}"), "env CPATH: removed, /opt/inc")
+}
+
+fn glob(pattern: str, file: str) -> bool {
+    var ps = List[str].new()
+    for x in pattern.split("/") {
+        ps.push(x)
+    }
+    var fs_ = List[str].new()
+    for x in file.split("/") {
+        fs_.push(x)
+    }
+    path_matches(ps[..], fs_[..])
+}
+
+@test
+fn globs_match_segments_and_any_depth() {
+    assert(glob("gen.py", "gen.py"))
+    assert(!glob("gen.py", "sub/gen.py"))
+    assert(glob("data/*.csv", "data/a.csv"))
+    assert(!glob("data/*.csv", "data/x/a.csv"))
+    assert(glob("data/**/*.csv", "data/a.csv"))
+    assert(glob("data/**/*.csv", "data/x/y/a.csv"))
+    assert(!glob("data/**/*.csv", "data/x/a.txt"))
+    assert(glob("v?.txt", "v1.txt"))
+    assert(!glob("v?.txt", "v10.txt"))
+    assert(glob("**", "anything/at/all"))
+}
+
+fn scratch_dir(name: str) -> String {
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const d = "{base}/build-test-{process.id()}-{name}"
+    const _ = remove_dir_all(d.as_str())
+    fs.create_dir_all(d.as_str()).unwrap()
+    d
+}
+
+/// `text` with `dir` written as `D`.
+fn substitute_dir(text: str, dir: str) -> String {
+    var out = String.new()
+    var rest = text
+    loop {
+        match rest.find(dir) {
+            Some(at) => {
+                out.push_str(rest[0..at])
+                out.push_str("D")
+                rest = rest[at + dir.len()..rest.len()]
+            },
+            None => {
+                out.push_str(rest)
+                return out
+            },
+        }
+    }
+}
+
+fn declared(text: str) -> String {
+    const d = scratch_dir("decl")
+    fs.write_file("{d}/generate.toml".as_str(), text).unwrap()
+    const r = match declaration(d.as_str()) {
+        Ok(g) => "ok {g.program} {g.args.len()} {g.files.len()} {g.env.len()} {g.package} {g.cache}",
+        Err(e) => substitute_dir(e.as_str(), d.as_str()),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+    r
+}
+
+@test
+fn a_declaration_is_read_strictly() {
+    assert_eq(declared("[tool]\nprogram = \"python3\"\nargs = [\"gen.py\", \"{{out}}\"]\n[inputs]\nfiles = [\"gen.py\", \"data/*.csv\"]\nenv = [\"LOCALE\"]\n[outputs]\npackage = \"tables\"\n"), "ok python3 2 2 1 tables true")
+    assert_eq(declared("[tool]\nprogram = \"x\"\ncache = false\n[outputs]\npackage = \"p\"\n"), "ok x 0 0 0 p false")
+    assert_eq(declared("[tool]\nprogram = \"x\"\n[inputs]\nfile = [\"a\"]\n[outputs]\npackage = \"p\"\n"), "D/generate.toml: unknown key `inputs.file`; generate.toml takes tool.program, tool.args, tool.cache, inputs.files, inputs.env and outputs.package")
+    assert_eq(declared("[outputs]\npackage = \"p\"\n"), "D/generate.toml: `tool.program` is required")
+    assert_eq(declared("[tool]\nprogram = \"x\"\n"), "D/generate.toml: `outputs.package` is required")
+    assert_eq(declared("[tool]\nprogram = \"x\"\n[inputs]\nfiles = [\"../secret\"]\n[outputs]\npackage = \"p\"\n"), "D/generate.toml: input `../secret` must be relative to D, without `..`")
+    assert(declared("[tool]\npackage = \"tools/gen\"\n").contains("is not supported yet"))
+}
+
+fn output(files: [(str, str)], package: str) -> String {
+    const d = scratch_dir("out")
+    for f in files {
+        const path_of = "{d}/{f.0}"
+        if path.parent(path_of.as_str()) is Some(parent) {
+            fs.create_dir_all(parent).unwrap()
+        }
+        fs.write_file(path_of.as_str(), f.1).unwrap()
+    }
+    const r = match validate_output(d.as_str(), package) {
+        Ok(list) => "ok {list.len()}",
+        Err(e) => e,
+    }
+    remove_dir_all(d.as_str()).unwrap()
+    r
+}
+
+@test
+fn an_output_must_be_exactly_a_leaf_package() {
+    const manifest = "[package]\nname = \"tables\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+    assert_eq(output([("andlang.toml", manifest), ("src/lib.and", "pub fn f() -> i32 {{ 1 }}\n"), ("src/more/x.and", "")][..], "tables"), "ok 3")
+    assert_eq(output([("andlang.toml", manifest), ("src/lib.and", ""), ("notes.txt", "")][..], "tables"), "the generator wrote notes.txt; a generated package holds andlang.toml and src/**/*.and only")
+    assert_eq(output([("src/lib.and", "")][..], "tables"), "the generator wrote no andlang.toml")
+    assert_eq(output([("andlang.toml", manifest)][..], "tables"), "the generator wrote no src/**/*.and file")
+    assert_eq(output([("andlang.toml", manifest), ("src/lib.and", "")][..], "other"), "the generated package is named `tables`; generate.toml declares `other`")
+    const with_deps = "[package]\nname = \"tables\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[dependencies]\nx = {{ path = \"../x\" }}\n"
+    assert_eq(output([("andlang.toml", with_deps), ("src/lib.and", "")][..], "tables"), "the generated andlang.toml has dependencies; a generated package is a leaf")
+}
+
+@test
+fn out_is_substituted_wherever_it_appears() {
+    assert_eq(substitute("{{out}}", "../out"), "../out")
+    assert_eq(substitute("--dir={{out}}/src", "../out"), "--dir=../out/src")
+    assert_eq(substitute("plain", "../out"), "plain")
+    assert_eq(substitute("{{out}}:{{out}}", "o"), "o:o")
 }

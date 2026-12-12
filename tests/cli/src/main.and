@@ -968,6 +968,68 @@ fn main() {
     const fmt_json = via(c, strs(["check", "--error-format=json"][..])[..], cw.as_str(), null)
     expect(mut failed, fmt_json.status == "exit status 2" && fmt_json.err.as_str().contains("only --error-format=short is available"), "a diagnostic format the compiler has not ported is refused, saying which one there is")
 
+    println("12. generate")
+    // A shell generator: one Andlang function per line of data/*.csv.
+    // EDIT_DURING, when set, names a file it appends to while it runs.
+    const gd = "{s}/gen/tables"
+    fs.create_dir_all("{gd}/data".as_str()).unwrap()
+    const gen_script = "out=$1\nmkdir -p \"$out/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$out/andlang.toml\"\n[ -n \"$EDIT_DURING\" ] && echo 'late,1' >> \"$EDIT_DURING\"\nfor f in data/*.csv; do\n  while IFS=, read -r name value; do\n    printf 'pub fn %s() -> i32 {{ %s }}\\n' \"$name\" \"$value\"\n  done < \"$f\"\ndone > \"$out/src/lib.and\"\n"
+    write("{gd}/gen.sh".as_str(), gen_script)
+    write("{gd}/data/a.csv".as_str(), "answer,42\nseven,7\n")
+    write("{gd}/README".as_str(), "notes\n")
+    const declared = "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.csv\"]\nenv = [\"EDIT_DURING\", \"TABLES_LOCALE\"]\n\n[outputs]\npackage = \"tables\"\n"
+    write("{gd}/generate.toml".as_str(), declared)
+    const view_lib = "{gd}/target/andl/gen/tables/src/lib.and"
+    const g1 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    const first_lib = fs.read_to_string(view_lib.as_str()).unwrap()
+    expect(mut failed, g1.status == "exit status 0" && g1.err.as_str().contains("generate   built") && first_lib.as_str() == "pub fn answer() -> i32 {{ 42 }}\npub fn seven() -> i32 {{ 7 }}\n", "andlang generate runs the declared program and lays out the package it wrote")
+    const g2 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    write("{gd}/README".as_str(), "more notes\n")
+    const g3 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, g2.err.as_str().contains("generate   hit") && g3.err.as_str().contains("generate   hit"), "again, and after editing a file that is not a declared input: from the store")
+    write("{gd}/data/a.csv".as_str(), "answer,43\nseven,7\n")
+    const g4 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, g4.err.as_str().contains("generate   built") && fs.read_to_string(view_lib.as_str()).unwrap().as_str().contains("{{ 43 }}"), "after editing a declared input: run again")
+    // The generated package used as a dependency, through its view.
+    const ga = "{s}/gen-app"
+    fs.create_dir_all("{ga}/src".as_str()).unwrap()
+    write("{ga}/andlang.toml".as_str(), "[package]\nname = \"gen_app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ntables = {{ path = \"../gen/tables/target/andl/gen/tables\" }}\n")
+    write("{ga}/src/main.and".as_str(), "import tables.{{answer, seven}}\n\nfn main() {{\n    println(\"{{answer() + seven()}}\")\n}}\n")
+    const gr = via(c, strs(["run"][..])[..], ga.as_str(), null)
+    expect(mut failed, gr.status == "exit status 0" && gr.out == "50\n", "the generated package compiles as a dependency")
+    // A declared variable is in the key; any other is not.
+    var locale = List[(String, String)].new()
+    locale.push(("TABLES_LOCALE".to_string(), "fr".to_string()))
+    const g5 = run(c, c.andlang.as_str(), strs(["generate", gd.as_str()][..])[..], s.as_str(), null, locale[..])
+    var other = List[(String, String)].new()
+    other.push(("ANDLANG_UNRELATED_VARIABLE".to_string(), "1".to_string()))
+    const g6 = run(c, c.andlang.as_str(), strs(["generate", gd.as_str()][..])[..], s.as_str(), null, other[..])
+    expect(mut failed, g5.err.as_str().contains("generate   built") && g6.err.as_str().contains("generate   hit"), "a declared variable is part of the key, and an undeclared one is not")
+    // An edit made while the generator runs: the generator read copies, so
+    // its result is stored for the inputs it read, and the edit is reported.
+    var during = List[(String, String)].new()
+    during.push(("EDIT_DURING".to_string(), "{gd}/data/a.csv"))
+    const g7 = run(c, c.andlang.as_str(), strs(["generate", gd.as_str()][..])[..], s.as_str(), null, during[..])
+    const before_edit = fs.read_to_string(view_lib.as_str()).unwrap()
+    const g8 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, g7.status == "exit status 0" && g7.err.as_str().contains("data/a.csv changed while the generator ran; this build used the version from before") && !before_edit.as_str().contains("late") && g8.err.as_str().contains("generate   built") && fs.read_to_string(view_lib.as_str()).unwrap().as_str().contains("pub fn late()"), "an input edited while the generator runs is reported, the result matches what it read, and the next run picks the edit up")
+    const gc1 = via(c, strs(["generate", gd.as_str(), "--check"][..])[..], s.as_str(), null)
+    expect(mut failed, gc1.status == "exit status 0" && gc1.err.as_str().contains("the two runs wrote the same 2 files"), "--check: two runs of a deterministic generator agree")
+    // Mistakes, each refused with its cause.
+    write("{gd}/gen.sh".as_str(), "{gen_script}echo \"pub fn stamp() -> i64 {{ $$ }}\" >> \"$out/src/lib.and\"\n".as_str())
+    const gc2 = via(c, strs(["generate", gd.as_str(), "--check"][..])[..], s.as_str(), null)
+    expect(mut failed, gc2.status == "exit status 1" && gc2.err.as_str().contains("wrote different output on two runs: src/lib.and"), "--check: a generator that is not deterministic is found")
+    write("{gd}/gen.sh".as_str(), "cat README >/dev/null || exit 3\n{gen_script}".as_str())
+    const ge1 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, ge1.status == "exit status 2" && ge1.err.as_str().contains("README: No such file or directory"), "a generator cannot read a file that is not a declared input")
+    write("{gd}/gen.sh".as_str(), "{gen_script}echo x > \"$out/NOTES\"\n".as_str())
+    const ge2 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, ge2.status == "exit status 2" && ge2.err.as_str().contains("the generator wrote NOTES; a generated package holds andlang.toml and src/**/*.and only"), "output that is not exactly a package is refused")
+    write("{gd}/gen.sh".as_str(), gen_script)
+    write("{gd}/generate.toml".as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.tsv\"]\n\n[outputs]\npackage = \"tables\"\n")
+    const ge3 = via(c, strs(["generate", gd.as_str()][..])[..], s.as_str(), null)
+    expect(mut failed, ge3.status == "exit status 2" && ge3.err.as_str().contains("input `data/*.tsv` matches no file"), "a declared input that matches no file is an error")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)
