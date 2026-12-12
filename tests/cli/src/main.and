@@ -1173,6 +1173,51 @@ fn main() {
     const un4 = run(c, c.andlang.as_str(), strs(["uninstall", "hello", "--root", iroot.as_str()][..])[..], s.as_str(), null, ienv[..])
     expect(mut failed, un4.status == "exit status 2" && un4.err.as_str().contains("is not installed in"), "uninstalling it again says it is not installed")
 
+    println("17. The tool protocol, and what compiler-only use runs")
+    const v17 = via(c, strs(["--version"][..])[..], s.as_str(), null)
+    expect(mut failed, v17.out.as_str().starts_with("andlang 0.1.0, tool protocol 1\n"), "--version names the tool protocol")
+    // The real build tool is set aside; stand-ins show what it is given.
+    const tool17 = "{prefix}/lib/andlang/andlang-build"
+    const kept17 = "{s}/andlang-build.real"
+    fs.rename(tool17.as_str(), kept17.as_str()).unwrap()
+    const marker = "{s}/build-tool-ran"
+    write(tool17.as_str(), "#!/bin/sh\necho \"protocol=$ANDLANG_PROTOCOL compiler=$ANDLANG_COMPILER args=$*\" > \"{marker}\"\ncat \"{marker}\"\n".as_str())
+    set_permissions(tool17.as_str(), 0o755).unwrap()
+    var claimed = List[(String, String)].new()
+    claimed.push(("ANDLANG_PROTOCOL".to_string(), "7".to_string()))
+    const sent = run(c, c.andlang.as_str(), strs(["tree", "-d"][..])[..], ex.as_str(), null, claimed[..])
+    expect(mut failed, sent.out == "protocol=1 compiler={prefix}/lib/andlang/compiler args=tree -d\n", "the dispatcher passes its own protocol, whatever the environment says, with the compiler and the arguments")
+    // Compiler-only invocations never start the build tool.
+    fs.remove_file(marker.as_str()).unwrap()
+    var only = List[List[String]].new()
+    only.push(strs(["run", "hello.and"][..]))
+    only.push(strs(["check", "bad.and"][..]))
+    only.push(strs(["build", "hello.and", "-o", "{s}/hello17".as_str()][..]))
+    only.push(strs(["fmt", "--check", "ugly.and"][..]))
+    only.push(strs(["lex", "hello.and"][..]))
+    only.push(strs(["test", "tests.and"][..]))
+    only.push(strs(["--version"][..]))
+    var started = 0
+    for o in only {
+        const _ = via(c, o[..], s.as_str(), null)
+        if fs.exists(marker.as_str()).unwrap() {
+            started += 1
+            fs.remove_file(marker.as_str()).unwrap()
+        }
+    }
+    const meta17 = via(c, strs(["metadata"][..])[..], ex.as_str(), null)
+    expect(mut failed, started == 0 && fs.exists(marker.as_str()).unwrap() && meta17.status == "exit status 0", "run, check, build -o, fmt, lex and test on a file, and --version, start no build tool; metadata in a package does")
+    fs.remove_file(tool17.as_str()).unwrap()
+    const gone = via(c, strs(["tree"][..])[..], ex.as_str(), null)
+    expect(mut failed, gone.status == "exit status 2" && gone.err.as_str().contains("this installation is incomplete: `{tool17}` is missing. Install the toolchain again".as_str()), "a missing build tool is named, with what to do")
+    fs.rename(kept17.as_str(), tool17.as_str()).unwrap()
+    // The real build tool refuses a protocol it does not speak, and the
+    // dispatcher's own is accepted.
+    const direct = run(c, tool17.as_str(), strs(["tree"][..])[..], ex.as_str(), null, claimed[..])
+    expect(mut failed, direct.status == "exit status 2" && direct.err.as_str().contains("speaks tool protocol `7`, and this andlang-build speaks 1"), "andlang-build refuses a protocol it does not speak, naming both")
+    const through = run(c, c.andlang.as_str(), strs(["tree"][..])[..], ex.as_str(), null, claimed[..])
+    expect(mut failed, through.status == "exit status 0", "through the dispatcher, the same environment works")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

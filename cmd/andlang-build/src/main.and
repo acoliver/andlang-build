@@ -2042,7 +2042,18 @@ fn uninstall_command(o: Options) -> i32 {
     0
 }
 
+/// The tool protocols this program speaks (docs/design/dispatcher.md).
+const PROTOCOLS: [str; 1] = ["1"]
+
 fn main() {
+    // Started by a dispatcher from another installation: its request may
+    // not mean what this program would take it to mean.
+    if env.get("ANDLANG_PROTOCOL") is Some(p) {
+        if !PROTOCOLS[..].contains(p.as_str()) {
+            eprintln("andlang-build: the `andlang` that started this speaks tool protocol `{p}`, and this andlang-build speaks 1. They come from different installations: install the toolchain again so they match")
+            process.exit(2)
+        }
+    }
     const args = env.args()
     if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
         process.exit(take_one(args[2..args.len()]))

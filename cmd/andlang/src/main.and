@@ -40,6 +40,11 @@ import sys.dirs.{current_exe, current_dir}
 /// The version of this dispatcher and of the installed layout it reads.
 const VERSION: str = "0.1.0"
 
+/// The tool protocol this dispatcher speaks (docs/design/dispatcher.md),
+/// passed to every tool it starts as ANDLANG_PROTOCOL. A tool that does
+/// not speak it refuses to run, naming both.
+const PROTOCOL: str = "1"
+
 /// The compiler's commands (compiler/src/driver.and COMMANDS, and the ones
 /// main.and handles before option parsing).
 const COMPILER_COMMANDS: [str; 14] = [
@@ -111,13 +116,16 @@ fn exec(l: Layout, tool: str, args: [String]) -> Never {
             cmd = cmd.env(pair.0, installed.as_str())
         }
     }
-    if tool != l.compiler.as_str() && env.get("ANDLANG_COMPILER") is None {
-        // The build tool runs the compiler it finds here.
-        cmd = cmd.env("ANDLANG_COMPILER", l.compiler.as_str())
+    if tool != l.compiler.as_str() {
+        if env.get("ANDLANG_COMPILER") is None {
+            // The build tool runs the compiler it finds here.
+            cmd = cmd.env("ANDLANG_COMPILER", l.compiler.as_str())
+        }
+        cmd = cmd.env("ANDLANG_PROTOCOL", PROTOCOL)
     }
     const e = cmd.exec()
     if e.is_not_found() {
-        fatal("`{tool}` is not installed")
+        fatal("this installation is incomplete: `{tool}` is missing. Install the toolchain again")
     }
     fatal("cannot run `{tool}`: {e}")
 }
@@ -171,7 +179,7 @@ fn in_package() -> bool {
 }
 
 fn version(l: Layout) -> Never {
-    println("andlang {VERSION}")
+    println("andlang {VERSION}, tool protocol {PROTOCOL}")
     const rev = match fs.read_to_string("{l.lib}/compiler.rev".as_str()) {
         Ok(r) => r.as_str().trim().to_string(),
         Err(_) => "unknown".to_string(),
