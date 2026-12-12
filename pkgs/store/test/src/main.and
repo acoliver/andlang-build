@@ -559,3 +559,37 @@ fn scratch_areas_are_counted_and_collected_before_results() {
     assert(metadata(b.as_str()) is Err(_))
     assert_eq(usage(st).unwrap().scratch_bytes, 0)
 }
+
+@test
+fn a_shortfall_names_what_holds_the_space() {
+    const root = scratch("shortfall")
+    var st = Store.open(root.as_str()).unwrap()
+    const area = st.scratch_area("tool").unwrap()
+    write_bytes("{area}/big".as_str(), filler(200000)[..]).unwrap()
+    // A result whose blob a checkout's view links, so evicting it frees
+    // nothing.
+    const linked = publish_blob(mut st, "linked", 60000)
+    hard_link(st.blob_path(linked.as_str()).as_str(), "{root}/view".as_str()).unwrap()
+    // Staging of this process, which is running.
+    const staged = st.scratch_path(".work")
+    fs.create_dir_all(staged.as_str()).unwrap()
+    write_bytes("{staged}/part".as_str(), filler(30000)[..]).unwrap()
+
+    // The area in use, a cap of one byte: nothing it may remove is left.
+    const held = st.lock_area("tool").unwrap()
+    const r = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(r.short_bytes >= 200000)
+    assert_eq(r.holders.len(), 3)
+    assert_eq(r.holders[0].what.as_str(), "scratch area tool, in use by its tool")
+    assert(r.holders[0].bytes >= 200000)
+    assert_eq(r.holders[1].what.as_str(), "1 results whose blobs are linked outside the store, by checkouts' views or running builds")
+    assert(r.holders[2].what.as_str().starts_with("staging of process "))
+    assert(r.holders[2].bytes >= 30000)
+
+    // Within the limits there is no shortfall, and no holders are named.
+    const u = usage(st).unwrap()
+    const fine = collect(st, policy(u.blob_bytes + u.scratch_bytes), false, wall_ns()).unwrap()
+    assert_eq(fine.short_bytes, 0)
+    assert(fine.holders.is_empty())
+    remove_dir_all(root.as_str()).unwrap()
+}

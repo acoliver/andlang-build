@@ -282,6 +282,28 @@ results and succeeds.
 
 Flags override the environment. A malformed value is an error.
 
+## When live work does not fit
+
+Some of the store cannot be freed while it is in use: a scratch area a
+tool holds, the staging of a running build, and results whose blobs are
+linked outside the store by checkouts' views or a running build's pins.
+When collection cannot reach the cap or the reserve, it frees what it may
+and then says how far short it fell and what holds the rest, largest
+first. `cache gc`, and the collections a build runs, print it:
+
+```
+44256 bytes more could not be freed; held by:
+  45056 bytes: 1 results whose blobs are linked outside the store, by checkouts' views or running builds
+```
+
+The space stays in use until its holders finish, or their checkouts are
+cleaned (`clean`). Collection never takes it from them. A store unit test
+covers all three kinds of holder.
+
+A finishing build marks the results it used before it releases its pins
+(#28). Before that change, a result it had just used looked unpinned and
+old for a moment: under a cap, the first thing to evict.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It

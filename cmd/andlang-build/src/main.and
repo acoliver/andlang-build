@@ -688,7 +688,12 @@ fn build(o: Options) -> Result[String, i32] {
     const policy = default_policy(None, None)
     if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
         match collect(st, policy, false, wall_ns()) {
-            Ok(r) => eprintln("gc         {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results"),
+            Ok(r) => {
+                eprintln("gc         {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results")
+                for line in shortfall(r) {
+                    eprintln("gc         {line}")
+                }
+            },
             Err(e) => eprintln("gc         {free} bytes free, under the reserve; collection failed: {e}"),
         }
     }
@@ -814,13 +819,33 @@ fn build(o: Options) -> Result[String, i32] {
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
     match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
-        Ok(Some(r)) => if r.freed_bytes > 0 || r.removed_staging > 0 {
-            eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+        Ok(Some(r)) => {
+            if r.freed_bytes > 0 || r.removed_staging > 0 {
+                eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+            }
+            for line in shortfall(r) {
+                eprintln("gc         {line}")
+            }
         },
         Ok(None) => {},
         Err(e) => eprintln("gc         skipped: {e}"),
     }
     Ok(exe)
+}
+
+/// What collection could not free and who holds it, one line each; none
+/// when the limits were met. The space stays in use until its holders
+/// finish, or their checkouts are cleaned.
+fn shortfall(r: Report) -> List[String] {
+    var out = List[String].new()
+    if r.short_bytes == 0 {
+        return out
+    }
+    out.push("{r.short_bytes} bytes more could not be freed; held by:")
+    for h in r.holders {
+        out.push("  {h.bytes} bytes: {h.what}")
+    }
+    out
 }
 
 /// The store's limits: the given cap and grace period, then
@@ -1051,8 +1076,13 @@ fn check(o: Options) -> i32 {
     }
     const _ = remove_dir_all(pins.as_str())
     match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
-        Ok(Some(r)) => if r.freed_bytes > 0 || r.removed_staging > 0 {
-            eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+        Ok(Some(r)) => {
+            if r.freed_bytes > 0 || r.removed_staging > 0 {
+                eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+            }
+            for line in shortfall(r) {
+                eprintln("gc         {line}")
+            }
         },
         Ok(None) => {},
         Err(e) => eprintln("gc         skipped: {e}"),
@@ -1693,6 +1723,9 @@ fn cache(o: Options) -> i32 {
             println("{verb} {r.removed_scratch_bytes} bytes of scratch")
         }
         println("freed {r.freed_bytes} bytes; {r.still_linked_bytes} more stay allocated through views")
+        for line in shortfall(r) {
+            println(line)
+        }
         return 0
     }
     if o.sub.as_str() == "verify" {
