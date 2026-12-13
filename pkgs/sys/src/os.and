@@ -3,6 +3,7 @@
 extern "C" {
     fn strerror(code: i32) -> *u8
     fn geteuid() -> u32
+    fn getloadavg(out: *mut f64, count: i32) -> i32
     fn setenv(name: *u8, value: *u8, overwrite: i32) -> i32
 }
 
@@ -23,6 +24,16 @@ pub fn set_env(name: str, value: str) -> Result[(), Error] {
 /// The user this process acts as, for file access.
 pub fn effective_uid() -> u32 {
     unsafe { geteuid() }
+}
+
+/// The one-minute load average: how many processes, on average, were
+/// running or waiting to run. EINVAL if the system does not say.
+pub fn load_average() -> Result[f64, Error] {
+    var out = [0.0f64; 3]
+    if unsafe { getloadavg(out.as_mut_ptr(), 3) } < 1 {
+        return Err(Error.new(EINVAL, "getloadavg"))
+    }
+    Ok(out[0])
 }
 
 @cfg(target_os = "macos")

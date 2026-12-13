@@ -38,7 +38,7 @@ import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
-import sys.os.{set_env}
+import sys.os.{set_env, load_average, Error}
 import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
@@ -59,7 +59,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -142,6 +142,10 @@ struct Options {
     /// program line the file line and the characters removed before it.
     doc_file: String
     doc_map: List[(usize, usize)]
+    /// `bench --bench NAME`: that benchmark only.
+    bench_name: String?
+    /// `bench --runs N`: timed runs of each benchmark.
+    runs: u64?
 }
 
 /// `o` acting on the package in `dir`.
@@ -162,7 +166,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
-        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(),
+        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: o.runs,
     }
 }
 
@@ -173,7 +177,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
-        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(),
+        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: None,
     }
     var have_package = false
     var k: usize = 1
@@ -197,6 +201,19 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.examples = true
         } else if a == "--doc" && o.command.as_str() == "test" {
             o.doc = true
+        } else if (a == "--bench" || a == "--runs") && o.command.as_str() == "bench" {
+            if k >= args.len() {
+                return Err("`{a}` needs a value")
+            }
+            if a == "--bench" {
+                o.bench_name = Some(args[k].clone())
+            } else {
+                o.runs = match parse_u64(args[k].as_str()) {
+                    Ok(n) => Some(n),
+                    Err(_) => return Err("`--runs` needs a number of runs, not `{args[k]}`"),
+                }
+            }
+            k += 1
         } else if a.starts_with("--contracts=") {
             const mode = a[12..a.len()]
             o.contracts = Some(match mode {
@@ -1121,7 +1138,7 @@ fn targets_of(ws: Workspace, selected: [usize], sub: str, want: String?) -> Resu
         }
     }
     if want is Some(w) {
-        const what = if sub == "examples" { "example" } else { "integration test" }
+        const what = if sub == "examples" { "example" } else if sub == "benches" { "benchmark" } else { "integration test" }
         if out.is_empty() {
             eprintln("andlang-build: the selected packages have no {what} `{w}` ({sub}/{w}.and)")
             return Err(2)
@@ -1281,14 +1298,14 @@ fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, 
         }
         const scratch = parent_dir(exe.as_str())
         const out = "{scratch}/doctest.out"
-        const exit = match status_of_new(Command.new(exe.as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()), exe.as_str(), scratch.as_str()) {
-            Ok(e) => e,
+        const exit = match timed_run(exe.as_str(), [][..], out.as_str(), scratch.as_str()) {
+            Ok((e, _)) => e,
             Err(m) => {
                 eprintln("andlang-build: {m}")
                 return (2, 0)
             },
         }
-        const said = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+        const said = printed(out.as_str())
         const ok = if t.mode.as_str() == "should_panic" { exit.code == Some(101) } else { exit.success() }
         if ok {
             println("test {t.name} ... ok")
@@ -1311,6 +1328,122 @@ fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, 
     const verdict = if failures.is_empty() { "ok" } else { "FAILED" }
     println("\ntest result: {verdict}. {passed} passed; {failures.len()} failed; {ignored} ignored; {found.len() - chosen.len()} filtered out")
     (if failures.is_empty() { 0 } else { 1 }, chosen.len())
+}
+
+/// `ns` as milliseconds with two decimals.
+fn millis(ns: u64) -> String {
+    const h = ns / 10_000
+    "{h / 100}.{h % 100:02}ms"
+}
+
+/// A load average with two decimals, or `?` if the system does not say.
+fn load_text(l: Result[f64, Error]) -> String {
+    match l {
+        Ok(x) => {
+            const h = (x * 100.0) as! u64
+            "{h / 100}.{h % 100:02}"
+        },
+        Err(_) => "?".to_string(),
+    }
+}
+
+/// Runs `exe` with `args`, its output to `out.stdout` and `out.stderr`:
+/// the exit, and how long it took.
+fn timed_run(exe: str, args: [String], out: str, scratch: str) -> Result[(Exit, u64), String] {
+    const start = Instant.now()
+    const exit = status_of_new(Command.new(exe).args(args).stdin_from("/dev/null").stdout_to("{out}.stdout".as_str()).stderr_to("{out}.stderr".as_str()), exe, scratch)?
+    Ok((exit, start.elapsed_ns()))
+}
+
+/// What a run wrote to `out.stdout` and then `out.stderr`.
+fn printed(out: str) -> String {
+    const o = fs.read_to_string("{out}.stdout".as_str()).unwrap_or(String.new())
+    const e = fs.read_to_string("{out}.stderr".as_str()).unwrap_or(String.new())
+    "{o}{e}"
+}
+
+/// `bench`: each benchmark of the selected members, built in release
+/// mode, run once to warm up and then `--runs` times (docs/design/bench.md).
+fn bench_command(o: Options) -> i32 {
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    const runs: u64 = match o.runs {
+        Some(n) => n,
+        None => 10,
+    }
+    if runs == 0 {
+        eprintln("andlang-build: `--runs` must be at least 1")
+        return 2
+    }
+    const want: String? = match o.bench_name {
+        Some(b) => Some(b.clone()),
+        None => None,
+    }
+    const found = match targets_of(ws, selected[..], "benches", want) {
+        Ok(f) => f,
+        Err(s) => return s,
+    }
+    if found.is_empty() {
+        eprintln("andlang-build: the selected packages have no benchmarks (benches/NAME.and or benches/NAME/main.and)")
+        return 2
+    }
+    for t in found {
+        ref mb = ws.members[t.0]
+        eprintln("bench      {mb.name}: benches/{t.1}")
+        var po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "benches", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        // What a benchmark measures is the release build.
+        po.command = "build".to_string()
+        po.release = true
+        po.contracts = None
+        const exe = match build(po) {
+            Ok(e) => e,
+            Err(s) => return s,
+        }
+        const scratch = parent_dir(exe.as_str())
+        const out = "{scratch}/bench.out"
+        const (warm, _) = match timed_run(exe.as_str(), o.run_args[..], out.as_str(), scratch.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        print(shown_text(printed(out.as_str()).as_str(), po.shown[..]))
+        if !warm.success() {
+            eprintln("andlang-build: benches/{t.1} ended with {warm}")
+            return 1
+        }
+        const before = load_average()
+        var times = List[u64].new()
+        var k: u64 = 0
+        while k < runs {
+            const (exit, ns) = match timed_run(exe.as_str(), o.run_args[..], out.as_str(), scratch.as_str()) {
+                Ok(r) => r,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            if !exit.success() {
+                print(shown_text(printed(out.as_str()).as_str(), po.shown[..]))
+                eprintln("andlang-build: benches/{t.1} ended with {exit} on timed run {k + 1}")
+                return 1
+            }
+            times.push(ns)
+            k += 1
+        }
+        const after = load_average()
+        times.sort()
+        const median = times[times.len() / 2]
+        const plural = if runs == 1 { "" } else { "s" }
+        println("{t.1}  {runs} run{plural}  min {millis(times[0])}  median {millis(median)}  max {millis(times[times.len() - 1])}  load {load_text(before)} -> {load_text(after)}")
+    }
+    0
 }
 
 /// `build --example NAME` and `build --examples`.
@@ -4530,6 +4663,7 @@ fn main() {
         "uninstall" => uninstall_command(o),
         "package" => package_command(o),
         "metrics" => metrics_command(o),
+        "bench" => bench_command(o),
         "lint" => lint_command(o),
         "cargo-shim" => cargo_shim(),
         "fmt" => fmt_command(o),

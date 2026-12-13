@@ -62,7 +62,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `ignore` and hidden lines; failures at their line and column (`doctests.md`). No `compile_fail` |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
-| `cargo bench` | none | not yet | | |
+| `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23 | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
 | `cargo doc` | none | not yet | | |
 
 ## Dependencies and the graph
