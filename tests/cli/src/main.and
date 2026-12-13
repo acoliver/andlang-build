@@ -133,6 +133,16 @@ fn plain(s: str) -> String {
     out
 }
 
+/// `text` with its one `from` replaced by `to`; a missing `from` is a
+/// mistake in the test.
+fn swap(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(a) => a,
+        None => panic("swap: `{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
 fn strs(items: [str]) -> List[String] {
     var out = List[String].new()
     for i in items {
@@ -1687,6 +1697,41 @@ fn main() {
     const x11 = run(c, c.andlang.as_str(), strs(["run", "--example", "circle"][..])[..], shapes.as_str(), null, xenv[..])
     const x12 = run(c, c.andlang.as_str(), strs(["test", "--test", "circle"][..])[..], shapes.as_str(), null, xenv[..])
     expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a file in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
+
+    println("22. doc tests")
+    // tests/cli/fixtures/doctests: a library whose doc comments hold a
+    // block of each kind, a `text` block, and blocks inside a multi-line
+    // string and a block comment, which are not doc comments.
+    const dl = "{s}/doctests"
+    const dlib = "{dl}/src/lib.and"
+    const good_lib = fs.read_to_string(dlib.as_str()).unwrap()
+    var denv = List[(String, String)].new()
+    denv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/doctests-store".to_string()))
+    const d1 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, d1.status == "exit status 0" && d1.out.as_str().contains("running 5 doc tests\ntest src/lib.and:3 ... ok\ntest src/lib.and:10 ... ok\ntest src/lib.and:25 ... ok\ntest src/lib.and:30 ... ignored\ntest src/lib.and:34 ... ok\n") && d1.out.as_str().contains("test result: ok. 4 passed; 0 failed; 1 ignored; 0 filtered out"), "test runs each code block in the doc comments, by mode, and skips other languages, strings and block comments")
+    const hidden = fs.read_to_string("{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and".as_str()).unwrap_or(String.new())
+    const prog = "{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and"
+    const prog_time = match metadata(prog.as_str()) {
+        Ok(m) => m.modified_ns,
+        Err(_) => 0,
+    }
+    const d2 = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, hidden.as_str().contains("fn main() {{\nconst setup = 2\nassert_eq(twice(setup), 4)\n}}") && hidden.as_str().starts_with("import calc.{{twice}}\n") && d2.status == "exit status 0" && !d2.err.as_str().contains("its own") && !d2.err.as_str().contains("emit-c     built") && d2.err.as_str().contains("emit-c     hit") && prog_time != 0 && metadata(prog.as_str()).unwrap().modified_ns == prog_time, "a block without main becomes its body, hidden lines included; --doc runs only doc tests, from the store, without rewriting them")
+    const d3 = run(c, c.andlang.as_str(), strs(["test", "--doc", "--", "lib.and:10"][..])[..], dl.as_str(), null, denv[..])
+    const d4 = run(c, c.andlang.as_str(), strs(["test", "--", "lib.and:99"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, d3.status == "exit status 0" && d3.out.as_str().contains("running 1 doc test\n") && d3.out.as_str().contains("4 filtered out") && d4.status == "exit status 1" && d4.err.as_str().contains("error: no test matches `lib.and:99`"), "a filter selects doc tests by file and line, and one that selects nothing fails")
+    // Each kind of failure, at its place in the source file.
+    var broken = swap(good_lib.as_str(), "/// assert_eq(twice(setup), 4)", "/// assert_eq(twice(setup), 5)")
+    broken = swap(broken.as_str(), "//! assert_eq(twice(3), 6)", "//! const n: i32 = true")
+    broken = swap(broken.as_str(), "/// assert_eq(half(4), 3)", "/// assert_eq(half(4), 2)")
+    write(dlib.as_str(), broken.as_str())
+    const d5 = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d5.status == "exit status 1" && d5.err.as_str().contains("src/lib.and:5:20: error[E0401]") && !d5.err.as_str().contains("src/main.and") && d5.out.as_str().contains("---- src/lib.and:10 ----\npanic: assertion failed: `twice(setup) == 5`: left is 4, right is 5\n  at src/lib.and:13:5") && d5.out.as_str().contains("---- src/lib.and:25 ----\nnote: the test was expected to panic, but it returned") && d5.out.as_str().contains("1 passed; 3 failed; 1 ignored"), "a block that does not compile, one that panics and a should_panic one that returns each fail, at their line and column in the source")
+    write(dlib.as_str(), swap(good_lib.as_str(), "/// }}\n/// ```\npub fn half", "/// }}\npub fn half").as_str())
+    const d6 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d6.status == "exit status 2" && d6.err.as_str().contains("src/lib.and:34: a code block in a doc comment has no closing ```"), "a code block with no closing fence is an error naming its line")
 
     if failed == 0 {
         println("\nall expectations met")

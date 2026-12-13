@@ -104,10 +104,10 @@ pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, is_library: 
     Ok(out)
 }
 
-/// Writes the package that builds `sub/name.and` of the package at `dir`,
-/// whose graph is `g`, and returns its directory. The manifest is written
-/// only if its bytes change, and the link only if it is missing.
-pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
+/// Writes the manifest of the package that builds `sub/name` of the
+/// package at `dir`, whose graph is `g`, only if its bytes change, and
+/// returns the package's directory.
+fn prepare(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
     const root = "{dir}/target/andl/{sub}/{name}"
     match fs.create_dir_all("{root}/src".as_str()) {
         Ok(()) => {},
@@ -115,17 +115,29 @@ pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool)
     }
     const edition = edition_of(dir)?
     const manifest = target_manifest(g, sub, name, edition.as_str(), is_library)?
-    const file = "{root}/andlang.toml"
-    const same = match fs.read_to_string(file.as_str()) {
-        Ok(t) => t == manifest,
+    write_if_changed("{root}/andlang.toml".as_str(), manifest.as_str())?
+    Ok(root)
+}
+
+fn write_if_changed(file: str, text: str) -> Result[(), String] {
+    const same = match fs.read_to_string(file) {
+        Ok(t) => t.as_str() == text,
         Err(_) => false,
     }
-    if !same {
-        match fs.write_file(file.as_str(), manifest.as_str()) {
-            Ok(()) => {},
-            Err(e) => return Err("write {file}: {e}"),
-        }
+    if same {
+        return Ok(())
     }
+    match fs.write_file(file, text) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("write {file}: {e}"),
+    }
+}
+
+/// Writes the package that builds `sub/name.and` of the package at `dir`,
+/// whose graph is `g`, and returns its directory. Its `src/main.and`
+/// links to the file.
+pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
+    const root = prepare(dir, g, sub, name, is_library)?
     const link = "{root}/src/main.and"
     if symlink_metadata(link.as_str()).is_err() {
         match symlink_to("../../../../../{sub}/{name}.and".as_str(), link.as_str()) {
@@ -133,6 +145,14 @@ pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool)
             Err(e) => return Err("{e}"),
         }
     }
+    Ok(root)
+}
+
+/// Writes a package under `target/andl/sub/name` of the package at `dir`
+/// whose `src/main.and` is `program`, and returns its directory.
+pub fn program_package(dir: str, g: Graph, sub: str, name: str, is_library: bool, program: str) -> Result[String, String] {
+    const root = prepare(dir, g, sub, name, is_library)?
+    write_if_changed("{root}/src/main.and".as_str(), program)?
     Ok(root)
 }
 

@@ -52,13 +52,14 @@ import build.view.{Made}
 import build.view.{materialize}
 import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
 import build.tests.{run_some_tests}
-import build.targets.{targets_in, target_package, replaced}
+import build.targets.{targets_in, target_package, program_package, replaced}
+import build.doctests.{DocTest, doc_tests_in, program_of, at_source}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -135,6 +136,12 @@ struct Options {
     /// Paths to rename in what the compiler and tests print, for a
     /// package andlang-build wrote around an example or test file.
     shown: List[(String, String)]
+    /// `test --doc`: the doc tests only.
+    doc: bool
+    /// For a doc test's program: the file its block is in, and for each
+    /// program line the file line and the characters removed before it.
+    doc_file: String
+    doc_map: List[(usize, usize)]
 }
 
 /// `o` acting on the package in `dir`.
@@ -155,7 +162,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
-        }, example: None, examples: false, test_name: None, shown: List.new(),
+        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(),
     }
 }
 
@@ -166,7 +173,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
-        example: None, examples: false, test_name: None, shown: List.new(),
+        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(),
     }
     var have_package = false
     var k: usize = 1
@@ -188,6 +195,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             k += 1
         } else if a == "--examples" {
             o.examples = true
+        } else if a == "--doc" && o.command.as_str() == "test" {
+            o.doc = true
         } else if a.starts_with("--contracts=") {
             const mode = a[12..a.len()]
             o.contracts = Some(match mode {
@@ -872,7 +881,11 @@ fn build(o: Options) -> Result[String, i32] {
             if fs.create_dir_all(dir.as_str()) is Ok(()) {
                 const _ = fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str())
             }
-            return Err(failed(Failure { message: shown_text(f.message.as_str(), o.shown[..]), status: f.status }))
+            var message = shown_text(f.message.as_str(), o.shown[..])
+            if !o.doc_file.is_empty() {
+                message = at_source(message.as_str(), o.doc_file.as_str(), o.doc_map[..])
+            }
+            return Err(failed(Failure { message, status: f.status }))
         },
     }
     var step_values = Value.array()
@@ -1114,6 +1127,178 @@ fn targets_of(ws: Workspace, selected: [usize], sub: str, want: String?) -> Resu
     Ok(out)
 }
 
+/// A package's directory name for the doc test `name`, `FILE:LINE`:
+/// lowercase letters, digits and `_`, starting with a letter.
+fn doc_package_name(name: str) -> String {
+    var out = "doc_".to_string()
+    for c in name.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push(((c as u32) + 32) as! u8 as char)
+        } else {
+            out.push('_')
+        }
+    }
+    out
+}
+
+/// The doc tests of the selected library members, by member.
+fn doc_tests_of(ws: Workspace, selected: [usize]) -> Result[List[(usize, DocTest)], i32] {
+    var out = List[(usize, DocTest)].new()
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose parser finds the doc comments")
+            return Err(2)
+        },
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dump = "{tmp}/andlang-doctests-{process.id()}.dump"
+    for k in selected {
+        ref mb = ws.members[k]
+        if !(mb.kind is .Lib) {
+            continue
+        }
+        const files = match sources_under(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for f in files {
+            const path = "{mb.dir}/{f}"
+            const source = match fs.read_to_string(path.as_str()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln("andlang-build: cannot read {path}: {e}")
+                    return Err(2)
+                },
+            }
+            if !source.as_str().contains("```") {
+                continue
+            }
+            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
+            if ran is Err(e) {
+                eprintln("andlang-build: cannot run {compiler}: {e}")
+                return Err(2)
+            }
+            const out_text = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
+            const _ = remove_file(dump.as_str())
+            match doc_tests_in(source.as_str(), out_text.as_str(), f.as_str()) {
+                Ok(list) => {
+                    for t in list {
+                        out.push((k, DocTest { name: t.name.clone(), mode: t.mode.clone(), lines: t.lines.clone(), from: t.from.clone() }))
+                    }
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {mb.dir}/{m}")
+                    return Err(2)
+                },
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds and runs the doc tests in `found` whose names contain the
+/// filter, reporting as the test harness does: the status, and how many
+/// the filter selected.
+fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, usize) {
+    const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
+    var chosen = List[usize].new()
+    var k: usize = 0
+    while k < found.len() {
+        if found[k].1.name.as_str().contains(filter) {
+            chosen.push(k)
+        }
+        k += 1
+    }
+    const plural = if chosen.len() == 1 { "" } else { "s" }
+    println("running {chosen.len()} doc test{plural}")
+    var passed: usize = 0
+    var ignored: usize = 0
+    var failures = List[(String, String)].new()
+    for i in chosen {
+        ref mb = ws.members[found[i].0]
+        ref t = found[i].1
+        if t.mode.as_str() == "ignore" {
+            println("test {t.name} ... ignored")
+            ignored += 1
+            continue
+        }
+        const (program, map) = program_of(t)
+        const colon = t.name.as_str().find(":").unwrap()
+        const file = t.name.as_str()[0..colon].to_string()
+        const g = match load(mb.dir.as_str()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return (2, 0)
+            },
+        }
+        const made = match program_package(mb.dir.as_str(), g, "doctests", doc_package_name(t.name.as_str()).as_str(), true, program.as_str()) {
+            Ok(d) => d,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return (2, 0)
+            },
+        }
+        var po = with_package(o, made.as_str())
+        po.command = "build".to_string()
+        po.doc_file = file.clone()
+        po.doc_map = map.clone()
+        const exe = match build(po) {
+            Ok(e) => e,
+            Err(_) => {
+                println("test {t.name} ... FAILED")
+                failures.push((t.name.clone(), "it does not compile; the error is above\n".to_string()))
+                continue
+            },
+        }
+        if t.mode.as_str() == "no_run" {
+            println("test {t.name} ... ok")
+            passed += 1
+            continue
+        }
+        const scratch = parent_dir(exe.as_str())
+        const out = "{scratch}/doctest.out"
+        const exit = match status_of_new(Command.new(exe.as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()), exe.as_str(), scratch.as_str()) {
+            Ok(e) => e,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return (2, 0)
+            },
+        }
+        const said = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+        const ok = if t.mode.as_str() == "should_panic" { exit.code == Some(101) } else { exit.success() }
+        if ok {
+            println("test {t.name} ... ok")
+            passed += 1
+        } else {
+            println("test {t.name} ... FAILED")
+            var why = at_source(said.as_str(), file.as_str(), map[..])
+            if t.mode.as_str() == "should_panic" && exit.success() {
+                why.push_str("note: the test was expected to panic, but it returned\n")
+            } else if t.mode.as_str() != "should_panic" {
+                why.push_str("note: it ended with {exit}\n")
+            }
+            failures.push((t.name.clone(), why))
+        }
+    }
+    for f in failures {
+        println("\n---- {f.0} ----")
+        print(f.1)
+    }
+    const verdict = if failures.is_empty() { "ok" } else { "FAILED" }
+    println("\ntest result: {verdict}. {passed} passed; {failures.len()} failed; {ignored} ignored; {found.len() - chosen.len()} filtered out")
+    (if failures.is_empty() { 0 } else { 1 }, chosen.len())
+}
+
 /// `build --example NAME` and `build --examples`.
 fn build_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
     const want: String? = match o.example {
@@ -1156,17 +1341,24 @@ fn test_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
         Ok(t) => t,
         Err(s) => return s,
     }
-    const examples = if o.test_name is Some(_) { List[(usize, String)].new() } else {
+    const docs = if o.test_name is Some(_) || o.no_run { List[(usize, DocTest)].new() } else {
+        match doc_tests_of(ws, selected) {
+            Ok(d) => d,
+            Err(s) => return s,
+        }
+    }
+    const examples = if o.test_name is Some(_) || o.doc { List[(usize, String)].new() } else {
         match targets_of(ws, selected, "examples", None) {
             Ok(e) => e,
             Err(s) => return s,
         }
     }
-    const own = if o.test_name is Some(_) { 0 } else { selected.len() }
-    const programs = own + tests.len()
+    const own = if o.test_name is Some(_) || o.doc { 0 } else { selected.len() }
+    const integration = if o.doc { 0 } else { tests.len() }
+    const programs = own + integration + if docs.is_empty() { 0 } else { 1 }
     const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
     var matched: usize = 0
-    if o.test_name is None {
+    if own > 0 {
         for k in selected {
             ref mb = ws.members[k]
             if selected.len() > 1 {
@@ -1182,6 +1374,9 @@ fn test_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
         }
     }
     for t in tests {
+        if o.doc {
+            break
+        }
         ref mb = ws.members[t.0]
         eprintln("tests      {mb.name}: tests/{t.1}.and")
         const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "tests", t.1.as_str()) {
@@ -1194,7 +1389,15 @@ fn test_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
             return status
         }
     }
-    if programs > 1 && !filter.is_empty() && matched == 0 && !o.no_run {
+    if !docs.is_empty() || o.doc {
+        eprintln("tests      doc tests")
+        const (status, n) = run_doc_tests(o, ws, docs[..])
+        matched += n
+        if status != 0 {
+            return status
+        }
+    }
+    if !filter.is_empty() && matched == 0 && !o.no_run {
         eprintln("error: no test matches `{filter}`")
         return 1
     }

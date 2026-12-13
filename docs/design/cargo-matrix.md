@@ -59,7 +59,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 |---|---|---|---|---|
 | `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4 | `@test` functions in the entry module. A filter that matches nothing is an error |
 | Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
-| Doc tests | none | not yet | | |
+| Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `ignore` and hidden lines; failures at their line and column (`doctests.md`). No `compile_fail` |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
 | `cargo bench` | none | not yet | | |
