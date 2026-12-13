@@ -3,7 +3,7 @@
 // durable writes, advisory locks and free space.
 
 import std.fs as std_fs
-import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EIO, EAGAIN}
+import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EIO, EAGAIN, EILSEQ}
 
 extern "C" {
     fn stat(path: *u8, out: *mut u64) -> i32
@@ -19,6 +19,7 @@ extern "C" {
     fn flock(fd: i32, op: i32) -> i32
     fn link(from: *u8, to: *u8) -> i32
     fn symlink(target: *u8, path: *u8) -> i32
+    fn readlink(path: *u8, buf: *mut u8, size: usize) -> isize
     fn unlink(path: *u8) -> i32
     fn rmdir(path: *u8) -> i32
     fn utimes(path: *u8, times: *u64) -> i32
@@ -435,6 +436,21 @@ pub fn symlink_to(target: str, path: str) -> Result[(), Error] {
         return Err(last_error("symlink {path} to {target}"))
     }
     Ok(())
+}
+
+/// What the symbolic link at `path` points to.
+pub fn read_link(path: str) -> Result[String, Error] {
+    const c = cpath(path, "readlink")?
+    // One byte is kept for the NUL readlink does not write.
+    var buf = [0u8; 4096]
+    const n = unsafe { readlink(c.as_ptr(), buf.as_mut_ptr(), 4095) }
+    if n < 0 {
+        return Err(last_error("readlink {path}"))
+    }
+    match unsafe { CStr.from_ptr(buf.as_ptr()) }.to_string() {
+        Some(s) => Ok(s),
+        None => Err(Error.new(EILSEQ, "readlink {path}: the target is not UTF-8")),
+    }
 }
 
 /// A copy-on-write copy of `from` at `to`, which must not exist. The two

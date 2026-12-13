@@ -651,8 +651,10 @@ fn main() {
         }
         expect(mut failed, r.out == g.out && r.status == "exit status 0", g.what.as_str())
     }
-    const no_dep = via(c, strs(["why", "nope"][..])[..], ws.as_str(), null)
-    expect(mut failed, no_dep.status == "exit status 1" && no_dep.err.as_str().contains("no selected package depends on `nope`"), "why for a package nothing depends on exits 1")
+    const no_dep = via(c, strs(["why", "legacy"][..])[..], ws.as_str(), null)
+    expect(mut failed, no_dep.status == "exit status 1" && no_dep.err.as_str().contains("no selected package depends on `legacy`"), "why for a package nothing selected depends on exits 1 and says so")
+    const typo = via(c, strs(["why", "nope"][..])[..], ws.as_str(), null)
+    expect(mut failed, typo.status == "exit status 2" && typo.err.as_str().contains("there is no package or Rust dependency named `nope`"), "why for a name in no package's graph is an error, not an answer")
     const no_inv = via(c, strs(["tree", "-i", "nope"][..])[..], ws.as_str(), null)
     expect(mut failed, no_inv.status == "exit status 2", "tree -i for a package not in the graph exits 2")
 

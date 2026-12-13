@@ -35,6 +35,7 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
+      - run: env PATH=/usr/bin:/bin scripts/conformance.sh
 
   # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
   # above, this one needs Rust, which the runner images provide, and
@@ -100,6 +101,7 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
+      - run: env PATH=/usr/bin:/bin scripts/conformance.sh
       # With Rust on PATH, unlike the steps above: andlang main accepts
       # provider dependencies since acoliver/andlang#34.
       - run: scripts/cargo.sh

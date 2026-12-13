@@ -1,0 +1,11 @@
+import calc.{twice}
+
+fn main() {
+    var total: i64 = 0
+    var i: i32 = 0
+    while i < 1000 {
+        total += twice(i) as i64
+        i += 1
+    }
+    println("total {total}")
+}

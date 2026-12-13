@@ -1,0 +1,52 @@
+//! Arithmetic.
+//!
+//! ```
+//! import calc.{twice}
+//! assert_eq(twice(3), 6)
+//! ```
+
+/// Doubles `x`.
+///
+/// ```
+/// import calc.{twice}
+/// # const setup = 2
+/// assert_eq(twice(setup), 4)
+/// ```
+///
+/// ```text
+/// not code
+/// ```
+pub fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+/// Halves `x`.
+///
+/// ```should_panic
+/// import calc.{half}
+/// assert_eq(half(4), 3)
+/// ```
+///
+/// ```ignore
+/// this would not compile
+/// ```
+///
+/// ```no_run
+/// import calc.{half}
+///
+/// fn main() {
+///     println("{half(8)}")
+/// }
+/// ```
+pub fn half(x: i32) -> i32 {
+    const decoy = """
+    /// ```
+    /// does not compile
+    /// ```
+    """
+    x / 2
+}
+
+/* /// ```
+   /// nor this
+   /// ``` */

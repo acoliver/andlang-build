@@ -43,7 +43,7 @@ import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
-import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
+import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
@@ -57,7 +57,7 @@ import build.doctests.{DocTest, doc_tests_in, program_of, at_source}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
-import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
+import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
 const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
@@ -2198,6 +2198,22 @@ fn why_command(o: Options) -> i32 {
     }
     const lines = why(g, roots[..], name.as_str())
     if lines.is_empty() {
+        // A misspelled name is an error, not an answer. A workspace member
+        // outside the selection is a real package nothing selected uses.
+        if !is_known(g, name.as_str()) {
+            const (ws, _) = match selection(o) {
+                Ok(s) => s,
+                Err(s) => return s,
+            }
+            for m in ws.members {
+                if m.name == name {
+                    eprintln("andlang-build: no selected package depends on `{name}`, a workspace member that is not selected; `--workspace` selects every member")
+                    return 1
+                }
+            }
+            eprintln("andlang-build: there is no package or Rust dependency named `{name}` in the selected packages' graph")
+            return 2
+        }
         eprintln("andlang-build: no selected package depends on `{name}`")
         return 1
     }
@@ -2629,6 +2645,14 @@ fn uninstall_command(o: Options) -> i32 {
     const root = match root_of(o) {
         Ok(r) => r,
         Err(s) => return s,
+    }
+    // Where nothing was ever installed there is nothing to remove, and the
+    // root is not created to say so.
+    if !has_installed(root.as_str()) {
+        for name in o.names {
+            eprintln("andlang-build: {not_installed(root.as_str(), name.as_str())}")
+        }
+        return 2
     }
     const held = match lock_root(root.as_str()) {
         Ok(l) => l,

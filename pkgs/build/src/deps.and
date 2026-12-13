@@ -253,6 +253,21 @@ pub fn duplicates(g: Graph, base: str) -> String {
 /// dependencies in tree order. A path may end at a Cargo package imported
 /// as `name`, which comes after the package's Andlang dependencies, as in
 /// `tree`.
+/// Whether `name` is a package, or a Rust dependency's alias, in `g`.
+pub fn is_known(g: Graph, name: str) -> bool {
+    for p in g.packages {
+        if p.name.as_str() == name {
+            return true
+        }
+        for pr in p.providers {
+            if pr.alias.as_str() == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
 pub fn why(g: Graph, roots: [usize], name: str) -> List[String] {
     const e = edges(g, false)
     var out = List[String].new()
