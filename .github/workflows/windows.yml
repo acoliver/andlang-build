@@ -13,14 +13,11 @@ jobs:
       CC: gcc -Wl,--stack,33554432
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/checkout@v5
         with:
-          repository: acoliver/andlang
-          ref: 3da9bb1323d5fe9b627b2b8b2d7098a6274ed6b9
-          path: host
+          submodules: true
           persist-credentials: false
       - name: Build the seed and Andlang compiler
-        working-directory: host
+        working-directory: third_party/andlang
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -30,15 +27,15 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:ANDLANG_STD_DIR = "$pwd/host/stage0/std"
-          $env:ANDLANG_RUNTIME_DIR = "$pwd/host/stage0/runtime"
+          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
           New-Item -ItemType Directory -Force -Path 'installed tools/bin'
           New-Item -ItemType Directory -Force -Path 'installed tools/lib/andlang'
-          ./host/stage2.exe build --release --error-format=short cmd/andlang -o 'installed tools/bin/andlang.exe'
-          ./host/stage2.exe build --release --error-format=short cmd/andlang-build -o 'installed tools/lib/andlang/andlang-build.exe'
-          Copy-Item host/stage2.exe 'installed tools/lib/andlang/compiler.exe'
-          Copy-Item -Recurse host/stage0/std,host/stage0/runtime 'installed tools/lib/andlang/'
-          git -C host rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
+          ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang -o 'installed tools/bin/andlang.exe'
+          ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang-build -o 'installed tools/lib/andlang/andlang-build.exe'
+          Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
+          Copy-Item -Recurse third_party/andlang/stage0/std,third_party/andlang/stage0/runtime 'installed tools/lib/andlang/'
+          git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
       - name: Build a package twice, then rebuild the compiler
         shell: pwsh
         run: |
@@ -47,7 +44,7 @@ jobs:
           & $tool --version
           Copy-Item -Recurse cmd/andlang 'tiny app'
           Set-Content 'tiny app/andlang.toml' "[package]`nname = `"hello`"`nversion = `"0.1.0`"`nedition = `"2027`""
-          Copy-Item host/tests/run/hello.and 'tiny app/src/main.and' -Force
+          Copy-Item third_party/andlang/tests/run/hello.and 'tiny app/src/main.and' -Force
           Push-Location 'tiny app'
           & $tool build --release
           & $tool build --release --locked 2> warm.log
@@ -56,13 +53,13 @@ jobs:
           if ((& $tool run --release) -ne 'Hello, world!') { throw 'bad output' }
           Set-Content src/main.and 'fn main() { println("changed") }'
           if ((& $tool run --release) -ne 'changed') { throw 'stale output' }
-          Copy-Item ../host/tests/compile_fail/bad_escape.and src/main.and -Force
+          Copy-Item ../third_party/andlang/tests/compile_fail/bad_escape.and src/main.and -Force
           $PSNativeCommandUseErrorActionPreference = $false
           & $tool build
           if ($LASTEXITCODE -ne 1) { throw 'bad exit status' }
           $PSNativeCommandUseErrorActionPreference = $true
           Pop-Location
-          Set-Location host/compiler
+          Set-Location third_party/andlang/compiler
           & $tool build --release
           Set-Location ..
           ./stage2.exe emit-c compiler -o ref.c

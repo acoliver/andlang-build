@@ -78,6 +78,42 @@ repository as an issue or PR
 it: until the change lands, the `sys` package carries its own binding, and
 the pin can point at a branch containing the PR.
 
+## Windows x64
+
+Use a fresh PowerShell 7.3+ session and 64-bit MinGW-w64 GCC. Start from a recursive checkout
+on a local drive. The compiler, dispatcher and build driver are Andlang
+packages. Only the initial compiler seed comes from checked-in C.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$src = "$pwd/third_party/andlang"
+$prefix = "$pwd/out/windows"
+$lib = "$prefix/lib/andlang"
+New-Item -ItemType Directory -Force -Path "$prefix/bin", $lib
+gcc -std=c11 -O1 -w -fno-strict-aliasing -fwrapv -ffp-contract=off '-Wa,-mbig-obj' '-Wl,--stack,33554432' "$src/bootstrap/windows.c" -o "$prefix/seed.exe"
+$env:ANDLANG_STD_DIR = "$src/stage0/std"
+$env:ANDLANG_RUNTIME_DIR = "$src/stage0/runtime"
+$env:CC = 'gcc -Wl,--stack,33554432'
+& "$prefix/seed.exe" build --release --error-format=short "$src/compiler" -o "$lib/compiler.exe"
+& "$lib/compiler.exe" build --release cmd/andlang -o "$prefix/bin/andlang.exe"
+& "$lib/compiler.exe" build --release cmd/andlang-build -o "$lib/andlang-build.exe"
+Copy-Item -Recurse -Force "$src/stage0/std","$src/stage0/runtime" "$lib/"
+git -C $src rev-parse HEAD | Set-Content "$lib/compiler.rev"
+Remove-Item Env:ANDLANG_STD_DIR, Env:ANDLANG_RUNTIME_DIR, Env:CC
+$env:PATH = "$prefix/bin;$env:PATH"
+andlang --version
+Push-Location "$src/compiler"
+andlang build --release
+Pop-Location
+```
+
+Keep the installed bin and lib directories together. For pure Andlang
+packages run `andlang build` or `andlang run` inside the package directory.
+Use a private cache under LOCALAPPDATA. Windows support currently covers
+local paths in the system code page. MSVC, network shares, Windows Cargo
+integration and process group cancellation are outside this test.
+
 ## Build store location
 
 The shared store (#20) defaults to the platform's per-user cache directory:

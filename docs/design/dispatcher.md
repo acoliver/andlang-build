@@ -121,8 +121,10 @@ Startup, sizes and the libraries each program loads are measured by
 adds about 1.8 ms to a compiler call on a loaded M4 Max and 0.14 ms in a
 Linux container.
 
+On Windows x64 the dispatcher uses CreateProcess, waits for the child and
+forwards its status. The compiler and driver have the same installed
+locations with an .exe suffix.
+
 ## Not yet
 
 - The rest of #19's table beyond [workspaces](workspaces.md).
-- Windows (`CreateProcess` has no `exec`; the dispatcher will have to wait
-  for the child and forward its status).
