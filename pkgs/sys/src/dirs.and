@@ -81,7 +81,7 @@ pub fn current_dir() -> Result[String, Error] {
         return Err(last_error("getcwd"))
     }
     match unsafe { CStr.from_ptr(buf.as_ptr()) }.to_string() {
-        Some(s) => Ok(s),
+        Some(s) => Ok(slashes(s.as_str())),
         None => Err(Error.new(EILSEQ, "getcwd: the directory name is not UTF-8")),
     }
 }
@@ -89,8 +89,8 @@ pub fn current_dir() -> Result[String, Error] {
 /// `path` made absolute against `base`. Purely textual: `.` and `..` are
 /// kept, and symbolic links are not resolved.
 pub fn absolute(path: str, base: str) -> String {
-    if path.starts_with("/") {
-        return path.to_string()
+    if path.starts_with("/") || (env.target_os().as_str() == "windows" && path.len() > 2 && path.byte_at(1) == 58) {
+        return slashes(path)
     }
     if base.ends_with("/") { "{base}{path}" } else { "{base}/{path}" }
 }
@@ -144,4 +144,29 @@ pub fn current_exe() -> Result[String, Error] {
 @cfg(target_os = "linux")
 pub fn current_exe() -> Result[String, Error] {
     canonical("/proc/self/exe")
+}
+
+fn slashes(path: str) -> String {
+    if env.target_os().as_str() != "windows" { return path.to_string() }
+    var out = String.new()
+    for c in path.chars() {
+        out.push(if c == '\\' { '/' } else { c })
+    }
+    out
+}
+
+@cfg(target_os = "windows")
+extern "C" {
+    fn GetModuleFileNameA(module: usize, buf: *mut u8, size: u32) -> u32
+}
+@cfg(target_os = "windows")
+pub fn current_exe() -> Result[String, Error] {
+    var buf = [0u8; 4096]
+    const n = unsafe { GetModuleFileNameA(0, buf.as_mut_ptr(), 4096) }
+    if n == 0 || n >= 4096 { return Err(Error.new(EINVAL, "GetModuleFileName")) }
+    const s = unsafe { CStr.from_ptr(buf.as_ptr()) }.to_string()
+    match take s {
+        Some(p) => canonical(p.as_str()),
+        None => Err(Error.new(EILSEQ, "executable path is not UTF-8")),
+    }
 }

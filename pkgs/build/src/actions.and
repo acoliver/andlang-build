@@ -643,14 +643,15 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -
         args.push(o.0.clone())
     }
     args.push("-o".to_string())
-    args.push("program".to_string())
+    const program = if env.target_os().as_str() == "windows" { "program.exe" } else { "program" }
+    args.push(program.to_string())
     for f in ldflags {
         args.push(f.clone())
     }
     const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str())
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
-    outputs.push(("program".to_string(), true))
+    outputs.push((program.to_string(), true))
     Job { kind: "link".to_string(), label: String.new(), key, key_inputs, inputs, args, link: true, outputs, tool: None }
 }
 
@@ -1041,4 +1042,11 @@ pkg fn wait_for_slot(st: Store) -> Result[Slot, Failure] {
             Err(e) => return Err(store_error(e)),
         }
     }
+}
+
+@cfg(target_os = "windows")
+fn link_path_flags(work: str) -> List[String] {
+    var flags = List[String].new()
+    flags.push("-Wl,--no-insert-timestamp".to_string())
+    flags
 }

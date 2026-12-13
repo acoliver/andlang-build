@@ -801,7 +801,8 @@ fn build(o: Options) -> Result[String, i32] {
     // A test program is a different program: it gets its own directory,
     // so building one never replaces the other's view or trace.
     const dir = if p.test { "{root}/target/andl/{p.name()}-test" } else { "{root}/target/andl/{p.name()}" }
-    const exe = "{dir}/{g.packages[0].name}"
+    const ext = if env.target_os().as_str() == "windows" { ".exe" } else { "" }
+    const exe = "{dir}/{g.packages[0].name}{ext}"
     // This build's pins of the blobs it uses; see build.actions.pin.
     const pins = st.scratch_path(".pins")
     match fs.create_dir_all(pins.as_str()) {

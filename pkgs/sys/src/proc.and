@@ -8,8 +8,11 @@
 // pointer, and the C ABI is the same.
 
 import std.fs
+import std.process
+import self.os
 import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL, EPERM}
 
+@cfg(not(target_os = "windows"))
 extern "C" {
     fn posix_spawnp(pid: *mut i32, file: *u8, actions: *u64, attr: *u64, argv: *usize, envp: *usize) -> i32
     fn posix_spawn_file_actions_init(actions: *mut u64) -> i32
@@ -137,6 +140,7 @@ fn timeval_ns(u: *u64, at: usize) -> u64 {
     (sec * 1_000_000_000 + usec * 1000) as! u64
 }
 
+@cfg(not(target_os = "windows"))
 fn exit_of(status: i32, usage: [u64; STRUCT_WORDS]) -> Exit {
     const low = status & 0x7f
     const u = usage[..].as_ptr()
@@ -307,6 +311,10 @@ impl Command {
         out
     }
 
+}
+
+@cfg(not(target_os = "windows"))
+impl Command {
     /// Replaces this process with the program, keeping its process id,
     /// standard streams, working directory and signal state. Its exit
     /// status becomes this process's. `program` must be a path; the
@@ -413,6 +421,9 @@ impl Command {
         Ok(Child { pid, group: self.own_group, exit: None })
     }
 
+}
+
+impl Command {
     /// Runs the program to completion.
     pub fn status(self) -> Result[Exit, Error] {
         var child = self.spawn()?
@@ -428,7 +439,7 @@ pub struct Child {
 }
 
 impl Child {
-    pub fn id(self) -> i32 { self.pid }
+    pub fn id(self) -> i32 { child_id(self.pid) }
 
     /// The exit, if the process has ended; does not block.
     pub fn try_wait(mut self) -> Result[Exit?, Error] {
@@ -461,6 +472,10 @@ impl Child {
         self.exit = Some(e)
     }
 
+}
+
+@cfg(not(target_os = "windows"))
+impl Child {
     /// Sends `signal` to the process, or to its whole group if it was
     /// started with `own_process_group`.
     pub fn kill(self, signal: i32) -> Result[(), Error] {
@@ -475,6 +490,7 @@ impl Child {
     }
 }
 
+@cfg(not(target_os = "windows"))
 fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
     var status: i32 = 0
     var usage = [0u64; STRUCT_WORDS]
@@ -505,6 +521,7 @@ pub fn wait_any() -> Result[(i32, Exit), Error] {
 /// Whether a process with id `pid` exists, including one owned by another
 /// user. Process ids are reused, so a `true` can name a different process
 /// than the one that once had the id.
+@cfg(not(target_os = "windows"))
 pub fn is_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false
@@ -513,4 +530,181 @@ pub fn is_alive(pid: i32) -> bool {
         return true
     }
     errno() == EPERM
+}
+
+@cfg(not(target_os = "windows"))
+fn child_id(pid: i32) -> i32 { pid }
+
+// Windows x64. CreateProcess takes a single mutable command line,
+// a double-NUL environment block and STARTUPINFO with stream handles.
+@cfg(target_os = "windows")
+extern "C" {
+    fn GetEnvironmentStringsA() -> *u8
+    fn FreeEnvironmentStringsA(p: *u8) -> i32
+    fn GetStdHandle(which: u32) -> usize
+    fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
+    fn CloseHandle(h: usize) -> i32
+    fn CreateFileA(name: *u8, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn CreateProcessA(app: usize, args: *mut u8, pa: usize, ta: usize, inherit: i32, flags: u32, envp: *u8, cwd: *u8, si: *u64, pi: *mut u64) -> i32
+    fn WaitForSingleObject(h: usize, timeout: u32) -> u32
+    fn GetExitCodeProcess(h: usize, code: *mut i32) -> i32
+    fn GetProcessId(h: usize) -> i32
+    fn OpenProcess(access: u32, inherit: i32, pid: i32) -> usize
+    fn TerminateProcess(h: usize, code: u32) -> i32
+    fn GetProcessTimes(h: usize, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32
+}
+
+@cfg(target_os = "windows")
+pub fn environment() -> List[String] {
+    var vars = List[String].new()
+    unsafe {
+        const block = GetEnvironmentStringsA()
+        if block.is_null() { return vars }
+        var i: usize = 0
+        while *block.add(i) != 0 {
+            if CStr.from_ptr(block.add(i)).to_string() is Some(entry) {
+                vars.push(entry.clone())
+            }
+            while *block.add(i) != 0 { i += 1 }
+            i += 1
+        }
+        FreeEnvironmentStringsA(block)
+    }
+    vars
+}
+
+@cfg(target_os = "windows")
+fn quote_arg(mut line: String, arg: str) {
+    if !line.is_empty() { line.push(' ') }
+    line.push('"')
+    var slashes: usize = 0
+    for c in arg.chars() {
+        if c == '\\' {
+            slashes += 1
+        } else {
+            if c == '"' { slashes = slashes * 2 + 1 }
+            for _ in 0..slashes { line.push('\\') }
+            slashes = 0
+            line.push(c)
+        }
+    }
+    for _ in 0..(slashes * 2) { line.push('\\') }
+    line.push('"')
+}
+
+@cfg(target_os = "windows")
+struct Stream {
+    h: usize
+    owned: bool
+}
+
+@cfg(target_os = "windows")
+impl Drop for Stream {
+    fn drop(mut self) {
+        if self.owned { unsafe { CloseHandle(self.h) } }
+    }
+}
+
+@cfg(target_os = "windows")
+fn stream(path: String?, fd: u32, append: bool) -> Result[Stream, Error] {
+    const p = match path {
+        None => return Ok(Stream { h: unsafe { GetStdHandle(0xfffffff6 - fd) }, owned: false }),
+        Some(s) => if s.as_str() == "/dev/null" { "NUL" } else { s.as_str() },
+    }
+    const c = cpath(p, "redirect")?
+    const access: u32 = if fd == 0 { 0x80000000 } else if append { 4 } else { 0x40000000 }
+    const how: u32 = if fd == 0 || p == "NUL" { 3 } else if append { 4 } else { 2 }
+    const h = unsafe { CreateFileA(c.as_ptr(), access, 7, 0, how, 0, 0) }
+    if h == 0xffffffffffffffff { return Err(os.win_error("redirect {p}")) }
+    const file = Stream { h, owned: true }
+    if unsafe { SetHandleInformation(h, 1, 1) } == 0 { return Err(os.win_error("inherit {p}")) }
+    Ok(file)
+}
+
+@cfg(target_os = "windows")
+impl Command {
+    pub fn exec(self) -> Error {
+        match self.status() {
+            Ok(e) => process.exit(e.code.unwrap_or(1)),
+            Err(e) => e,
+        }
+    }
+
+    pub fn spawn(self) -> Result[Child, Error] {
+        var line = String.new()
+        quote_arg(mut line, self.program.as_str())
+        for arg in self.args { quote_arg(mut line, arg.as_str()) }
+        const _ = cpath(line.as_str(), "command")?
+        var args = List[u8].new()
+        for b in line.as_str().bytes() { args.push(b) }
+        args.push(0)
+        var vars = List[u8].new()
+        for entry in self.environment_for() {
+            const _ = cpath(entry.as_str(), "environment")?
+            for b in entry.as_str().bytes() { vars.push(b) }
+            vars.push(0)
+        }
+        vars.push(0)
+        vars.push(0)
+        const cwd = cpath(match self.dir { Some(d) => d.as_str(), None => "." }, "cwd")?
+        const input = stream(self.stdin, 0, false)?
+        const output = stream(self.stdout, 1, self.append)?
+        const error = stream(self.stderr, 2, self.append)?
+        var si = [0u64; 13]
+        si[0] = 104
+        si[7] = 0x10000000000
+        si[10] = input.h as u64
+        si[11] = output.h as u64
+        si[12] = error.h as u64
+        var pi = [0u64; 3]
+        const flags: u32 = if self.own_group { 512 } else { 0 }
+        const ok = unsafe { CreateProcessA(0, std.ptr.addr_of_mut(mut args[0]), 0, 0, 1, flags, vars[..].as_ptr(), cwd.as_ptr(), si.as_ptr(), pi.as_mut_ptr()) }
+        if ok == 0 { return Err(os.win_error("start {self.program}")) }
+        unsafe { CloseHandle(pi[1] as! usize) }
+        // Windows kernel handles fit in 32 bits even on 64-bit hosts.
+        Ok(Child { pid: pi[0] as! i32, group: self.own_group, exit: None })
+    }
+}
+
+@cfg(target_os = "windows")
+fn child_id(pid: i32) -> i32 { unsafe { GetProcessId(pid as! usize) } }
+
+@cfg(target_os = "windows")
+fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
+    if pid == -1 { return Err(Error.new(EINVAL, "wait_any requires POSIX")) }
+    const h = pid as! usize
+    const timeout: u32 = if options == WNOHANG { 0 } else { 0xffffffff }
+    const r = unsafe { WaitForSingleObject(h, timeout) }
+    if r == 258 { return Ok(None) }
+    if r != 0 { return Err(os.win_error("wait")) }
+    var status: i32 = 0
+    var times = [0u64; 4]
+    unsafe {
+        if GetExitCodeProcess(h, std.ptr.addr_of_mut(mut status)) == 0 {
+            return Err(os.win_error("exit status"))
+        }
+        GetProcessTimes(h, times.as_mut_ptr(), times.as_mut_ptr().add(1), times.as_mut_ptr().add(2), times.as_mut_ptr().add(3))
+        CloseHandle(h)
+    }
+    Ok(Some((pid, Exit { code: Some(status), signal: None, user_ns: times[3] * 100, system_ns: times[2] * 100, max_rss_bytes: 0 })))
+}
+
+@cfg(target_os = "windows")
+impl Child {
+    pub fn kill(self, signal: i32) -> Result[(), Error] {
+        if self.exit is None && unsafe { TerminateProcess(self.pid as! usize, signal as! u32) } == 0 {
+            return Err(os.win_error("terminate child"))
+        }
+        Ok(())
+    }
+}
+
+@cfg(target_os = "windows")
+pub fn is_alive(pid: i32) -> bool {
+    if pid <= 0 { return false }
+    const h = unsafe { OpenProcess(0x100000, 0, pid) }
+    if h == 0 { return false }
+    const alive = unsafe { WaitForSingleObject(h, 0) == 258 }
+    unsafe { CloseHandle(h) }
+    alive
 }

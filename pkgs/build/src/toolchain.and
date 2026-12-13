@@ -29,7 +29,10 @@ pub copy enum CcFamily { Clang, Gcc, Other }
 // set to 12.0 was taken from the store as the one linked without it.
 
 /// Passed to the C tools, and not part of any key.
+@cfg(not(target_os = "windows"))
 const CC_PASSED: [str; 3] = ["PATH", "HOME", "TMPDIR"]
+@cfg(target_os = "windows")
+const CC_PASSED: [str; 6] = ["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot"]
 
 /// Passed to the C tools when set, and part of their keys.
 pub const CC_KEYED: [str; 11] = [
@@ -48,11 +51,12 @@ pub const CC_KEYED: [str; 11] = [
 /// The first file named `program` in the directories of PATH.
 pub fn find_on_path(program: str) -> String? {
     const p = env.get("PATH")?
-    for d in p.as_str().split(":") {
+    const windows = env.target_os().as_str() == "windows"
+    for d in p.as_str().split(if windows { ";" } else { ":" }) {
         if d.is_empty() {
             continue
         }
-        const candidate = "{d}/{program}"
+        const candidate = if windows && !program.ends_with(".exe") { "{d}/{program}.exe" } else { "{d}/{program}" }
         if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
             return Some(candidate)
         }
@@ -181,7 +185,7 @@ fn cc_words() -> List[String] {
         }
     }
     if words.is_empty() {
-        words.push("cc".to_string())
+        words.push(if env.target_os().as_str() == "windows" { "gcc".to_string() } else { "cc".to_string() })
     }
     words
 }

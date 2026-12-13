@@ -3,6 +3,7 @@
 // durable writes, advisory locks and free space.
 
 import std.fs as std_fs
+import self.os
 import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EIO, EAGAIN}
 
 extern "C" {
@@ -15,8 +16,15 @@ extern "C" {
     fn fclose(fp: *mut u8) -> i32
     fn ferror(fp: *mut u8) -> i32
     fn fileno(fp: *mut u8) -> i32
+}
+
+@cfg(not(target_os = "windows"))
+extern "C" {
     fn fsync(fd: i32) -> i32
     fn flock(fd: i32, op: i32) -> i32
+}
+
+extern "C" {
     fn link(from: *u8, to: *u8) -> i32
     fn symlink(target: *u8, path: *u8) -> i32
     fn unlink(path: *u8) -> i32
@@ -161,6 +169,7 @@ unsafe fn decode_stat(b: *u64) -> Metadata {
 }
 
 /// Metadata of `path`, following symbolic links.
+@cfg(not(target_os = "windows"))
 pub fn metadata(path: str) -> Result[Metadata, Error] {
     const c = cpath(path, "stat")?
     var buf = [0u64; STRUCT_WORDS]
@@ -173,6 +182,7 @@ pub fn metadata(path: str) -> Result[Metadata, Error] {
 }
 
 /// Metadata of `path` itself, not of what a symbolic link points to.
+@cfg(not(target_os = "windows"))
 pub fn symlink_metadata(path: str) -> Result[Metadata, Error] {
     const c = cpath(path, "lstat")?
     var buf = [0u64; STRUCT_WORDS]
@@ -400,6 +410,7 @@ fn finish_atomic(path: str, temp: str, take f: File, take wrote: Result[(), Erro
     rename_file(temp, path)
 }
 
+@cfg(not(target_os = "windows"))
 pub fn rename_file(from: str, to: str) -> Result[(), Error] {
     const a = cpath(from, "rename")?
     const b = cpath(to, "rename")?
@@ -428,6 +439,7 @@ pub fn hard_link(from: str, to: str) -> Result[(), Error] {
     Ok(())
 }
 
+@cfg(not(target_os = "windows"))
 pub fn symlink_to(target: str, path: str) -> Result[(), Error] {
     const a = cpath(target, "symlink")?
     const b = cpath(path, "symlink")?
@@ -552,6 +564,7 @@ pub fn remove_dir_all(path: str) -> Result[(), Error] {
 }
 
 /// Sets the permission bits (`0o7777` and below) of `path`.
+@cfg(not(target_os = "windows"))
 pub fn set_permissions(path: str, mode: u32) -> Result[(), Error] {
     const c = cpath(path, "chmod")?
     if unsafe { chmod(c.as_ptr(), mode_t(mode)) } != 0 {
@@ -567,6 +580,7 @@ fn mode_t(mode: u32) -> u16 { (mode & 0o7777) as! u16 }
 fn mode_t(mode: u32) -> u32 { mode & 0o7777 }
 
 /// Sets the access and modification times of `path` to now.
+@cfg(not(target_os = "windows"))
 pub fn touch(path: str) -> Result[(), Error] {
     const c = cpath(path, "utimes")?
     if unsafe { utimes(c.as_ptr(), std.ptr.null[u64]()) } != 0 {
@@ -603,6 +617,7 @@ pub fn read_byte(fd: i32) -> Result[u8?, Error] {
 }
 
 /// Whether `fd` has something to read within `timeout_ms` milliseconds.
+@cfg(not(target_os = "windows"))
 pub fn readable(fd: i32, timeout_ms: i32) -> Result[bool, Error] {
     // struct pollfd { int fd; short events; short revents; }, POLLIN = 1,
     // read as one little-endian word: fd in the low half, events above.
@@ -634,4 +649,119 @@ pub fn write_byte(fd: i32, byte: u8) -> Result[(), Error] {
 /// Whether `fd` is an open descriptor in this process.
 pub fn is_open(fd: i32) -> bool {
     fd >= 0 && metadata("/dev/fd/{fd}".as_str()) is Ok(_)
+}
+
+// Win64 handles are pointer sized. File information comes from the handle,
+// including the volume and file index used to distinguish hard links.
+@cfg(target_os = "windows")
+extern "C" {
+    fn CreateFileA(path: *u8, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn GetFileInformationByHandle(h: usize, info: *mut u32) -> i32
+    fn CloseHandle(h: usize) -> i32
+    fn GetDiskFreeSpaceExA(path: *u8, free: *mut u64, total: usize, avail: usize) -> i32
+    fn MoveFileExA(src: *u8, dst: *u8, flags: u32) -> i32
+    fn _get_osfhandle(fd: i32) -> usize
+    fn _commit(fd: i32) -> i32
+    fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
+    fn LockFileEx(h: usize, flags: u32, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
+    fn UnlockFileEx(h: usize, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
+    fn GetLastError() -> u32
+    fn _utime64(path: *u8, times: usize) -> i32
+}
+
+@cfg(target_os = "windows")
+fn close_on_exec(fd: i32) -> i32 {
+    if unsafe { SetHandleInformation(_get_osfhandle(fd), 1, 0) } != 0 { 0 } else { -1 }
+}
+
+@cfg(target_os = "windows")
+fn fsync(fd: i32) -> i32 { unsafe { _commit(fd) } }
+
+// A shared or exclusive byte range at offset zero. Closing the file also
+// releases the lock. Handle inheritance is off before the first lock.
+@cfg(target_os = "windows")
+fn flock(fd: i32, op: i32) -> i32 {
+    var at = [0u64; 4]
+    const h = unsafe { _get_osfhandle(fd) }
+    const flags: u32 = (if (op & LOCK_EX) != 0 { 2 } else { 0 }) | (if (op & LOCK_NB) != 0 { 1 } else { 0 })
+    const ok = unsafe {
+        if op == LOCK_UN { UnlockFileEx(h, 0, 1, 0, at.as_mut_ptr()) }
+        else { LockFileEx(h, flags, 0, 1, 0, at.as_mut_ptr()) }
+    }
+    if ok != 0 { return 0 }
+    const code = unsafe { GetLastError() }
+    os.set_errno(if code == 33 { EAGAIN } else { EIO })
+    -1
+}
+
+@cfg(target_os = "windows")
+fn win_info(path: str, follow: bool) -> Result[Metadata, Error] {
+    const c = cpath(path, "metadata")?
+    const flags: u32 = if follow { 0x02000000 } else { 0x02200000 }
+    const h = unsafe { CreateFileA(c.as_ptr(), 0, 7, 0, 3, flags, 0) }
+    if h == 0xffffffffffffffff { return Err(os.win_error("metadata {path}")) }
+    var info = [0u32; 13]
+    if unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) } == 0 {
+        const err = os.win_error("metadata {path}")
+        unsafe { CloseHandle(h) }
+        return Err(err)
+    }
+    unsafe { CloseHandle(h) }
+    const kind = if !follow && (info[0] & 1024) != 0 { Kind.Symlink }
+        else if (info[0] & 16) != 0 { Kind.Dir } else { Kind.File }
+    const len = (info[8] as u64) << 32 | info[9] as u64
+    const ino = (info[11] as u64) << 32 | info[12] as u64
+    const ticks = (info[6] as u64) << 32 | info[5] as u64
+    const modified_ns = ((ticks as! i64) - 116444736000000000).wrapping_mul(100)
+    Ok(Metadata { kind, len, ino, modified_ns, dev: info[7] as u64, nlink: info[10] as u64,
+        blocks: (len + 511) / 512, permissions: 0, uid: 0 })
+}
+@cfg(target_os = "windows")
+pub fn metadata(path: str) -> Result[Metadata, Error] { win_info(path, true) }
+@cfg(target_os = "windows")
+pub fn symlink_metadata(path: str) -> Result[Metadata, Error] { win_info(path, false) }
+
+@cfg(target_os = "windows")
+pub fn rename_file(from: str, to: str) -> Result[(), Error] {
+    const a = cpath(from, "rename")?
+    const b = cpath(to, "rename")?
+    if unsafe { MoveFileExA(a.as_ptr(), b.as_ptr(), 1) } == 0 {
+        return Err(os.win_error("rename {from} to {to}"))
+    }
+    Ok(())
+}
+@cfg(target_os = "windows")
+pub fn touch(path: str) -> Result[(), Error] {
+    const p = cpath(path, "touch")?
+    if unsafe { _utime64(p.as_ptr(), 0) } != 0 { return Err(last_error("touch {path}")) }
+    Ok(())
+}
+@cfg(target_os = "windows")
+pub fn available_space(path: str) -> Result[u64, Error] {
+    const c = cpath(path, "available space")?
+    var free: u64 = 0
+    if unsafe { GetDiskFreeSpaceExA(c.as_ptr(), std.ptr.addr_of_mut(mut free), 0, 0) } == 0 {
+        return Err(os.win_error("available space {path}"))
+    }
+    Ok(free)
+}
+
+// NTFS inherits permissions from the parent. Read-only on Windows applies
+// to every hard link and would prevent removing a temporary store pin.
+@cfg(target_os = "windows")
+pub fn set_permissions(path: str, mode: u32) -> Result[(), Error] {
+    const _ = metadata(path)?
+    Ok(())
+}
+@cfg(target_os = "windows")
+pub fn clone_file(from: str, to: str) -> Result[(), Error] {
+    Err(Error.new(ENOTSUP, "clone {from} to {to}"))
+}
+@cfg(target_os = "windows")
+pub fn symlink_to(target: str, path: str) -> Result[(), Error] {
+    Err(Error.new(ENOTSUP, "symlink {path}"))
+}
+@cfg(target_os = "windows")
+pub fn readable(fd: i32, timeout_ms: i32) -> Result[bool, Error] {
+    Err(Error.new(ENOTSUP, "POSIX jobserver descriptor {fd}"))
 }

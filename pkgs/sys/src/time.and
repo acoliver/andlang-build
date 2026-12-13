@@ -1,6 +1,7 @@
 // Clocks: a monotonic clock for durations and the wall clock for lease
 // expiry and ages. std.time is full-profile only (acoliver/andlang#25).
 
+@cfg(not(target_os = "windows"))
 extern "C" {
     fn clock_gettime(clock: i32, out: *mut i64) -> i32
     fn nanosleep(req: *i64, rem: *mut i64) -> i32
@@ -12,6 +13,7 @@ const CLOCK_MONOTONIC: i32 = 6
 @cfg(target_os = "linux")
 const CLOCK_MONOTONIC: i32 = 1
 
+@cfg(not(target_os = "windows"))
 fn read_clock(clock: i32) -> i64 {
     var ts = [0i64; 2]
     // Only fails for an invalid clock id, which these are not.
@@ -40,10 +42,39 @@ impl Instant {
 pub fn wall_ns() -> i64 { read_clock(CLOCK_REALTIME) }
 
 /// Sleeps for at least `ns` nanoseconds, resuming after interruptions.
+@cfg(not(target_os = "windows"))
 pub fn sleep_ns(ns: u64) {
     var req = [(ns / 1_000_000_000) as! i64, (ns % 1_000_000_000) as! i64]
     var rem = [0i64; 2]
     while unsafe { nanosleep(req.as_ptr(), rem.as_mut_ptr()) } != 0 {
         req = rem
     }
+}
+
+@cfg(target_os = "windows")
+extern "C" {
+    fn GetSystemTimePreciseAsFileTime(time: *mut i64)
+    fn QueryPerformanceCounter(time: *mut i64) -> i32
+    fn QueryPerformanceFrequency(rate: *mut i64) -> i32
+    fn Sleep(ms: u32)
+}
+@cfg(target_os = "windows")
+const CLOCK_MONOTONIC: i32 = 1
+@cfg(target_os = "windows")
+fn read_clock(clock: i32) -> i64 {
+    var t: i64 = 0
+    var hz: i64 = 0
+    unsafe {
+        if clock == CLOCK_REALTIME {
+            GetSystemTimePreciseAsFileTime(std.ptr.addr_of_mut(mut t))
+            return (t - 116444736000000000) * 100
+        }
+        QueryPerformanceFrequency(std.ptr.addr_of_mut(mut hz))
+        QueryPerformanceCounter(std.ptr.addr_of_mut(mut t))
+    }
+    (t / hz) * 1000000000 + (t % hz) * 1000000000 / hz
+}
+@cfg(target_os = "windows")
+pub fn sleep_ns(ns: u64) {
+    unsafe { Sleep(((ns + 999999) / 1000000) as! u32) }
 }

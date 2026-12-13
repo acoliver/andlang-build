@@ -2,6 +2,10 @@
 
 extern "C" {
     fn strerror(code: i32) -> *u8
+}
+
+@cfg(not(target_os = "windows"))
+extern "C" {
     fn geteuid() -> u32
     fn setenv(name: *u8, value: *u8, overwrite: i32) -> i32
 }
@@ -9,6 +13,7 @@ extern "C" {
 /// Sets `name` to `value` in this process's environment, which the
 /// processes it starts inherit. For a program's own settings at startup,
 /// before any other thread runs.
+@cfg(not(target_os = "windows"))
 pub fn set_env(name: str, value: str) -> Result[(), Error] {
     const n = cpath(name, "setenv")?
     const v = cpath(value, "setenv")?
@@ -21,6 +26,7 @@ pub fn set_env(name: str, value: str) -> Result[(), Error] {
 }
 
 /// The user this process acts as, for file access.
+@cfg(not(target_os = "windows"))
 pub fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
@@ -140,3 +146,46 @@ pkg unsafe fn read_u16(buf: *u64, offset: usize) -> u16 {
 /// Room for any of the C structs read here (`struct stat` is 144 bytes on
 /// the supported targets).
 pub const STRUCT_WORDS: usize = 64
+
+@cfg(target_os = "windows")
+extern "C" {
+    fn _errno() -> *mut i32
+    fn _putenv_s(name: *u8, value: *u8) -> i32
+    fn GetLastError() -> u32
+}
+@cfg(target_os = "windows")
+fn errno_ptr() -> *mut i32 { unsafe { _errno() } }
+@cfg(target_os = "windows")
+pub const EAGAIN: i32 = 11
+@cfg(target_os = "windows")
+pub const ENOTSUP: i32 = 129
+@cfg(target_os = "windows")
+pub const EILSEQ: i32 = 42
+
+@cfg(target_os = "windows")
+pub fn set_env(name: str, value: str) -> Result[(), Error] {
+    const n = cpath(name, "setenv")?
+    const v = cpath(value, "setenv")?
+    const code = unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) }
+    if code == 0 { Ok(()) } else { Err(Error.new(code, "setenv {name}")) }
+}
+
+@cfg(target_os = "windows")
+pub fn win_error(what: str) -> Error {
+    const code = unsafe { GetLastError() }
+    const mapped = match code {
+        2 | 3 => ENOENT,
+        17 => EXDEV,
+        80 | 183 => EEXIST,
+        112 => ENOSPC,
+        33 => EAGAIN,
+        _ => EIO,
+    }
+    Error.new(mapped, "{what} (Windows error {code})")
+}
+
+@cfg(target_os = "windows")
+pub fn set_errno(code: i32) {
+    const p = errno_ptr()
+    unsafe { *p = code }
+}

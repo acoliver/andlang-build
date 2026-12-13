@@ -64,6 +64,10 @@ struct Layout {
     compiler: String
 }
 
+fn suffix() -> str {
+    if env.target_os().as_str() == "windows" { ".exe" } else { "" }
+}
+
 fn layout() -> Layout {
     const exe = match current_exe() {
         Ok(e) => e,
@@ -75,7 +79,7 @@ fn layout() -> Layout {
     const lib = "{prefix}/lib/andlang"
     const compiler = match env.get("ANDLANG_COMPILER") {
         Some(c) if !c.is_empty() => c,
-        _ => "{lib}/compiler",
+        _ => "{lib}/compiler{suffix()}",
     }
     Layout { lib, compiler }
 }
@@ -157,7 +161,7 @@ fn installed_tool(l: Layout, name: str) -> String? {
     if name.is_empty() || name.starts_with(".") || name.contains("/") {
         return None
     }
-    const p = "{l.lib}/andlang-{name}"
+    const p = "{l.lib}/andlang-{name}{suffix()}"
     if exists(p.as_str()) { Some(p) } else { None }
 }
 
@@ -186,7 +190,7 @@ fn version(l: Layout) -> Never {
     }
     println("compiler {l.compiler} (andlang {rev})")
     for t in ["andlang-build"] {
-        const p = "{l.lib}/{t}"
+        const p = "{l.lib}/{t}{suffix()}"
         const at = if exists(p.as_str()) { p } else { "not installed".to_string() }
         println("{t} {at}")
     }
@@ -207,10 +211,10 @@ fn main() {
     // Only in a package or workspace, here or above: elsewhere the
     // compiler's own usage error stands.
     if (command == "build" || command == "run" || command == "test" || command == "check" || command == "fmt") && !names_a_file(args) && in_package() {
-        exec(l, "{l.lib}/andlang-build".as_str(), args)
+        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), args)
     }
     if OWN_COMMANDS[..].contains(command) {
-        exec(l, "{l.lib}/andlang-build".as_str(), args)
+        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), args)
     }
     if !COMPILER_COMMANDS[..].contains(command) && !command.starts_with("-") {
         if installed_tool(l, command) is Some(tool) {
