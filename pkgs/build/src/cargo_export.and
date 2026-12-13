@@ -7,6 +7,7 @@ import sys.proc.{Command}
 import json.{Value, parse}
 import self.metrics.{Node, read_dump}
 import self.package.{Plan, sha256_hex}
+import sha256.{digest_str, hex}
 
 /// One parameter of an export.
 pub struct Param {
@@ -432,4 +433,50 @@ pub fn identity_rs(archive: str) -> Result[String, String] {
         Ok(b) => Ok("/// The SHA-256 of the Andlang library this crate links. Compiling it into\n/// the crate makes every change to the library change the crate.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"{sha256_hex(b[..])}\";\n"),
         Err(e) => Err("{e}"),
     }
+}
+
+/// The store key for the shim's archive, from its inputs written as JSON.
+pub fn archive_key(inputs: str) -> String {
+    hex(digest_str(inputs)[..])
+}
+
+/// `value`, a `:`-separated search path, without the entries inside the
+/// Cargo target directory that holds `out_dir` (a build script's
+/// OUT_DIR). On Linux Cargo puts the consumer's own target directories on
+/// LD_LIBRARY_PATH for build scripts; they hold Rust libraries, not
+/// anything the C tools load, and differ from one consumer to the next.
+pub fn without_target_dirs(value: str, out_dir: str) -> String {
+    // OUT_DIR is TARGET/PROFILE/build/..., whatever the Cargo version.
+    var cut: usize? = None
+    var k: usize = 0
+    while k + 7 <= out_dir.len() {
+        if out_dir[k..k + 7] == "/build/" {
+            cut = Some(k)
+        }
+        k += 1
+    }
+    const target = match cut {
+        Some(c) => {
+            const profile = out_dir[0..c]
+            var slash: usize = 0
+            var j: usize = 0
+            for b in profile.bytes() {
+                if b == 0x2f {
+                    slash = j
+                }
+                j += 1
+            }
+            profile[0..slash].to_string()
+        },
+        None => return value.to_string(),
+    }
+    var kept = List[String].new()
+    for entry in value.split(":") {
+        if entry == target.as_str() || entry.starts_with("{target}/".as_str()) {
+            continue
+        }
+        kept.push(entry.to_string())
+    }
+    const sep = ":"
+    kept.join(sep)
 }

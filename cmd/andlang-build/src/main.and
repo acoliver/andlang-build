@@ -25,7 +25,7 @@ import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
-import store.{Store, Output}
+import store.{Store, Output, Manifest}
 import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
@@ -38,7 +38,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env}
-import build.cargo_export.{find_exports, compiler_revision, crate_files, read_interface, identity_rs}
+import build.cargo_export.{find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
 import build.lint.{Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
@@ -2483,6 +2483,83 @@ fn files_below(dir: str, prefix: str, mut out: List[String]) {
     }
 }
 
+/// The library's archive at `archive`, from the store under `key` if it
+/// is there, else built from `source` by `compiler` and stored. Says
+/// "hit", "waited" (another build made it meanwhile) or "built".
+fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bool, archive: str, package: str, out: str) -> Result[String, (String, i32)] {
+    if place_stored(st, key, archive)? {
+        return Ok("hit".to_string())
+    }
+    const lock = match st.lock(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    if place_stored(st, key, archive)? {
+        return Ok("waited".to_string())
+    }
+    const built = st.scratch_path(".a")
+    var build = Command.new(compiler).arg("build").arg("--lib").arg("--error-format=short")
+    if release {
+        build = build.arg("--release")
+    }
+    build = build.arg(source).arg("-o").arg(built.as_str())
+    match captured(take build, out, "andlang-build-lib") {
+        Ok((e, o1, e1)) => {
+            if !e.success() {
+                const _ = remove_file(built.as_str())
+                return Err(("building the Andlang library {package} failed ({e}):\n{o1}{e1}", 1))
+            }
+        },
+        Err(m) => return Err(("cannot run the compiler {compiler}: {m}", 2)),
+    }
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const (digest, size) = match st.put_file(built.as_str(), false) {
+        Ok(r) => r,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const _ = remove_file(built.as_str())
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "archive".to_string(), digest: digest.clone(), size })
+    match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
+        Ok(()) => {},
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match materialize(st.blob_path(digest.as_str()).as_str(), archive) {
+        Ok(_) => Ok("built".to_string()),
+        Err(m) => Err(("build store: {m}", 2)),
+    }
+}
+
+/// Places the stored archive for `key` at `archive` if there is one,
+/// under the GC guard so it cannot be evicted meanwhile.
+fn place_stored(st: Store, key: str, archive: str) -> Result[bool, (String, i32)] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const found = match st.lookup(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match found {
+        .Hit(m) => {
+            if m.outputs.len() != 1 {
+                return Ok(false)
+            }
+            match materialize(st.blob_path(m.outputs[0].digest.as_str()).as_str(), archive) {
+                Ok(_) => {},
+                Err(e) => return Err(("build store: {e}", 2)),
+            }
+            const _ = st.refresh(key)
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
 /// `cargo-shim`: run by a generated crate's build.rs, with Cargo's
 /// variables, to build the Andlang library and tell Cargo how to link it.
 fn cargo_shim() -> i32 {
@@ -2527,23 +2604,78 @@ fn cargo_shim() -> i32 {
         eprintln("andlang-build: the crate {iface.package} was made for the Andlang compiler {iface.compiler}, and the installed toolchain has {rev}. Install the toolchain with that compiler, or make the crate again with `andlang package --for cargo` from this one")
         return 1
     }
-    const archive = "{out}/lib{iface.library}.a"
-    var build = Command.new(compiler.as_str()).arg("build").arg("--lib").arg("--error-format=short")
-    if env.get("PROFILE") is Some(pr) && pr.as_str() == "release" {
-        build = build.arg("--release")
+    // The compiler and the C tools it runs get the same environment in
+    // every consumer, and the archive's key records it.
+    if env.get("LD_LIBRARY_PATH") is Some(v) {
+        if set_env("LD_LIBRARY_PATH", without_target_dirs(v.as_str(), out.as_str()).as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
     }
-    build = build.arg("{manifest}/andlang/src/lib.and".as_str()).arg("-o").arg(archive.as_str())
-    match captured(take build, out.as_str(), "andlang-build-lib") {
-        Ok((e, o1, e1)) => {
-            if !e.success() {
-                eprintln("andlang-build: building the Andlang library {iface.package} failed ({e}):\n{o1}{e1}")
-                return 1
-            }
-        },
+    const archive = "{out}/lib{iface.library}.a"
+    var sources = List[String].new()
+    files_below("{manifest}/andlang".as_str(), "", mut sources)
+    const release = env.get("PROFILE") is Some(pr) && pr.as_str() == "release"
+    // The archive is an action of the shared store (#20): every crate,
+    // consumer and target directory that builds this library with this
+    // toolchain shares one build.
+    const flag: String? = None
+    const root = match default_root(flag) {
+        Ok(c) => c.root.clone(),
         Err(m) => {
-            eprintln("andlang-build: cannot run the compiler {compiler}: {m}")
+            eprintln("andlang-build: {m}")
             return 2
         },
+    }
+    var st = match Store.open(root.as_str()) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: build store: {m}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var key_in = Value.object()
+    key_in.set("action", Value.str("cargo-shim-archive 1"))
+    key_in.set("library", Value.str(iface.library.as_str()))
+    key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
+    key_in.set("cc", Value.str(tc.cc_identity.as_str()))
+    var cc_env = Value.array()
+    for kv in tc.cc_env {
+        cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
+    }
+    key_in.set("cc_env", take cc_env)
+    key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
+    var inputs = Value.array()
+    for f in sources {
+        const d = match read_bytes("{manifest}/andlang/{f}".as_str()) {
+            Ok(b) => sha256_hex(b[..]),
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        inputs.push(Value.str("{f} {d}".as_str()))
+    }
+    key_in.set("sources", take inputs)
+    const key = archive_key(key_in.to_json().as_str())
+    const outcome = match shim_archive(mut st, key.as_str(), compiler.as_str(), "{manifest}/andlang/src/lib.and".as_str(), release, archive.as_str(), iface.package.as_str(), out.as_str()) {
+        Ok(o) => o,
+        Err((m, status)) => {
+            eprintln("andlang-build: {m}")
+            return status
+        },
+    }
+    const note = "{outcome} {key}\n"
+    if fs.write_file("{out}/andlang-build.txt".as_str(), note.as_str()) is Err(e) {
+        eprintln("andlang-build: write {out}/andlang-build.txt: {e}")
+        return 2
     }
     const ident = match identity_rs(archive.as_str()) {
         Ok(t) => t,
@@ -2556,8 +2688,6 @@ fn cargo_shim() -> i32 {
         eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
         return 2
     }
-    var sources = List[String].new()
-    files_below("{manifest}/andlang".as_str(), "", mut sources)
     for f in sources {
         println("cargo:rerun-if-changed={manifest}/andlang/{f}")
     }
