@@ -1188,7 +1188,7 @@ fn main() {
         }
     }
     const sep = " "
-    expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/lib.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
+    expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
     const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
     expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_first") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the pointer export out, and includes the library's identity")
     const readme = read("{crate_dir}/README.md".as_str())
@@ -1242,9 +1242,10 @@ fn main() {
     // What is refused.
     const x4 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", plain.as_str()][..], tool_env[..])
     expect(mut failed, !x4.ok && x4.err.as_str().contains("is not a library (it has no src/lib.and)"), "a program is refused: only a library is exported")
-    write("{ex}/src/more.and".as_str(), "pub fn more() -> i32 {{\n    1\n}}\n")
+    write("{ex}/src/main.and".as_str(), "fn main() {{\n}}\n")
     const x5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
-    expect(mut failed, !x5.ok && x5.err.as_str().contains("has 2 source files; `package --for cargo` takes a library whose sources are src/lib.and alone"), "a library of more than one file is refused, saying why")
+    expect(mut failed, !x5.ok && x5.err.as_str().contains("has both src/lib.and and src/main.and"), "a package with both a library and a program root is refused, saying why")
+    remove_file("{ex}/src/main.and".as_str()).unwrap()
 
     println("15c. The crate's archive is shared through the build store")
     // What the shim did in the last build: "built KEY" or "hit KEY". Found
@@ -1268,6 +1269,41 @@ fn main() {
     const s5 = ran(c, consumer.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
     const s6 = ran(c, second.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
     expect(mut failed, s5.ok && s6.ok && s5.out.as_str().contains("ANDLANG_LIBRARY_DIGEST") && s5.out == s6.out, "both link the same archive, by the digest compiled into each")
+
+    println("15d. A library of several files, with Andlang dependencies, exported")
+    const dd = "{xd}/deps"
+    fs.create_dir_all(dd.as_str()).unwrap()
+    for part in ["base", "helper", "geo"] {
+        copy_tree("{args[2]}/../export-deps/{part}".as_str(), "{dd}/{part}".as_str())
+    }
+    const z1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{dd}/geo".as_str()][..], tool_env[..])
+    const geo_crate = "{dd}/geo/target/andl/package/cargo/geo-0.1.0"
+    const geo_made = tree_text(geo_crate.as_str(), "")
+    var geo_names = List[String].new()
+    for line in geo_made.as_str().lines() {
+        if line.starts_with("== ") {
+            geo_names.push(line[3..line.len()].to_string())
+        }
+    }
+    expect(mut failed, z1.ok && z1.err.as_str().contains("verified   geo:") && geo_names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang/src/more.and andlang-deps/base/LICENSE andlang-deps/base/andlang.toml andlang-deps/base/src/lib.and andlang-deps/helper/LICENSE andlang-deps/helper/andlang.toml andlang-deps/helper/src/lib.and andlang-interface.json build.rs src/lib.rs", "the crate carries the library's two files and both dependencies, each with its license, and Cargo verifies it: {geo_names.join(sep)}")
+    const geo_toml = read("{geo_crate}/andlang/andlang.toml".as_str())
+    const helper_toml = read("{geo_crate}/andlang-deps/helper/andlang.toml".as_str())
+    expect(mut failed, geo_toml.as_str().contains("helper = {{ path = \"../andlang-deps/helper\" }}") && helper_toml.as_str().contains("base = {{ path = \"../base\" }}") && !geo_made.as_str().contains(dd.as_str()), "the paths between them are rewritten to point inside the crate, and none names this machine")
+    const geo_use = "{xd}/geo-consumer"
+    fs.create_dir_all("{geo_use}/src".as_str()).unwrap()
+    write("{geo_use}/Cargo.toml".as_str(), "[package]\nname = \"geouse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"{geo_crate}\" }}\n".as_str())
+    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n}}\n")
+    const z2 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, z2.ok && z2.out == "six 42\n", "a Rust program calls it ({z2.out.as_str().trim()})")
+    // An edit two dependencies down reaches the program.
+    edit("{dd}/base/src/lib.and".as_str(), "    1\n", "    11\n")
+    const z3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    const z4 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, z3.ok && z4.ok && z4.out == "six 52\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
+    // A Rust crate dependency is not carried yet.
+    write("{dd}/helper/andlang.toml".as_str(), "[package]\nname = \"helper\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = {{ path = \"../base\" }}\nmemchr = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n")
+    const z5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    expect(mut failed, !z5.ok && z5.err.as_str().contains("dependency `memchr` is a Rust crate (provider = \"cargo\"); a crate made by `package --for cargo` does not carry the Rust side of an Andlang library yet"), "a library that depends on a Rust crate, here through its dependency, is refused, saying why")
 
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"

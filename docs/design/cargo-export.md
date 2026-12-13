@@ -22,10 +22,19 @@ package at `target/andl/package/cargo/NAME-VERSION/`:
 | `Cargo.toml` | the package, `links = "andlang_NAME"`, the license file, and `include` naming exactly the files below |
 | `build.rs` | the build shim: finds `andlang` (`ANDLANG`, or `PATH`) and runs `andlang cargo-shim`. Nothing else |
 | `src/lib.rs` | the façade: the C declarations, a safe Rust function per projected export with the Andlang doc comment, the library's identity, and a test that every export links |
-| `andlang/` | the Andlang package: its normalized manifest and `src/**/*.and`, chosen as `package` chooses them (`package.md`) |
+| `andlang/` | the library: its normalized manifest and `src/**/*.and`, chosen as `package` chooses them (`package.md`), with `src/lib.and` placed as `src/main.and` (see below) |
+| `andlang-deps/NAME/` | each Andlang package the library depends on, directly or not, chosen the same way, with its license files |
 | `andlang-interface.json` | the interface: each export's C name, Andlang and Rust names, parameter and result types; each export not projected, with why; the compiler revision and tool protocol it needs |
 | `README.md` | what the crate is, what it needs to build, and the supported-surface report |
 | `LICENSE*` | the package's license files |
+
+The compiler's `build --lib` builds a package whose root is `src/main.and`,
+taking its `@export` functions as the library's roots, and refuses a
+package whose root is `src/lib.and`. So the crate carries the library with
+that one file renamed. The path dependencies between the carried packages
+are rewritten to point inside the crate: `../andlang-deps/NAME` from the
+library, `../NAME` between dependencies. Two packages of one name are
+refused, since they would share a directory.
 
 Every file is generated from the package's meaning, in a fixed order, so
 the same package gives the same bytes. No absolute path appears in any of
@@ -68,10 +77,10 @@ runs `andlang cargo-shim`, which:
    downloaded.
 3. **Takes the archive from the shared store (#20), or builds it there.**
    The key holds the compiler and C compiler identities, the `CC_KEYED`
-   variables, the profile, the library name and each Andlang source's
-   digest. On a hit the stored archive is linked into `OUT_DIR`. On a miss
+   variables, the profile, the library name and the digest of every file
+   in `andlang/` and `andlang-deps/`, so an edit to a dependency rebuilds. On a hit the stored archive is linked into `OUT_DIR`. On a miss
    the shim takes the key's producer lock, builds with the compiler's
-   `build --lib` on `andlang/src/lib.and` (release when Cargo's `PROFILE`
+   `build --lib` on the package in `andlang/` (release when Cargo's `PROFILE`
    is `release`), stores and publishes the result, and links it in. So
    every consumer, target directory and checkout that builds the same
    library with the same toolchain shares one build. The outcome, `built`,
@@ -107,12 +116,10 @@ Cargo missing is an error, exit 2, unless `--no-verify`.
 ## Refused
 
 - **An executable package.** `package --for cargo` exports a library.
-- **A package with dependencies.** Their sources would have to travel
-  inside the crate. Not yet.
-- **A library of more than one source file.** The compiler's `build --lib`
-  takes one file, or a package with `src/main.and`, and does not build a
-  library package yet. So the crate's library is `src/lib.and` alone until
-  it does.
+- **A package with both `src/lib.and` and `src/main.and`.**
+- **A dependency on a Rust crate** (`provider = "cargo"`), by the library
+  or any package it carries. The Rust side of an Andlang library would have
+  to become a dependency of the generated crate. Not yet.
 - **A package with no projected export.** The crate would offer nothing.
 - **No license file,** unless `--no-license`, as for `package`.
 
@@ -142,6 +149,13 @@ directory and Cargo home, takes the archive the first consumer's build
 stored (`hit` with the same key), and both link the same archive by the
 digest compiled into each.
 
+Section 15d uses `tests/cargo/export-deps`: a library of two files whose
+dependency has a dependency of its own. The crate carries all three, each
+with its license, with the paths rewritten and no machine path in any
+file; Cargo verifies it; a Rust program calls it; an edit two dependencies
+down reaches the next `cargo run`; and a Cargo dependency in the carried
+dependency is refused, saying why.
+
 Section 15b checks how the crate reaches its users:
 
 - a `.env` file and a key beside the Andlang sources are not in the crate;
@@ -166,6 +180,8 @@ it. Two negative controls fail these checks:
 - **No revision check:** it fails the mismatched-toolchain check.
 - **No doc comments in the façade:** it fails the façade check and the
   `cargo doc` check.
+- **The carried dependencies left out of the shim's sources:** the edit
+  two dependencies down takes the old archive, and that check fails.
 - **Sources left out of the store key:** the build after an Andlang edit
   takes the old archive, so the edit check and the sharing check fail.
 

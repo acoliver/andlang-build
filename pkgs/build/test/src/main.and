@@ -8,7 +8,7 @@ import build.generate.{path_matches, declaration, validate_output, substitute}
 import build.cargo_export.{rust_ident, exports_of, Export, Skipped, without_target_dirs}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
-import build.package.{normalize_manifest, safe_path, header, read_archive, archive, plan}
+import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
 import std.env
 import std.fs
 import std.process
@@ -455,4 +455,26 @@ fn cargo_target_directories_leave_the_library_path() {
     assert(without_target_dirs(path, out_new).as_str() == "/usr/local/lib:/opt/rust/lib")
     assert(without_target_dirs("/w/app/targets/x", out_old).as_str() == "/w/app/targets/x")
     assert(without_target_dirs(path, "/elsewhere/out").as_str() == path)
+}
+
+@test
+fn carried_path_dependencies_are_rewritten() {
+    const text = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nh = {{ path = \"/home/me/helper\" }}\n"
+    var paths = List[(String, String)].new()
+    paths.push(("h".to_string(), "../andlang-deps/helper".to_string()))
+    match normalize_manifest_with(text, "m", paths[..], true) {
+        Ok(r) => assert(r.0.as_str().contains("[dependencies]\nh = {{ path = \"../andlang-deps/helper\" }}\n") && !r.0.as_str().contains("/home/me")),
+        Err(e) => panic(e.as_str()),
+    }
+    // Not carried: still refused, as for an archive.
+    match normalize_manifest_with(text, "m", [][..], true) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.as_str().contains("is a path dependency")),
+    }
+    const rust = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nm = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n"
+    match normalize_manifest_with(rust, "m", [][..], true) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.as_str().contains("does not carry the Rust side")),
+    }
+    assert(normalize_manifest_with(rust, "m", [][..], false).is_ok())
 }
