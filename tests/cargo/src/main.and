@@ -1190,10 +1190,10 @@ fn main() {
     const sep = " "
     expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
     const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
-    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_first") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the pointer export out, and includes the library's identity")
+    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_apply") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the function-pointer export out, and includes the library's identity")
     const readme = read("{crate_dir}/README.md".as_str())
     const iface = read("{crate_dir}/andlang-interface.json".as_str())
-    expect(mut failed, readme.as_str().contains("- `first` (`calc_first`): a parameter is not a scalar; only scalars passed by value are projected so far.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_first\""), "what is not projected is reported, with why, in the README and the interface")
+    expect(mut failed, readme.as_str().contains("- `apply` (`calc_apply`): a parameter is not a scalar or a raw pointer; only scalars and raw pointers to them are projected so far.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_apply\""), "what is not projected is reported, with why, in the README and the interface")
     expect(mut failed, !made.as_str().contains(work.as_str()) && !made.as_str().contains("/Users/") && !made.as_str().contains("/home/"), "no file names a path on this machine")
     const x2 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     expect(mut failed, x2.ok && tree_text(crate_dir.as_str(), "") == made, "made again, it is the same bytes")
@@ -1367,6 +1367,23 @@ fn main() {
     const w6 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{rd}/zsum".as_str()][..], tool_env[..])
     expect(mut failed, !w6.ok && w6.err.as_str().contains("the crate libz-sys is asked for as "), "two version requirements for one crate are refused ({w6.err.as_str().trim()})")
     write(zman.as_str(), zman_text.as_str())
+
+    println("15f. Raw pointers in exports: slices where a length follows, unsafe fn otherwise")
+    const pd = "{xd}/pointers"
+    fs.create_dir_all(pd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-pointers/bytes".as_str(), "{pd}/bytes".as_str())
+    const v1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{pd}/bytes".as_str()][..], tool_env[..])
+    const pcrate = "{pd}/bytes/target/andl/package/cargo/bytes-0.1.0"
+    const prs = read("{pcrate}/src/lib.rs".as_str())
+    expect(mut failed, v1.ok && v1.err.as_str().contains("4 functions projected, 0 not") && v1.err.as_str().contains("verified   bytes:"), "all four pointer exports are projected, and Cargo verifies the crate")
+    expect(mut failed, prs.as_str().contains("pub fn sum(data: &[u8]) -> u64 {{\n    // SAFETY: each slice is passed as its pointer and its own length, valid for the call.\n    unsafe {{ sys::bytes_sum(data.as_ptr(), data.len()) }}\n}}") && prs.as_str().contains("pub fn fill(out: &mut [i32], v: i32) {{") && prs.as_str().contains("sys::bytes_fill(out.as_mut_ptr(), out.len(), v)"), "a pointer followed by its length becomes a slice, `*T` shared and `*mut T` mutable, and the length comes from the slice")
+    expect(mut failed, prs.as_str().contains("/// The byte at index `i` of `p`.\n///\n/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `at` as they\n/// are, and must be valid for what it does with them.\npub unsafe fn at(p: *const u8, i: usize) -> u8 {{") && prs.as_str().contains("pub unsafe fn deref(p: *mut *const u8) -> *const u8 {{"), "a pointer beside an index, and a pointer to a pointer, stay raw in an unsafe fn with a Safety section")
+    const puse = "{xd}/pointers-consumer"
+    fs.create_dir_all("{puse}/src".as_str()).unwrap()
+    write("{puse}/Cargo.toml".as_str(), "[package]\nname = \"puse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbytes = {{ path = \"{pcrate}\" }}\n".as_str())
+    write("{puse}/src/main.rs".as_str(), "fn main() {{\n    let mut buf = [0i32; 4];\n    bytes::fill(&mut buf, 7);\n    let text = b\"abc\";\n    let mut p: *const u8 = text.as_ptr();\n    let (at, held) = unsafe {{ (bytes::at(text.as_ptr(), 2), bytes::deref(&mut p)) }};\n    println!(\"sum {{}} fill {{:?}} at {{}} same {{}}\", bytes::sum(b\"abc\"), buf, at, held == text.as_ptr());\n}}\n")
+    const v2 = ran(c, puse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, v2.ok && v2.out == "sum 294 fill [7, 7, 7, 7] at 99 same true\n" && !v2.err.as_str().contains("warning"), "a Rust program calls each form and gets the right answers, with no warnings ({v2.out.as_str().trim()})")
 
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"

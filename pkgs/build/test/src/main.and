@@ -5,7 +5,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
-import build.cargo_export.{crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
+import build.cargo_export.{Param, pair_slices, crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
@@ -435,15 +435,19 @@ fn exports_are_read_from_the_parse() {
     var projected = List[Export].new()
     var skipped = List[Skipped].new()
     exports_of(source, nodes[..], mut projected, mut skipped)
-    assert_eq(projected.len(), 1)
+    assert_eq(projected.len(), 2)
     assert(projected[0].c_name.as_str() == "twice")
     assert(projected[0].name.as_str() == "d")
     assert(projected[0].params[0].ty.as_str() == "i64")
     assert(projected[0].ret.as_str() == "i64")
     assert_eq(projected[0].docs.len(), 1)
     assert(projected[0].docs[0].as_str() == "Doubles.")
-    assert_eq(skipped.len(), 1)
-    assert(skipped[0].c_name.as_str() == "pee")
+    assert(!projected[0].is_unsafe)
+    // A raw pointer is projected too, as an unsafe fn.
+    assert(projected[1].c_name.as_str() == "pee")
+    assert(projected[1].params[0].ty.as_str() == "*const u8")
+    assert(projected[1].is_unsafe)
+    assert_eq(skipped.len(), 0)
 }
 
 @test
@@ -484,4 +488,29 @@ fn carried_path_dependencies_are_rewritten() {
     }
     assert(crate_name("libz-sys").as_str() == "libz_sys")
     assert(crate_name("memchr").as_str() == "memchr")
+}
+
+fn param(name: str, ty: str) -> Param {
+    Param { name: name.to_string(), ty: ty.to_string(), role: String.new() }
+}
+
+@test
+fn only_a_named_length_makes_a_slice() {
+    var ps = List[Param].new()
+    ps.push(param("data", "*const u8"))
+    ps.push(param("len", "usize"))
+    ps.push(param("out", "*mut i32"))
+    ps.push(param("out_count", "usize"))
+    ps.push(param("p", "*const u8"))
+    ps.push(param("i", "usize"))
+    ps.push(param("q", "*mut *const u8"))
+    ps.push(param("count", "usize"))
+    pair_slices(mut ps)
+    var roles = List[String].new()
+    for prm in ps {
+        roles.push(if prm.role.is_empty() { "-".to_string() } else { prm.role.clone() })
+    }
+    const sep = " "
+    // An index beside a pointer, and a pointer to a pointer, stay raw.
+    assert(roles.join(sep).as_str() == "slice len slice_mut len - - - -")
 }

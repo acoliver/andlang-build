@@ -55,11 +55,40 @@ pub fn add(a: i32, b: i32) -> i32 {
 }
 ```
 
+Raw pointers to scalars, at any depth (`*u8`, `*mut i32`, `*mut *u8`),
+are projected too, in one of two forms:
+
+- **A pointer followed by its length** becomes a slice. The length must be
+  a `usize` named `len`, `count`, `NAME_len` or `NAME_count`, where `NAME`
+  is the pointer's name. `*T` becomes `&[T]`, `*mut T` becomes `&mut [T]`,
+  and the length parameter disappears from the Rust signature, since the
+  slice supplies it. The function stays safe: the slice is valid for its
+  own length during the call, which is what the C convention promises the
+  Andlang function. The name rule keeps a pointer beside an unrelated
+  index or size, such as `at(p: *u8, i: usize)`, from being taken for a
+  slice.
+
+  ```rust
+  /// The sum of the bytes in `data`.
+  pub fn sum(data: &[u8]) -> u64 {
+      unsafe { sys::bytes_sum(data.as_ptr(), data.len()) }
+  }
+  ```
+
+- **Any other pointer** stays raw (`*const T`, `*mut T`), and the function
+  becomes `pub unsafe fn`, with a `# Safety` section after the Andlang
+  doc comment: the pointers are passed as they are, and must be valid for
+  what the function does with them.
+
+The interface file records each parameter's C type and role (`slice`,
+`slice_mut`, `len`), and whether the function is `unsafe`.
+
 - **Rust keywords.** A parameter or function named with a Rust keyword is
   written as a raw identifier (`r#box`).
 - **Exports that are not projected.** Any other export, such as one taking
-  a pointer, is left out of the façade. It is listed in `README.md` and the
-  interface file with the reason. Its symbol is still in the archive.
+  a function pointer or a struct, is left out of the façade. It is listed
+  in `README.md` and the interface file with the reason. Its symbol is
+  still in the archive.
 - **Panics.** A panic in the library ends the process, as for any Andlang
   library (D010). The README says so.
 
@@ -151,8 +180,8 @@ key does not change. The interface lists the crates under
 ## Tests
 
 `tests/cargo` section 15 (+13) uses `tests/cargo/export-fixture`, a library
-with three scalar exports, one taking a pointer, a Rust keyword as a
-parameter name, and doc comments. It checks:
+with three scalar exports, one taking a function pointer, a Rust keyword as
+a parameter name, and doc comments. It checks:
 
 - the crate is made, and verified;
 - it holds exactly the expected files;
@@ -193,6 +222,13 @@ calls zlib's `crc32` through `libz-sys`:
 - a program that names only the Andlang library still links;
 - a local Cargo package and two requirements for one crate are refused.
 
+Section 15f uses `tests/cargo/export-pointers/bytes`: `sum(data: *u8,
+len: usize)`, `fill(out: *mut i32, count: usize, v: i32)`, `at(p: *u8, i:
+usize)` and `deref(p: *mut *u8) -> *u8`. The first two become safe slice
+functions, the last two `unsafe fn`s with a Safety section. A Rust program
+calls all four and gets the right answers, and the crate builds without
+warnings.
+
 Section 15b checks how the crate reaches its users:
 
 - a `.env` file and a key beside the Andlang sources are not in the crate;
@@ -217,6 +253,8 @@ it. Two negative controls fail these checks:
 - **No revision check:** it fails the mismatched-toolchain check.
 - **No doc comments in the façade:** it fails the façade check and the
   `cargo doc` check.
+- **Any `usize` after a pointer taken as its length:** `at` becomes a safe
+  slice function, which fails the raw-pointer check and the consumer.
 - **No `extern crate` line:** the program that names only the Andlang
   library fails to link, and so does verification.
 - **The carried dependencies left out of the shim's sources:** the edit
@@ -230,5 +268,6 @@ it. Two negative controls fail these checks:
   the crate.
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
-- Types beyond scalars, features and macros.
+- Function pointers, `@repr(C)` structs and enums, `char`, features and
+  macros.
 - `cargo-andlang` and the managed edit loop.

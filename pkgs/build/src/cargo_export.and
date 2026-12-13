@@ -12,7 +12,11 @@ import sha256.{digest_str, hex}
 /// One parameter of an export.
 pub struct Param {
     pub name: String
+    /// The C type as Rust writes it: a scalar, or `*const T` / `*mut T`.
     pub ty: String
+    /// "slice" or "slice_mut" for a pointer the façade takes as a slice,
+    /// "len" for the length after it, or empty.
+    pub role: String
 }
 
 /// An `@export` function the façade projects.
@@ -23,6 +27,9 @@ pub struct Export {
     /// The result type, or empty for none.
     pub ret: String
     pub docs: List[String]
+    /// Whether the façade function is `unsafe`: a raw pointer in its
+    /// signature that is not part of a slice.
+    pub is_unsafe: bool
 }
 
 /// An export the façade leaves out, and why.
@@ -72,17 +79,64 @@ fn words(s: str) -> List[String] {
     out
 }
 
-/// The type a parameter or result node names, if it is a plain path.
+/// The type node `t` as Rust writes it, if it is a scalar or a raw
+/// pointer to one, at any depth.
+fn type_at(nodes: [Node], t: usize) -> String? {
+    const k = nodes[t].kind.as_str()
+    if k == "tpath" && nodes[t].children.is_empty() {
+        const w = words(nodes[t].rest.as_str())
+        if w.len() >= 2 {
+            const name = before_at(w[1].as_str())
+            return if is_scalar(name.as_str()) { Some(name) } else { None }
+        }
+        return None
+    }
+    if k == "tptr" && nodes[t].children.len() == 1 {
+        const w = words(nodes[t].rest.as_str())
+        const inner = type_at(nodes, nodes[t].children[0])?
+        const is_mut = w.len() >= 2 && w[1].as_str() == "mut"
+        return Some(if is_mut { "*mut {inner}" } else { "*const {inner}" })
+    }
+    None
+}
+
+/// The type a parameter or result node names, if the façade can take it.
 fn type_of(nodes: [Node], i: usize) -> String? {
     for c in nodes[i].children {
-        if nodes[c].kind.as_str() == "tpath" && nodes[c].children.is_empty() {
-            const w = words(nodes[c].rest.as_str())
-            if w.len() >= 2 {
-                return Some(before_at(w[1].as_str()))
-            }
+        const k = nodes[c].kind.as_str()
+        if k == "tpath" || k == "tptr" {
+            return type_at(nodes, c)
         }
     }
     None
+}
+
+/// The scalar a one-level pointer type points to, and whether it is
+/// `*mut`.
+fn pointee(ty: str) -> (String, bool)? {
+    const (inner, is_mut) = if ty.starts_with("*const ") { (ty[7..ty.len()], false) } else if ty.starts_with("*mut ") { (ty[5..ty.len()], true) } else { return None }
+    if is_scalar(inner) { Some((inner.to_string(), is_mut)) } else { None }
+}
+
+/// Marks each pointer to a scalar followed by its length as a slice. The
+/// length must be a `usize` named `len`, `count`, `NAME_len` or
+/// `NAME_count`, where NAME is the pointer's name, so that a pointer
+/// beside an unrelated index or size is not taken for a slice.
+pub fn pair_slices(mut params: List[Param]) {
+    var k: usize = 0
+    while k + 1 < params.len() {
+        if pointee(params[k].ty.as_str()) is Some(pt) && params[k + 1].ty.as_str() == "usize" {
+            const p = params[k].name.clone()
+            const n = params[k + 1].name.as_str()
+            if n == "len" || n == "count" || n == "{p}_len".as_str() || n == "{p}_count".as_str() {
+                params[k].role = if pt.1 { "slice_mut".to_string() } else { "slice".to_string() }
+                params[k + 1].role = "len".to_string()
+                k += 2
+                continue
+            }
+        }
+        k += 1
+    }
 }
 
 fn is_scalar(t: str) -> bool {
@@ -151,17 +205,17 @@ pub fn exports_of(source: str, nodes: [Node], mut projected: List[Export], mut s
             const k = nodes[c].kind.as_str()
             if k == "param" || k == "ret" {
                 match type_of(nodes, c) {
-                    Some(t) if is_scalar(t.as_str()) => {
+                    Some(t) => {
                         if k == "ret" {
                             ret = t
                         } else {
                             const pw = words(nodes[c].rest.as_str())
-                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t })
+                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t, role: String.new() })
                         }
                     },
-                    _ => {
+                    None => {
                         if reason.is_empty() {
-                            reason = if k == "ret" { "its result is not a scalar".to_string() } else { "a parameter is not a scalar".to_string() }
+                            reason = if k == "ret" { "its result is not a scalar or a raw pointer".to_string() } else { "a parameter is not a scalar or a raw pointer".to_string() }
                         }
                     },
                 }
@@ -170,7 +224,7 @@ pub fn exports_of(source: str, nodes: [Node], mut projected: List[Export], mut s
             }
         }
         if !reason.is_empty() {
-            skipped.push(Skipped { c_name, name, reason: "{reason}; only scalars passed by value are projected so far" })
+            skipped.push(Skipped { c_name, name, reason: "{reason}; only scalars and raw pointers to them are projected so far" })
             i += 1
             continue
         }
@@ -181,7 +235,14 @@ pub fn exports_of(source: str, nodes: [Node], mut projected: List[Export], mut s
             },
             None => 0,
         }
-        projected.push(Export { c_name, name, params, ret, docs: docs_above(source, item_start) })
+        pair_slices(mut params)
+        var is_unsafe = ret.as_str().starts_with("*")
+        for prm in params {
+            if prm.ty.as_str().starts_with("*") && prm.role.is_empty() {
+                is_unsafe = true
+            }
+        }
+        projected.push(Export { c_name, name, params, ret, docs: docs_above(source, item_start), is_unsafe })
         i += 1
     }
 }
@@ -244,14 +305,43 @@ pub fn compiler_revision(compiler: str) -> Result[String, String] {
     Err("cannot find the revision of the compiler {compiler}: there is no {compiler}.rev or compiler.rev beside it")
 }
 
+/// The façade function's signature: slices for pointer-and-length pairs,
+/// raw types otherwise, `unsafe` when a raw pointer remains.
 fn rust_signature(e: Export) -> String {
     var ps = List[String].new()
     for p in e.params {
-        ps.push("{rust_ident(p.name.as_str())}: {p.ty}")
+        const r = p.role.as_str()
+        if r == "len" {
+            continue
+        }
+        const ty = if r == "slice" { "&[{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "slice_mut" { "&mut [{pointee(p.ty.as_str()).unwrap().0}]" } else { p.ty.clone() }
+        ps.push("{rust_ident(p.name.as_str())}: {ty}")
     }
     const sep = ", "
     const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
-    "fn {rust_ident(e.name.as_str())}({ps.join(sep)}){ret}"
+    const head = if e.is_unsafe { "unsafe fn" } else { "fn" }
+    "{head} {rust_ident(e.name.as_str())}({ps.join(sep)}){ret}"
+}
+
+/// The arguments the façade passes to the C function.
+fn call_args(e: Export) -> List[String] {
+    var args = List[String].new()
+    var last = String.new()
+    for p in e.params {
+        const r = p.role.as_str()
+        const id = rust_ident(p.name.as_str())
+        if r == "slice" {
+            args.push("{id}.as_ptr()")
+        } else if r == "slice_mut" {
+            args.push("{id}.as_mut_ptr()")
+        } else if r == "len" {
+            args.push("{last}.len()")
+        } else {
+            args.push(id.clone())
+        }
+        last = id
+    }
+    args
 }
 
 fn toml_str(s: str) -> String {
@@ -353,12 +443,22 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         for d in e.docs {
             rs.push_str(if d.is_empty() { "///\n".to_string() } else { "/// {d}\n" }.as_str())
         }
-        var args = List[String].new()
-        for prm in e.params {
-            args.push(rust_ident(prm.name.as_str()))
-        }
+        const args = call_args(e)
         const sep = ", "
-        rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: Andlang code is memory-safe, and these arguments are scalars passed by value.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
+        var has_slice = false
+        for prm in e.params {
+            if prm.role.as_str() == "slice" || prm.role.as_str() == "slice_mut" {
+                has_slice = true
+            }
+        }
+        if e.is_unsafe {
+            if !e.docs.is_empty() {
+                rs.push_str("///\n")
+            }
+            rs.push_str("/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `{e.name}` as they\n/// are, and must be valid for what it does with them.\n")
+        }
+        const why = if e.is_unsafe { "the caller upholds the pointer contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are scalars passed by value" }
+        rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
     }
     rs.push_str("\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
     var k: usize = 0
@@ -379,7 +479,7 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     iface.set("compiler", Value.str(rev))
     iface.set("protocol", Value.Int(1))
     iface.set("library", Value.str(lib.as_str()))
-    iface.set("abi", Value.str("C; scalar arguments and results passed by value"))
+    iface.set("abi", Value.str("C; scalars by value, raw pointers to them, and pointer-and-length pairs as slices"))
     var carried = Value.array()
     var k_part: usize = 1
     while k_part < parts.len() {
@@ -402,10 +502,14 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             var pv = Value.object()
             pv.set("name", Value.str(prm.name.as_str()))
             pv.set("type", Value.str(prm.ty.as_str()))
+            if !prm.role.is_empty() {
+                pv.set("role", Value.str(prm.role.as_str()))
+            }
             ps.push(take pv)
         }
         v.set("params", take ps)
         v.set("returns", Value.str(e.ret.as_str()))
+        v.set("unsafe", Value.Bool(e.is_unsafe))
         ex.push(take v)
     }
     iface.set("exports", take ex)
