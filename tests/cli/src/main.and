@@ -1645,6 +1645,49 @@ fn main() {
         expect(mut failed, n3.status == "exit status 1" && n3.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.status == "exit status 1" && n4.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.err.as_str().contains("metrics    2 files: 2 from the store, 0 parsed"), "a file that does not parse is reported again from the store, without parsing it")
     }
 
+    println("21. examples and integration tests")
+    const xt = "{s}/targets"
+    fs.create_dir_all(xt.as_str()).unwrap()
+    const _ = via(c, strs(["new", "--lib", "shapes"][..])[..], xt.as_str(), null)
+    const shapes = "{xt}/shapes"
+    write("{shapes}/src/lib.and".as_str(), "pub fn area(w: i32, h: i32) -> i32 {{\n    w * h\n}}\n\n@test\nfn unit_area() {{\n    assert_eq(area(2, 3), 6)\n}}\n")
+    fs.create_dir_all("{shapes}/examples".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/tests".as_str()).unwrap()
+    write("{shapes}/examples/square.and".as_str(), "import std.env\nimport shapes.{{area}}\n\nfn main() {{\n    const args = env.args()\n    println(\"square {{area(4, 4)}} args {{args.len()}}\")\n}}\n")
+    const geometry = "import shapes.{{area}}\n\n@test\nfn wide() {{\n    assert_eq(area(5, 1), 5)\n}}\n\n@test\nfn tall() {{\n    assert_eq(area(1, 7), 7)\n}}\n"
+    write("{shapes}/tests/geometry.and".as_str(), geometry)
+    var xenv = List[(String, String)].new()
+    xenv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/targets-store".to_string()))
+    const x1 = run(c, c.andlang.as_str(), strs(["run", "--example", "square", "--", "a", "b"][..])[..], shapes.as_str(), null, xenv[..])
+    const made_manifest = fs.read_to_string("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap_or(String.new())
+    expect(mut failed, x1.status == "exit status 0" && x1.out == "square 16 args 3\n" && made_manifest.as_str().contains("edition = \"2027\"") && made_manifest.as_str().contains("shapes = {{ path = "), "run --example builds the example as a program of its own, importing its library, and passes the arguments")
+    const manifest_time = metadata("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap().modified_ns
+    const x2 = run(c, c.andlang.as_str(), strs(["build", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x2.status == "exit status 0" && x2.err.as_str().contains("emit-c     hit") && x2.err.as_str().contains("link       hit") && metadata("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap().modified_ns == manifest_time, "building it again takes everything from the store, and its manifest is not rewritten")
+    const x3 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x3.status == "exit status 0" && x3.out.as_str().contains("test unit_area ... ok") && x3.out.as_str().contains("test tall ... ok") && x3.out.as_str().contains("test wide ... ok") && x3.err.as_str().contains("tests      shapes: tests/geometry.and") && x3.err.as_str().contains("example    shapes: examples/square.and"), "test runs the library's own tests, then each integration test, then builds the examples")
+    const x4 = run(c, c.andlang.as_str(), strs(["test", "--test", "geometry", "--", "tall"][..])[..], shapes.as_str(), null, xenv[..])
+    const x5 = run(c, c.andlang.as_str(), strs(["test", "--", "unit_area"][..])[..], shapes.as_str(), null, xenv[..])
+    const x6 = run(c, c.andlang.as_str(), strs(["test", "--", "no_such_test"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x4.status == "exit status 0" && x4.out.as_str().contains("test tall ... ok") && !x4.out.as_str().contains("unit_area") && x4.out.as_str().contains("1 filtered out") && x5.status == "exit status 0" && x5.out.as_str().contains("test unit_area ... ok") && x6.status == "exit status 1" && x6.err.as_str().contains("error: no test matches `no_such_test`"), "--test runs one integration test, and a filter need match in only one test program, but in one")
+    // Failures name the file, not the package written around it.
+    write("{shapes}/tests/geometry.and".as_str(), "import shapes.{{area}}\n\n@test\nfn tall() {{\n    assert_eq(area(1, 7), 8)\n}}\n")
+    const x7 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/tests/geometry.and".as_str(), geometry)
+    write("{shapes}/examples/broken.and".as_str(), "fn main() {{\n    const x: i32 = true\n}}\n")
+    const x8 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    const x9 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/broken.and".as_str()).unwrap()
+    expect(mut failed, x7.status == "exit status 1" && x7.out.as_str().contains("at tests/geometry.and:5:5") && !x7.out.as_str().contains("src/main.and"), "a failing integration test is reported at its own file and line")
+    expect(mut failed, x8.status != "exit status 0" && x8.err.as_str().contains("examples/broken.and:2:20: error[E0401]") && !x8.err.as_str().contains("src/main.and") && x9.status != "exit status 0" && x9.err.as_str().contains("examples/broken.and:2:20:"), "an example that does not compile fails test and build --examples, at its own file and line")
+    // Names that cannot name a program, and names that are not there.
+    write("{shapes}/examples/Bad-Name.and".as_str(), "fn main() {{}}\n")
+    const x10 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/Bad-Name.and".as_str()).unwrap()
+    const x11 = run(c, c.andlang.as_str(), strs(["run", "--example", "circle"][..])[..], shapes.as_str(), null, xenv[..])
+    const x12 = run(c, c.andlang.as_str(), strs(["test", "--test", "circle"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a file in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

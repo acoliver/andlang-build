@@ -1,0 +1,156 @@
+// Examples and integration tests (docs/design/targets.md): each file in
+// a package's `examples/` or `tests/` is built as a small package that
+// andlang-build writes under `target/andl/`, whose `src/main.and` links to
+// the file and whose dependencies are the package and its own.
+import std.fs
+import sys.fs.{metadata, symlink_metadata, read_dir, symlink_to}
+import toml.{parse, quote}
+import self.graph.{Graph}
+
+/// Whether `s` can name an example or test: `[a-z][a-z0-9_]*`.
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    var first = true
+    for b in s.bytes() {
+        const lower = b >= 0x61 && b <= 0x7a
+        const digit = b >= 0x30 && b <= 0x39
+        if first && !lower {
+            return false
+        }
+        if !(lower || digit || b == 0x5f) {
+            return false
+        }
+        first = false
+    }
+    true
+}
+
+/// The names of the `.and` files directly in `dir/sub`, sorted. A file
+/// whose name cannot name a package is an error naming it.
+pub fn targets_in(dir: str, sub: str) -> Result[List[String], String] {
+    const d = "{dir}/{sub}"
+    if metadata(d.as_str()).is_err() {
+        return Ok(List.new())
+    }
+    var names = match read_dir(d.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    var out = List[String].new()
+    for n in names {
+        if !n.as_str().ends_with(".and") {
+            continue
+        }
+        const m = match metadata("{d}/{n}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            continue
+        }
+        const stem = n[0..n.len() - 4]
+        if !valid_name(stem) {
+            return Err("{d}/{n}: the name of a file in {sub}/ must be lowercase letters, digits and `_`, starting with a letter, since it names the program")
+        }
+        out.push(stem.to_string())
+    }
+    Ok(out)
+}
+
+/// The edition in the manifest of the package at `dir`.
+fn edition_of(dir: str) -> Result[String, String] {
+    const file = "{dir}/andlang.toml"
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+    }
+    const table = match v.get("package") {
+        Some(p) => p,
+        None => return Err("{file} has no [package] table"),
+    }
+    match table.get("edition") {
+        Some(e) => match e.as_str() {
+            Some(s) => Ok(s.to_string()),
+            None => Err("{file}: `package.edition` must be a string"),
+        },
+        None => Err("{file} has no `package.edition`"),
+    }
+}
+
+/// The manifest of the package that builds `sub/name.and` of the package
+/// whose graph is `g`.
+pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, is_library: bool) -> Result[String, String] {
+    ref root = g.packages[0]
+    var out = "[package]\nname = {quote(name)}\nversion = \"0.0.0\"\nedition = {quote(edition)}\n\n[dependencies]\n"
+    if is_library {
+        if root.name.as_str() == name {
+            return Err("{root.dir}/{sub}/{name}.and has the name of its package, `{name}`, which it imports; rename the file")
+        }
+        out.push_str("{root.name} = {{ path = {quote(root.dir.as_str())} }}\n")
+    }
+    for d in root.deps {
+        if d.alias.as_str() == name {
+            return Err("{root.dir}/{sub}/{name}.and has the name of the dependency `{name}`; rename the file")
+        }
+        out.push_str("{d.alias} = {{ path = {quote(g.packages[d.package].dir.as_str())} }}\n")
+    }
+    Ok(out)
+}
+
+/// Writes the package that builds `sub/name.and` of the package at `dir`,
+/// whose graph is `g`, and returns its directory. The manifest is written
+/// only if its bytes change, and the link only if it is missing.
+pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
+    const root = "{dir}/target/andl/{sub}/{name}"
+    match fs.create_dir_all("{root}/src".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {root}/src: {e}"),
+    }
+    const edition = edition_of(dir)?
+    const manifest = target_manifest(g, sub, name, edition.as_str(), is_library)?
+    const file = "{root}/andlang.toml"
+    const same = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t == manifest,
+        Err(_) => false,
+    }
+    if !same {
+        match fs.write_file(file.as_str(), manifest.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("write {file}: {e}"),
+        }
+    }
+    const link = "{root}/src/main.and"
+    if symlink_metadata(link.as_str()).is_err() {
+        match symlink_to("../../../../../{sub}/{name}.and".as_str(), link.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(root)
+}
+
+/// `text` with every `from` replaced by `to`.
+pub fn replaced(text: str, from: str, to: str) -> String {
+    var out = String.new()
+    var rest = text
+    loop {
+        match rest.find(from) {
+            Some(at) => {
+                out.push_str(rest[0..at])
+                out.push_str(to)
+                rest = rest[at + from.len()..rest.len()]
+            },
+            None => {
+                out.push_str(rest)
+                return out
+            },
+        }
+    }
+}

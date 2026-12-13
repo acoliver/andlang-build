@@ -51,13 +51,14 @@ import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize}
 import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
-import build.tests.{run_tests}
+import build.tests.{run_some_tests}
+import build.targets.{targets_in, target_package, replaced}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -125,6 +126,15 @@ struct Options {
     lint_flags: List[String]
     /// `package --for cargo`.
     export_for: String?
+    /// `build --example NAME`, `run --example NAME`.
+    example: String?
+    /// `build --examples`.
+    examples: bool
+    /// `test --test NAME`: that integration test only.
+    test_name: String?
+    /// Paths to rename in what the compiler and tests print, for a
+    /// package andlang-build wrote around an example or test file.
+    shown: List[(String, String)]
 }
 
 /// `o` acting on the package in `dir`.
@@ -145,7 +155,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
-        },
+        }, example: None, examples: false, test_name: None, shown: List.new(),
     }
 }
 
@@ -156,6 +166,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
+        example: None, examples: false, test_name: None, shown: List.new(),
     }
     var have_package = false
     var k: usize = 1
@@ -164,6 +175,18 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         k += 1
         if a == "--release" {
             o.release = true
+        } else if a == "--example" || a == "--test" {
+            if k >= args.len() {
+                return Err("`{a}` needs a name")
+            }
+            if a == "--example" {
+                o.example = Some(args[k].clone())
+            } else {
+                o.test_name = Some(args[k].clone())
+            }
+            k += 1
+        } else if a == "--examples" {
+            o.examples = true
         } else if a.starts_with("--contracts=") {
             const mode = a[12..a.len()]
             o.contracts = Some(match mode {
@@ -848,7 +871,7 @@ fn build(o: Options) -> Result[String, i32] {
             if fs.create_dir_all(dir.as_str()) is Ok(()) {
                 const _ = fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str())
             }
-            return Err(failed(f))
+            return Err(failed(Failure { message: shown_text(f.message.as_str(), o.shown[..]), status: f.status }))
         },
     }
     var step_values = Value.array()
@@ -988,25 +1011,208 @@ fn run(o: Options) -> i32 {
 /// tests, as `andlang test FILE [-- FILTER]` does: same output, same
 /// status.
 fn test(o: Options) -> i32 {
+    test_program(o, true).0
+}
+
+/// `test` on one test program: its status, and how many tests the filter
+/// selected. With `must_match` false, a filter that selects none in it is
+/// not an error, since other test programs run too.
+fn test_program(o: Options, must_match: bool) -> (i32, usize) {
     const exe = match build(o) {
         Ok(e) => e,
-        Err(status) => return status,
+        Err(status) => return (status, 0),
     }
     // Built and linked into the worktree; say where, as `cargo test
     // --no-run` does, so it can be run or debugged by hand.
     if o.no_run {
         println("{exe}")
-        return 0
+        return (0, 0)
     }
     const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
     const scratch = parent_dir(exe.as_str())
-    match run_tests(exe.as_str(), filter, scratch.as_str()) {
-        Ok(status) => status,
+    match run_some_tests(exe.as_str(), filter, scratch.as_str(), must_match, o.shown[..]) {
+        Ok(r) => r,
         Err(msg) => {
             eprintln("andlang-build: {msg}")
-            2
+            (2, 0)
         },
     }
+}
+
+/// `text` with each `(from, to)` of `shown` renamed.
+fn shown_text(text: str, shown: [(String, String)]) -> String {
+    var out = text.to_string()
+    for m in shown {
+        out = replaced(out.as_str(), m.0.as_str(), m.1.as_str())
+    }
+    out
+}
+
+/// Options that build `sub/name.and` of the package at `dir` as a program
+/// of its own (docs/design/targets.md).
+fn target_options(o: Options, dir: str, is_library: bool, sub: str, name: str) -> Result[Options, i32] {
+    const g = match load(dir) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
+    const made = match target_package(dir, g, sub, name, is_library) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return Err(2)
+        },
+    }
+    var po = with_package(o, made.as_str())
+    po.shown.push(("src/main.and:".to_string(), "{sub}/{name}.and:"))
+    Ok(po)
+}
+
+/// The `(member, name)` pairs of the selected members' files in `sub`,
+/// or the one named `want`.
+fn targets_of(ws: Workspace, selected: [usize], sub: str, want: String?) -> Result[List[(usize, String)], i32] {
+    var out = List[(usize, String)].new()
+    for k in selected {
+        const names = match targets_in(ws.members[k].dir.as_str(), sub) {
+            Ok(n) => n,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for n in names {
+            const wanted = match want {
+                Some(w) => w.as_str() == n.as_str(),
+                None => true,
+            }
+            if wanted {
+                out.push((k, n.clone()))
+            }
+        }
+    }
+    if want is Some(w) {
+        const what = if sub == "examples" { "example" } else { "integration test" }
+        if out.is_empty() {
+            eprintln("andlang-build: the selected packages have no {what} `{w}` ({sub}/{w}.and)")
+            return Err(2)
+        }
+        if out.len() > 1 {
+            var list = String.new()
+            for t in out {
+                if !list.is_empty() {
+                    list.push_str(", ")
+                }
+                list.push_str(ws.members[t.0].name.as_str())
+            }
+            eprintln("andlang-build: the {what} `{w}` is in several packages; choose one with -p: {list}")
+            return Err(2)
+        }
+    }
+    Ok(out)
+}
+
+/// `build --example NAME` and `build --examples`.
+fn build_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+    const want: String? = match o.example {
+        Some(e) => Some(e.clone()),
+        None => None,
+    }
+    const found = match targets_of(ws, selected, "examples", want) {
+        Ok(f) => f,
+        Err(s) => return s,
+    }
+    if found.is_empty() {
+        eprintln("andlang-build: the selected packages have no examples (examples/NAME.and)")
+        return 2
+    }
+    for t in found {
+        ref mb = ws.members[t.0]
+        eprintln("example    {mb.name}: examples/{t.1}.and")
+        const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        match build(po) {
+            Ok(_) => {},
+            Err(s) => return s,
+        }
+    }
+    0
+}
+
+/// `test`: each selected member's own tests, then its integration tests
+/// in name order, then a build of each of its examples. It stops at the
+/// first test program that fails, as Cargo does. `--test NAME` runs that
+/// integration test only.
+fn test_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+    const want: String? = match o.test_name {
+        Some(t) => Some(t.clone()),
+        None => None,
+    }
+    const tests = match targets_of(ws, selected, "tests", want) {
+        Ok(t) => t,
+        Err(s) => return s,
+    }
+    const examples = if o.test_name is Some(_) { List[(usize, String)].new() } else {
+        match targets_of(ws, selected, "examples", None) {
+            Ok(e) => e,
+            Err(s) => return s,
+        }
+    }
+    const own = if o.test_name is Some(_) { 0 } else { selected.len() }
+    const programs = own + tests.len()
+    const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
+    var matched: usize = 0
+    if o.test_name is None {
+        for k in selected {
+            ref mb = ws.members[k]
+            if selected.len() > 1 {
+                eprintln("== {mb.name}")
+            } else if programs > 1 {
+                eprintln("tests      {mb.name}: its own")
+            }
+            const (status, n) = test_program(with_package(o, mb.dir.as_str()), programs == 1)
+            matched += n
+            if status != 0 {
+                return status
+            }
+        }
+    }
+    for t in tests {
+        ref mb = ws.members[t.0]
+        eprintln("tests      {mb.name}: tests/{t.1}.and")
+        const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "tests", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        const (status, n) = test_program(po, programs == 1)
+        matched += n
+        if status != 0 {
+            return status
+        }
+    }
+    if programs > 1 && !filter.is_empty() && matched == 0 && !o.no_run {
+        eprintln("error: no test matches `{filter}`")
+        return 1
+    }
+    for e in examples {
+        ref mb = ws.members[e.0]
+        eprintln("example    {mb.name}: examples/{e.1}.and")
+        var po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", e.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        // Built as the program it is: under `test`, `build` would make a
+        // test program, whose harness takes the place of `main`.
+        po.command = "build".to_string()
+        match build(po) {
+            Ok(_) => {},
+            Err(s) => return s,
+        }
+    }
+    0
 }
 
 fn parent_dir(p: str) -> String {
@@ -1191,6 +1397,12 @@ fn each(o: Options) -> i32 {
         Err(s) => return s,
     }
     const building = o.command.as_str() == "build"
+    if building && (o.example is Some(_) || o.examples) {
+        return build_examples(o, ws, selected[..])
+    }
+    if o.command.as_str() == "test" {
+        return test_members(o, ws, selected[..])
+    }
     var programs = List[usize].new()
     for k in selected {
         ref mb = ws.members[k]
@@ -1237,6 +1449,17 @@ fn one(o: Options) -> i32 {
         match update_lock(ws, o) {
             Ok(()) => {},
             Err(s) => return s,
+        }
+    }
+    if o.command.as_str() == "run" && o.example is Some(name) {
+        const found = match targets_of(ws, selected[..], "examples", Some(name.clone())) {
+            Ok(f) => f,
+            Err(s) => return s,
+        }
+        ref mb = ws.members[found[0].0]
+        return match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", name.as_str()) {
+            Ok(po) => run(po),
+            Err(s) => s,
         }
     }
     var programs = List[usize].new()
