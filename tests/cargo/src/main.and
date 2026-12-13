@@ -16,9 +16,10 @@
 import std.env
 import std.fs
 import std.process
-import sys.fs.{metadata, read_dir, remove_dir_all, remove_file, set_permissions, symlink_to}
+import sys.fs.{metadata, read_dir, read_bytes, remove_dir_all, remove_file, set_permissions, symlink_to}
 import sys.proc.{Command, Child}
-import sys.time.{sleep_ns}
+import sys.time.{sleep_ns, wall_ns}
+import sha256.{digest, hex}
 import json.{Value, parse}
 
 struct Ctx {
@@ -444,6 +445,40 @@ fn ran(c: Ctx, dir: str, program: str, args: [str], vars: [(String, String)]) ->
     }
     const e = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
     Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()) }
+}
+
+/// The directory holding `p`.
+fn parent_of(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == 0 { ".".to_string() } else { p[0..cut].to_string() }
+}
+
+/// Line `n` of `text`, counting from 0, or empty.
+fn line_of(text: str, n: usize) -> String {
+    var k: usize = 0
+    for line in text.lines() {
+        if k == n {
+            return line.to_string()
+        }
+        k += 1
+    }
+    String.new()
+}
+
+/// The words of `s`, split at single spaces.
+fn words_of(s: str) -> List[String] {
+    var out = List[String].new()
+    for w in s.split(" ") {
+        out.push(w.to_string())
+    }
+    out
 }
 
 /// Every file under `dir`, with its contents, in name order.
@@ -1485,6 +1520,190 @@ fn main() {
     const q3 = ran(c, gitc.as_str(), "cargo", ["doc", "-q"][..], genv[..])
     const doc_add = "{gitc}/target/doc/calc/fn.add.html"
     expect(mut failed, q3.ok && fs.exists(doc_add.as_str()).unwrap() && read(doc_add.as_str()).as_str().contains("Wraps on overflow"), "cargo doc renders the Andlang doc comments on the Rust functions")
+
+    println("16. The managed edit loop: andlang cargo run and test")
+    const md = "{work}/managed"
+    fs.create_dir_all(md.as_str()).unwrap()
+    const lib = "{md}/geom"
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), lib.as_str())
+    const lib_src = "{lib}/src/lib.and"
+    const mcrate = "{lib}/target/andl/package/cargo/geom-0.1.0"
+    const app = "{md}/app"
+    fs.create_dir_all("{app}/src".as_str()).unwrap()
+    write("{app}/Cargo.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\n")
+    write("{app}/andlang-managed.toml".as_str(), "libraries = [\"../geom\"]\n")
+    // `app wait STARTED GO` writes STARTED, waits for GO, and only then
+    // calls the library: a program launched before a publication that
+    // first calls the library after it.
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        while !std::path::Path::new(&args[3]).exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
+    var menv = List[(String, String)].new()
+    for v in cenv {
+        menv.push((v.0.clone(), v.1.clone()))
+    }
+    const exe = "{app}/target/debug/app"
+    const current = "{app}/target/andl/managed/current.launch"
+    const m1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m1.ok && m1.out == "area 6\n" && m1.err.as_str().contains("provider   geom: built") && m1.err.as_str().contains("cargo      ran") && read(current.as_str()).as_str().starts_with("andlang-launch 1\nlibrary geom "), "the first run builds the provider and the program, publishes the launch manifest, and shows the library's answer ({m1.out.as_str().trim()})")
+    const _ = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    clear_log(c)
+    const m2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m2.ok && m2.out == "area 6\n" && m2.err.as_str().contains("provider   geom: hit") && m2.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "with nothing changed, the provider is a hit and no Cargo or rustc starts ({rust_tools(c).as_str().trim()})")
+    // The Rust side of the crate, to show a body edit leaves it alone.
+    var rust_side = List[(String, String, i64)].new()
+    for f in ["Cargo.toml", "build.rs", "src/lib.rs", "andlang-interface.json"] {
+        const p = "{mcrate}/{f}"
+        rust_side.push((p.clone(), read(p.as_str()), metadata(p.as_str()).unwrap().modified_ns))
+    }
+    const v1_launch = read(current.as_str())
+    write("{md}/v1.launch".as_str(), v1_launch.as_str())
+    edit(lib_src.as_str(), "    r.w * r.h\n", "    r.w * r.h + 100.0\n")
+    clear_log(c)
+    const t0 = wall_ns()
+    const m3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    const managed_ms = (wall_ns() - t0) / 1_000_000
+    var untouched = true
+    for r in rust_side {
+        if read(r.0.as_str()) != r.1 || metadata(r.0.as_str()).unwrap().modified_ns != r.2 {
+            untouched = false
+        }
+    }
+    expect(mut failed, m3.ok && m3.out == "area 106\n" && m3.err.as_str().contains("provider   geom: built") && m3.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() && untouched, "a body edit shows the new answer with no Cargo or rustc started, and the crate's Rust files keep their bytes and times ({m3.out.as_str().trim()}, {managed_ms} ms)")
+    // The negative control: the same program, given the manifest from
+    // before the edit, runs the old provider.
+    var stale_env = List[(String, String)].new()
+    stale_env.push(("ANDLANG_LAUNCH_MANIFEST".to_string(), "{md}/v1.launch"))
+    const m4 = ran(c, app.as_str(), exe.as_str(), [][..], stale_env[..])
+    expect(mut failed, m4.ok && m4.out == "area 6\n", "a stale provider, chosen with the manifest saved before the edit, gives the old answer, so the probe tells the builds apart ({m4.out.as_str().trim()})")
+    edit(lib_src.as_str(), "    r.w * r.h + 100.0\n", "    r.w * r.h\n")
+    clear_log(c)
+    const m5 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h\n", "    r.w * r.h + 100.0\n")
+    const m6 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m5.ok && m5.out == "area 6\n" && m5.err.as_str().contains("provider   geom: hit") && m6.ok && m6.out == "area 106\n" && m6.err.as_str().contains("provider   geom: hit") && rust_tools(c).is_empty(), "rolling the edit back and forward takes each provider from the store, with no Rust tool ({m5.out.as_str().trim()}, then {m6.out.as_str().trim()})")
+    // Two programs at once: one launched before an edit, whose first call
+    // comes after the next publication, keeps the provider it was given.
+    const flag = "{md}/go"
+    const started = "{md}/started"
+    const held_out = "{md}/held.out"
+    var held_cmd = Command.new(c.tool.as_str()).arg("cargo").arg("run").arg("--").arg("wait").arg(started.as_str()).arg(flag.as_str()).current_dir(app.as_str()).env("PATH", c.path.as_str())
+    for v in menv {
+        held_cmd = held_cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    var held = held_cmd.stdin_from("/dev/null").stdout_to(held_out.as_str()).stderr_to("{md}/held.err".as_str()).spawn().unwrap()
+    var waited: u64 = 0
+    while !fs.exists(started.as_str()).unwrap() && waited < 600 {
+        sleep_ns(100_000_000)
+        waited += 1
+    }
+    edit(lib_src.as_str(), "    r.w * r.h + 100.0\n", "    r.w * r.h + 200.0\n")
+    const m7 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    write(flag.as_str(), "")
+    const held_exit = held.wait().unwrap()
+    expect(mut failed, m7.ok && m7.out == "area 206\n" && held_exit.success() && read(held_out.as_str()) == "area 106\n", "two programs at once: one launched before an edit uses the provider it was given, though it first calls the library after the next publication ({read(held_out.as_str()).as_str().trim()}), and one launched after it gets the new one ({m7.out.as_str().trim()})")
+    // Manifests that do not match the program or the provider.
+    const good = read(current.as_str())
+    const fields = words_of(line_of(good.as_str(), 1).as_str())
+    const zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    write("{md}/tampered.launch".as_str(), replaced(good.as_str(), " {fields[3]} ".as_str(), " {zeros} ".as_str()).as_str())
+    write("{md}/iface.launch".as_str(), replaced(good.as_str(), " {fields[2]} ".as_str(), " {zeros} ".as_str()).as_str())
+    write("{md}/proto.launch".as_str(), replaced(good.as_str(), "andlang-launch 1", "andlang-launch 2").as_str())
+    var refusals = List[String].new()
+    for m in ["tampered", "iface", "proto"] {
+        var e1 = List[(String, String)].new()
+        e1.push(("ANDLANG_LAUNCH_MANIFEST".to_string(), "{md}/{m}.launch"))
+        const r = ran(c, app.as_str(), exe.as_str(), [][..], e1[..])
+        refusals.push(if r.ok { "ran".to_string() } else { r.err.clone() })
+    }
+    const none = ran(c, app.as_str(), exe.as_str(), [][..], [][..])
+    expect(mut failed, refusals[0].as_str().contains("and the launch manifest {md}/tampered.launch expects {zeros}; it is not loaded".as_str()) && refusals[1].as_str().contains("selects `geom` with interface {zeros}, and this program was built for interface {fields[2]}".as_str()) && refusals[2].as_str().contains("starts `andlang-launch 2`, and this program reads `andlang-launch 1`") && !none.ok && none.err.as_str().contains("in managed mode, where the library is chosen at launch"), "a provider whose bytes differ, another interface, another protocol and no manifest each stop the program, saying which")
+    // Killed while publishing: what is published is always whole and right.
+    var whole = true
+    var kills: i64 = 0
+    while kills < 6 {
+        const from = 200 + kills * 100
+        const to = from + 100
+        edit(lib_src.as_str(), "    r.w * r.h + {from}.0\n".as_str(), "    r.w * r.h + {to}.0\n".as_str())
+        var kcmd = Command.new(c.tool.as_str()).arg("cargo").arg("run").current_dir(app.as_str()).env("PATH", c.path.as_str())
+        for v in menv {
+            kcmd = kcmd.env(v.0.as_str(), v.1.as_str())
+        }
+        var victim = kcmd.stdin_from("/dev/null").stdout_to("{md}/kill.out".as_str()).stderr_to("{md}/kill.err".as_str()).spawn().unwrap()
+        sleep_ns((managed_ms * 1_000_000 * kills / 6) as! u64)
+        const _ = victim.kill(9)
+        const _ = victim.wait()
+        const text = read(current.as_str())
+        if line_of(text.as_str(), 0).as_str() != "andlang-launch 1" || !line_of(text.as_str(), 2).is_empty() {
+            whole = false
+        } else {
+            const parts = words_of(line_of(text.as_str(), 1).as_str())
+            if parts.len() != 5 || !fs.exists(parts[4].as_str()).unwrap() {
+                whole = false
+            } else {
+                const bytes = read_bytes(parts[4].as_str()).unwrap()
+                if hex(digest(bytes[..])[..]) != parts[3] {
+                    whole = false
+                }
+            }
+        }
+        kills += 1
+    }
+    const m8 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, whole && m8.ok && m8.out == "area 806\n", "killed at six points across a run, the published manifest is always whole and names a provider whose bytes match, and the next run shows the last edit ({m8.out.as_str().trim()})")
+    // A consumer-only edit rebuilds the program and keeps the provider.
+    edit("{app}/src/main.rs".as_str(), "    println!(\"area {{}}\", geom::area(r));\n}}\n", "    println!(\"Area {{}}\", geom::area(r));\n}}\n")
+    clear_log(c)
+    const m9 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m9.ok && m9.out == "Area 806\n" && m9.err.as_str().contains("provider   geom: hit") && m9.err.as_str().contains("cargo      ran") && rust_tools(c).as_str().contains("--crate-name app ") && !rust_tools(c).as_str().contains("--crate-name geom "), "a Rust-only edit rebuilds the program alone, and the provider is a hit ({m9.out.as_str().trim()})")
+    // An interface change the program does not use.
+    edit(lib_src.as_str(), "/// `f` applied to `x`.\n", "/// Twice `x`.\n@export(\"geom_double\")\npub extern \"C\" fn double(x: f64) -> f64 {{\n    x * 2.0\n}}\n\n/// `f` applied to `x`.\n")
+    clear_log(c)
+    const m10 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m10.ok && m10.out == "Area 806\n" && m10.err.as_str().contains("cargo      ran") && rust_tools(c).as_str().contains("--crate-name geom ") && rust_tools(c).as_str().contains("--crate-name app ") && read("{mcrate}/src/lib.rs".as_str()).as_str().contains("pub fn double(x: f64) -> f64"), "an interface change regenerates the façade and Cargo rebuilds it and the program ({m10.out.as_str().trim()})")
+    // The tests, against the current provider.
+    var tenv = List[(String, String)].new()
+    for v in menv {
+        tenv.push((v.0.clone(), v.1.clone()))
+    }
+    tenv.push(("EXPECT_AREA".to_string(), "806".to_string()))
+    const m11 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 800.0\n", "    r.w * r.h + 900.0\n")
+    clear_log(c)
+    var tenv2 = List[(String, String)].new()
+    for v in menv {
+        tenv2.push((v.0.clone(), v.1.clone()))
+    }
+    tenv2.push(("EXPECT_AREA".to_string(), "906".to_string()))
+    const m12 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv2[..])
+    const m13 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv[..])
+    expect(mut failed, m11.ok && m12.ok && m12.err.as_str().contains("cargo      skipped") && !m13.ok, "andlang cargo test runs the tests against the current provider: after a body edit they see the new answer with no Rust tool, and the old expectation fails")
+    // Plain Cargo builds the same program statically.
+    const t1 = wall_ns()
+    const m14 = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    // In static mode an edit reaches the program the ordinary way: make
+    // the crate again, then cargo run.
+    edit(lib_src.as_str(), "    r.w * r.h + 900.0\n", "    r.w * r.h + 1000.0\n")
+    const t2 = wall_ns()
+    const m15a = ran(c, md.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", lib.as_str()][..], tool_env[..])
+    const m15 = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    const static_ms = (wall_ns() - t2) / 1_000_000
+    // The program plain Cargo left is the static one: the driver must not
+    // launch it as the managed one.
+    edit(lib_src.as_str(), "    r.w * r.h + 1000.0\n", "    r.w * r.h + 1100.0\n")
+    const m16 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m14.ok && m14.out == "Area 906\n" && m15a.ok && m15.ok && m15.out == "Area 1006\n", "plain cargo run builds the same program statically, and follows an edit once the crate is made again ({m14.out.as_str().trim()}, then {m15.out.as_str().trim()})")
+    expect(mut failed, m16.ok && m16.out == "Area 1106\n" && m16.err.as_str().contains("cargo      ran"), "after plain Cargo replaced the program with a static build, the managed run rebuilds it rather than launching that one ({m16.out.as_str().trim()})")
+    // Through Cargo itself: `cargo andlang run` finds cargo-andlang on PATH.
+    symlink_to("{parent_of(c.tool.as_str())}/cargo-andlang".as_str(), "{work}/bin/cargo-andlang".as_str()).unwrap()
+    edit(lib_src.as_str(), "    r.w * r.h + 1100.0\n", "    r.w * r.h + 1200.0\n")
+    // Cargo and rustup name the toolchain for a subcommand (CARGO,
+    // RUSTUP_TOOLCHAIN), so the first `cargo andlang` after `andlang cargo`
+    // lets Cargo check its freshness once; after that, no Cargo.
+    const m17 = ran(c, app.as_str(), "cargo", ["andlang", "run"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 1200.0\n", "    r.w * r.h + 1300.0\n")
+    const m18 = ran(c, app.as_str(), "cargo", ["andlang", "run"][..], menv[..])
+    expect(mut failed, m17.ok && m17.out == "Area 1206\n" && m18.ok && m18.out == "Area 1306\n" && m18.err.as_str().contains("provider   geom: built") && m18.err.as_str().contains("cargo      skipped"), "cargo andlang run is the same loop: a body edit shows the new answer with no Cargo build ({m17.out.as_str().trim()}, then {m18.out.as_str().trim()})")
+    const first_static_ms = (t2 - t1) / 1_000_000
+    println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 
     if failed == 0 {
         println("\nall expectations met")

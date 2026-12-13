@@ -114,6 +114,10 @@ struct's fields.
 - **Panics.** A panic in the library ends the process, as for any Andlang
   library (D010). The README says so.
 
+The façade's private `sys` module has a second form, used only in managed
+mode (`cargo-andlang.md`), which calls through a table loaded at launch.
+The public functions are the same in both modes.
+
 ## Building: `andlang cargo-shim`
 
 The build policy is the Andlang toolchain's. Cargo runs `build.rs`, which

@@ -49,6 +49,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize}
+import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
 import build.tests.{run_tests}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
@@ -2565,7 +2566,7 @@ fn by_package(a: RustDep, b: RustDep) -> Ordering {
 /// The library's archive at `archive`, from the store under `key` if it
 /// is there, else built from `source` by `compiler` and stored. Says
 /// "hit", "waited" (another build made it meanwhile) or "built".
-fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bool, archive: str, package: str, out: str) -> Result[String, (String, i32)] {
+fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bool, shared: bool, archive: str, package: str, out: str) -> Result[String, (String, i32)] {
     if place_stored(st, key, archive)? {
         return Ok("hit".to_string())
     }
@@ -2576,8 +2577,8 @@ fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bo
     if place_stored(st, key, archive)? {
         return Ok("waited".to_string())
     }
-    const built = st.scratch_path(".a")
-    var build = Command.new(compiler).arg("build").arg("--lib").arg("--error-format=short")
+    const built = st.scratch_path(if shared { ".so" } else { ".a" })
+    var build = Command.new(compiler).arg("build").arg(if shared { "--lib=shared" } else { "--lib" }).arg("--error-format=short")
     if release {
         build = build.arg("--release")
     }
@@ -2641,6 +2642,434 @@ fn place_stored(st: Store, key: str, archive: str) -> Result[bool, (String, i32)
 
 /// `cargo-shim`: run by a generated crate's build.rs, with Cargo's
 /// variables, to build the Andlang library and tell Cargo how to link it.
+/// Writes the crate `files` into `dir`, touching only the files whose
+/// bytes change, and removes Andlang sources it no longer carries. An
+/// unchanged file keeps its bytes and modification time, so Cargo sees
+/// nothing new.
+fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
+    var changed: usize = 0
+    var wanted = List[String].new()
+    for f in files {
+        wanted.push(f.0.clone())
+        const p = "{dir}/{f.0}"
+        if fs.read_to_string(p.as_str()) is Ok(old) && old == f.1 {
+            continue
+        }
+        match fs.create_dir_all(parent_dir(p.as_str()).as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("create {parent_dir(p.as_str())}: {e}"),
+        }
+        const tmp = "{p}.tmp{process.id()}"
+        match write_atomic_str(p.as_str(), tmp.as_str(), f.1.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+        changed += 1
+    }
+    for sub in ["andlang", "andlang-deps"] {
+        var present = List[String].new()
+        files_below("{dir}/{sub}".as_str(), sub, mut present)
+        for f in present {
+            if !has(wanted[..], f.as_str()) {
+                match remove_file("{dir}/{f}".as_str()) {
+                    Ok(()) => {
+                        changed += 1
+                    },
+                    Err(e) => return Err("{e}"),
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The managed provider of the crate at `crate_dir`: its library built as
+/// a shared library by the shared store, linked into `providers` under a
+/// name unique to its bytes. Returns how it was got, its digest and path.
+fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str, library: str, package: str, providers: str, work: str) -> Result[(String, String, String), String] {
+    var sources = List[String].new()
+    files_below("{crate_dir}/andlang".as_str(), "andlang", mut sources)
+    files_below("{crate_dir}/andlang-deps".as_str(), "andlang-deps", mut sources)
+    var key_in = Value.object()
+    key_in.set("action", Value.str("managed-provider 1"))
+    key_in.set("library", Value.str(library))
+    key_in.set("os", Value.str(env.target_os().as_str()))
+    key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
+    key_in.set("cc", Value.str(tc.cc_identity.as_str()))
+    var cc_env = Value.array()
+    for kv in tc.cc_env {
+        cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
+    }
+    key_in.set("cc_env", take cc_env)
+    key_in.set("profile", Value.str("debug"))
+    var inputs = Value.array()
+    for f in sources {
+        match read_bytes("{crate_dir}/{f}".as_str()) {
+            Ok(b) => inputs.push(Value.str("{f} {sha256_hex(b[..])}".as_str())),
+            Err(e) => return Err("{e}"),
+        }
+    }
+    key_in.set("sources", take inputs)
+    const key = archive_key(key_in.to_json().as_str())
+    const incoming = "{providers}/.incoming-{process.id()}"
+    const _ = remove_file(incoming.as_str())
+    const outcome = match shim_archive(mut st, key.as_str(), compiler, "{crate_dir}/andlang".as_str(), false, true, incoming.as_str(), package, work) {
+        Ok(o) => o,
+        Err((m, _)) => return Err(m),
+    }
+    const digest = match read_bytes(incoming.as_str()) {
+        Ok(b) => sha256_hex(b[..]),
+        Err(e) => return Err("{e}"),
+    }
+    const final_path = "{providers}/{provider_name(library, digest.as_str(), env.target_os().as_str())}"
+    if symlink_metadata(final_path.as_str()).is_ok() {
+        const _ = remove_file(incoming.as_str())
+    } else {
+        match rename_file(incoming.as_str(), final_path.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok((outcome, digest, final_path))
+}
+
+/// Removes provider files beyond the current ones and the seven newest.
+fn prune_providers(providers: str, keep: [String]) {
+    var names = match read_dir(providers) {
+        Ok(n) => n,
+        Err(_) => return,
+    }
+    var dated = List[(i64, String)].new()
+    for n in names {
+        const p = "{providers}/{n}"
+        if has(keep, p.as_str()) || n.as_str().starts_with(".") {
+            continue
+        }
+        if symlink_metadata(p.as_str()) is Ok(m) {
+            dated.push((m.modified_ns, p))
+        }
+    }
+    dated.sort_by(newest_first)
+    var k: usize = 7
+    while k < dated.len() {
+        const _ = remove_file(dated[k].1.as_str())
+        k += 1
+    }
+}
+
+fn newest_first(a: (i64, String), b: (i64, String)) -> Ordering {
+    b.0.cmp(a.0)
+}
+
+/// `andlang cargo run|test`: the managed edit loop
+/// (docs/design/cargo-andlang.md).
+fn cargo_command(args: [String]) -> i32 {
+    const ca = match parse_cargo_args(args) {
+        Ok(a) => a,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const program = match current_dir() {
+        Ok(d) => match canonical(d.as_str()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        },
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const config_text = match fs.read_to_string("{program}/{CONFIG}".as_str()) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln("andlang-build: there is no {CONFIG} in {program}; it names the Andlang libraries this Rust program uses in managed mode, as `libraries = [\"../mylib\"]`")
+            return 2
+        },
+    }
+    const libraries = match read_config(config_text.as_str()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler that builds the libraries")
+            return 2
+        },
+    }
+    const rev = match compiler_revision(compiler.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const managed = "{program}/target/andl/managed"
+    const providers = "{managed}/providers"
+    const runs = "{managed}/runs"
+    const work = "{managed}/work"
+    for d in [providers.as_str(), runs.as_str(), work.as_str()] {
+        match fs.create_dir_all(d) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: create {d}: {e}")
+                return 2
+            },
+        }
+    }
+    const no_flag: String? = None
+    const store_root = match default_root(no_flag) {
+        Ok(c) => c.root.clone(),
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var st = match Store.open(store_root.as_str()) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: build store: {m}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    // 1 and 2: each crate brought up to date, and its provider built.
+    var selected = List[Selected].new()
+    var crates = List[String].new()
+    var skip = List[String].new()
+    var keep = List[String].new()
+    for lib in libraries {
+        const dir = match canonical(absolute(lib.as_str(), program.as_str()).as_str()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln("andlang-build: {CONFIG}: the library {lib}: {e}")
+                return 2
+            },
+        }
+        skip.push(dir.clone())
+        const (parts, rust) = match export_parts(dir.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        ref p = parts[0].plan
+        const (projected, skipped, structs) = match find_exports(compiler.as_str(), dir.as_str(), p.files[..], "{work}/parse.out".as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        if projected.is_empty() {
+            eprintln("andlang-build: {p.name} has no `@export` function the Rust façade can offer; there is nothing to manage")
+            return 2
+        }
+        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..], structs[..]) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var iface_text = String.new()
+        for f in files {
+            if f.0.as_str() == "andlang-interface.json" {
+                iface_text = f.1.clone()
+            }
+        }
+        const crate_dir = "{dir}/target/andl/package/cargo/{p.name}-{p.version}"
+        const changed = match sync_crate(crate_dir.as_str(), files[..]) {
+            Ok(n) => n,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        crates.push(crate_dir.clone())
+        const library = "andlang_{p.name}"
+        const (outcome, digest, file) = match managed_provider(mut st, tc, compiler.as_str(), crate_dir.as_str(), library.as_str(), p.name.as_str(), providers.as_str(), work.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 1
+            },
+        }
+        const short = digest[0..16]
+        eprintln("provider   {p.name}: {outcome} {short} ({changed} crate files changed)")
+        keep.push(file.clone())
+        selected.push(Selected { name: p.name.clone(), interface: interface_id(iface_text.as_str()), digest, path: file })
+    }
+    // 3: Cargo, only if something it reads changed.
+    const tests = ca.sub.as_str() == "test"
+    const which = if tests { "test".to_string() } else {
+        match ca.bin {
+            Some(b) => "run-{b}",
+            None => "run".to_string(),
+        }
+    }
+    const state_path = "{managed}/state-{which}.txt"
+    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str())
+    // The local packages, as `cargo metadata` last named them for any
+    // kind of run.
+    const roots_path = "{managed}/roots.txt"
+    var roots = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str()).roots
+    if roots.is_empty() {
+        roots.push(program.clone())
+    }
+    var vars = List[(String, String)].new()
+    for kv in environment() {
+        match kv.as_str().find("=") {
+            Some(at) => {
+                const name = kv.as_str()[0..at]
+                if cargo_var(name) {
+                    vars.push((name.to_string(), kv.as_str()[at + 1..kv.len()].to_string()))
+                }
+            },
+            None => {},
+        }
+    }
+    vars.sort_by(by_name)
+    const inputs = match cargo_inputs(program.as_str(), roots[..], crates[..], skip[..], vars[..]) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var all_there = !before.built.is_empty()
+    for b in before.built {
+        if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
+            all_there = false
+        }
+    }
+    var built = copy_built(before.built[..])
+    if ca.force || before.inputs != inputs || !all_there {
+        const cargo = match env.get("CARGO") {
+            Some(c) if !c.is_empty() => c,
+            _ => "cargo".to_string(),
+        }
+        const messages = "{work}/cargo-messages.json"
+        var cmd = Command.new(cargo.as_str())
+        cmd = if tests { cmd.arg("test").arg("--no-run") } else { cmd.arg("build") }
+        cmd = cmd.arg("--message-format=json-render-diagnostics")
+        if ca.bin is Some(b) {
+            cmd = cmd.arg("--bin").arg(b.as_str())
+        }
+        const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
+        match ran {
+            Ok(e) => if !e.success() {
+                eprintln("andlang-build: cargo failed ({e}); nothing was published or launched")
+                return 1
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {cargo}: {e}")
+                return 2
+            },
+        }
+        built = executables(fs.read_to_string(messages.as_str()).unwrap_or(String.new()).as_str(), tests)
+        var k: usize = 0
+        while k < built.len() {
+            built[k].stamp = stamp(built[k].path.as_str())
+            k += 1
+        }
+        const meta_out = "{work}/cargo-metadata.json"
+        const meta = Command.new(cargo.as_str()).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
+        var new_roots = roots.clone()
+        if meta is Ok(e) && e.success() {
+            match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
+                Ok(r) => {
+                    new_roots = r
+                },
+                Err(_) => {},
+            }
+        }
+        // Taken before Cargo ran, so an edit made meanwhile is seen next
+        // time; unusable if the packages it covered were not all of them.
+        const recorded = if new_roots == roots { inputs.clone() } else { String.new() }
+        const roots_text = state_text(State { inputs: String.new(), roots: new_roots.clone(), built: List.new() })
+        if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp".as_str(), roots_text.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        const text = state_text(State { inputs: recorded, roots: List.new(), built: copy_built(built[..]) })
+        if write_atomic_str(state_path.as_str(), "{state_path}.tmp".as_str(), text.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        eprintln("cargo      ran: {built.len()} executables")
+    } else {
+        eprintln("cargo      skipped: nothing Cargo reads has changed")
+    }
+    // The executables to start.
+    var chosen = List[Built].new()
+    if tests {
+        chosen = copy_built(built[..])
+    } else if built.len() == 1 {
+        chosen = copy_built(built[..])
+    } else {
+        eprintln("andlang-build: Cargo built {built.len()} binaries; name one with `--bin`")
+        return 2
+    }
+    // 4: publish, after everything succeeded.
+    const launch = launch_text(selected[..])
+    const current = "{managed}/current.launch"
+    if write_atomic_str(current.as_str(), "{current}.tmp{process.id()}".as_str(), launch.as_str()) is Err(e) {
+        eprintln("andlang-build: {e}")
+        return 2
+    }
+    prune_providers(providers.as_str(), keep[..])
+    // 5: each program gets a manifest of its own.
+    var status = 0
+    for b in chosen {
+        const mine = "{runs}/{process.id()}-{wall_ns()}.launch"
+        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), launch.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        eprintln("launch     {b.path}")
+        const ran = Command.new(b.path.as_str()).args(ca.args[..]).current_dir(program.as_str()).env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).status()
+        const _ = remove_file(mine.as_str())
+        match ran {
+            Ok(e) => {
+                if !e.success() {
+                    status = match e.code {
+                        Some(c) => c,
+                        None => 1,
+                    }
+                }
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {b.path}: {e}")
+                return 2
+            },
+        }
+        if status != 0 {
+            return status
+        }
+    }
+    status
+}
+
+fn by_name(a: (String, String), b: (String, String)) -> Ordering {
+    a.0.as_str().cmp(b.0.as_str())
+}
+
 fn cargo_shim() -> i32 {
     var vars = List[String].new()
     for name in ["CARGO_MANIFEST_DIR", "OUT_DIR", "TARGET", "HOST"] {
@@ -2664,6 +3093,21 @@ fn cargo_shim() -> i32 {
             eprintln("andlang-build: {m}")
             return 2
         },
+    }
+    println("cargo:rustc-check-cfg=cfg(andlang_managed)")
+    println("cargo:rerun-if-env-changed=ANDLANG_MANAGED")
+    // Managed mode (docs/design/cargo-andlang.md): `andlang cargo` builds
+    // the library as a provider chosen at launch, so nothing here depends
+    // on its sources, and no digest of them reaches Rust.
+    if env.get("ANDLANG_MANAGED") is Some(m) && m.as_str() == "1" {
+        const ident = "/// Empty in managed mode: the library is chosen when the program starts,\n/// and checked against `ANDLANG_INTERFACE` then.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"\";\n"
+        if fs.write_file("{out}/andlang_identity.rs".as_str(), ident) is Err(e) {
+            eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
+            return 2
+        }
+        println("cargo:rerun-if-changed={manifest}/andlang-interface.json")
+        println("cargo:rustc-cfg=andlang_managed")
+        return 0
     }
     const compiler = match env.get("ANDLANG_COMPILER") {
         Some(c) => c,
@@ -2746,7 +3190,7 @@ fn cargo_shim() -> i32 {
     }
     key_in.set("sources", take inputs)
     const key = archive_key(key_in.to_json().as_str())
-    const outcome = match shim_archive(mut st, key.as_str(), compiler.as_str(), "{manifest}/andlang".as_str(), release, archive.as_str(), iface.package.as_str(), out.as_str()) {
+    const outcome = match shim_archive(mut st, key.as_str(), compiler.as_str(), "{manifest}/andlang".as_str(), release, false, archive.as_str(), iface.package.as_str(), out.as_str()) {
         Ok(o) => o,
         Err((m, status)) => {
             eprintln("andlang-build: {m}")
@@ -3320,6 +3764,11 @@ fn main() {
     const args = env.args()
     if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
         process.exit(take_one(args[2..args.len()]))
+    }
+    // `andlang cargo run|test` takes its own arguments, and passes what
+    // follows `--` to the program.
+    if args.len() >= 2 && args[1].as_str() == "cargo" {
+        process.exit(cargo_command(args[2..args.len()]))
     }
     const o = match parse_options(args[..]) {
         Ok(o) => o,

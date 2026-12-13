@@ -1,5 +1,6 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
+import build.managed.{cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, executables, local_roots, state_text, read_state, State, Built}
 import build.cargo.{package_of}
 import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
@@ -540,4 +541,79 @@ fn structs_that_cannot_be_mirrored_spread_to_those_holding_them() {
     assert(ss[2].reason.as_str() == "its field `inner` names `Twice`, which the façade cannot mirror")
     assert(ss[3].reason.is_empty())
     assert(ss[4].reason.as_str() == "its field `y` names `Unknown`, which the façade cannot mirror")
+}
+
+fn strings(xs: [str]) -> List[String] {
+    var out = List[String].new()
+    for x in xs {
+        out.push(x.to_string())
+    }
+    out
+}
+
+@test
+fn andlang_cargo_reads_its_arguments_strictly() {
+    const a = parse_cargo_args(strings(["run", "--bin", "app", "--cargo", "--", "wait", "--cargo"][..])[..]).unwrap()
+    assert(a.sub.as_str() == "run" && a.force && a.bin is Some(b) && b.as_str() == "app" && a.args.len() == 2 && a.args[1].as_str() == "--cargo")
+    assert(parse_cargo_args(strings(["build"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["test", "--bin", "x"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--release"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "stray"][..])[..]).is_err())
+}
+
+@test
+fn the_managed_config_names_libraries_only() {
+    const libs = read_config("libraries = [\"../geom\", \"../calc\"]\n").unwrap()
+    assert(libs.len() == 2 && libs[1].as_str() == "../calc")
+    assert(read_config("libraries = []\n").is_err())
+    assert(read_config("libraries = [\"a\"]\nlibrary = [\"b\"]\n").is_err())
+    assert(read_config("libraries = [1]\n").is_err())
+    assert(read_config("").is_err())
+}
+
+@test
+fn a_launch_manifest_round_trips_and_refuses_what_it_does_not_know() {
+    var libs = List[Selected].new()
+    libs.push(Selected { name: "geom".to_string(), interface: "aa".to_string(), digest: "bb".to_string(), path: "/x/a b/andlang_geom-bb.dylib".to_string() })
+    const text = launch_text(libs[..])
+    assert(text.as_str() == "andlang-launch 1\nlibrary geom aa bb /x/a b/andlang_geom-bb.dylib\n")
+    const back = read_launch(text.as_str()).unwrap()
+    assert(back.len() == 1 && back[0].path.as_str() == "/x/a b/andlang_geom-bb.dylib" && back[0].digest.as_str() == "bb")
+    assert(read_launch("andlang-launch 2\n").is_err())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa\n").is_err())
+    assert(read_launch("").is_err())
+}
+
+@test
+fn provider_files_are_named_by_their_bytes() {
+    assert(provider_name("andlang_geom", "0123456789abcdef0123", "macos").as_str() == "andlang_geom-0123456789abcdef.dylib")
+    assert(provider_name("andlang_geom", "0123456789abcdef0123", "linux").as_str() == "andlang_geom-0123456789abcdef.so")
+}
+
+@test
+fn cargo_messages_give_the_programs_it_built() {
+    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const bins = executables(lines, false)
+    const tests = executables(lines, true)
+    assert(bins.len() == 1 && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
+    assert(tests.len() == 1 && tests[0].path.as_str() == "/t/debug/deps/app-1")
+    const roots = local_roots("{{\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
+    assert(roots.len() == 2 && roots[0].as_str() == "/w/app" && roots[1].as_str() == "/w/geom")
+}
+
+@test
+fn the_driver_state_round_trips_with_stamps_and_spaces() {
+    var built = List[Built].new()
+    built.push(Built { name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), stamp: "1-2-3".to_string() })
+    var roots = List[String].new()
+    roots.push("/w/my app".to_string())
+    const back = read_state(state_text(State { inputs: "abc".to_string(), roots, built }).as_str())
+    assert(back.inputs.as_str() == "abc" && back.roots.len() == 1 && back.built.len() == 1)
+    assert(back.built[0].path.as_str() == "/w/my app/target/debug/app" && back.built[0].stamp.as_str() == "1-2-3")
+}
+
+@test
+fn rustup_bookkeeping_does_not_count_as_a_cargo_input() {
+    assert(cargo_var("PATH") && cargo_var("CARGO") && cargo_var("RUSTFLAGS") && cargo_var("RUSTUP_TOOLCHAIN") && cargo_var("CARGO_HOME"))
+    assert(!cargo_var("RUST_RECURSION_COUNT") && !cargo_var("RUSTUP_TOOLCHAIN_SOURCE") && !cargo_var("HOME") && !cargo_var("ANDLANG_CACHE_DIR"))
 }

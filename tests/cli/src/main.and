@@ -1182,6 +1182,12 @@ fn main() {
     expect(mut failed, one_job.status == "exit status 0" && spans.len() >= 2 && overlaps == 0, "-j 1 over ANDLANG_JOBS=8: {spans.len()} compiles, {overlaps} overlapping")
 
     println("16. install and uninstall")
+    // `cargo andlang ARGS` reaches the managed loop: Cargo runs
+    // cargo-andlang with its own name first, and it runs `andlang cargo`.
+    var cav = List[(String, String)].new()
+    cav.push(("ANDLANG".to_string(), c.andlang.clone()))
+    const ca1 = run(c, "{c.prefix}/bin/cargo-andlang".as_str(), strs(["andlang", "test", "--bogus"][..])[..], s.as_str(), null, cav[..])
+    expect(mut failed, ca1.status == "exit status 2" && ca1.err.as_str().contains("andlang-build: `andlang cargo test` does not take `--bogus`"), "the installation has cargo-andlang, which hands `cargo andlang` to the managed loop in andlang-build")
     // Its own store, since this section collects it.
     var ienv = List[(String, String)].new()
     ienv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/install-store"))

@@ -2,6 +2,7 @@
 # Installs the toolchain into PREFIX (default: out/install):
 #
 #   PREFIX/bin/andlang                 the dispatcher (cmd/andlang)
+#   PREFIX/bin/cargo-andlang           `cargo andlang`, which runs `andlang cargo`
 #   PREFIX/lib/andlang/compiler        the compiler, built from the seed
 #   PREFIX/lib/andlang/compiler.rev    the compiler's source revision
 #   PREFIX/lib/andlang/andlang-build   the store-backed build tool
@@ -31,6 +32,7 @@ cp -R "$src/stage0/std" "$stage/lib/andlang/std"
 cp -R "$src/stage0/runtime" "$stage/lib/andlang/runtime"
 build "$root/cmd/andlang-build" "$stage/lib/andlang/andlang-build"
 build "$root/cmd/andlang" "$stage/bin/andlang"
+build "$root/cmd/cargo-andlang" "$stage/bin/cargo-andlang"
 
 mkdir -p "$(dirname "$prefix")"
 if [ -e "$prefix" ]; then

@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #52. `andlang` is the installed dispatcher
+as of andlang-build main after #53. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -80,6 +80,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
 | A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
+| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test`, `cargo andlang run`/`test` | done | cargo 16, cli 16 | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc. Debug only; macOS and Linux (`cargo-andlang.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation

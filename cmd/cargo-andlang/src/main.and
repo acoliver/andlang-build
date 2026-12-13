@@ -1,0 +1,28 @@
+// `cargo andlang ARGS`: Cargo runs this as `cargo-andlang andlang ARGS`,
+// and it runs `andlang cargo ARGS`, the managed edit loop
+// (docs/design/cargo-andlang.md). The work is all in andlang-build; this
+// only finds `andlang` the way a generated crate's build script does: the
+// ANDLANG variable, or `andlang` on PATH.
+import std.env
+import std.process
+import sys.proc.{Command}
+
+fn main() {
+    const args = env.args()
+    // Cargo passes the subcommand's own name first; run by hand, it may
+    // be absent.
+    const from: usize = if args.len() >= 2 && args[1].as_str() == "andlang" { 2 } else { 1 }
+    const andlang = match env.get("ANDLANG") {
+        Some(a) if !a.is_empty() => a,
+        _ => "andlang".to_string(),
+    }
+    var cmd = Command.new(andlang.as_str()).arg("cargo")
+    var k = from
+    while k < args.len() {
+        cmd = cmd.arg(args[k].as_str())
+        k += 1
+    }
+    const e = cmd.exec()
+    eprintln("cargo-andlang: cannot run `{andlang}`: {e}. Install the Andlang toolchain, or set ANDLANG to its `andlang`")
+    process.exit(2)
+}
