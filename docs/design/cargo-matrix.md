@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #51. `andlang` is the installed dispatcher
+as of andlang-build main after #59. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -38,7 +38,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Contract levels | `--contracts=all\|safety\|none` | done | variants | Andlang only |
 | `cargo check` | `andlang check` | done | cli 11 | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
 | `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2 | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
-| `--bin`, `--example`, `examples/` | none | not yet | | One program per package |
+| `--bin`, `--example`, `examples/` | `build --example NAME`, `build --examples`, `run --example NAME` | partial | cli 21, 21b | `examples/NAME.and` or `examples/NAME/main.and` with its modules, built as programs of their own that import the library (`targets.md`). One `src/main.and` per package, so no `--bin` |
 | `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
 | `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
 | `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5 | The lock records the package graph, without digests. Source edits do not change it |
@@ -58,11 +58,11 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
 | `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4 | `@test` functions in the entry module. A filter that matches nothing is an error |
-| Integration tests in `tests/` | none | not yet | | |
-| Doc tests | none | not yet | | |
+| Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
+| Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `ignore` and hidden lines; failures at their line and column (`doctests.md`). No `compile_fail` |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
-| `cargo bench` | none | not yet | | |
+| `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23 | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
 | `cargo doc` | none | not yet | | |
 
 ## Dependencies and the graph
@@ -79,7 +79,8 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo metadata` | `andlang metadata` | done | cli 4 | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
-| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15f | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with scalar and raw-pointer exports (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
+| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
+| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test`, `cargo andlang run`/`test` | done | cargo 16, cli 16 | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. macOS and Linux (`cargo-andlang.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation

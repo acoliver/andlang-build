@@ -8,6 +8,7 @@
 import std.fs
 import sys.proc.{Command, Exit}
 import self.launch.{status_of_new}
+import self.targets.{replaced}
 
 const PANIC_STATUS: i32 = 101
 const SHOULD_PANIC: str = " should_panic"
@@ -42,6 +43,15 @@ fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
 /// compiler (acoliver/andlang#40): a misspelled name must not pass by
 /// running nothing. `scratch` is a directory for captured output.
 pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
+    const (status, _) = run_some_tests(exe, filter, scratch, true, [][..])?
+    Ok(status)
+}
+
+/// `run_tests`, also giving how many tests the filter selected. With
+/// `must_match` false, a filter that selects none is not an error: the
+/// caller runs several test programs and judges them together. Each
+/// `(from, to)` in `shown` renames a path in a failing test's output.
+pub fn run_some_tests(exe: str, filter: str, scratch: str, must_match: bool, shown: [(String, String)]) -> Result[(i32, usize), String] {
     const listing = run(exe, None, scratch)?
     if !listing.exit.success() {
         // Its status and what it printed: without them the cause is lost.
@@ -57,9 +67,9 @@ pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
             selected.push(Listed { name: name.to_string(), should_panic: marked })
         }
     }
-    if selected.is_empty() && !filter.is_empty() {
+    if selected.is_empty() && !filter.is_empty() && must_match {
         eprintln("error: no test matches `{filter}`")
-        return Ok(1)
+        return Ok((1, 0))
     }
     const plural = if selected.len() == 1 { "" } else { "s" }
     println("running {selected.len()} test{plural}")
@@ -77,23 +87,26 @@ pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
         k += 1
     }
     for f in failed {
-        report_failure(selected[f.0], f.1)
+        report_failure(selected[f.0], f.1, shown)
     }
     const passed = selected.len() - failed.len()
     const verdict = if failed.is_empty() { "ok" } else { "FAILED" }
     println("\ntest result: {verdict}. {passed} passed; {failed.len()} failed; {total - selected.len()} filtered out")
-    Ok(if failed.is_empty() { 0 } else { 1 })
+    Ok((if failed.is_empty() { 0 } else { 1 }, selected.len()))
 }
 
-fn report_failure(t: Listed, r: Ran) {
+fn report_failure(t: Listed, r: Ran, shown: [(String, String)]) {
     println("\n---- {t.name} ----")
     if t.should_panic && r.exit.success() {
         println("note: the test was expected to panic, but it returned")
     } else if t.should_panic {
         println("note: the test was expected to panic, but it ended with {status_text(r.exit)}")
     }
-    print(r.stdout)
-    print(r.stderr)
+    var out = "{r.stdout}{r.stderr}"
+    for m in shown {
+        out = replaced(out.as_str(), m.0.as_str(), m.1.as_str())
+    }
+    print(out)
 }
 
 /// An exit status as Rust's `ExitStatus` shows it on Unix, as the

@@ -1,0 +1,5 @@
+import calc.{twice}
+
+fn main() {
+    println("twice 21 is {twice(21)}")
+}

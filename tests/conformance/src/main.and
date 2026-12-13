@@ -1,0 +1,432 @@
+// The CLI conformance records of acoliver/andlang#24 (docs/design/
+// conformance.md): each record in CASES is run against the installed
+// `andlang` in a fresh copy of its fixture, offline, with a store and HOME
+// of its own. Its status, output, the build records it wrote and every
+// file it changed are checked. Exits 1 if a record fails.
+//
+//   conformance PREFIX FIXTURES CASES
+
+import std.env
+import std.fs
+import std.process
+import sys.fs.{symlink_metadata, read_dir, remove_dir_all, read_link, read_bytes}
+import sys.proc.{Command}
+import sys.dirs.{canonical}
+import sha256.{digest, hex}
+import json.{Value, parse}
+import build.generate.{path_matches}
+
+struct Ctx {
+    prefix: String
+    fixtures: String
+    work: String
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap_or(String.new())
+}
+
+fn strings(v: Value, key: str) -> List[String] {
+    var out = List[String].new()
+    match v.get(key) {
+        Some(a) => {
+            for x in a.as_array().unwrap() {
+                out.push(x.as_str().unwrap().to_string())
+            }
+        },
+        None => {},
+    }
+    out
+}
+
+fn text(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// `s` with each `from` replaced by `to`.
+fn replace_all(s: str, from: str, to: str) -> String {
+    var out = String.new()
+    var rest = s
+    loop {
+        match rest.find(from) {
+            Some(at) => {
+                out.push_str(rest[0..at])
+                out.push_str(to)
+                rest = rest[at + from.len()..rest.len()]
+            },
+            None => {
+                out.push_str(rest)
+                return out
+            },
+        }
+    }
+}
+
+/// Every path under `dir`, relative to it, with what it is: `dir`, the
+/// target of a link, or the digest of a file's bytes.
+fn snapshot(dir: str, rel: str, mut out: Map[String, String]) {
+    const here = if rel.is_empty() { dir.to_string() } else { "{dir}/{rel}" }
+    var names = read_dir(here.as_str()).unwrap()
+    names.sort()
+    for name in names {
+        const r = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        const p = "{dir}/{r}"
+        const m = symlink_metadata(p.as_str()).unwrap()
+        if m.is_symlink() {
+            const to = match read_link(p.as_str()) {
+                Ok(t) => t,
+                Err(_) => "?".to_string(),
+            }
+            const _ = out.insert(r.clone(), "link {to}")
+        } else if m.is_dir() {
+            const _ = out.insert(r.clone(), "dir".to_string())
+            snapshot(dir, r.as_str(), mut out)
+        } else {
+            const bytes = read_bytes(p.as_str()).unwrap()
+            const _ = out.insert(r.clone(), hex(digest(bytes[..])[..]))
+        }
+    }
+}
+
+/// The paths added, changed or removed between two snapshots, sorted.
+fn differences(before: Map[String, String], after: Map[String, String]) -> List[String] {
+    var out = List[String].new()
+    for (k, v) in after {
+        match before.get(k) {
+            Some(b) => if b != v { out.push(k.clone()) },
+            None => out.push(k.clone()),
+        }
+    }
+    for (k, _) in before {
+        if after.get(k) is None {
+            out.push(k.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+fn parts_of(p: str) -> List[String] {
+    var out = List[String].new()
+    var start: usize = 0
+    var i: usize = 0
+    while i <= p.len() {
+        if i == p.len() || p.byte_at(i) == b'/' {
+            out.push(p[start..i].to_string())
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn matches(glob: str, path: str) -> bool {
+    const g = parts_of(glob)
+    const p = parts_of(path)
+    var gs = List[str].new()
+    for x in g {
+        gs.push(x.as_str())
+    }
+    var ps = List[str].new()
+    for x in p {
+        ps.push(x.as_str())
+    }
+    path_matches(gs[..], ps[..])
+}
+
+/// `MEMBER (PROFILE)` for a build record at `path`, or None if `path` is
+/// not one: `[MEMBER/]target/andl/PROFILE/build.json`.
+fn record_name(path: str) -> String? {
+    if !path.ends_with("/build.json") {
+        return None
+    }
+    // The last `target/andl/`: an example's or benchmark's package sits
+    // inside its package's own target directory.
+    var found: usize? = None
+    var i: usize = 0
+    while i + 12 <= path.len() {
+        if path[i..i + 12] == "target/andl/" {
+            found = Some(i)
+        }
+        i += 1
+    }
+    const at = match found {
+        Some(a) => a,
+        None => return None,
+    }
+    const profile = path[at + 12..path.len() - 11]
+    if profile.contains("/") {
+        return None
+    }
+    const member = if at == 0 { "." } else { path[0..at - 1] }
+    Some("{member} ({profile})")
+}
+
+/// What a build record says each kind of action did.
+fn outcomes(file: str) -> String {
+    const v = match parse(read(file).as_str()) {
+        Ok(v) => v,
+        Err(_) => return "unreadable".to_string(),
+    }
+    var kinds = List[String].new()
+    var seen = List[String].new()
+    const steps = v.get("steps").unwrap()
+    for s in steps.as_array().unwrap() {
+        const kind = text(s, "kind")
+        const outcome = text(s, "outcome")
+        var k: usize = 0
+        var found = false
+        while k < kinds.len() {
+            if kinds[k] == kind {
+                found = true
+                if seen[k] != outcome {
+                    seen[k] = "mixed".to_string()
+                }
+            }
+            k += 1
+        }
+        if !found {
+            kinds.push(take kind)
+            seen.push(take outcome)
+        }
+    }
+    var out = String.new()
+    var k: usize = 0
+    while k < kinds.len() {
+        if k > 0 {
+            out.push_str(", ")
+        }
+        out.push_str("{kinds[k]} {seen[k]}")
+        k += 1
+    }
+    out
+}
+
+fn command(c: Ctx, args: [String], cwd: str, home: str, store: str, out: str, err: str) -> Command {
+    var cmd = Command.new("{c.prefix}/bin/andlang".as_str())
+    var i: usize = 0
+    while i < args.len() {
+        cmd = cmd.arg(args[i].as_str())
+        i += 1
+    }
+    const closed = "http://127.0.0.1:9"
+    cmd.current_dir(cwd).env_clear()
+        .env("PATH", "{c.prefix}/bin:/usr/bin:/bin".as_str())
+        .env("HOME", home).env("XDG_CONFIG_HOME", "{home}/.config".as_str()).env("XDG_CACHE_HOME", "{home}/.cache".as_str())
+        .env("TMPDIR", c.work.as_str())
+        .env("ANDLANG_CACHE_DIR", store)
+        .env("http_proxy", closed).env("https_proxy", closed).env("HTTP_PROXY", closed).env("HTTPS_PROXY", closed).env("ALL_PROXY", closed)
+        .env("CARGO_NET_OFFLINE", "true").env("GIT_TERMINAL_PROMPT", "0")
+        .stdin_from("/dev/null").stdout_to(out).stderr_to(err)
+}
+
+/// `s` with `{TREE}` and `{STORE}` replaced.
+fn fill(s: str, tree: str, store: str) -> String {
+    replace_all(replace_all(s, "{{TREE}}", tree).as_str(), "{{STORE}}", store)
+}
+
+/// Runs one record; the reasons it failed, if any.
+fn run_case(c: Ctx, k: usize, case: Value) -> List[String] {
+    var why = List[String].new()
+    const dir = "{c.work}/case-{k}"
+    const tree = "{dir}/tree"
+    const home = "{dir}/home"
+    const store = "{dir}/store"
+    fs.create_dir_all(home.as_str()).unwrap()
+    const fixture = text(case, "fixture")
+    if fixture.is_empty() {
+        fs.create_dir_all(tree.as_str()).unwrap()
+    } else {
+        const cp = Command.new("/bin/cp").arg("-R").arg("{c.fixtures}/{fixture}".as_str()).arg(tree.as_str()).status().unwrap()
+        if !cp.success() {
+            why.push("cannot copy fixture `{fixture}`")
+            return why
+        }
+    }
+    const out = "{dir}/stdout"
+    const err = "{dir}/stderr"
+    const cwd_rel = text(case, "cwd")
+    const cwd = if cwd_rel.is_empty() || cwd_rel.as_str() == "." { tree.clone() } else { "{tree}/{cwd_rel}" }
+    const before_rel = text(case, "before_cwd")
+    const before_cwd = if before_rel.is_empty() || before_rel.as_str() == "." { tree.clone() } else { "{tree}/{before_rel}" }
+    const before_cases = case.get("before")
+    if before_cases is Some(list) {
+        for b in list.as_array().unwrap() {
+            var args = List[String].new()
+            for a in b.as_array().unwrap() {
+                args.push(fill(a.as_str().unwrap(), tree.as_str(), store.as_str()))
+            }
+            const e = match command(c, args[..], before_cwd.as_str(), home.as_str(), store.as_str(), out.as_str(), err.as_str()).status() {
+                Ok(e) => e,
+                Err(x) => {
+                    why.push("setup `{args[0]}` did not start in {before_cwd}: {x}")
+                    return why
+                },
+            }
+            if !e.success() {
+                why.push("setup `{args[0]}` ended with {e}: {read(err.as_str())}")
+                return why
+            }
+        }
+    }
+    var snap0 = Map[String, String].new()
+    snapshot(tree.as_str(), "", mut snap0)
+    var args = List[String].new()
+    for a in strings(case, "args") {
+        args.push(fill(a.as_str(), tree.as_str(), store.as_str()))
+    }
+    const e = match command(c, args[..], cwd.as_str(), home.as_str(), store.as_str(), out.as_str(), err.as_str()).status() {
+        Ok(e) => e,
+        Err(x) => {
+            why.push("`andlang` did not start in {cwd}: {x}")
+            return why
+        },
+    }
+    const so = read(out.as_str())
+    const se = read(err.as_str())
+    const status = match case.get("status") {
+        Some(s) => s.as_i64().unwrap() as! i32,
+        None => 0,
+    }
+    if e.code != Some(status) {
+        why.push("ended with {e}, not exit status {status}")
+    }
+    for want in strings(case, "stdout") {
+        if !so.as_str().contains(fill(want.as_str(), tree.as_str(), store.as_str()).as_str()) {
+            why.push("stdout lacks `{want}`")
+        }
+    }
+    for want in strings(case, "stderr") {
+        if !se.as_str().contains(fill(want.as_str(), tree.as_str(), store.as_str()).as_str()) {
+            why.push("stderr lacks `{want}`")
+        }
+    }
+    for bad in strings(case, "absent") {
+        const b = fill(bad.as_str(), tree.as_str(), store.as_str())
+        if so.as_str().contains(b.as_str()) || se.as_str().contains(b.as_str()) {
+            why.push("output has `{bad}`")
+        }
+    }
+    if case.get("stdout_is") is Some(exact) {
+        if so.as_str() != fill(exact.as_str().unwrap(), tree.as_str(), store.as_str()).as_str() {
+            why.push("stdout is not exactly as recorded".to_string())
+        }
+    }
+    if case.get("files") is Some(files) {
+        for m in files.as_object().unwrap() {
+            const body = read("{tree}/{m.key}".as_str())
+            for want in m.value.as_array().unwrap() {
+                const w = fill(want.as_str().unwrap(), tree.as_str(), store.as_str())
+                if !body.as_str().contains(w.as_str()) {
+                    why.push("{m.key} lacks `{w}`")
+                }
+            }
+        }
+    }
+    var snap1 = Map[String, String].new()
+    snapshot(tree.as_str(), "", mut snap1)
+    const changed = differences(snap0, snap1)
+    const allowed = strings(case, "changes")
+    for p in changed {
+        var ok = false
+        for g in allowed {
+            if matches(g.as_str(), p.as_str()) {
+                ok = true
+            }
+        }
+        if !ok {
+            why.push("changed `{p}`, which no glob in `changes` allows")
+        }
+    }
+    for must in strings(case, "changed") {
+        var found = false
+        for p in changed {
+            if p == must {
+                found = true
+            }
+        }
+        if !found {
+            why.push("did not change `{must}`")
+        }
+    }
+    // The packages it selected: the build records it wrote.
+    var written = Map[String, String].new()
+    for p in changed {
+        if record_name(p.as_str()) is Some(name) {
+            if snap1.get(p) is Some(_) {
+                written.insert(take name, outcomes("{tree}/{p}".as_str()))
+            }
+        }
+    }
+    var expected = Map[String, String].new()
+    if case.get("records") is Some(records) {
+        for m in records.as_object().unwrap() {
+            expected.insert(m.key.clone(), m.value.as_str().unwrap().to_string())
+        }
+    }
+    for (name, summary) in expected {
+        match written.get(name) {
+            Some(got) => if got != summary { why.push("record {name}: `{got}`, not `{summary}`") },
+            None => why.push("wrote no build record for {name}"),
+        }
+    }
+    for (name, got) in written {
+        if expected.get(name) is None {
+            why.push("also wrote a build record for {name} (`{got}`), so it selected a package the record does not name")
+        }
+    }
+    if !why.is_empty() {
+        why.push("stdout:\n{so}stderr:\n{se}")
+    }
+    why
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 4 {
+        eprintln("usage: conformance PREFIX FIXTURES CASES")
+        process.exit(2)
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{tmp}/andlang-conformance-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all(work.as_str()).unwrap()
+    const real = canonical(work.as_str()).unwrap()
+    const c = Ctx { prefix: args[1].clone(), fixtures: args[2].clone(), work: real }
+    const cases = parse(read(args[3].as_str()).as_str()).unwrap()
+    var failed: usize = 0
+    var row = String.new()
+    var k: usize = 0
+    for case in cases.as_array().unwrap() {
+        const r = text(case, "row")
+        if r != row {
+            println("{r}")
+            row = r
+        }
+        const why = run_case(c, k, case)
+        const name = text(case, "name")
+        if why.is_empty() {
+            println("  ok    {name}")
+        } else {
+            failed += 1
+            println("  FAIL  {name}")
+            for w in why {
+                println("        {w}")
+            }
+        }
+        k += 1
+    }
+    remove_dir_all(c.work.as_str()).unwrap()
+    if failed == 0 {
+        println("\nall {k} records met")
+    } else {
+        println("\n{failed} of {k} records failed")
+        process.exit(1)
+    }
+}

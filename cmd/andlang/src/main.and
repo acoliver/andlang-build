@@ -53,11 +53,11 @@ const COMPILER_COMMANDS: [str; 14] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 18] = ["cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics", "lint", "cargo-shim"]
+const OWN_COMMANDS: [str; 20] = ["bench", "cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics", "lint", "cargo-shim", "cargo"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.
-const VALUE_OPTIONS: [str; 9] = ["-o", "-p", "--package", "--path", "--rename", "--name", "-j", "--jobs", "--root"]
+const VALUE_OPTIONS: [str; 13] = ["-o", "-p", "--package", "--path", "--rename", "--name", "-j", "--jobs", "--root", "--example", "--test", "--bench", "--runs"]
 
 struct Layout {
     lib: String

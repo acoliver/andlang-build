@@ -133,6 +133,16 @@ fn plain(s: str) -> String {
     out
 }
 
+/// `text` with its one `from` replaced by `to`; a missing `from` is a
+/// mistake in the test.
+fn swap(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(a) => a,
+        None => panic("swap: `{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
 fn strs(items: [str]) -> List[String] {
     var out = List[String].new()
     for i in items {
@@ -641,8 +651,10 @@ fn main() {
         }
         expect(mut failed, r.out == g.out && r.status == "exit status 0", g.what.as_str())
     }
-    const no_dep = via(c, strs(["why", "nope"][..])[..], ws.as_str(), null)
-    expect(mut failed, no_dep.status == "exit status 1" && no_dep.err.as_str().contains("no selected package depends on `nope`"), "why for a package nothing depends on exits 1")
+    const no_dep = via(c, strs(["why", "legacy"][..])[..], ws.as_str(), null)
+    expect(mut failed, no_dep.status == "exit status 1" && no_dep.err.as_str().contains("no selected package depends on `legacy`"), "why for a package nothing selected depends on exits 1 and says so")
+    const typo = via(c, strs(["why", "nope"][..])[..], ws.as_str(), null)
+    expect(mut failed, typo.status == "exit status 2" && typo.err.as_str().contains("there is no package or Rust dependency named `nope`"), "why for a name in no package's graph is an error, not an answer")
     const no_inv = via(c, strs(["tree", "-i", "nope"][..])[..], ws.as_str(), null)
     expect(mut failed, no_inv.status == "exit status 2", "tree -i for a package not in the graph exits 2")
 
@@ -1182,6 +1194,12 @@ fn main() {
     expect(mut failed, one_job.status == "exit status 0" && spans.len() >= 2 && overlaps == 0, "-j 1 over ANDLANG_JOBS=8: {spans.len()} compiles, {overlaps} overlapping")
 
     println("16. install and uninstall")
+    // `cargo andlang ARGS` reaches the managed loop: Cargo runs
+    // cargo-andlang with its own name first, and it runs `andlang cargo`.
+    var cav = List[(String, String)].new()
+    cav.push(("ANDLANG".to_string(), c.andlang.clone()))
+    const ca1 = run(c, "{c.prefix}/bin/cargo-andlang".as_str(), strs(["andlang", "test", "--bogus"][..])[..], s.as_str(), null, cav[..])
+    expect(mut failed, ca1.status == "exit status 2" && ca1.err.as_str().contains("andlang-build: `andlang cargo test` does not take `--bogus`"), "the installation has cargo-andlang, which hands `cargo andlang` to the managed loop in andlang-build")
     // Its own store, since this section collects it.
     var ienv = List[(String, String)].new()
     ienv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/install-store"))
@@ -1495,7 +1513,8 @@ fn main() {
         write("{app}/src/main.and".as_str(), code)
         write("{fake}/ast-grep".as_str(), "#!/bin/sh\n\"{sg}\" \"$@\"\nstatus=$?\nif [ \"$1\" = scan ]; then echo '// edited meanwhile' >> \"{app}/src/main.and\"; fi\nexit $status\n".as_str())
         var stale_env = List[(String, String)].new()
-        stale_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store".to_string()))
+        // A store of its own, so the file is scanned rather than found there.
+        stale_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store-stale".to_string()))
         stale_env.push(("PATH".to_string(), "{fake}:/usr/bin:/bin".to_string()))
         const l10 = run(c, c.andlang.as_str(), strs(["lint", "--fix"][..])[..], app.as_str(), null, stale_env[..])
         expect(mut failed, l10.status == "exit status 1" && l10.err.as_str().contains("src/main.and changed after it was scanned; no fix applied to it") && fs.read_to_string("{app}/src/main.and".as_str()).unwrap() == "{code}// edited meanwhile\n", "a fix to a file edited after the scan is refused, and the edit is kept")
@@ -1558,7 +1577,213 @@ fn main() {
             }
         }
         expect(mut failed, g1.status == "exit status 0" && g2.status == "exit status 0" && g3.status == "exit status 0" && changed.out == from_full && changed.out.as_str().contains("src/other.and:2:5: warning[andlang.compare-to-false]") && changed.out.as_str().contains("src/other.and:2:19: warning[andlang.compare-to-true]") && !changed.out.as_str().contains("src/main.and") && changed.err.as_str().contains("in 1 files"), "--changed checks the changed file only, with the same findings the full run gives for it")
+        // Rule levels in andlang-lint.toml: the root's, then a member's.
+        const lw = "{lt}/levels"
+        fs.create_dir_all("{lw}/a/src".as_str()).unwrap()
+        fs.create_dir_all("{lw}/b/src".as_str()).unwrap()
+        write("{lw}/andlang.toml".as_str(), "[workspace]\nmembers = [\"a\", \"b\"]\n")
+        for m in ["a", "b"] {
+            write("{lw}/{m}/andlang.toml".as_str(), "[package]\nname = \"{m}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n".as_str())
+            write("{lw}/{m}/src/main.and".as_str(), "fn f(x: bool) -> bool {{\n    x == true || x == false\n}}\n\nfn main() {{}}\n")
+        }
+        const v0 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        write("{lw}/andlang-lint.toml".as_str(), "[metrics]\nparams = 5\n\n[lint.rules]\n\"andlang.compare-to-true\" = \"off\"\n\"andlang.compare-to-false\" = \"error\"\n")
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-true\" = \"hint\"\n")
+        const v1 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, v0.status == "exit status 1" && v0.out.as_str().contains("a/src/main.and:2:5: warning[andlang.compare-to-true]") && v1.status == "exit status 1" && !v1.out.as_str().contains("a/src/main.and:2:5:") && v1.out.as_str().contains("a/src/main.and:2:18: error[andlang.compare-to-false]") && v1.out.as_str().contains("b/src/main.and:2:5: hint[andlang.compare-to-true]") && v1.out.as_str().contains("b/src/main.and:2:18: error[andlang.compare-to-false]"), "andlang-lint.toml turns a shipped rule off or changes its level, and a member's file overrides the root's rule by rule")
+        const v2 = run(c, c.andlang.as_str(), strs(["lint", "--fix", "-p", "a"][..])[..], lw.as_str(), null, lenv[..])
+        const a_after = fs.read_to_string("{lw}/a/src/main.and".as_str()).unwrap()
+        expect(mut failed, a_after.as_str().contains("x == true ||") && !a_after.as_str().contains("x == false") && v2.err.as_str().contains("lint       1 fixes applied"), "--fix leaves the findings of a rule turned off alone")
+        const m1 = run(c, c.andlang.as_str(), strs(["metrics", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, m1.status == "exit status 0", "metrics reads the same file, past its [lint] table")
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-ture\" = \"off\"\n")
+        const v3 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-true\" = \"quiet\"\n")
+        const v4 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, v3.status == "exit status 2" && v3.err.as_str().contains("b/andlang-lint.toml: `lint.rules` names `andlang.compare-to-ture`, which is not a rule") && v4.status == "exit status 2" && v4.err.as_str().contains("`andlang.compare-to-true` is set to `quiet`; the levels are off, hint, info, warning and error"), "a misspelled rule or level is an error naming the file, not silently ignored")
+        // Kept results: each file's findings and measurements are kept in
+        // the store; levels and budgets are applied afterwards.
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-true\" = \"hint\"\n")
+        const sg_log = "{s}/sg.log"
+        // Logs each command; with the flag file present, it also edits a
+        // file just after a scan, as an editor saving midway would. One
+        // script throughout, since ast-grep's identity is in the key.
+        const edit_flag = "{s}/edit-after-scan"
+        const logging = "#!/bin/sh\necho \"$1\" >> \"{sg_log}\"\n\"{sg}\" \"$@\"\nstatus=$?\nif [ \"$1\" = scan ] && [ -e \"{edit_flag}\" ]; then echo '// edited meanwhile' >> \"{lw}/a/src/main.and\"; fi\nexit $status\n"
+        write("{fake}/ast-grep".as_str(), logging.as_str())
+        var kenv = List[(String, String)].new()
+        kenv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/kept-store".to_string()))
+        kenv.push(("PATH".to_string(), "{fake}:/usr/bin:/bin".to_string()))
+        write(sg_log.as_str(), "")
+        const k1 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        const scans1 = fs.read_to_string(sg_log.as_str()).unwrap()
+        write(sg_log.as_str(), "")
+        const k2 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        const scans2 = fs.read_to_string(sg_log.as_str()).unwrap()
+        expect(mut failed, k1.err.as_str().contains("lint       2 files: 0 from the store, 2 scanned") && scans1.as_str().contains("scan\n") && k2.err.as_str().contains("lint       2 files: 2 from the store, 0 scanned") && !scans2.as_str().contains("scan\n") && k2.out == k1.out && k2.status == k1.status, "a repeat takes every file's findings from the store, runs no scan, and prints the same")
+        write("{lw}/a/src/main.and".as_str(), "fn f(x: bool) -> bool {{\n    x == true || x == false\n}}\n\n// edited\nfn main() {{}}\n")
+        const k3 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        write("{lw}/andlang-lint.toml".as_str(), "[metrics]\nparams = 5\n\n[lint.rules]\n\"andlang.compare-to-true\" = \"off\"\n\"andlang.compare-to-false\" = \"warning\"\n")
+        const k4 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        expect(mut failed, k3.err.as_str().contains("lint       2 files: 1 from the store, 1 scanned") && k3.out.as_str().contains("a/src/main.and:2:18: error[andlang.compare-to-false]") && k4.err.as_str().contains("lint       2 files: 2 from the store, 0 scanned") && k4.out.as_str().contains("b/src/main.and:2:18: warning[andlang.compare-to-false]"), "an edited file alone is scanned again, and a change of level takes everything from the store")
+        fs.create_dir_all("{lw}/lint-rules".as_str()).unwrap()
+        write("{lw}/lint-rules/or.yml".as_str(), "id: project.or\nlanguage: andlang\nseverity: info\nmessage: an or\nrule:\n  pattern:\n    context: 'fn __() {{ $A || $B }}'\n    selector: binary_expression\n")
+        const k5 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        remove_dir_all("{lw}/lint-rules".as_str()).unwrap()
+        const k6 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        expect(mut failed, k5.err.as_str().contains("lint       2 files: 0 from the store, 2 scanned") && k5.out.as_str().contains("info[project.or]") && k6.err.as_str().contains("lint       2 files: 2 from the store, 0 scanned") && !k6.out.as_str().contains("project.or"), "adding a rule scans every file again, and removing it takes the earlier findings from the store")
+        // A file edited while it is scanned is not kept.
+        const before_edit = fs.read_to_string("{lw}/a/src/main.and".as_str()).unwrap()
+        write(edit_flag.as_str(), "")
+        var kenv2 = List[(String, String)].new()
+        kenv2.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/kept-store-2".to_string()))
+        kenv2.push(("PATH".to_string(), "{fake}:/usr/bin:/bin".to_string()))
+        const k7 = run(c, c.andlang.as_str(), strs(["lint", "-p", "a"][..])[..], lw.as_str(), null, kenv2[..])
+        fs.remove_file(edit_flag.as_str()).unwrap()
+        const edited = fs.read_to_string("{lw}/a/src/main.and".as_str()).unwrap()
+        write("{lw}/a/src/main.and".as_str(), before_edit.as_str())
+        const k8 = run(c, c.andlang.as_str(), strs(["lint", "-p", "a"][..])[..], lw.as_str(), null, kenv2[..])
+        expect(mut failed, k7.err.as_str().contains("1 scanned") && edited.as_str().ends_with("// edited meanwhile\n") && k8.err.as_str().contains("lint       1 files: 0 from the store, 1 scanned"), "the findings of a file that changed while it was scanned are not kept")
+        // Measurements: kept per file, with budgets applied afterwards,
+        // and a file that does not parse is reported from the store too.
+        const n1 = run(c, c.andlang.as_str(), strs(["metrics", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        write("{lw}/andlang-lint.toml".as_str(), "[metrics]\nlength = 1\n")
+        const n2 = run(c, c.andlang.as_str(), strs(["metrics", "--workspace"][..])[..], lw.as_str(), null, kenv[..])
+        expect(mut failed, n1.status == "exit status 0" && n1.err.as_str().contains("metrics    2 files: 0 from the store, 2 parsed") && n2.err.as_str().contains("metrics    2 files: 2 from the store, 0 parsed") && n2.status == "exit status 1" && n2.out.as_str().contains("over: length"), "metrics keeps each file's measurements, and a budget change takes them all from the store")
+        write("{lw}/a/src/bad.and".as_str(), "fn (\n")
+        const n3 = run(c, c.andlang.as_str(), strs(["metrics", "-p", "a"][..])[..], lw.as_str(), null, kenv[..])
+        const n4 = run(c, c.andlang.as_str(), strs(["metrics", "-p", "a"][..])[..], lw.as_str(), null, kenv[..])
+        fs.remove_file("{lw}/a/src/bad.and".as_str()).unwrap()
+        expect(mut failed, n3.status == "exit status 1" && n3.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.status == "exit status 1" && n4.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.err.as_str().contains("metrics    2 files: 2 from the store, 0 parsed"), "a file that does not parse is reported again from the store, without parsing it")
     }
+
+    println("21. examples and integration tests")
+    const xt = "{s}/targets"
+    fs.create_dir_all(xt.as_str()).unwrap()
+    const _ = via(c, strs(["new", "--lib", "shapes"][..])[..], xt.as_str(), null)
+    const shapes = "{xt}/shapes"
+    write("{shapes}/src/lib.and".as_str(), "pub fn area(w: i32, h: i32) -> i32 {{\n    w * h\n}}\n\n@test\nfn unit_area() {{\n    assert_eq(area(2, 3), 6)\n}}\n")
+    fs.create_dir_all("{shapes}/examples".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/tests".as_str()).unwrap()
+    write("{shapes}/examples/square.and".as_str(), "import std.env\nimport shapes.{{area}}\n\nfn main() {{\n    const args = env.args()\n    println(\"square {{area(4, 4)}} args {{args.len()}}\")\n}}\n")
+    const geometry = "import shapes.{{area}}\n\n@test\nfn wide() {{\n    assert_eq(area(5, 1), 5)\n}}\n\n@test\nfn tall() {{\n    assert_eq(area(1, 7), 7)\n}}\n"
+    write("{shapes}/tests/geometry.and".as_str(), geometry)
+    var xenv = List[(String, String)].new()
+    xenv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/targets-store".to_string()))
+    const x1 = run(c, c.andlang.as_str(), strs(["run", "--example", "square", "--", "a", "b"][..])[..], shapes.as_str(), null, xenv[..])
+    const made_manifest = fs.read_to_string("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap_or(String.new())
+    expect(mut failed, x1.status == "exit status 0" && x1.out == "square 16 args 3\n" && made_manifest.as_str().contains("edition = \"2027\"") && made_manifest.as_str().contains("shapes = {{ path = "), "run --example builds the example as a program of its own, importing its library, and passes the arguments")
+    const manifest_time = metadata("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap().modified_ns
+    const x2 = run(c, c.andlang.as_str(), strs(["build", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x2.status == "exit status 0" && x2.err.as_str().contains("emit-c     hit") && x2.err.as_str().contains("link       hit") && metadata("{shapes}/target/andl/examples/square/andlang.toml".as_str()).unwrap().modified_ns == manifest_time, "building it again takes everything from the store, and its manifest is not rewritten")
+    const x3 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x3.status == "exit status 0" && x3.out.as_str().contains("test unit_area ... ok") && x3.out.as_str().contains("test tall ... ok") && x3.out.as_str().contains("test wide ... ok") && x3.err.as_str().contains("tests      shapes: tests/geometry.and") && x3.err.as_str().contains("example    shapes: examples/square.and"), "test runs the library's own tests, then each integration test, then builds the examples")
+    const x4 = run(c, c.andlang.as_str(), strs(["test", "--test", "geometry", "--", "tall"][..])[..], shapes.as_str(), null, xenv[..])
+    const x5 = run(c, c.andlang.as_str(), strs(["test", "--", "unit_area"][..])[..], shapes.as_str(), null, xenv[..])
+    const x6 = run(c, c.andlang.as_str(), strs(["test", "--", "no_such_test"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x4.status == "exit status 0" && x4.out.as_str().contains("test tall ... ok") && !x4.out.as_str().contains("unit_area") && x4.out.as_str().contains("1 filtered out") && x5.status == "exit status 0" && x5.out.as_str().contains("test unit_area ... ok") && x6.status == "exit status 1" && x6.err.as_str().contains("error: no test matches `no_such_test`"), "--test runs one integration test, and a filter need match in only one test program, but in one")
+    // Failures name the file, not the package written around it.
+    write("{shapes}/tests/geometry.and".as_str(), "import shapes.{{area}}\n\n@test\nfn tall() {{\n    assert_eq(area(1, 7), 8)\n}}\n")
+    const x7 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/tests/geometry.and".as_str(), geometry)
+    write("{shapes}/examples/broken.and".as_str(), "fn main() {{\n    const x: i32 = true\n}}\n")
+    const x8 = run(c, c.andlang.as_str(), strs(["test"][..])[..], shapes.as_str(), null, xenv[..])
+    const x9 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/broken.and".as_str()).unwrap()
+    expect(mut failed, x7.status == "exit status 1" && x7.out.as_str().contains("at tests/geometry.and:5:5") && !x7.out.as_str().contains("src/main.and"), "a failing integration test is reported at its own file and line")
+    expect(mut failed, x8.status != "exit status 0" && x8.err.as_str().contains("examples/broken.and:2:20: error[E0401]") && !x8.err.as_str().contains("src/main.and") && x9.status != "exit status 0" && x9.err.as_str().contains("examples/broken.and:2:20:"), "an example that does not compile fails test and build --examples, at its own file and line")
+    // Names that cannot name a program, and names that are not there.
+    write("{shapes}/examples/Bad-Name.and".as_str(), "fn main() {{}}\n")
+    const x10 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/Bad-Name.and".as_str()).unwrap()
+    const x11 = run(c, c.andlang.as_str(), strs(["run", "--example", "circle"][..])[..], shapes.as_str(), null, xenv[..])
+    const x12 = run(c, c.andlang.as_str(), strs(["test", "--test", "circle"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a program in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
+
+    println("22. doc tests")
+    // tests/cli/fixtures/doctests: a library whose doc comments hold a
+    // block of each kind, a `text` block, and blocks inside a multi-line
+    // string and a block comment, which are not doc comments.
+    const dl = "{s}/doctests"
+    const dlib = "{dl}/src/lib.and"
+    const good_lib = fs.read_to_string(dlib.as_str()).unwrap()
+    var denv = List[(String, String)].new()
+    denv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/doctests-store".to_string()))
+    const d1 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, d1.status == "exit status 0" && d1.out.as_str().contains("running 5 doc tests\ntest src/lib.and:3 ... ok\ntest src/lib.and:10 ... ok\ntest src/lib.and:25 ... ok\ntest src/lib.and:30 ... ignored\ntest src/lib.and:34 ... ok\n") && d1.out.as_str().contains("test result: ok. 4 passed; 0 failed; 1 ignored; 0 filtered out"), "test runs each code block in the doc comments, by mode, and skips other languages, strings and block comments")
+    const hidden = fs.read_to_string("{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and".as_str()).unwrap_or(String.new())
+    const prog = "{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and"
+    const prog_time = match metadata(prog.as_str()) {
+        Ok(m) => m.modified_ns,
+        Err(_) => 0,
+    }
+    const d2 = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, hidden.as_str().contains("fn main() {{\nconst setup = 2\nassert_eq(twice(setup), 4)\n}}") && hidden.as_str().starts_with("import calc.{{twice}}\n") && d2.status == "exit status 0" && !d2.err.as_str().contains("its own") && !d2.err.as_str().contains("emit-c     built") && d2.err.as_str().contains("emit-c     hit") && prog_time != 0 && metadata(prog.as_str()).unwrap().modified_ns == prog_time, "a block without main becomes its body, hidden lines included; --doc runs only doc tests, from the store, without rewriting them")
+    const d3 = run(c, c.andlang.as_str(), strs(["test", "--doc", "--", "lib.and:10"][..])[..], dl.as_str(), null, denv[..])
+    const d4 = run(c, c.andlang.as_str(), strs(["test", "--", "lib.and:99"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, d3.status == "exit status 0" && d3.out.as_str().contains("running 1 doc test\n") && d3.out.as_str().contains("4 filtered out") && d4.status == "exit status 1" && d4.err.as_str().contains("error: no test matches `lib.and:99`"), "a filter selects doc tests by file and line, and one that selects nothing fails")
+    // Each kind of failure, at its place in the source file.
+    var broken = swap(good_lib.as_str(), "/// assert_eq(twice(setup), 4)", "/// println(\"before\")\n/// assert_eq(twice(setup), 5)")
+    broken = swap(broken.as_str(), "//! assert_eq(twice(3), 6)", "//! const n: i32 = true")
+    broken = swap(broken.as_str(), "/// assert_eq(half(4), 3)", "/// assert_eq(half(4), 2)")
+    write(dlib.as_str(), broken.as_str())
+    const d5 = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d5.status == "exit status 1" && d5.err.as_str().contains("src/lib.and:5:20: error[E0401]") && !d5.err.as_str().contains("src/main.and") && d5.out.as_str().contains("---- src/lib.and:10 ----\nbefore\npanic: assertion failed: `twice(setup) == 5`: left is 4, right is 5\n  at src/lib.and:14:5") && d5.out.as_str().contains("---- src/lib.and:26 ----\nnote: the test was expected to panic, but it returned") && d5.out.as_str().contains("1 passed; 3 failed; 1 ignored"), "a block that does not compile, one that panics and a should_panic one that returns each fail, at their line and column in the source")
+    write(dlib.as_str(), swap(good_lib.as_str(), "/// }}\n/// ```\npub fn half", "/// }}\npub fn half").as_str())
+    const d6 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d6.status == "exit status 2" && d6.err.as_str().contains("src/lib.and:34: a code block in a doc comment has no closing ```"), "a code block with no closing fence is an error naming its line")
+
+    println("21b. examples and integration tests of several files")
+    fs.create_dir_all("{shapes}/examples/report".as_str()).unwrap()
+    write("{shapes}/examples/report/main.and".as_str(), "import self.fmt.{{line}}\n\nfn main() {{\n    println(line(3, 4))\n}}\n")
+    const fmt_good = "import shapes.{{area}}\n\npub fn line(w: i32, h: i32) -> String {{\n    \"area {{area(w, h)}}\"\n}}\n"
+    write("{shapes}/examples/report/fmt.and".as_str(), fmt_good)
+    const y1 = run(c, c.andlang.as_str(), strs(["run", "--example", "report"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, y1.status == "exit status 0" && y1.out == "area 12\n", "an example directory with main.and runs, with its own module and the library")
+    write("{shapes}/examples/report/fmt.and".as_str(), "import shapes.{{area}}\n\npub fn line(w: i32, h: i32) -> String {{\n    const bad: i32 = true\n    \"area {{area(w, h)}}\"\n}}\n")
+    const y2 = run(c, c.andlang.as_str(), strs(["build", "--example", "report"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/examples/report/fmt.and".as_str(), fmt_good)
+    expect(mut failed, y2.status != "exit status 0" && y2.err.as_str().contains("examples/report/fmt.and:4:22: error[E0401]") && !y2.err.as_str().contains(" src/fmt.and"), "an error in one of its modules names that file in the example's directory")
+    // The same name, first one file and then a directory: the package
+    // written for it follows.
+    write("{shapes}/examples/square.and".as_str(), "fn main() {{\n    println(\"one file\")\n}}\n")
+    const y3 = run(c, c.andlang.as_str(), strs(["run", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/square.and".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/examples/square".as_str()).unwrap()
+    write("{shapes}/examples/square/main.and".as_str(), "fn main() {{\n    println(\"a directory\")\n}}\n")
+    const y4 = run(c, c.andlang.as_str(), strs(["run", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/examples/square.and".as_str(), "fn main() {{}}\n")
+    const y5 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/square.and".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/examples/empty".as_str()).unwrap()
+    const y6 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    remove_dir_all("{shapes}/examples/empty".as_str()).unwrap()
+    expect(mut failed, y3.out == "one file\n" && y4.status == "exit status 0" && y4.out == "a directory\n" && y5.status == "exit status 2" && y5.err.as_str().contains("examples/square.and and ") && y5.err.as_str().contains("are both programs named `square`") && y6.status == "exit status 2" && y6.err.as_str().contains("examples/empty/ has no main.and"), "a name can change from one file to a directory; a name used both ways, and a directory without main.and, are errors")
+    fs.create_dir_all("{shapes}/tests/suite".as_str()).unwrap()
+    write("{shapes}/tests/suite/main.and".as_str(), "import self.cases.{{expected}}\nimport shapes.{{area}}\n\n@test\nfn from_a_module() {{\n    assert_eq(area(2, 2), expected())\n}}\n")
+    write("{shapes}/tests/suite/cases.and".as_str(), "pub fn expected() -> i32 {{\n    5\n}}\n")
+    const y7 = run(c, c.andlang.as_str(), strs(["test", "--test", "suite"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/tests/suite/cases.and".as_str(), "pub fn expected() -> i32 {{\n    4\n}}\n")
+    const y8 = run(c, c.andlang.as_str(), strs(["test", "--test", "suite"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, y7.status == "exit status 1" && y7.out.as_str().contains("at tests/suite/main.and:6:5") && y8.status == "exit status 0" && y8.out.as_str().contains("test from_a_module ... ok"), "an integration test directory runs with its modules, and a failure names its file there")
+
+    println("23. bench")
+    fs.create_dir_all("{shapes}/benches".as_str()).unwrap()
+    write("{shapes}/benches/areas.and".as_str(), "import std.env\nimport shapes.{{area}}\n\nfn main() {{\n    var total: i64 = 0\n    var i: i32 = 0\n    while i < 1000 {{\n        total += area(i, 2) as i64\n        i += 1\n    }}\n    println(\"total {{total}} args {{env.args().len()}}\")\n}}\n")
+    const z1 = run(c, c.andlang.as_str(), strs(["bench", "--runs", "3", "--", "a"][..])[..], shapes.as_str(), null, xenv[..])
+    const timing = z1.out.as_str().contains("areas  3 runs  min ") && z1.out.as_str().contains("  median ") && z1.out.as_str().contains("  load ")
+    expect(mut failed, z1.status == "exit status 0" && z1.out.as_str().starts_with("total 999000 args 2\n") && timing && metadata("{shapes}/target/andl/benches/areas/target/andl/release".as_str()).is_ok() && metadata("{shapes}/target/andl/benches/areas/target/andl/debug".as_str()).is_err(), "bench builds each benchmark in release mode, passes the arguments, prints what it printed once, and then its times and the load")
+    const z2 = run(c, c.andlang.as_str(), strs(["bench", "--bench", "areas", "--runs", "1"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, z2.status == "exit status 0" && z2.err.as_str().contains("emit-c     hit") && z2.err.as_str().contains("link       hit") && z2.out.as_str().contains("areas  1 run  min "), "--bench selects one, and a repeat takes its build from the store")
+    write("{shapes}/benches/fails.and".as_str(), "fn main() {{\n    println(\"about to fail\")\n    assert_eq(1, 2)\n}}\n")
+    const z3 = run(c, c.andlang.as_str(), strs(["bench", "--bench", "fails"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/benches/fails.and".as_str()).unwrap()
+    const z4 = run(c, c.andlang.as_str(), strs(["bench", "--bench", "nope"][..])[..], shapes.as_str(), null, xenv[..])
+    const z5 = run(c, c.andlang.as_str(), strs(["bench", "--runs", "0"][..])[..], shapes.as_str(), null, xenv[..])
+    const z6 = run(c, c.andlang.as_str(), strs(["bench", "--runs", "many"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, z3.status == "exit status 1" && z3.out.as_str().contains("about to fail\npanic: assertion failed") && z3.out.as_str().contains("at benches/fails.and:3:5") && z3.err.as_str().contains("benches/fails ended with exit status 101") && z4.status == "exit status 2" && z4.err.as_str().contains("no benchmark `nope`") && z5.status == "exit status 2" && z5.err.as_str().contains("`--runs` must be at least 1") && z6.status == "exit status 2" && z6.err.as_str().contains("`--runs` needs a number of runs, not `many`"), "a benchmark that fails stops bench with its output, at its own file; a missing name and a bad --runs are errors")
 
     if failed == 0 {
         println("\nall expectations met")

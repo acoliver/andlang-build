@@ -79,47 +79,127 @@ fn words(s: str) -> List[String] {
     out
 }
 
-/// The type node `t` as Rust writes it, if it is a scalar or a raw
-/// pointer to one, at any depth.
-fn type_at(nodes: [Node], t: usize) -> String? {
-    const k = nodes[t].kind.as_str()
-    if k == "tpath" && nodes[t].children.is_empty() {
-        const w = words(nodes[t].rest.as_str())
-        if w.len() >= 2 {
-            const name = before_at(w[1].as_str())
-            return if is_scalar(name.as_str()) { Some(name) } else { None }
+/// A type as the façade writes it in Rust.
+pub struct TypeRef {
+    pub rust: String
+    /// Every struct it names, at any depth, including inside a function
+    /// pointer's signature: each must be mirrored.
+    pub names: List[String]
+    /// The structs it holds by value at its top level.
+    pub direct: List[String]
+    /// Whether it holds a raw pointer at its top level.
+    pub has_ptr: bool
+}
+
+/// A `@repr(C)` struct of the library, which the façade may mirror.
+pub struct CStruct {
+    pub name: String
+    pub fields: List[(String, TypeRef)]
+    pub docs: List[String]
+    /// Why the façade cannot mirror it, or empty.
+    pub reason: String
+}
+
+fn is_scalar(t: str) -> bool {
+    for s in SCALARS {
+        if s == t {
+            return true
         }
-        return None
+    }
+    false
+}
+
+fn copy_type(t: TypeRef) -> TypeRef {
+    TypeRef { rust: t.rust.clone(), names: t.names.clone(), direct: t.direct.clone(), has_ptr: t.has_ptr }
+}
+
+fn has_word(ws: [String], w: str) -> bool {
+    for x in ws {
+        if x.as_str() == w {
+            return true
+        }
+    }
+    false
+}
+
+/// The type node `t` as Rust writes it, if the façade can: a scalar, a
+/// struct name, a raw pointer to either at any depth, or an
+/// `extern "C" fn` of such types.
+fn type_at(nodes: [Node], t: usize) -> TypeRef? {
+    const k = nodes[t].kind.as_str()
+    const w = words(nodes[t].rest.as_str())
+    if k == "tpath" && nodes[t].children.is_empty() {
+        if w.len() < 2 {
+            return None
+        }
+        const name = before_at(w[1].as_str())
+        if is_scalar(name.as_str()) {
+            return Some(TypeRef { rust: name, names: List.new(), direct: List.new(), has_ptr: false })
+        }
+        if name.as_str() == "char" || name.as_str().contains(".") {
+            return None
+        }
+        var names = List[String].new()
+        names.push(name.clone())
+        var direct = List[String].new()
+        direct.push(name.clone())
+        return Some(TypeRef { rust: rust_ident(name.as_str()), names, direct, has_ptr: false })
     }
     if k == "tptr" && nodes[t].children.len() == 1 {
-        const w = words(nodes[t].rest.as_str())
         const inner = type_at(nodes, nodes[t].children[0])?
         const is_mut = w.len() >= 2 && w[1].as_str() == "mut"
-        return Some(if is_mut { "*mut {inner}" } else { "*const {inner}" })
+        const rust = if is_mut { "*mut {inner.rust}" } else { "*const {inner.rust}" }
+        return Some(TypeRef { rust, names: inner.names.clone(), direct: List.new(), has_ptr: true })
+    }
+    if k == "tfn" && has_word(w[..], "extern_c") {
+        var args = List[String].new()
+        var names = List[String].new()
+        var ret = String.new()
+        for c in nodes[t].children {
+            const ck = nodes[c].kind.as_str()
+            if ck != "param" && ck != "ret" {
+                return None
+            }
+            const inner = type_of(nodes, c)?
+            for n in inner.names {
+                names.push(n.clone())
+            }
+            if ck == "ret" {
+                ret = " -> {inner.rust}"
+            } else {
+                args.push(inner.rust.clone())
+            }
+        }
+        const sep = ", "
+        return Some(TypeRef { rust: "extern \"C\" fn({args.join(sep)}){ret}", names, direct: List.new(), has_ptr: false })
     }
     None
 }
 
-/// The type a parameter or result node names, if the façade can take it.
-fn type_of(nodes: [Node], i: usize) -> String? {
+/// The type a parameter, result or field node names, if the façade can
+/// write it.
+fn type_of(nodes: [Node], i: usize) -> TypeRef? {
     for c in nodes[i].children {
         const k = nodes[c].kind.as_str()
-        if k == "tpath" || k == "tptr" {
+        if k == "tpath" || k == "tptr" || k == "tfn" {
             return type_at(nodes, c)
         }
     }
     None
 }
 
-/// The scalar a one-level pointer type points to, and whether it is
-/// `*mut`.
+/// The scalar or struct a one-level pointer type points to, and whether
+/// it is `*mut`.
 fn pointee(ty: str) -> (String, bool)? {
     const (inner, is_mut) = if ty.starts_with("*const ") { (ty[7..ty.len()], false) } else if ty.starts_with("*mut ") { (ty[5..ty.len()], true) } else { return None }
-    if is_scalar(inner) { Some((inner.to_string(), is_mut)) } else { None }
+    if inner.starts_with("*") || inner.contains(" ") || inner.contains("(") {
+        return None
+    }
+    Some((inner.to_string(), is_mut))
 }
 
-/// Marks each pointer to a scalar followed by its length as a slice. The
-/// length must be a `usize` named `len`, `count`, `NAME_len` or
+/// Marks each pointer to a scalar or struct followed by its length as a
+/// slice. The length must be a `usize` named `len`, `count`, `NAME_len` or
 /// `NAME_count`, where NAME is the pointer's name, so that a pointer
 /// beside an unrelated index or size is not taken for a slice.
 pub fn pair_slices(mut params: List[Param]) {
@@ -139,13 +219,342 @@ pub fn pair_slices(mut params: List[Param]) {
     }
 }
 
-fn is_scalar(t: str) -> bool {
-    for s in SCALARS {
-        if s == t {
+/// Where the item holding node `i` starts in the source.
+fn item_start(nodes: [Node], i: usize) -> usize {
+    match nodes[i].parent {
+        Some(p) => {
+            const pw = words(nodes[p].rest.as_str())
+            if pw.len() >= 2 && pw[1].as_str().find(":") is Some(at) { number(pw[1].as_str()[0..at]) } else { 0 }
+        },
+        None => 0,
+    }
+}
+
+/// The structs of one source file, from its `source` and parse.
+pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
+    var i: usize = 0
+    while i < nodes.len() {
+        if nodes[i].kind.as_str() != "struct" {
+            i += 1
+            continue
+        }
+        const w = words(nodes[i].rest.as_str())
+        const name = before_at(w[0].as_str())
+        var reason = String.new()
+        if !has_word(w[..], "repr_c") {
+            reason = "it is not @repr(C)".to_string()
+        } else if !has_word(w[..], "named") {
+            reason = "it does not have named fields".to_string()
+        }
+        var fields = List[(String, TypeRef)].new()
+        for c in nodes[i].children {
+            if nodes[c].kind.as_str() != "field" {
+                continue
+            }
+            const fw = words(nodes[c].rest.as_str())
+            const fname = before_at(fw[fw.len() - 1].as_str())
+            if fw[0].as_str() != "pub" && reason.is_empty() {
+                reason = "its field `{fname}` is private"
+            }
+            match type_of(nodes, c) {
+                Some(t) => fields.push((fname, t)),
+                None => if reason.is_empty() {
+                    reason = "its field `{fname}` has a type the façade cannot write"
+                },
+            }
+        }
+        out.push(CStruct { name, fields, docs: docs_above(source, item_start(nodes, i)), reason })
+        i += 1
+    }
+}
+
+/// Marks the structs that cannot be mirrored: those whose name is
+/// defined more than once, and those holding a struct that cannot be.
+pub fn settle_structs(mut structs: List[CStruct]) {
+    var i: usize = 0
+    while i < structs.len() {
+        var count = 0
+        for s in structs {
+            if s.name == structs[i].name {
+                count += 1
+            }
+        }
+        if count > 1 {
+            structs[i].reason = "its name is defined more than once in the library".to_string()
+        }
+        i += 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var k: usize = 0
+        while k < structs.len() {
+            if structs[k].reason.is_empty() {
+                var why = String.new()
+                for f in structs[k].fields {
+                    for n in f.1.names {
+                        if why.is_empty() && !mirrored(structs[..], n.as_str()) {
+                            why = "its field `{f.0}` names `{n}`, which the façade cannot mirror"
+                        }
+                    }
+                }
+                if !why.is_empty() {
+                    structs[k].reason = why
+                    changed = true
+                }
+            }
+            k += 1
+        }
+    }
+}
+
+fn mirrored(structs: [CStruct], name: str) -> bool {
+    for s in structs {
+        if s.name.as_str() == name && s.reason.is_empty() {
             return true
         }
     }
     false
+}
+
+/// Why `name` cannot be mirrored, as a clause after its name.
+fn unmirrored_reason(structs: [CStruct], name: str) -> String {
+    for s in structs {
+        if s.name.as_str() == name && !s.reason.is_empty() {
+            return ", which cannot be mirrored: {s.reason}"
+        }
+    }
+    ", which is not a struct of this library".to_string()
+}
+
+/// Whether the struct `name` holds a raw pointer, at any depth by value.
+fn struct_has_ptr(structs: [CStruct], name: str, depth: usize) -> bool {
+    if depth > 64 {
+        return true
+    }
+    for s in structs {
+        if s.name.as_str() == name {
+            for f in s.fields {
+                if f.1.has_ptr {
+                    return true
+                }
+                for d in f.1.direct {
+                    if struct_has_ptr(structs, d.as_str(), depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a value of type `t` carries a raw pointer.
+fn carries_ptr(structs: [CStruct], t: TypeRef) -> bool {
+    if t.has_ptr {
+        return true
+    }
+    for d in t.direct {
+        if struct_has_ptr(structs, d.as_str(), 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// The exports of one source file, from its `source` and the compiler's
+/// parse of it, with the library's settled `structs`.
+pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected: List[Export], mut skipped: List[Skipped]) {
+    var i: usize = 0
+    while i < nodes.len() {
+        if nodes[i].kind.as_str() != "fn" {
+            i += 1
+            continue
+        }
+        const w = words(nodes[i].rest.as_str())
+        var c_name = String.new()
+        for x in w {
+            if x.as_str().starts_with("export=") && !x.as_str().starts_with("export=-") {
+                c_name = before_at(x.as_str()[7..x.len()])
+            }
+        }
+        if c_name.is_empty() {
+            i += 1
+            continue
+        }
+        const name = before_at(w[0].as_str())
+        var params = List[Param].new()
+        var types = List[TypeRef].new()
+        var ret: TypeRef? = None
+        var reason = String.new()
+        for c in nodes[i].children {
+            const k = nodes[c].kind.as_str()
+            if k == "param" || k == "ret" {
+                const what = if k == "ret" { "its result" } else { "a parameter" }
+                match type_of(nodes, c) {
+                    Some(t) => {
+                        for n in t.names {
+                            if reason.is_empty() && !mirrored(structs, n.as_str()) {
+                                reason = "{what} uses `{n}`{unmirrored_reason(structs, n.as_str())}"
+                            }
+                        }
+                        if k == "ret" {
+                            ret = Some(t)
+                        } else {
+                            const pw = words(nodes[c].rest.as_str())
+                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t.rust.clone(), role: String.new() })
+                            types.push(take t)
+                        }
+                    },
+                    None => {
+                        if reason.is_empty() {
+                            reason = "{what} is not a scalar, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far"
+                        }
+                    },
+                }
+            } else if k == "self" {
+                reason = "it is a method".to_string()
+            }
+        }
+        if !reason.is_empty() {
+            skipped.push(Skipped { c_name, name, reason })
+            i += 1
+            continue
+        }
+        pair_slices(mut params)
+        var is_unsafe = false
+        if ret is Some(rt) && carries_ptr(structs, rt) {
+            is_unsafe = true
+        }
+        var k: usize = 0
+        while k < params.len() {
+            const role = params[k].role.as_str()
+            if role.is_empty() && carries_ptr(structs, types[k]) {
+                is_unsafe = true
+            }
+            if role == "slice" || role == "slice_mut" {
+                if pointee(params[k].ty.as_str()) is Some(pt) && struct_has_ptr(structs, pt.0.as_str(), 0) {
+                    is_unsafe = true
+                }
+            }
+            k += 1
+        }
+        const ret_rust = match ret {
+            Some(rt) => rt.rust.clone(),
+            None => String.new(),
+        }
+        projected.push(Export { c_name, name, params, ret: ret_rust, docs: docs_above(source, item_start(nodes, i)), is_unsafe })
+        i += 1
+    }
+}
+
+fn number(s: str) -> usize {
+    var n: usize = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            break
+        }
+        n = n * 10 + (b - 0x30) as usize
+    }
+    n
+}
+
+/// The structs the projected exports use, with those their fields use, in
+/// the order the library defines them.
+fn used_structs(structs: [CStruct], projected: [Export]) -> List[CStruct] {
+    var wanted = List[String].new()
+    for e in projected {
+        for p in e.params {
+            add_names(p.ty.as_str(), structs, mut wanted)
+        }
+        add_names(e.ret.as_str(), structs, mut wanted)
+    }
+    var grew = true
+    while grew {
+        grew = false
+        for s in structs {
+            if has_word(wanted[..], s.name.as_str()) && s.reason.is_empty() {
+                for f in s.fields {
+                    for n in f.1.names {
+                        if !has_word(wanted[..], n.as_str()) {
+                            wanted.push(n.clone())
+                            grew = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out = List[CStruct].new()
+    for s in structs {
+        if s.reason.is_empty() && has_word(wanted[..], s.name.as_str()) {
+            var fields = List[(String, TypeRef)].new()
+            for f in s.fields {
+                fields.push((f.0.clone(), copy_type(f.1)))
+            }
+            out.push(CStruct { name: s.name.clone(), fields, docs: s.docs.clone(), reason: String.new() })
+        }
+    }
+    out
+}
+
+/// Adds the mirrored struct names that occur as words in the Rust type
+/// `ty` to `wanted`.
+fn add_names(ty: str, structs: [CStruct], mut wanted: List[String]) {
+    var word = String.new()
+    for ch in "{ty} ".as_str().chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '#' {
+            word.push(ch)
+        } else {
+            if !word.is_empty() {
+                const plain = if word.as_str().starts_with("r#") { word.as_str()[2..word.len()].to_string() } else { word.clone() }
+                if mirrored(structs, plain.as_str()) && !has_word(wanted[..], plain.as_str()) {
+                    wanted.push(take plain)
+                }
+            }
+            word = String.new()
+        }
+    }
+}
+
+/// The exports of the package in `dir`, whose sources are `files`, using
+/// the compiler at `compiler` and a scratch file `dump`, and the structs
+/// the façade mirrors for them.
+pub fn find_exports(compiler: str, dir: str, files: [String], dump: str) -> Result[(List[Export], List[Skipped], List[CStruct]), String] {
+    var parsed = List[(String, List[Node])].new()
+    for f in files {
+        if !(f.as_str().starts_with("src/") && f.as_str().ends_with(".and")) {
+            continue
+        }
+        const path = "{dir}/{f}"
+        const ran = Command.new(compiler).arg("parse").arg(path.as_str()).stdout_to(dump).stderr_to("/dev/null").status()
+        match ran {
+            Ok(_) => {},
+            Err(e) => return Err("cannot run {compiler}: {e}"),
+        }
+        const source = match fs.read_to_string(path.as_str()) {
+            Ok(s) => s,
+            Err(e) => return Err("cannot read {path}: {e}"),
+        }
+        const out = fs.read_to_string(dump).unwrap_or(String.new())
+        const nodes = match read_dump(out.as_str()) {
+            Ok(n) => n,
+            Err(_) => return Err("{path} does not parse; `andlang check` says why"),
+        }
+        parsed.push((source, nodes))
+    }
+    var structs = List[CStruct].new()
+    for p in parsed {
+        structs_of(p.0.as_str(), p.1[..], mut structs)
+    }
+    settle_structs(mut structs)
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    for p in parsed {
+        exports_of(p.0.as_str(), p.1[..], structs[..], mut projected, mut skipped)
+    }
+    const used = used_structs(structs[..], projected[..])
+    Ok((projected, skipped, used))
 }
 
 /// The `///` lines just above byte `offset` of `source`.
@@ -175,116 +584,6 @@ fn docs_above(source: str, offset: usize) -> List[String] {
         j -= 1
     }
     docs
-}
-
-/// The exports of one source file, from its `source` and the compiler's
-/// parse of it.
-pub fn exports_of(source: str, nodes: [Node], mut projected: List[Export], mut skipped: List[Skipped]) {
-    var i: usize = 0
-    while i < nodes.len() {
-        if nodes[i].kind.as_str() != "fn" {
-            i += 1
-            continue
-        }
-        const w = words(nodes[i].rest.as_str())
-        var c_name = String.new()
-        for x in w {
-            if x.as_str().starts_with("export=") && !x.as_str().starts_with("export=-") {
-                c_name = before_at(x.as_str()[7..x.len()])
-            }
-        }
-        if c_name.is_empty() {
-            i += 1
-            continue
-        }
-        const name = before_at(w[0].as_str())
-        var params = List[Param].new()
-        var ret = String.new()
-        var reason = String.new()
-        for c in nodes[i].children {
-            const k = nodes[c].kind.as_str()
-            if k == "param" || k == "ret" {
-                match type_of(nodes, c) {
-                    Some(t) => {
-                        if k == "ret" {
-                            ret = t
-                        } else {
-                            const pw = words(nodes[c].rest.as_str())
-                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t, role: String.new() })
-                        }
-                    },
-                    None => {
-                        if reason.is_empty() {
-                            reason = if k == "ret" { "its result is not a scalar or a raw pointer".to_string() } else { "a parameter is not a scalar or a raw pointer".to_string() }
-                        }
-                    },
-                }
-            } else if k == "self" {
-                reason = "it is a method".to_string()
-            }
-        }
-        if !reason.is_empty() {
-            skipped.push(Skipped { c_name, name, reason: "{reason}; only scalars and raw pointers to them are projected so far" })
-            i += 1
-            continue
-        }
-        const item_start = match nodes[i].parent {
-            Some(p) => {
-                const pw = words(nodes[p].rest.as_str())
-                if pw.len() >= 2 && pw[1].as_str().find(":") is Some(at) { number(pw[1].as_str()[0..at]) } else { 0 }
-            },
-            None => 0,
-        }
-        pair_slices(mut params)
-        var is_unsafe = ret.as_str().starts_with("*")
-        for prm in params {
-            if prm.ty.as_str().starts_with("*") && prm.role.is_empty() {
-                is_unsafe = true
-            }
-        }
-        projected.push(Export { c_name, name, params, ret, docs: docs_above(source, item_start), is_unsafe })
-        i += 1
-    }
-}
-
-fn number(s: str) -> usize {
-    var n: usize = 0
-    for b in s.bytes() {
-        if b < 0x30 || b > 0x39 {
-            break
-        }
-        n = n * 10 + (b - 0x30) as usize
-    }
-    n
-}
-
-/// The exports of the package in `dir`, whose sources are `files`, using
-/// the compiler at `compiler` and a scratch file `dump`.
-pub fn find_exports(compiler: str, dir: str, files: [String], dump: str) -> Result[(List[Export], List[Skipped]), String] {
-    var projected = List[Export].new()
-    var skipped = List[Skipped].new()
-    for f in files {
-        if !(f.as_str().starts_with("src/") && f.as_str().ends_with(".and")) {
-            continue
-        }
-        const path = "{dir}/{f}"
-        const ran = Command.new(compiler).arg("parse").arg(path.as_str()).stdout_to(dump).stderr_to("/dev/null").status()
-        match ran {
-            Ok(_) => {},
-            Err(e) => return Err("cannot run {compiler}: {e}"),
-        }
-        const source = match fs.read_to_string(path.as_str()) {
-            Ok(s) => s,
-            Err(e) => return Err("cannot read {path}: {e}"),
-        }
-        const out = fs.read_to_string(dump).unwrap_or(String.new())
-        const nodes = match read_dump(out.as_str()) {
-            Ok(n) => n,
-            Err(_) => return Err("{path} does not parse; `andlang check` says why"),
-        }
-        exports_of(source.as_str(), nodes[..], mut projected, mut skipped)
-    }
-    Ok((projected, skipped))
 }
 
 /// The revision of the compiler at `compiler`, from the file beside it.
@@ -387,7 +686,7 @@ pub fn crate_name(package: str) -> String {
 /// The crate's files, as (path, contents), sorted by path, for the
 /// packages `parts`, with the compiler revision `rev`. `rust` are the
 /// crates.io crates their code calls, sorted by package.
-pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export], skipped: [Skipped]) -> Result[List[(String, String)], String] {
+pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export], skipped: [Skipped], structs: [CStruct]) -> Result[List[(String, String)], String] {
     ref p = parts[0].plan
     const lib = "andlang_{p.name}"
     var files = List[(String, String)].new()
@@ -427,7 +726,24 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         }
         rs.push_str("\n")
     }
-    rs.push_str("mod sys {{\n    extern \"C\" {{\n")
+    // The library's @repr(C) structs the exports use, with C layout.
+    for st in structs {
+        for d in st.docs {
+            rs.push_str(if d.is_empty() { "///\n".to_string() } else { "/// {d}\n" }.as_str())
+        }
+        rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())} {{\n")
+        for f in st.fields {
+            rs.push_str("    pub {rust_ident(f.0.as_str())}: {f.1.rust},\n")
+        }
+        rs.push_str("}}\n\n")
+    }
+    // The static mode links the archive; the managed mode calls through a
+    // table loaded at launch (docs/design/cargo-andlang.md).
+    rs.push_str("#[cfg(not(andlang_managed))]\nmod sys {{\n")
+    if !structs.is_empty() {
+        rs.push_str("    use super::*;\n\n")
+    }
+    rs.push_str("    extern \"C\" {{\n")
     for e in projected {
         var ps = List[String].new()
         for prm in e.params {
@@ -437,7 +753,8 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
         rs.push_str("        pub fn {e.c_name}({ps.join(sep)}){ret};\n")
     }
-    rs.push_str("    }}\n}}\n")
+    rs.push_str("    }}\n}}\n\n")
+    rs.push_str(managed_sys(p.name.as_str(), projected, !structs.is_empty()).as_str())
     for e in projected {
         rs.push_str("\n")
         for d in e.docs {
@@ -457,10 +774,10 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             }
             rs.push_str("/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `{e.name}` as they\n/// are, and must be valid for what it does with them.\n")
         }
-        const why = if e.is_unsafe { "the caller upholds the pointer contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are scalars passed by value" }
+        const why = if e.is_unsafe { "the caller upholds the pointer contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer" }
         rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
     }
-    rs.push_str("\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
+    rs.push_str("\n#[cfg(all(test, not(andlang_managed)))]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
     var k: usize = 0
     for e in projected {
         if k > 0 {
@@ -470,7 +787,6 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         k += 1
     }
     rs.push_str("];\n        assert!(exports.iter().all(|&address| address != 0));\n        assert_eq!(super::ANDLANG_LIBRARY_DIGEST.len(), 64);\n    }}\n}}\n")
-    files.push(("src/lib.rs".to_string(), rs))
     // The interface.
     var iface = Value.object()
     iface.set("version", Value.Int(1))
@@ -479,7 +795,7 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     iface.set("compiler", Value.str(rev))
     iface.set("protocol", Value.Int(1))
     iface.set("library", Value.str(lib.as_str()))
-    iface.set("abi", Value.str("C; scalars by value, raw pointers to them, and pointer-and-length pairs as slices"))
+    iface.set("abi", Value.str("C; scalars, @repr(C) structs and extern C function pointers by value, raw pointers to them, and pointer-and-length pairs as slices"))
     var carried = Value.array()
     var k_part: usize = 1
     while k_part < parts.len() {
@@ -535,11 +851,38 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         rust_v.push(take v)
     }
     iface.set("rust_dependencies", take rust_v)
-    files.push(("andlang-interface.json".to_string(), "{iface.to_json()}\n"))
+    var st_v = Value.array()
+    for st in structs {
+        var v = Value.object()
+        v.set("name", Value.str(st.name.as_str()))
+        var fv = Value.array()
+        for f in st.fields {
+            var one = Value.object()
+            one.set("name", Value.str(f.0.as_str()))
+            one.set("type", Value.str(f.1.rust.as_str()))
+            fv.push(take one)
+        }
+        v.set("fields", take fv)
+        st_v.push(take v)
+    }
+    iface.set("structs", take st_v)
+    const iface_text = "{iface.to_json()}\n"
+    // The interface ID: what a managed program was built for, which the
+    // loader checks the launch manifest against.
+    rs.push_str("\n/// The SHA-256 of `andlang-interface.json`, which a managed build checks\n/// its launch manifest against.\n#[doc(hidden)]\npub const ANDLANG_INTERFACE: &str = \"{hex(digest_str(iface_text.as_str())[..])}\";\n\n")
+    rs.push_str(managed_helper_rs().as_str())
+    files.push(("src/lib.rs".to_string(), rs))
+    files.push(("andlang-interface.json".to_string(), iface_text))
     // README.md: what it is, what it needs, what it offers.
     var readme = "# {p.name}\n\nRust bindings to the Andlang library `{p.name}` {p.version}, generated by\n`andlang package --for cargo`.\n\n## Building\n\nThis crate is built from the Andlang sources in `andlang/`. Its build\nscript runs `andlang cargo-shim` from an installed Andlang toolchain: the\n`andlang` on `PATH`, or the one the `ANDLANG` variable names. The toolchain\nmust have the compiler revision\n\n    {rev}\n\nNothing is downloaded. Only the host target is supported. A panic in the\nAndlang code ends the process.\n\n## Supported surface\n\n| Rust | C symbol |\n|---|---|\n"
     for e in projected {
         readme.push_str("| `{rust_signature(e)}` | `{e.c_name}` |\n")
+    }
+    if !structs.is_empty() {
+        readme.push_str("\nStructs, with C layout (`#[repr(C)]`), as the Andlang library defines them:\n\n")
+        for st in structs {
+            readme.push_str("- `{st.name}`\n")
+        }
     }
     if !skipped.is_empty() {
         readme.push_str("\nNot projected, though the library still exports the symbol:\n\n")
@@ -583,6 +926,68 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     files.push(("Cargo.toml".to_string(), cargo))
     files.sort_by(by_path)
     Ok(files)
+}
+
+/// The managed form of the `sys` module: the same unsafe functions, calling
+/// through a table of the library's exports, loaded once from the provider
+/// the launch manifest names.
+fn managed_sys(package: str, projected: [Export], has_structs: bool) -> String {
+    var rs = "#[cfg(andlang_managed)]\nmod sys {{\n".to_string()
+    if has_structs {
+        rs.push_str("    use super::*;\n")
+    }
+    rs.push_str("    use std::ffi::c_void;\n    use std::sync::OnceLock;\n\n    struct Table {{\n")
+    const sep = ", "
+    for e in projected {
+        rs.push_str("        {e.c_name}: {fn_type(e)},\n")
+    }
+    rs.push_str("    }}\n\n    static TABLE: OnceLock<Table> = OnceLock::new();\n\n    fn table() -> &'static Table {{\n        TABLE.get_or_init(|| {{\n            let lib = crate::andlang_managed::open({rust_str(package)}, crate::ANDLANG_INTERFACE);\n            // SAFETY: each symbol is the export of that name, with the C\n            // signature the interface records, in the provider whose\n            // digest and interface were checked.\n            unsafe {{\n                Table {{\n")
+    for e in projected {
+        rs.push_str("                    {e.c_name}: std::mem::transmute::<*mut c_void, {fn_type(e)}>(lib.symbol({rust_str(e.c_name.as_str())})),\n")
+    }
+    rs.push_str("                }}\n            }}\n        }})\n    }}\n")
+    for e in projected {
+        var ps = List[String].new()
+        var args = List[String].new()
+        for prm in e.params {
+            ps.push("{rust_ident(prm.name.as_str())}: {prm.ty}")
+            args.push(rust_ident(prm.name.as_str()))
+        }
+        const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
+        rs.push_str("\n    pub unsafe fn {e.c_name}({ps.join(sep)}){ret} {{\n        unsafe {{ (table().{e.c_name})({args.join(sep)}) }}\n    }}\n")
+    }
+    rs.push_str("}}\n")
+    rs
+}
+
+/// The C signature of `e` as a Rust function pointer type.
+fn fn_type(e: Export) -> String {
+    var ts = List[String].new()
+    for prm in e.params {
+        ts.push(prm.ty.clone())
+    }
+    const sep = ", "
+    const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
+    "unsafe extern \"C\" fn({ts.join(sep)}){ret}"
+}
+
+/// `s` as a Rust string literal.
+fn rust_str(s: str) -> String {
+    var out = "\"".to_string()
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out.push('"')
+    out
+}
+
+/// The loader the managed `sys` modules share, written into every crate so
+/// it needs no other one.
+fn managed_helper_rs() -> String {
+    "#[cfg(andlang_managed)]\n#[doc(hidden)]\nmod andlang_managed {{\n    //! Loads the Andlang library the launch manifest names, once, after\n    //! checking it is the one the driver built for this interface.\n    use std::ffi::{{c_char, c_int, c_void, CStr, CString}};\n\n    #[cfg_attr(target_os = \"linux\", link(name = \"dl\"))]\n    extern \"C\" {{\n        fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;\n        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;\n        fn dlerror() -> *const c_char;\n    }}\n\n    // RTLD_NOW, and RTLD_LOCAL where it is not the default.\n    #[cfg(target_os = \"macos\")]\n    const FLAGS: c_int = 0x2 | 0x4;\n    #[cfg(not(target_os = \"macos\"))]\n    const FLAGS: c_int = 0x2;\n\n    /// A loaded library. It is never closed.\n    pub struct Library {{\n        handle: *mut c_void,\n        path: String,\n    }}\n\n    fn refuse(message: String) -> ! {{\n        panic!(\"andlang: {{message}}\")\n    }}\n\n    /// The library `name` the launch manifest selects, checked against\n    /// `interface` and its recorded SHA-256 before it is loaded.\n    pub fn open(name: &str, interface: &str) -> Library {{\n        let manifest = std::env::var(\"ANDLANG_LAUNCH_MANIFEST\").unwrap_or_else(|_| {{\n            refuse(format!(\"this program was built with the Andlang library `{{name}}` in managed mode, where the library is chosen at launch; run it with `andlang cargo run` or `cargo andlang run`\"))\n        }});\n        let text = std::fs::read_to_string(&manifest)\n            .unwrap_or_else(|e| refuse(format!(\"cannot read the launch manifest {{manifest}}: {{e}}\")));\n        let mut lines = text.lines();\n        let first = lines.next().unwrap_or(\"\");\n        if first != \"andlang-launch 1\" {{\n            refuse(format!(\"the launch manifest {{manifest}} starts `{{first}}`, and this program reads `andlang-launch 1`\"));\n        }}\n        for line in lines {{\n            let mut parts = line.splitn(5, ' ');\n            if parts.next() != Some(\"library\") || parts.next() != Some(name) {{\n                continue;\n            }}\n            let (Some(got), Some(digest), Some(path)) = (parts.next(), parts.next(), parts.next()) else {{\n                refuse(format!(\"the launch manifest {{manifest}} has a malformed line for `{{name}}`\"));\n            }};\n            if got != interface {{\n                refuse(format!(\"the launch manifest {{manifest}} selects `{{name}}` with interface {{got}}, and this program was built for interface {{interface}}; run it through `andlang cargo`, which rebuilds what changed\"));\n            }}\n            let bytes = std::fs::read(path).unwrap_or_else(|e| refuse(format!(\"cannot read {{path}}: {{e}}\")));\n            let actual = sha256_hex(&bytes);\n            if actual != digest {{\n                refuse(format!(\"{{path}} has SHA-256 {{actual}}, and the launch manifest {{manifest}} expects {{digest}}; it is not loaded\"));\n            }}\n            let c = CString::new(path).unwrap_or_else(|_| refuse(format!(\"the path {{path}} contains NUL\")));\n            let handle = unsafe {{ dlopen(c.as_ptr(), FLAGS) }};\n            if handle.is_null() {{\n                refuse(format!(\"cannot load {{path}}: {{}}\", last_error()));\n            }}\n            return Library {{ handle, path: path.to_string() }};\n        }}\n        refuse(format!(\"the launch manifest {{manifest}} names no library `{{name}}`\"))\n    }}\n\n    impl Library {{\n        /// The address of the export `name`.\n        pub fn symbol(&self, name: &str) -> *mut c_void {{\n            let c = CString::new(name).unwrap_or_else(|_| refuse(format!(\"the symbol {{name}} contains NUL\")));\n            let p = unsafe {{ dlsym(self.handle, c.as_ptr()) }};\n            if p.is_null() {{\n                refuse(format!(\"{{}} does not export `{{name}}`\", self.path));\n            }}\n            p\n        }}\n    }}\n\n    fn last_error() -> String {{\n        let e = unsafe {{ dlerror() }};\n        if e.is_null() {{\n            \"no reason given\".to_string()\n        }} else {{\n            unsafe {{ CStr::from_ptr(e) }}.to_string_lossy().into_owned()\n        }}\n    }}\n\n    const K: [u32; 64] = [\n        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,\n    ];\n\n    /// SHA-256, so the check needs no other crate.\n    fn sha256_hex(data: &[u8]) -> String {{\n        let mut h: [u32; 8] = [\n            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,\n        ];\n        let mut msg = data.to_vec();\n        let bits = (data.len() as u64).wrapping_mul(8);\n        msg.push(0x80);\n        while msg.len() % 64 != 56 {{\n            msg.push(0);\n        }}\n        msg.extend_from_slice(&bits.to_be_bytes());\n        for block in msg.chunks(64) {{\n            let mut w = [0u32; 64];\n            for (i, word) in block.chunks(4).enumerate() {{\n                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);\n            }}\n            for i in 16..64 {{\n                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);\n                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);\n                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);\n            }}\n            let mut v = h;\n            for i in 0..64 {{\n                let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);\n                let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);\n                let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);\n                let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);\n                let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);\n                let t2 = s0.wrapping_add(maj);\n                v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];\n            }}\n            for (a, b) in h.iter_mut().zip(v) {{\n                *a = a.wrapping_add(b);\n            }}\n        }}\n        h.iter().map(|x| format!(\"{{x:08x}}\")).collect()\n    }}\n}}\n".to_string()
 }
 
 fn by_path(a: (String, String), b: (String, String)) -> Ordering {

@@ -243,18 +243,28 @@ pub fn install_program(root: str, name: str, source: str, exe: str, profile: str
 
 /// Removes `ROOT/bin/name` if andlang installed it and it is unchanged,
 /// and its entry. The caller holds the root's lock.
+/// Whether anything was ever installed into `root`.
+pub fn has_installed(root: str) -> bool {
+    metadata("{root}/{RECORD}".as_str()).is_ok()
+}
+
+/// Why `name` cannot be uninstalled from `root`, whose record does not
+/// list it.
+pub fn not_installed(root: str, name: str) -> String {
+    const dest = "{root}/bin/{name}"
+    if symlink_metadata(dest.as_str()).is_ok() {
+        return "{dest} was not installed by andlang; remove it yourself if you mean to"
+    }
+    "`{name}` is not installed in {root}"
+}
+
 pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
     var entries = read_record(root)?
-    const dest = "{root}/bin/{name}"
     const k = match find(entries[..], name) {
         Some(k) => k,
-        None => {
-            if symlink_metadata(dest.as_str()).is_ok() {
-                return Err("{dest} was not installed by andlang; remove it yourself if you mean to")
-            }
-            return Err("`{name}` is not installed in {root}")
-        },
+        None => return Err(not_installed(root, name)),
     }
+    const dest = "{root}/bin/{name}"
     var said = "removed {dest}"
     if symlink_metadata(dest.as_str()).is_ok() {
         if file_digest(dest.as_str())? != entries[k].digest {

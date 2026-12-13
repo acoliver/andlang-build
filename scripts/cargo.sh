@@ -8,6 +8,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 # Builds andlang-build and checks it starts; its usage message goes nowhere.
 "$root/scripts/andlang-build" > /dev/null 2>&1 || true
 "$root/scripts/andlang" build --error-format=short "$root/tests/cargo" -o "$root/out/bin/cargo-check"
+"$root/scripts/andlang" build --error-format=short "$root/cmd/cargo-andlang" -o "$root/out/bin/cargo-andlang"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
 ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
