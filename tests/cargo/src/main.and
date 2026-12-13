@@ -1300,10 +1300,73 @@ fn main() {
     const z3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
     const z4 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
     expect(mut failed, z3.ok && z4.ok && z4.out == "six 52\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
-    // A Rust crate dependency is not carried yet.
-    write("{dd}/helper/andlang.toml".as_str(), "[package]\nname = \"helper\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = {{ path = \"../base\" }}\nmemchr = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n")
+    // A local Cargo package cannot travel in a published crate, even two
+    // packages down.
+    fs.create_dir_all("{dd}/helper/rust/glue/src".as_str()).unwrap()
+    write("{dd}/helper/rust/glue/Cargo.toml".as_str(), "[package]\nname = \"glue\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{dd}/helper/andlang.toml".as_str(), "[package]\nname = \"helper\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = {{ path = \"../base\" }}\nglue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n")
     const z5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
-    expect(mut failed, !z5.ok && z5.err.as_str().contains("dependency `memchr` is a Rust crate (provider = \"cargo\"); a crate made by `package --for cargo` does not carry the Rust side of an Andlang library yet"), "a library that depends on a Rust crate, here through its dependency, is refused, saying why")
+    expect(mut failed, !z5.ok && z5.err.as_str().contains("helper/andlang.toml: dependency `glue` is a local Cargo package"), "a local Cargo package in a carried dependency is refused, naming the manifest")
+
+    println("15e. An exported library that calls a crate from crates.io: Rust, Andlang, Rust")
+    const rd = "{xd}/rust-deps"
+    fs.create_dir_all(rd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-rust/zsum".as_str(), "{rd}/zsum".as_str())
+    const w1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{rd}/zsum".as_str()][..], tool_env[..])
+    const zcrate = "{rd}/zsum/target/andl/package/cargo/zsum-0.1.0"
+    const ztoml = read("{zcrate}/Cargo.toml".as_str())
+    const zrs = read("{zcrate}/src/lib.rs".as_str())
+    const ziface = read("{zcrate}/andlang-interface.json".as_str())
+    expect(mut failed, w1.ok && w1.err.as_str().contains("verified   zsum:") && ztoml.as_str().contains("[dependencies]\n\"libz-sys\" = {{ version = \"1\", features = [\"static\"] }}\n") && zrs.as_str().contains("extern crate libz_sys as _;\n") && ziface.as_str().contains("\"rust_dependencies\":[{{\"package\":\"libz-sys\",\"version\":\"1\",\"features\":[\"static\"]}}]"), "the crate depends on libz-sys as the Andlang manifest names it, links it for the Andlang code, records it, and Cargo verifies it")
+    // A program that uses zlib itself and through the Andlang library.
+    var reg_env = List[(String, String)].new()
+    for v in cenv {
+        if v.0.as_str() != "CARGO_HOME" {
+            reg_env.push((v.0.clone(), v.1.clone()))
+        }
+    }
+    const both = "{xd}/zlib-both"
+    fs.create_dir_all("{both}/src".as_str()).unwrap()
+    write("{both}/Cargo.toml".as_str(), "[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzsum = {{ path = \"{zcrate}\" }}\nlibz-sys = {{ version = \"1\", features = [\"static\"] }}\n".as_str())
+    write("{both}/src/main.rs".as_str(), "fn main() {{\n    let text = b\"a,b,,c\";\n    let direct = unsafe {{ libz_sys::crc32(0, text.as_ptr(), text.len() as u32) }};\n    println!(\"andlang {{}} rust {{}}\", zsum::crc(0), direct);\n}}\n")
+    const w2 = ran(c, both.as_str(), "cargo", ["run", "-q"][..], reg_env[..])
+    // zlib.crc32(b"a,b,,c") in Python.
+    expect(mut failed, w2.ok && w2.out == "andlang 1000956953 rust 1000956953\n", "a Rust program calls zlib directly and through the Andlang library, and both agree ({w2.out.as_str().trim()})")
+    const w3 = ran(c, both.as_str(), "cargo", ["tree", "-i", "libz-sys", "-e", "normal", "--prefix", "none"][..], reg_env[..])
+    var tree_lines = List[String].new()
+    for line in w3.out.as_str().lines() {
+        const cut = match line.find(" (") {
+            Some(at) => line[0..at],
+            None => line,
+        }
+        tree_lines.push(cut.trim().to_string())
+    }
+    const tsep = " | "
+    expect(mut failed, w3.ok && tree_lines.len() == 4 && tree_lines[0].as_str().starts_with("libz-sys v1.") && tree_lines[1].as_str() == "both v0.1.0" && tree_lines[2].as_str() == "zsum v0.1.0" && tree_lines[3].as_str() == "both v0.1.0", "Cargo builds one libz-sys for both, the program's own and the Andlang library's: {tree_lines.join(tsep)}")
+    // A program that uses only the Andlang library still gets zlib linked.
+    const only = "{xd}/zlib-only"
+    fs.create_dir_all("{only}/src".as_str()).unwrap()
+    write("{only}/Cargo.toml".as_str(), "[package]\nname = \"only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzsum = {{ path = \"{zcrate}\" }}\n".as_str())
+    write("{only}/src/main.rs".as_str(), "fn main() {{\n    println!(\"andlang {{}}\", zsum::crc(0));\n}}\n")
+    const w4 = ran(c, only.as_str(), "cargo", ["run", "-q"][..], reg_env[..])
+    expect(mut failed, w4.ok && w4.out == "andlang 1000956953\n", "a program that names only the Andlang library links zlib through it ({w4.out.as_str().trim()}{w4.err.as_str().trim()})")
+    // What cannot travel in a published crate.
+    const zman = "{rd}/zsum/andlang.toml"
+    const zman_text = read(zman.as_str())
+    fs.create_dir_all("{rd}/zsum/rust/glue/src".as_str()).unwrap()
+    write("{rd}/zsum/rust/glue/Cargo.toml".as_str(), "[package]\nname = \"glue\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write(zman.as_str(), "{zman_text}glue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n".as_str())
+    const w5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{rd}/zsum".as_str()][..], tool_env[..])
+    expect(mut failed, !w5.ok && w5.err.as_str().contains("dependency `glue` is a local Cargo package; a crate made by `package --for cargo` can depend only on crates from crates.io, since a published crate cannot depend on a path"), "a local Cargo package is refused, saying why")
+    write(zman.as_str(), zman_text.as_str())
+    // Two requirements for one crate.
+    fs.create_dir_all("{rd}/pinned/src".as_str()).unwrap()
+    write("{rd}/pinned/andlang.toml".as_str(), "[package]\nname = \"pinned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nzlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"=1.1.33\" }}\n")
+    write("{rd}/pinned/src/lib.and".as_str(), "pub fn nothing() {{\n}}\n")
+    write(zman.as_str(), "{zman_text}pinned = {{ path = \"../pinned\" }}\n".as_str())
+    const w6 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{rd}/zsum".as_str()][..], tool_env[..])
+    expect(mut failed, !w6.ok && w6.err.as_str().contains("the crate libz-sys is asked for as "), "two version requirements for one crate are refused ({w6.err.as_str().trim()})")
+    write(zman.as_str(), zman_text.as_str())
 
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"

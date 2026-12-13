@@ -5,7 +5,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
-import build.cargo_export.{rust_ident, exports_of, Export, Skipped, without_target_dirs}
+import build.cargo_export.{crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
@@ -472,9 +472,16 @@ fn carried_path_dependencies_are_rewritten() {
         Err(e) => assert(e.as_str().contains("is a path dependency")),
     }
     const rust = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nm = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n"
+    // A crate from crates.io travels; a local Cargo package cannot.
     match normalize_manifest_with(rust, "m", [][..], true) {
-        Ok(_) => assert(false),
-        Err(e) => assert(e.as_str().contains("does not carry the Rust side")),
+        Ok(r) => assert(r.0.as_str().contains("m = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}")),
+        Err(e) => panic(e.as_str()),
     }
-    assert(normalize_manifest_with(rust, "m", [][..], false).is_ok())
+    const local = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ng = {{ provider = \"cargo\", path = \"rust/glue\" }}\n"
+    match normalize_manifest_with(local, "m", [][..], true) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.as_str().contains("dependency `g` is a local Cargo package")),
+    }
+    assert(crate_name("libz-sys").as_str() == "libz_sys")
+    assert(crate_name("memchr").as_str() == "memchr")
 }

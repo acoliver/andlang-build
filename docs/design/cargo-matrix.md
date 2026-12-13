@@ -2,7 +2,7 @@
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #45. `andlang` is the installed dispatcher
+as of andlang-build main after #50. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -79,7 +79,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `cargo metadata` | `andlang metadata` | done | cli 4 | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
-| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b, 15c, 15d | A Cargo source crate around a library and its Andlang dependencies, with scalar exports: façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; Rust crate dependencies not yet (`cargo-export.md`) |
+| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b, 15c, 15d, 15e | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with scalar exports: façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation

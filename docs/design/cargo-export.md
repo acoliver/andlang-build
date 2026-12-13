@@ -113,13 +113,38 @@ Unless `--no-verify`, `package --for cargo` then runs Cargo on a copy, offline:
 
 Cargo missing is an error, exit 2, unless `--no-verify`.
 
+## Rust crates the Andlang code calls
+
+An Andlang package names a crate from crates.io with `provider = "cargo"`,
+`package` and `version` (`cargo.md`), and calls its C functions through
+`extern "C"`. In an exported crate, each such crate, from the library or any
+package it carries, becomes an ordinary dependency of the generated crate,
+with the same version requirement and the features of every package that
+names it:
+
+```toml
+[dependencies]
+"libz-sys" = { version = "1", features = ["static"] }
+```
+
+The consumer's Cargo resolves it with the rest of the program, so a crate
+the program also uses is built once and shared. Nothing in the Rust façade
+names the crate, so `src/lib.rs` links it for the Andlang archive with
+`extern crate libz_sys as _;`. Without that line, rustc leaves the unused
+crate out, and a program that names only the Andlang library fails to link
+(`_crc32` undefined). The archive itself holds no Rust code, so its store
+key does not change. The interface lists the crates under
+`rust_dependencies`, and the README names them.
+
 ## Refused
 
 - **An executable package.** `package --for cargo` exports a library.
 - **A package with both `src/lib.and` and `src/main.and`.**
-- **A dependency on a Rust crate** (`provider = "cargo"`), by the library
-  or any package it carries. The Rust side of an Andlang library would have
-  to become a dependency of the generated crate. Not yet.
+- **A local Cargo package** (`provider = "cargo"` with a `path`), by the
+  library or any package it carries. A published crate cannot depend on a
+  path, so the package must be published first and named with `package`
+  and `version`.
+- **Two version requirements for one crate** among the carried packages.
 - **A package with no projected export.** The crate would offer nothing.
 - **No license file,** unless `--no-license`, as for `package`.
 
@@ -156,6 +181,18 @@ file; Cargo verifies it; a Rust program calls it; an edit two dependencies
 down reaches the next `cargo run`; and a Cargo dependency in the carried
 dependency is refused, saying why.
 
+Section 15e uses `tests/cargo/export-rust/zsum`, an Andlang library that
+calls zlib's `crc32` through `libz-sys`:
+
+- the crate depends on `libz-sys` as the Andlang manifest names it, links
+  it, records it, and Cargo verifies it;
+- a Rust program that calls zlib itself and through the Andlang library
+  gets the same CRC from both;
+- `cargo tree -i libz-sys` shows one `libz-sys` used by the program and by
+  the Andlang crate;
+- a program that names only the Andlang library still links;
+- a local Cargo package and two requirements for one crate are refused.
+
 Section 15b checks how the crate reaches its users:
 
 - a `.env` file and a key beside the Andlang sources are not in the crate;
@@ -180,6 +217,8 @@ it. Two negative controls fail these checks:
 - **No revision check:** it fails the mismatched-toolchain check.
 - **No doc comments in the façade:** it fails the façade check and the
   `cargo doc` check.
+- **No `extern crate` line:** the program that names only the Andlang
+  library fails to link, and so does verification.
 - **The carried dependencies left out of the shim's sources:** the edit
   two dependencies down takes the old archive, and that check fails.
 - **Sources left out of the store key:** the build after an Andlang edit
@@ -187,8 +226,8 @@ it. Two negative controls fail these checks:
 
 ## Not yet
 
-- Dependencies, including a Rust → Andlang → Rust graph sharing a host
-  dependency.
+- Local Cargo packages, which would have to be published or folded into
+  the crate.
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
 - Types beyond scalars, features and macros.

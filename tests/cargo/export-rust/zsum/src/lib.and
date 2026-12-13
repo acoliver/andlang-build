@@ -1,0 +1,12 @@
+// An Andlang library that calls zlib from crates.io (libz-sys), exported
+// to Rust by tests/cargo section 15e.
+extern "C" {
+    fn crc32(crc: u64, buf: *u8, len: u32) -> u64
+}
+
+/// zlib's CRC-32 of "a,b,,c", continuing from `seed`.
+@export("zsum_crc")
+pub extern "C" fn crc(seed: u64) -> u64 {
+    const text = "a,b,,c"
+    unsafe { crc32(seed, text.as_ptr(), text.len() as! u32) }
+}

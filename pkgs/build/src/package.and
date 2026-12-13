@@ -180,8 +180,8 @@ pub fn normalize_manifest_with(text: str, file: str, paths: [(String, String)], 
                         continue
                     }
                 }
-                if cargo_export && !provider.is_empty() {
-                    return Err("{file}: dependency `{alias}` is a Rust crate (provider = {provider}); a crate made by `package --for cargo` does not carry the Rust side of an Andlang library yet")
+                if cargo_export && !provider.is_empty() && has_path {
+                    return Err("{file}: dependency `{alias}` is a local Cargo package; a crate made by `package --for cargo` can depend only on crates from crates.io, since a published crate cannot depend on a path. Publish it, then name it with `package` and `version`")
                 }
                 if has_path {
                     return Err("{file}: dependency `{alias}` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
