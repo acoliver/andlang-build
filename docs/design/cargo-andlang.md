@@ -116,6 +116,22 @@ so a body edit leaves both files byte for byte the same.
    first call. For `test`, each test executable is run in turn with its
    own manifest.
 
+## Several libraries
+
+A program may name several libraries. Each is its own provider, with its
+own copy of the Andlang runtime, and one launch manifest selects them all.
+A provider's only visible symbols are its `@export` functions, on macOS
+(`nm -gU`) and on Linux (`nm -D --defined-only`). The runtime inside one
+copy cannot bind to another's, and no copy is shared. The libraries
+therefore share no state: memory one allocates is freed by the same one,
+which the exported API, passing only scalars, structs and pointers the
+caller owns, already requires.
+
+A library's Andlang dependencies are inside its provider, so an edit two
+dependencies down rebuilds that one provider. Another program that names
+the same library, with the same sources and toolchain, gets the provider
+from the shared store.
+
 ## The launch manifest
 
 ```
@@ -190,6 +206,16 @@ start.
 - `--release` runs the release program with a release provider; a body
   edit reaches it with no Cargo, and the debug program stays the debug
   one.
+
+Section 16b (+3):
+
+- one program uses three managed libraries (`geom`, `bytes`, and `geo`,
+  which has Andlang dependencies two deep), and one manifest selects all
+  three;
+- an edit to `geo`'s dependency's dependency rebuilds `geo`'s provider
+  alone, with no Cargo or rustc, and the others are hits;
+- a second program that uses `geo` gets its provider from the shared
+  store.
 
 The CLI suite checks that an installation has `cargo-andlang` and that it
 reaches the managed loop.

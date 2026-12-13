@@ -1712,6 +1712,40 @@ fn main() {
     const first_static_ms = (t2 - t1) / 1_000_000
     println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 
+    println("16b. Several managed libraries in one program, and one library in two programs")
+    const md2 = "{work}/managed2"
+    fs.create_dir_all(md2.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), "{md2}/geom".as_str())
+    copy_tree("{args[2]}/../export-pointers/bytes".as_str(), "{md2}/bytes".as_str())
+    for part in ["base", "helper", "geo"] {
+        copy_tree("{args[2]}/../export-deps/{part}".as_str(), "{md2}/{part}".as_str())
+    }
+    for l in ["geom", "bytes", "geo"] {
+        const _ = ran(c, md2.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{md2}/{l}".as_str()][..], tool_env[..])
+    }
+    const multi = "{md2}/multi"
+    fs.create_dir_all("{multi}/src".as_str()).unwrap()
+    write("{multi}/Cargo.toml".as_str(), "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\nbytes = {{ path = \"../bytes/target/andl/package/cargo/bytes-0.1.0\" }}\ngeo = {{ path = \"../geo/target/andl/package/cargo/geo-0.1.0\" }}\n")
+    write("{multi}/andlang-managed.toml".as_str(), "libraries = [\"../geom\", \"../bytes\", \"../geo\"]\n")
+    write("{multi}/src/main.rs".as_str(), "fn main() {{\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}} sum {{}} six {{}}\", geom::area(r), bytes::sum(&[1, 2, 3]), geo::six(7));\n}}\n")
+    const n1 = ran(c, multi.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    const launch_lines = read("{multi}/target/andl/managed/current.launch".as_str())
+    expect(mut failed, n1.ok && n1.out == "area 6 sum 6 six 42\n" && launch_lines.as_str().contains("\nlibrary geom ") && launch_lines.as_str().contains("\nlibrary bytes ") && launch_lines.as_str().contains("\nlibrary geo "), "one program uses three managed libraries, each its own provider with its own copy of the runtime, and one manifest selects all three ({n1.out.as_str().trim()})")
+    // An edit two dependencies down, inside one of them.
+    edit("{md2}/base/src/lib.and".as_str(), "    1\n", "    11\n")
+    clear_log(c)
+    const n2 = ran(c, multi.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n2.ok && n2.out == "area 6 sum 6 six 52\n" && n2.err.as_str().contains("provider   geom: hit") && n2.err.as_str().contains("provider   bytes: hit") && n2.err.as_str().contains("provider   geo: built") && n2.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "an edit to a dependency of a dependency rebuilds that library's provider alone, with no Cargo or rustc ({n2.out.as_str().trim()})")
+    // A second program, elsewhere, using one of the libraries: its
+    // provider comes from the shared store.
+    const other = "{md2}/other"
+    fs.create_dir_all("{other}/src".as_str()).unwrap()
+    write("{other}/Cargo.toml".as_str(), "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"../geo/target/andl/package/cargo/geo-0.1.0\" }}\n")
+    write("{other}/andlang-managed.toml".as_str(), "libraries = [\"../geo\"]\n")
+    write("{other}/src/main.rs".as_str(), "fn main() {{\n    println!(\"other six {{}}\", geo::six(1));\n}}\n")
+    const n3 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n3.ok && n3.out == "other six 16\n" && n3.err.as_str().contains("provider   geo: hit"), "a second program using the same library gets its provider from the shared store, built once ({n3.out.as_str().trim()})")
+
     if failed == 0 {
         println("\nall expectations met")
         const _ = remove_dir_all(work.as_str())
