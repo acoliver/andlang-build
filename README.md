@@ -16,6 +16,7 @@ repository; this repository consumes a pinned revision of it.
 git clone --recurse-submodules https://github.com/acoliver/andlang-build
 cd andlang-build
 scripts/test.sh
+scripts/self-host.sh      # rebuild the compiler and both tools twice with andlang-build (#19)
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/variants.sh       # the variant matrix: repositories, versions, flags, CPU, toolchain, environment (#20)
@@ -36,6 +37,27 @@ exception is `scripts/cargo.sh`, which tests building Rust dependencies and
 so needs Rust; a program without a `provider = "cargo"` dependency never
 starts a Rust tool.
 `scripts/andlang` runs that compiler from any directory.
+
+## Rebuild the toolchain with itself
+
+Run `env PATH=/usr/bin:/bin scripts/self-host.sh` after checking out the
+submodule. CI runs this on Linux and macOS against the pin and, in the
+daily job, against Andlang main. The check needs only the same tools as
+the [C seed bootstrap](https://github.com/acoliver/andlang/blob/main/bootstrap/README.md)
+and the system shell utilities.
+
+The first installation comes from `scripts/install.sh`. In a temporary
+copy of each source package, the installed dispatcher runs
+`andlang build --release` with no path argument. This routes the build
+through `andlang-build`. It builds the compiler, the build tool and the
+dispatcher before replacing any of them. The rebuilt tools repeat the
+entire build with an empty store.
+
+Each generation builds and runs a Hello World package. The check compares
+the C emitted by the two rebuilt compilers for all three packages byte
+for byte, so differences in native linker metadata do not affect it.
+All installations, lockfiles and build views used by the check are
+temporary. To keep a development installation, use `scripts/install.sh PREFIX`.
 
 ## Layout
 
