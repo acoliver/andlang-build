@@ -557,7 +557,8 @@ fn andlang_cargo_reads_its_arguments_strictly() {
     assert(a.sub.as_str() == "run" && a.force && a.bin is Some(b) && b.as_str() == "app" && a.args.len() == 2 && a.args[1].as_str() == "--cargo")
     assert(parse_cargo_args(strings(["build"][..])[..]).is_err())
     assert(parse_cargo_args(strings(["test", "--bin", "x"][..])[..]).is_err())
-    assert(parse_cargo_args(strings(["run", "--release"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--release"][..])[..]).unwrap().release)
+    assert(!a.release)
     assert(parse_cargo_args(strings(["run", "stray"][..])[..]).is_err())
 }
 

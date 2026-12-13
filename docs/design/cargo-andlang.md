@@ -22,8 +22,8 @@ change rebuilds what depends on it or says why it cannot.
 ## Commands
 
 ```
-andlang cargo run [--bin NAME] [--cargo] [-- ARGS]
-andlang cargo test [--cargo] [-- ARGS]
+andlang cargo run [--bin NAME] [--release] [--cargo] [-- ARGS]
+andlang cargo test [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
@@ -102,7 +102,9 @@ so a body edit leaves both files byte for byte the same.
    takes the executables from Cargo's messages, and learns the local
    packages from `cargo metadata --offline`. The digest it records is taken
    before Cargo runs, so an edit made during the build is seen next time.
-   `--cargo` runs Cargo regardless.
+   On the very first run the driver asks `cargo metadata` for the local
+   packages before taking the digest, so the second run can already skip
+   Cargo. `--cargo` runs Cargo regardless.
 4. **Publish.** After all of that succeeds, `target/andl/managed/current.launch`
    is replaced in one rename. A failed build publishes nothing and launches
    nothing; there is no falling back to the last good build.
@@ -147,7 +149,7 @@ already change what runs.
 
 ## What is tested
 
-`tests/cargo` section 16 (+15) uses `tests/cargo/export-structs/geom` and a
+`tests/cargo` section 16 (+16) uses `tests/cargo/export-structs/geom` and a
 Rust program that calls it. `cargo` and `rustc` are wrappers that log each
 start.
 
@@ -185,6 +187,9 @@ start.
   run rebuilds the program, not launching the static one.
 - `cargo andlang run` is the same loop, and a body edit through it starts
   no Cargo build.
+- `--release` runs the release program with a release provider; a body
+  edit reaches it with no Cargo, and the debug program stays the debug
+  one.
 
 The CLI suite checks that an installation has `cargo-andlang` and that it
 reaches the managed loop.
@@ -200,24 +205,40 @@ else:
 
 ## Measurements
 
-Five body edits in a row on an M-series Mac, debug, with the host's load
-average between 7 and 9 on 16 cores:
+`scripts/managed-measure.sh MODULES FUNCTIONS EDITS PROFILE` generates a
+Rust program of MODULES modules of FUNCTIONS functions, all reachable from
+`main`, that calls `geom`. It times the cold builds, then each body edit
+through both paths, and reports disk. The static path is `andlang package
+--for cargo --no-verify`, then `cargo run`, with incremental compilation
+on. It is not run in CI.
 
-| Path | Per edit |
-|---|---|
-| managed (`andlang cargo run`) | 460 to 480 ms (the first, 861 ms) |
-| static (`package --for cargo --no-verify`, then `cargo run`) | 945 to 1,001 ms, of which Cargo 925 to 970 ms |
+On the Mac (M-series, 16 cores), with other work running:
 
-Of a managed edit, the shared library build took 184 ms and `andlang
-parse` 18 ms. The rest is the driver: identifying the toolchain, reading
-the exports, hashing what Cargo reads, and launching. Neither path was
-tuned. The program is small, so Cargo's share of a static edit is mostly
-its freshness check, the build script and the relink. A larger Rust
-program raises the static cost and leaves the managed one alone.
+| Program | Profile | Load | Static edit | Managed edit |
+|---|---|---|---|---|
+| 100 × 50, 35,406 lines | debug | 7 to 10 | 6.2 to 12.3 s | 0.50 to 0.75 s |
+| 50 × 50, 17,706 lines | release | 15 to 20 | 2.3 to 2.6 s (the first, 7.7 s) | 0.48 to 0.76 s |
+| the section 16 program | debug | 7 to 9 | 0.95 to 1.0 s | 0.46 to 0.48 s |
+
+In a Linux container on the same machine, 20 × 20 in debug: static 0.87 s,
+managed 0.23 s.
+
+Every managed edit started no Cargo, and every program printed the edited
+answer. The static edit grows with the Rust program, because the crate's
+identity changes and Cargo rebuilds the program that depends on it. The
+managed edit does not, since it builds only the Andlang library: the
+shared-library build is about 184 ms of it. The rest is the driver
+identifying the toolchain, reading the exports, hashing what Cargo reads
+and launching. None of it is tuned.
+
+Disk, after the 100 × 50 debug run: static `target/` 2.2 GiB, managed
+`target/` 1.7 GiB, of which the providers kept are 240 KiB, and the shared
+store 444 KiB. The cold builds took 195 s static and 131 s managed. Both
+build the same Rust program, and the host's load moved during them, so
+the difference says little.
 
 ## Limits of this version
 
-- Debug builds only; `--release` is refused for now.
 - Switching between `andlang cargo run` and `cargo andlang run` lets Cargo
   check its freshness once, since Cargo and rustup name the toolchain for a
   subcommand (`CARGO`, `RUSTUP_TOOLCHAIN`). Asking rustc which toolchain

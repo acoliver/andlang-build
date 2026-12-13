@@ -22,6 +22,8 @@ pub struct CargoArgs {
     pub bin: String?
     /// `--cargo`: run Cargo even when nothing it reads has changed.
     pub force: bool
+    /// `--release`: the release profile, for the provider and for Cargo.
+    pub release: bool
     /// What follows `--`, for the program.
     pub args: List[String]
 }
@@ -37,6 +39,7 @@ pub fn parse_cargo_args(args: [String]) -> Result[CargoArgs, String] {
     }
     var bin: String? = None
     var force = false
+    var release = false
     var rest = List[String].new()
     var k: usize = 1
     while k < args.len() {
@@ -60,13 +63,13 @@ pub fn parse_cargo_args(args: [String]) -> Result[CargoArgs, String] {
             k += 1
             bin = Some(args[k].clone())
         } else if a == "--release" {
-            return Err("`andlang cargo` builds the debug profile only, so far".to_string())
+            release = true
         } else {
             return Err("`andlang cargo {sub}` does not take `{a}`; the program's own arguments go after `--`")
         }
         k += 1
     }
-    Ok(CargoArgs { sub, bin, force, args: rest })
+    Ok(CargoArgs { sub, bin, force, release, args: rest })
 }
 
 /// The Andlang library packages `andlang-managed.toml` lists, as written.

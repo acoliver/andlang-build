@@ -2686,7 +2686,7 @@ fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
 /// The managed provider of the crate at `crate_dir`: its library built as
 /// a shared library by the shared store, linked into `providers` under a
 /// name unique to its bytes. Returns how it was got, its digest and path.
-fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str, library: str, package: str, providers: str, work: str) -> Result[(String, String, String), String] {
+fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str, library: str, package: str, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
     var sources = List[String].new()
     files_below("{crate_dir}/andlang".as_str(), "andlang", mut sources)
     files_below("{crate_dir}/andlang-deps".as_str(), "andlang-deps", mut sources)
@@ -2701,7 +2701,7 @@ fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str,
         cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
     }
     key_in.set("cc_env", take cc_env)
-    key_in.set("profile", Value.str("debug"))
+    key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
     var inputs = Value.array()
     for f in sources {
         match read_bytes("{crate_dir}/{f}".as_str()) {
@@ -2713,7 +2713,7 @@ fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str,
     const key = archive_key(key_in.to_json().as_str())
     const incoming = "{providers}/.incoming-{process.id()}"
     const _ = remove_file(incoming.as_str())
-    const outcome = match shim_archive(mut st, key.as_str(), compiler, "{crate_dir}/andlang".as_str(), false, true, incoming.as_str(), package, work) {
+    const outcome = match shim_archive(mut st, key.as_str(), compiler, "{crate_dir}/andlang".as_str(), release, true, incoming.as_str(), package, work) {
         Ok(o) => o,
         Err((m, _)) => return Err(m),
     }
@@ -2903,7 +2903,7 @@ fn cargo_command(args: [String]) -> i32 {
         }
         crates.push(crate_dir.clone())
         const library = "andlang_{p.name}"
-        const (outcome, digest, file) = match managed_provider(mut st, tc, compiler.as_str(), crate_dir.as_str(), library.as_str(), p.name.as_str(), providers.as_str(), work.as_str()) {
+        const (outcome, digest, file) = match managed_provider(mut st, tc, compiler.as_str(), crate_dir.as_str(), library.as_str(), p.name.as_str(), ca.release, providers.as_str(), work.as_str()) {
             Ok(r) => r,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -2917,10 +2917,11 @@ fn cargo_command(args: [String]) -> i32 {
     }
     // 3: Cargo, only if something it reads changed.
     const tests = ca.sub.as_str() == "test"
-    const which = if tests { "test".to_string() } else {
+    const profile = if ca.release { "release" } else { "debug" }
+    const which = if tests { "test-{profile}" } else {
         match ca.bin {
-            Some(b) => "run-{b}",
-            None => "run".to_string(),
+            Some(b) => "run-{profile}-{b}",
+            None => "run-{profile}",
         }
     }
     const state_path = "{managed}/state-{which}.txt"
@@ -2928,9 +2929,21 @@ fn cargo_command(args: [String]) -> i32 {
     // The local packages, as `cargo metadata` last named them for any
     // kind of run.
     const roots_path = "{managed}/roots.txt"
+    const cargo = match env.get("CARGO") {
+        Some(c) if !c.is_empty() => c,
+        _ => "cargo".to_string(),
+    }
     var roots = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str()).roots
     if roots.is_empty() {
-        roots.push(program.clone())
+        // The first run: ask Cargo which packages are local before taking
+        // the digest, so the one recorded after the build is usable.
+        roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
+            Some(r) => r,
+            None => List.new(),
+        }
+        if roots.is_empty() {
+            roots.push(program.clone())
+        }
     }
     var vars = List[(String, String)].new()
     for kv in environment() {
@@ -2960,14 +2973,13 @@ fn cargo_command(args: [String]) -> i32 {
     }
     var built = copy_built(before.built[..])
     if ca.force || before.inputs != inputs || !all_there {
-        const cargo = match env.get("CARGO") {
-            Some(c) if !c.is_empty() => c,
-            _ => "cargo".to_string(),
-        }
         const messages = "{work}/cargo-messages.json"
         var cmd = Command.new(cargo.as_str())
         cmd = if tests { cmd.arg("test").arg("--no-run") } else { cmd.arg("build") }
         cmd = cmd.arg("--message-format=json-render-diagnostics")
+        if ca.release {
+            cmd = cmd.arg("--release")
+        }
         if ca.bin is Some(b) {
             cmd = cmd.arg("--bin").arg(b.as_str())
         }
@@ -2988,16 +3000,9 @@ fn cargo_command(args: [String]) -> i32 {
             built[k].stamp = stamp(built[k].path.as_str())
             k += 1
         }
-        const meta_out = "{work}/cargo-metadata.json"
-        const meta = Command.new(cargo.as_str()).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
-        var new_roots = roots.clone()
-        if meta is Ok(e) && e.success() {
-            match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
-                Ok(r) => {
-                    new_roots = r
-                },
-                Err(_) => {},
-            }
+        const new_roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
+            Some(r) => r,
+            None => roots.clone(),
         }
         // Taken before Cargo ran, so an edit made meanwhile is seen next
         // time; unusable if the packages it covered were not all of them.
@@ -3064,6 +3069,20 @@ fn cargo_command(args: [String]) -> i32 {
         }
     }
     status
+}
+
+/// The directories of the program's local packages, from `cargo
+/// metadata`, or None if Cargo could not say.
+fn cargo_roots(cargo: str, program: str, work: str) -> List[String]? {
+    const meta_out = "{work}/cargo-metadata.json"
+    const meta = Command.new(cargo).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
+    if !(meta is Ok(e) && e.success()) {
+        return None
+    }
+    match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
+        Ok(r) => Some(r),
+        Err(_) => None,
+    }
 }
 
 fn by_name(a: (String, String), b: (String, String)) -> Ordering {

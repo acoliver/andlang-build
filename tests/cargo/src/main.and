@@ -1702,6 +1702,13 @@ fn main() {
     edit(lib_src.as_str(), "    r.w * r.h + 1200.0\n", "    r.w * r.h + 1300.0\n")
     const m18 = ran(c, app.as_str(), "cargo", ["andlang", "run"][..], menv[..])
     expect(mut failed, m17.ok && m17.out == "Area 1206\n" && m18.ok && m18.out == "Area 1306\n" && m18.err.as_str().contains("provider   geom: built") && m18.err.as_str().contains("cargo      skipped"), "cargo andlang run is the same loop: a body edit shows the new answer with no Cargo build ({m17.out.as_str().trim()}, then {m18.out.as_str().trim()})")
+    // The release profile: its own provider and its own program.
+    const r1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 1300.0\n", "    r.w * r.h + 1400.0\n")
+    clear_log(c)
+    const r2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], menv[..])
+    const r3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, r1.ok && r1.out == "Area 1306\n" && r1.err.as_str().contains("/target/release/app") && r2.ok && r2.out == "Area 1406\n" && r2.err.as_str().contains("provider   geom: built") && r2.err.as_str().contains("cargo      skipped") && r3.ok && r3.out == "Area 1406\n" && r3.err.as_str().contains("/target/debug/app"), "--release runs the release program with a release provider, a body edit reaches it with no Cargo, and the debug program is still the debug one ({r2.out.as_str().trim()})")
     const first_static_ms = (t2 - t1) / 1_000_000
     println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 
