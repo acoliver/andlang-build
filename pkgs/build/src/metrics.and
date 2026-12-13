@@ -356,8 +356,12 @@ pub fn read_budgets(dir: str, mut base: Budgets) -> Result[(), String] {
         Err(e) => return Err("{file}: {e}"),
     }
     for t in v.as_object().unwrap() {
+        if t.key.as_str() == "lint" {
+            // Read by `andlang lint` (lint.and: read_levels).
+            continue
+        }
         if t.key.as_str() != "metrics" {
-            return Err("{file}: unknown table `[{t.key}]`; andlang-lint.toml takes [metrics]")
+            return Err("{file}: unknown table `[{t.key}]`; andlang-lint.toml takes [metrics] and [lint]")
         }
         const members = match t.value.as_object() {
             Some(m) => m,

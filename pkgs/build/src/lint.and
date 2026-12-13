@@ -7,6 +7,7 @@ import std.env
 import std.fs
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic}
 import json.{Value}
+import toml.{parse as parse_toml}
 import sha256.{digest, hex}
 
 /// One thing a rule found.
@@ -221,6 +222,11 @@ pub fn findings_of(v: Value) -> Result[List[Finding], String] {
     }
     out.sort_by(by_place)
     Ok(out)
+}
+
+/// The order findings are reported in: file, then position, then rule.
+pub fn by_place_of(a: Finding, b: Finding) -> Ordering {
+    by_place(a, b)
 }
 
 fn by_place(a: Finding, b: Finding) -> Ordering {
@@ -451,4 +457,90 @@ pub fn apply_fixes(file: str, scanned: str, found: [Finding]) -> Result[FixResul
         Err(e) => return Err("{e}"),
     }
     Ok(FixResult { applied: fixes.len() as u64, refused: None })
+}
+
+/// The levels a rule can be set to in `andlang-lint.toml`: `off` drops its
+/// findings, and the rest are ast-grep's severities.
+pub const LEVELS: [str; 5] = ["off", "hint", "info", "warning", "error"]
+
+/// One rule's level, and the file that set it.
+pub struct Level {
+    pub rule: String
+    pub level: String
+    pub from: String
+}
+
+/// Reads `[lint.rules]` from `dir/andlang-lint.toml`, if the file exists,
+/// adding its levels to `out`. Every rule named must be one of `known`.
+pub fn read_levels(dir: str, known: [(String, String)], mut out: List[Level]) -> Result[(), String] {
+    const file = "{dir}/andlang-lint.toml"
+    if metadata(file.as_str()).is_err() {
+        return Ok(())
+    }
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const v = match parse_toml(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+    }
+    const lint = match v.get("lint") {
+        Some(l) => l,
+        None => return Ok(()),
+    }
+    const tables = match lint.as_object() {
+        Some(t) => t,
+        None => return Err("{file}: `lint` must be a table"),
+    }
+    for t in tables {
+        if t.key.as_str() != "rules" {
+            return Err("{file}: unknown key `lint.{t.key}`; [lint] takes `rules`")
+        }
+        const rules = match t.value.as_object() {
+            Some(r) => r,
+            None => return Err("{file}: `lint.rules` must be a table of rule ids and levels"),
+        }
+        for r in rules {
+            var is_known = false
+            for k in known {
+                if k.0 == r.key {
+                    is_known = true
+                }
+            }
+            if !is_known {
+                return Err("{file}: `lint.rules` names `{r.key}`, which is not a rule; `andlang lint --json` names each finding's rule")
+            }
+            const level = match r.value.as_str() {
+                Some(l) => l.to_string(),
+                None => return Err("{file}: the level of `{r.key}` must be a string"),
+            }
+            if !LEVELS[..].contains(level.as_str()) {
+                return Err("{file}: `{r.key}` is set to `{level}`; the levels are off, hint, info, warning and error")
+            }
+            out.push(Level { rule: r.key.clone(), level, from: file.to_string() })
+        }
+    }
+    Ok(())
+}
+
+/// Adds `found` to `out` with the levels applied: a rule's last level in
+/// `levels` sets its findings' severity, and `off` removes them.
+pub fn with_levels(found: [Finding], levels: [Level], mut out: List[Finding]) {
+    for f in found {
+        var severity = f.severity.clone()
+        for l in levels {
+            if l.rule == f.rule {
+                severity = l.level.clone()
+            }
+        }
+        if severity.as_str() == "off" {
+            continue
+        }
+        const fix: String? = match f.fix {
+            Some(x) => Some(x.clone()),
+            None => None,
+        }
+        out.push(Finding { rule: f.rule.clone(), severity, message: f.message.clone(), note: f.note.clone(), file: f.file.clone(), line: f.line, column: f.column, end_line: f.end_line, end_column: f.end_column, byte_start: f.byte_start, byte_end: f.byte_end, text: f.text.clone(), fix, fix_start: f.fix_start, fix_end: f.fix_end })
+    }
 }

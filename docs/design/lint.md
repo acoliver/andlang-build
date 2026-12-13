@@ -192,6 +192,29 @@ The exit status is 0 with no warnings or errors, 1 with one or more, and
   The error says what it wrote to standard error, and nothing is claimed
   checked.
 
+### Rule levels
+
+`andlang-lint.toml` also takes a `[lint.rules]` table, which turns a rule
+off or changes its severity, for shipped and repository rules alike:
+
+```toml
+[lint.rules]
+"andlang.compare-to-true" = "off"
+"andlang.compare-to-false" = "error"
+```
+
+- **Levels:** `off`, `hint`, `info`, `warning` and `error`. A finding
+  fails the run at `warning` or `error`, as before.
+- **Scope:** the root's file applies to every member, and a member's own
+  file overrides it rule by rule.
+- **`off`** drops the rule's findings before `--fix`, so a rule turned off
+  changes nothing, and before `--json` and `--sarif`.
+- **A misspelled rule or level is an error** naming the file. An entry
+  that silently matched nothing would leave a rule on that was meant to be
+  off.
+
+`andlang metrics` reads the same file and passes over `[lint]`.
+
 ### Suppressions
 
 `// ast-grep-ignore: RULE` covers the next line and only the rule it
@@ -234,5 +257,3 @@ reads other files would need their readers too, and none does yet.
   out of it.
 - Semantic rules over the compiler's resolved types, moves and effects,
   as those facts become available to tools.
-- Turning shipped rules off, or changing their severity, in
-  `andlang-lint.toml`.

@@ -1564,6 +1564,30 @@ fn main() {
             }
         }
         expect(mut failed, g1.status == "exit status 0" && g2.status == "exit status 0" && g3.status == "exit status 0" && changed.out == from_full && changed.out.as_str().contains("src/other.and:2:5: warning[andlang.compare-to-false]") && changed.out.as_str().contains("src/other.and:2:19: warning[andlang.compare-to-true]") && !changed.out.as_str().contains("src/main.and") && changed.err.as_str().contains("in 1 files"), "--changed checks the changed file only, with the same findings the full run gives for it")
+        // Rule levels in andlang-lint.toml: the root's, then a member's.
+        const lw = "{lt}/levels"
+        fs.create_dir_all("{lw}/a/src".as_str()).unwrap()
+        fs.create_dir_all("{lw}/b/src".as_str()).unwrap()
+        write("{lw}/andlang.toml".as_str(), "[workspace]\nmembers = [\"a\", \"b\"]\n")
+        for m in ["a", "b"] {
+            write("{lw}/{m}/andlang.toml".as_str(), "[package]\nname = \"{m}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n".as_str())
+            write("{lw}/{m}/src/main.and".as_str(), "fn f(x: bool) -> bool {{\n    x == true || x == false\n}}\n\nfn main() {{}}\n")
+        }
+        const v0 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        write("{lw}/andlang-lint.toml".as_str(), "[metrics]\nparams = 5\n\n[lint.rules]\n\"andlang.compare-to-true\" = \"off\"\n\"andlang.compare-to-false\" = \"error\"\n")
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-true\" = \"hint\"\n")
+        const v1 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, v0.status == "exit status 1" && v0.out.as_str().contains("a/src/main.and:2:5: warning[andlang.compare-to-true]") && v1.status == "exit status 1" && !v1.out.as_str().contains("a/src/main.and:2:5:") && v1.out.as_str().contains("a/src/main.and:2:18: error[andlang.compare-to-false]") && v1.out.as_str().contains("b/src/main.and:2:5: hint[andlang.compare-to-true]") && v1.out.as_str().contains("b/src/main.and:2:18: error[andlang.compare-to-false]"), "andlang-lint.toml turns a shipped rule off or changes its level, and a member's file overrides the root's rule by rule")
+        const v2 = run(c, c.andlang.as_str(), strs(["lint", "--fix", "-p", "a"][..])[..], lw.as_str(), null, lenv[..])
+        const a_after = fs.read_to_string("{lw}/a/src/main.and".as_str()).unwrap()
+        expect(mut failed, a_after.as_str().contains("x == true ||") && !a_after.as_str().contains("x == false") && v2.err.as_str().contains("lint       1 fixes applied"), "--fix leaves the findings of a rule turned off alone")
+        const m1 = run(c, c.andlang.as_str(), strs(["metrics", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, m1.status == "exit status 0", "metrics reads the same file, past its [lint] table")
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-ture\" = \"off\"\n")
+        const v3 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        write("{lw}/b/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.compare-to-true\" = \"quiet\"\n")
+        const v4 = run(c, c.andlang.as_str(), strs(["lint", "--workspace"][..])[..], lw.as_str(), null, lenv[..])
+        expect(mut failed, v3.status == "exit status 2" && v3.err.as_str().contains("b/andlang-lint.toml: `lint.rules` names `andlang.compare-to-ture`, which is not a rule") && v4.status == "exit status 2" && v4.err.as_str().contains("`andlang.compare-to-true` is set to `quiet`; the levels are off, hint, info, warning and error"), "a misspelled rule or level is an error naming the file, not silently ignored")
     }
 
     if failed == 0 {
