@@ -5,6 +5,8 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
+import build.cargo_export.{rust_ident, exports_of, Export, Skipped}
+import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest, safe_path, header, read_archive, archive, plan}
 import std.env
@@ -414,4 +416,32 @@ fn findings_are_read_from_ast_grep_json_and_ordered() {
     assert(found[1].rule.as_str() == "r.one" && found[1].line == 3 && found[1].column == 5 && found[1].byte_start == 40 && found[1].fix_end == 49)
     assert(fails("warning") && fails("error") && !fails("hint") && !fails("info"))
     assert(findings_of(parse("{{}}").unwrap()).is_err())
+}
+
+@test
+fn rust_keywords_become_raw_identifiers() {
+    assert_eq(rust_ident("add"), "add")
+    assert_eq(rust_ident("box"), "r#box")
+    assert_eq(rust_ident("type"), "r#type")
+    assert_eq(rust_ident("self"), "self_")
+}
+
+@test
+fn exports_are_read_from_the_parse() {
+    // `andlang parse` of: /// Doubles.\n@export("d") pub extern "C" fn d(x: i64) -> i64 ..., and fn p(q: *u8).
+    const source = "/// Doubles.\n@export(\"twice\")\npub extern \"C\" fn d(x: i64) -> i64 {{ x }}\n"
+    const dump = "source_file 0:60\n  item pub 13:60 lang=-\n    fn d@40:41 vis=pub sig=27:57 test=- inline=- safety_doc_only=- link=- export=twice@13:29 c_abi\n      param borrow x@42:43\n        tpath 45:48 i64@45:48\n      ret\n        tpath 53:56 i64@53:56\n  item pub 61:90 lang=-\n    fn p@70:71 vis=pub sig=61:80 test=- inline=- safety_doc_only=- link=- export=pee@61:70 c_abi\n      param borrow q@72:73\n        tptr 75:78\n          tpath 76:78 u8@76:78\n"
+    const nodes = read_dump(dump).unwrap()
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    exports_of(source, nodes[..], mut projected, mut skipped)
+    assert_eq(projected.len(), 1)
+    assert(projected[0].c_name.as_str() == "twice")
+    assert(projected[0].name.as_str() == "d")
+    assert(projected[0].params[0].ty.as_str() == "i64")
+    assert(projected[0].ret.as_str() == "i64")
+    assert_eq(projected[0].docs.len(), 1)
+    assert(projected[0].docs[0].as_str() == "Doubles.")
+    assert_eq(skipped.len(), 1)
+    assert(skipped[0].c_name.as_str() == "pee")
 }

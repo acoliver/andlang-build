@@ -423,6 +423,45 @@ const MANY: usize = 20
 const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
 const ALL_HIT: str = "emit-c=hit cargo=hit cc-compile=hit link=hit"
 
+/// What a command printed and how it ended.
+struct Ran {
+    ok: bool
+    out: String
+    err: String
+}
+
+/// Runs `program` with `args` in `dir`, with `vars` added to the
+/// environment, PATH set to the logging one.
+fn ran(c: Ctx, dir: str, program: str, args: [str], vars: [(String, String)]) -> Ran {
+    const out = "{c.work}/ran.out"
+    const err = "{c.work}/ran.err"
+    var cmd = Command.new(program).current_dir(dir).env("PATH", c.path.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    for v in vars {
+        cmd = cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    const e = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
+    Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()) }
+}
+
+/// Every file under `dir`, with its contents, in name order.
+fn tree_text(dir: str, prefix: str) -> String {
+    var names = read_dir(dir).unwrap()
+    names.sort()
+    var out = String.new()
+    for n in names {
+        const path = "{dir}/{n}"
+        if metadata(path.as_str()).unwrap().is_dir() {
+            out.push_str(tree_text(path.as_str(), "{prefix}{n}/".as_str()).as_str())
+        } else {
+            out.push_str("== {prefix}{n}\n{read(path.as_str())}")
+        }
+    }
+    out
+}
+
 fn main() {
     const args = env.args()
     if args.len() != 3 {
@@ -1130,6 +1169,82 @@ fn main() {
     expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once")
     const after = build(c, dirs[0].as_str(), many_store.as_str())
     expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())
+
+    println("15. An Andlang library exported as a Cargo crate (package --for cargo)")
+    const xd = "{work}/export"
+    const ex = "{xd}/calc"
+    fs.create_dir_all(xd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-fixture".as_str(), ex.as_str())
+    var tool_env = List[(String, String)].new()
+    tool_env.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
+    const x1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", ex.as_str()][..], tool_env[..])
+    const crate_dir = "{ex}/target/andl/package/cargo/calc-0.3.0"
+    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 3 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds and passes its tests"), "the crate is made, and Cargo packages it, builds the packaged copy offline and passes its link test")
+    const made = tree_text(crate_dir.as_str(), "")
+    var names = List[String].new()
+    for line in made.as_str().lines() {
+        if line.starts_with("== ") {
+            names.push(line[3..line.len()].to_string())
+        }
+    }
+    const sep = " "
+    expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/lib.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
+    const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
+    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_first") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the pointer export out, and includes the library's identity")
+    const readme = read("{crate_dir}/README.md".as_str())
+    const iface = read("{crate_dir}/andlang-interface.json".as_str())
+    expect(mut failed, readme.as_str().contains("- `first` (`calc_first`): a parameter is not a scalar; only scalars passed by value are projected so far.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_first\""), "what is not projected is reported, with why, in the README and the interface")
+    expect(mut failed, !made.as_str().contains(work.as_str()) && !made.as_str().contains("/Users/") && !made.as_str().contains("/home/"), "no file names a path on this machine")
+    const x2 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    expect(mut failed, x2.ok && tree_text(crate_dir.as_str(), "") == made, "made again, it is the same bytes")
+    // A consumer elsewhere, with its own empty Cargo home and incremental
+    // compilation on, through the toolchain the build script finds.
+    const consumer = "{xd}/consumer"
+    fs.create_dir_all("{consumer}/src".as_str()).unwrap()
+    fs.create_dir_all("{xd}/cargo-home".as_str()).unwrap()
+    write("{consumer}/Cargo.toml".as_str(), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ path = \"{crate_dir}\" }}\n".as_str())
+    write("{consumer}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}} scale {{}} positive {{}}\", calc::add(2, 3), calc::scale(1.5, 2.0), calc::positive(-1));\n}}\n")
+    var cenv = List[(String, String)].new()
+    cenv.push(("CARGO_HOME".to_string(), "{xd}/cargo-home"))
+    cenv.push(("CARGO_INCREMENTAL".to_string(), "1".to_string()))
+    cenv.push(("ANDLANG".to_string(), c.tool.clone()))
+    cenv.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
+    const r1 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, r1.ok && r1.out == "add 5 scale 3 positive false\n", "a Rust program outside the repository calls the exports through plain cargo run ({r1.out.as_str().trim()})")
+    // An edit to the Andlang library reaches the program.
+    edit("{ex}/src/lib.and".as_str(), "    a.wrapping_add(b)\n", "    a.wrapping_add(b).wrapping_add(100)\n")
+    const x3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    const r2 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, x3.ok && r2.ok && r2.out == "add 105 scale 3 positive false\n", "after an edit to the Andlang source and making the crate again, the next cargo run shows the new behavior, with incremental compilation on ({r2.out.as_str().trim()})")
+    // An edit to the consumer alone leaves the library as it was built.
+    edit("{consumer}/src/main.rs".as_str(), "add {{}} scale", "sum {{}} scale")
+    const r3 = ran(c, consumer.as_str(), "cargo", ["build", "-v", "--offline"][..], cenv[..])
+    const r4 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, r3.ok && r3.err.as_str().contains("Fresh calc v0.3.0") && r4.out == "sum 105 scale 3 positive false\n", "a consumer-only edit rebuilds the consumer and not the library")
+    // No toolchain, and the wrong one.
+    var missing = List[(String, String)].new()
+    for v in cenv {
+        missing.push(if v.0.as_str() == "ANDLANG" { ("ANDLANG".to_string(), "{xd}/no-such-andlang") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const r5 = ran(c, consumer.as_str(), "cargo", ["build", "--offline"][..], missing[..])
+    expect(mut failed, !r5.ok && r5.err.as_str().contains("this crate is built from Andlang sources by the Andlang toolchain, and `{xd}/no-such-andlang` could not be run".as_str()) && r5.err.as_str().contains("Install the toolchain (see README.md), or set ANDLANG to its `andlang`"), "without the toolchain, the build says what is missing and how to supply it")
+    const other = "{xd}/other-compiler"
+    const real_compiler = env.get("ANDLANG_COMPILER").unwrap()
+    const _ = ran(c, xd.as_str(), "/bin/cp", [real_compiler.as_str(), other.as_str()][..], [][..])
+    write("{other}.rev".as_str(), "0000000000000000000000000000000000000000\n")
+    var mismatched = List[(String, String)].new()
+    for v in cenv {
+        mismatched.push((v.0.clone(), v.1.clone()))
+    }
+    mismatched.push(("ANDLANG_COMPILER".to_string(), other.clone()))
+    const r6 = ran(c, consumer.as_str(), "cargo", ["build", "--offline"][..], mismatched[..])
+    expect(mut failed, !r6.ok && r6.err.as_str().contains("the crate calc was made for the Andlang compiler ") && r6.err.as_str().contains("and the installed toolchain has 0000000000000000000000000000000000000000"), "with a toolchain of another compiler revision, the build names both revisions")
+    // What is refused.
+    const x4 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", plain.as_str()][..], tool_env[..])
+    expect(mut failed, !x4.ok && x4.err.as_str().contains("is not a library (it has no src/lib.and)"), "a program is refused: only a library is exported")
+    write("{ex}/src/more.and".as_str(), "pub fn more() -> i32 {{\n    1\n}}\n")
+    const x5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    expect(mut failed, !x5.ok && x5.err.as_str().contains("has 2 source files; `package --for cargo` takes a library whose sources are src/lib.and alone"), "a library of more than one file is refused, saying why")
 
     if failed == 0 {
         println("\nall expectations met")

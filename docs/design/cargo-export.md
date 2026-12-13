@@ -1,0 +1,141 @@
+# Exporting an Andlang library as a Cargo crate
+
+Status: the first slice of acoliver/andlang#22, built
+(`pkgs/build/src/cargo_export.and`, `tests/cargo` section 15). #22 says to
+"begin with existing build --lib, tools/one_crate and explicit fixture
+glue. Prove packaging and freshness now." This does that for the
+ordinary-Cargo half. The managed-development half (`cargo-andlang`,
+shared libraries chosen per run) is later work.
+
+```
+andlang package --for cargo [DIR] [-p NAME] [--no-license] [--no-verify]
+andlang cargo-shim                     (run by the crate's build script)
+```
+
+## What a crate holds
+
+`package --for cargo` turns an Andlang library package into a Cargo source
+package at `target/andl/package/cargo/NAME-VERSION/`:
+
+| File | What |
+|---|---|
+| `Cargo.toml` | the package, `links = "andlang_NAME"`, the license file, and `include` naming exactly the files below |
+| `build.rs` | the build shim: finds `andlang` (`ANDLANG`, or `PATH`) and runs `andlang cargo-shim`. Nothing else |
+| `src/lib.rs` | the façade: the C declarations, a safe Rust function per projected export with the Andlang doc comment, the library's identity, and a test that every export links |
+| `andlang/` | the Andlang package: its normalized manifest and `src/**/*.and`, chosen as `package` chooses them (`package.md`) |
+| `andlang-interface.json` | the interface: each export's C name, Andlang and Rust names, parameter and result types; each export not projected, with why; the compiler revision and tool protocol it needs |
+| `README.md` | what the crate is, what it needs to build, and the supported-surface report |
+| `LICENSE*` | the package's license files |
+
+Every file is generated from the package's meaning, in a fixed order, so
+the same package gives the same bytes. No absolute path appears in any of
+them.
+
+## The façade
+
+Exports whose parameters and result are scalars are projected: `i8` to
+`i64`, `u8` to `u64`, `isize`, `usize`, `f32`, `f64` and `bool`, which
+have the same representation in C, Andlang and Rust. Each becomes a safe
+Rust function of the same name:
+
+```rust
+/// Adds two numbers.
+pub fn add(a: i32, b: i32) -> i32 {
+    // SAFETY: Andlang code is memory-safe, and these arguments are scalars passed by value.
+    unsafe { sys::calc_add(a, b) }
+}
+```
+
+- **Rust keywords.** A parameter or function named with a Rust keyword is
+  written as a raw identifier (`r#box`).
+- **Exports that are not projected.** Any other export, such as one taking
+  a pointer, is left out of the façade. It is listed in `README.md` and the
+  interface file with the reason. Its symbol is still in the archive.
+- **Panics.** A panic in the library ends the process, as for any Andlang
+  library (D010). The README says so.
+
+## Building: `andlang cargo-shim`
+
+The build policy is the Andlang toolchain's. Cargo runs `build.rs`, which
+runs `andlang cargo-shim`, which:
+
+1. **Refuses another target.** `TARGET` must equal `HOST`, since the
+   toolchain builds for the host only.
+2. **Checks the toolchain.** The compiler revision must be the one the
+   interface file names. Otherwise it fails with both revisions and what to
+   do. A missing toolchain is reported by `build.rs` itself: it cannot run
+   `andlang`, and says to install the toolchain or set `ANDLANG`. Nothing is
+   downloaded.
+3. **Builds the archive** with the compiler's `build --lib` on
+   `andlang/src/lib.and` (release when Cargo's `PROFILE` is `release`) into
+   `OUT_DIR`.
+4. **Writes the identity.** It writes the archive's SHA-256 into
+   `OUT_DIR/andlang_identity.rs`, which `lib.rs` includes as
+   `ANDLANG_LIBRARY_DIGEST`. D025 found that a crate which only links an
+   archive can let `cargo test` run a binary linked with the previous
+   library when incremental compilation is on. Compiling the archive's
+   digest into the crate closes that.
+5. **Prints the directives:** `rerun-if-changed` for every Andlang source
+   and the interface file, `rerun-if-env-changed` for the toolchain's
+   variables, and the link search path and `static=andlang_NAME`.
+
+## Verification
+
+Unless `--no-verify`, `package --for cargo` then runs Cargo on a copy, offline:
+
+- `cargo package --list` must list the generated files, plus only what
+  Cargo adds itself (`Cargo.toml.orig`, `Cargo.lock`).
+- `cargo package` builds the packaged crate as a registry would unpack it.
+- `cargo test` in that unpacked copy runs the façade's link test.
+
+Cargo missing is an error, exit 2, unless `--no-verify`.
+
+## Refused
+
+- **An executable package.** `package --for cargo` exports a library.
+- **A package with dependencies.** Their sources would have to travel
+  inside the crate. Not yet.
+- **A library of more than one source file.** The compiler's `build --lib`
+  takes one file, or a package with `src/main.and`, and does not build a
+  library package yet. So the crate's library is `src/lib.and` alone until
+  it does.
+- **A package with no projected export.** The crate would offer nothing.
+- **No license file,** unless `--no-license`, as for `package`.
+
+## Tests
+
+`tests/cargo` section 15 (+13) uses `tests/cargo/export-fixture`, a library
+with three scalar exports, one taking a pointer, a Rust keyword as a
+parameter name, and doc comments. It checks:
+
+- the crate is made, and verified;
+- it holds exactly the expected files;
+- the façade has doc comments and a raw identifier, and leaves the pointer
+  export out;
+- the README and interface report the export left out, and why;
+- no file names a path on this machine;
+- the same bytes on a second run;
+- a consumer crate outside the repository, with its own empty
+  `CARGO_HOME` and incremental compilation on, calls the exports with
+  plain `cargo run`;
+- an edit to the Andlang source reaches the consumer's next `cargo run`;
+- a consumer-only edit leaves the library `Fresh`;
+- a missing toolchain, and a compiler of another revision, are named;
+- a program, and a library of two files, are refused.
+
+The tests run the build tool itself as the crate's `andlang`, with the
+compiler named in `ANDLANG_COMPILER`, as the `andlang` command would run
+it. Two negative controls fail these checks:
+
+- **A stale provider:** a shim that keeps an archive it already built fails
+  the edit check, since the program still prints the old sum.
+- **No revision check:** it fails the mismatched-toolchain check.
+
+## Not yet
+
+- Keeping the archive in the shared store (#20), so consumers share one
+  build.
+- Dependencies, Git and registry consumers, `cargo doc` and `cargo publish
+  --dry-run`. These are the rest of #22's ordinary-Cargo list.
+- Types beyond scalars, features and macros.
+- `cargo-andlang` and the managed edit loop.

@@ -1,0 +1,435 @@
+// An Andlang library as a Cargo crate (docs/design/cargo-export.md): its
+// exports, the crate's generated files, and the build shim's work.
+
+import std.fs
+import sys.fs.{read_bytes}
+import sys.proc.{Command}
+import json.{Value, parse}
+import self.metrics.{Node, read_dump}
+import self.package.{Plan, sha256_hex}
+
+/// One parameter of an export.
+pub struct Param {
+    pub name: String
+    pub ty: String
+}
+
+/// An `@export` function the façade projects.
+pub struct Export {
+    pub c_name: String
+    pub name: String
+    pub params: List[Param]
+    /// The result type, or empty for none.
+    pub ret: String
+    pub docs: List[String]
+}
+
+/// An export the façade leaves out, and why.
+pub struct Skipped {
+    pub c_name: String
+    pub name: String
+    pub reason: String
+}
+
+/// Types with the same representation in C, Andlang and Rust.
+pub const SCALARS: [str; 13] = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool"]
+
+const RUST_KEYWORDS: [str; 38] = [
+    "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
+    "box", "yield",
+]
+
+/// `name` as a Rust identifier.
+pub fn rust_ident(name: str) -> String {
+    if name == "self" || name == "Self" || name == "super" || name == "crate" {
+        return "{name}_"
+    }
+    for k in RUST_KEYWORDS {
+        if k == name {
+            return "r#{name}"
+        }
+    }
+    name.to_string()
+}
+
+fn before_at(word: str) -> String {
+    match word.find("@") {
+        Some(at) => word[0..at].to_string(),
+        None => word.to_string(),
+    }
+}
+
+fn words(s: str) -> List[String] {
+    var out = List[String].new()
+    for w in s.split(" ") {
+        if !w.is_empty() {
+            out.push(w.to_string())
+        }
+    }
+    out
+}
+
+/// The type a parameter or result node names, if it is a plain path.
+fn type_of(nodes: [Node], i: usize) -> String? {
+    for c in nodes[i].children {
+        if nodes[c].kind.as_str() == "tpath" && nodes[c].children.is_empty() {
+            const w = words(nodes[c].rest.as_str())
+            if w.len() >= 2 {
+                return Some(before_at(w[1].as_str()))
+            }
+        }
+    }
+    None
+}
+
+fn is_scalar(t: str) -> bool {
+    for s in SCALARS {
+        if s == t {
+            return true
+        }
+    }
+    false
+}
+
+/// The `///` lines just above byte `offset` of `source`.
+fn docs_above(source: str, offset: usize) -> List[String] {
+    var lines = List[String].new()
+    var start: usize = 0
+    var k: usize = 0
+    for b in source.bytes() {
+        if k >= offset {
+            break
+        }
+        if b == 0x0a {
+            lines.push(source[start..k].to_string())
+            start = k + 1
+        }
+        k += 1
+    }
+    var docs = List[String].new()
+    var j = lines.len()
+    while j > 0 {
+        const t = lines[j - 1].as_str().trim()
+        if !t.starts_with("///") {
+            break
+        }
+        const text = t[3..t.len()]
+        docs.insert(0, (if text.starts_with(" ") { text[1..text.len()] } else { text }).to_string())
+        j -= 1
+    }
+    docs
+}
+
+/// The exports of one source file, from its `source` and the compiler's
+/// parse of it.
+pub fn exports_of(source: str, nodes: [Node], mut projected: List[Export], mut skipped: List[Skipped]) {
+    var i: usize = 0
+    while i < nodes.len() {
+        if nodes[i].kind.as_str() != "fn" {
+            i += 1
+            continue
+        }
+        const w = words(nodes[i].rest.as_str())
+        var c_name = String.new()
+        for x in w {
+            if x.as_str().starts_with("export=") && !x.as_str().starts_with("export=-") {
+                c_name = before_at(x.as_str()[7..x.len()])
+            }
+        }
+        if c_name.is_empty() {
+            i += 1
+            continue
+        }
+        const name = before_at(w[0].as_str())
+        var params = List[Param].new()
+        var ret = String.new()
+        var reason = String.new()
+        for c in nodes[i].children {
+            const k = nodes[c].kind.as_str()
+            if k == "param" || k == "ret" {
+                match type_of(nodes, c) {
+                    Some(t) if is_scalar(t.as_str()) => {
+                        if k == "ret" {
+                            ret = t
+                        } else {
+                            const pw = words(nodes[c].rest.as_str())
+                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t })
+                        }
+                    },
+                    _ => {
+                        if reason.is_empty() {
+                            reason = if k == "ret" { "its result is not a scalar".to_string() } else { "a parameter is not a scalar".to_string() }
+                        }
+                    },
+                }
+            } else if k == "self" {
+                reason = "it is a method".to_string()
+            }
+        }
+        if !reason.is_empty() {
+            skipped.push(Skipped { c_name, name, reason: "{reason}; only scalars passed by value are projected so far" })
+            i += 1
+            continue
+        }
+        const item_start = match nodes[i].parent {
+            Some(p) => {
+                const pw = words(nodes[p].rest.as_str())
+                if pw.len() >= 2 && pw[1].as_str().find(":") is Some(at) { number(pw[1].as_str()[0..at]) } else { 0 }
+            },
+            None => 0,
+        }
+        projected.push(Export { c_name, name, params, ret, docs: docs_above(source, item_start) })
+        i += 1
+    }
+}
+
+fn number(s: str) -> usize {
+    var n: usize = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            break
+        }
+        n = n * 10 + (b - 0x30) as usize
+    }
+    n
+}
+
+/// The exports of the package in `dir`, whose sources are `files`, using
+/// the compiler at `compiler` and a scratch file `dump`.
+pub fn find_exports(compiler: str, dir: str, files: [String], dump: str) -> Result[(List[Export], List[Skipped]), String] {
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    for f in files {
+        if !(f.as_str().starts_with("src/") && f.as_str().ends_with(".and")) {
+            continue
+        }
+        const path = "{dir}/{f}"
+        const ran = Command.new(compiler).arg("parse").arg(path.as_str()).stdout_to(dump).stderr_to("/dev/null").status()
+        match ran {
+            Ok(_) => {},
+            Err(e) => return Err("cannot run {compiler}: {e}"),
+        }
+        const source = match fs.read_to_string(path.as_str()) {
+            Ok(s) => s,
+            Err(e) => return Err("cannot read {path}: {e}"),
+        }
+        const out = fs.read_to_string(dump).unwrap_or(String.new())
+        const nodes = match read_dump(out.as_str()) {
+            Ok(n) => n,
+            Err(_) => return Err("{path} does not parse; `andlang check` says why"),
+        }
+        exports_of(source.as_str(), nodes[..], mut projected, mut skipped)
+    }
+    Ok((projected, skipped))
+}
+
+/// The revision of the compiler at `compiler`, from the file beside it.
+pub fn compiler_revision(compiler: str) -> Result[String, String] {
+    var cut: usize = 0
+    var k: usize = 0
+    for b in compiler.bytes() {
+        if b == 0x2f {
+            cut = k
+        }
+        k += 1
+    }
+    for candidate in ["{compiler}.rev", "{compiler[0..cut]}/compiler.rev"] {
+        if fs.read_to_string(candidate.as_str()) is Ok(r) {
+            return Ok(r.as_str().trim().to_string())
+        }
+    }
+    Err("cannot find the revision of the compiler {compiler}: there is no {compiler}.rev or compiler.rev beside it")
+}
+
+fn rust_signature(e: Export) -> String {
+    var ps = List[String].new()
+    for p in e.params {
+        ps.push("{rust_ident(p.name.as_str())}: {p.ty}")
+    }
+    const sep = ", "
+    const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
+    "fn {rust_ident(e.name.as_str())}({ps.join(sep)}){ret}"
+}
+
+fn toml_str(s: str) -> String {
+    var out = "\"".to_string()
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out.push('"')
+    out
+}
+
+/// The crate's files, as (path, contents), sorted by path, for the
+/// package `p` read from `dir`, with the compiler revision `rev`.
+pub fn crate_files(p: Plan, dir: str, rev: str, projected: [Export], skipped: [Skipped]) -> Result[List[(String, String)], String] {
+    const lib = "andlang_{p.name}"
+    var files = List[(String, String)].new()
+    var licenses = List[String].new()
+    files.push(("andlang/andlang.toml".to_string(), p.manifest.clone()))
+    for f in p.files {
+        const text = match fs.read_to_string("{dir}/{f}".as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read {dir}/{f}: {e}"),
+        }
+        const upper_l = f.as_str().starts_with("LICENSE") || f.as_str().starts_with("LICENCE") || f.as_str().starts_with("COPYING") || f.as_str().starts_with("license") || f.as_str().starts_with("licence") || f.as_str().starts_with("copying")
+        if f.as_str().starts_with("src/") {
+            files.push(("andlang/{f}", text))
+        } else if upper_l {
+            licenses.push(f.clone())
+            files.push((f.clone(), text))
+        } else {
+            files.push(("andlang/{f}", text))
+        }
+    }
+    // build.rs: find the toolchain and hand over to it.
+    files.push(("build.rs".to_string(), "//! Generated by `andlang package --for cargo`. The build policy is the\n//! Andlang toolchain's: this finds `andlang` and runs `andlang cargo-shim`,\n//! which builds the library and tells Cargo how to link it.\nuse std::{{env, process::Command}};\n\nfn main() {{\n    println!(\"cargo:rerun-if-env-changed=ANDLANG\");\n    let andlang = env::var(\"ANDLANG\").unwrap_or_else(|_| \"andlang\".to_string());\n    let status = Command::new(&andlang).arg(\"cargo-shim\").status().unwrap_or_else(|e| {{\n        panic!(\n            \"this crate is built from Andlang sources by the Andlang toolchain, and `{{andlang}}` could not be run: {{e}}. \\\n             Install the toolchain (see README.md), or set ANDLANG to its `andlang`\"\n        )\n    }});\n    if !status.success() {{\n        std::process::exit(1);\n    }}\n}}\n".to_string()))
+    // src/lib.rs: the façade.
+    var rs = "//! Rust bindings to the Andlang library `{p.name}` {p.version}.\n//!\n//! Generated by `andlang package --for cargo`. When this crate builds, the\n//! installed Andlang toolchain compiles the sources in `andlang/` into a\n//! static library; see README.md. A panic in the Andlang code ends the\n//! process.\n\ninclude!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));\n\nmod sys {{\n    extern \"C\" {{\n"
+    for e in projected {
+        var ps = List[String].new()
+        for prm in e.params {
+            ps.push("{rust_ident(prm.name.as_str())}: {prm.ty}")
+        }
+        const sep = ", "
+        const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
+        rs.push_str("        pub fn {e.c_name}({ps.join(sep)}){ret};\n")
+    }
+    rs.push_str("    }}\n}}\n")
+    for e in projected {
+        rs.push_str("\n")
+        for d in e.docs {
+            rs.push_str(if d.is_empty() { "///\n".to_string() } else { "/// {d}\n" }.as_str())
+        }
+        var args = List[String].new()
+        for prm in e.params {
+            args.push(rust_ident(prm.name.as_str()))
+        }
+        const sep = ", "
+        rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: Andlang code is memory-safe, and these arguments are scalars passed by value.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
+    }
+    rs.push_str("\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
+    var k: usize = 0
+    for e in projected {
+        if k > 0 {
+            rs.push_str(", ")
+        }
+        rs.push_str("super::sys::{e.c_name} as usize")
+        k += 1
+    }
+    rs.push_str("];\n        assert!(exports.iter().all(|&address| address != 0));\n        assert_eq!(super::ANDLANG_LIBRARY_DIGEST.len(), 64);\n    }}\n}}\n")
+    files.push(("src/lib.rs".to_string(), rs))
+    // The interface.
+    var iface = Value.object()
+    iface.set("version", Value.Int(1))
+    iface.set("package", Value.str(p.name.as_str()))
+    iface.set("package_version", Value.str(p.version.as_str()))
+    iface.set("compiler", Value.str(rev))
+    iface.set("protocol", Value.Int(1))
+    iface.set("library", Value.str(lib.as_str()))
+    iface.set("abi", Value.str("C; scalar arguments and results passed by value"))
+    var ex = Value.array()
+    for e in projected {
+        var v = Value.object()
+        v.set("c_name", Value.str(e.c_name.as_str()))
+        v.set("andlang_name", Value.str(e.name.as_str()))
+        v.set("rust_name", Value.str(rust_ident(e.name.as_str()).as_str()))
+        var ps = Value.array()
+        for prm in e.params {
+            var pv = Value.object()
+            pv.set("name", Value.str(prm.name.as_str()))
+            pv.set("type", Value.str(prm.ty.as_str()))
+            ps.push(take pv)
+        }
+        v.set("params", take ps)
+        v.set("returns", Value.str(e.ret.as_str()))
+        ex.push(take v)
+    }
+    iface.set("exports", take ex)
+    var sk = Value.array()
+    for s in skipped {
+        var v = Value.object()
+        v.set("c_name", Value.str(s.c_name.as_str()))
+        v.set("andlang_name", Value.str(s.name.as_str()))
+        v.set("reason", Value.str(s.reason.as_str()))
+        sk.push(take v)
+    }
+    iface.set("skipped", take sk)
+    files.push(("andlang-interface.json".to_string(), "{iface.to_json()}\n"))
+    // README.md: what it is, what it needs, what it offers.
+    var readme = "# {p.name}\n\nRust bindings to the Andlang library `{p.name}` {p.version}, generated by\n`andlang package --for cargo`.\n\n## Building\n\nThis crate is built from the Andlang sources in `andlang/`. Its build\nscript runs `andlang cargo-shim` from an installed Andlang toolchain: the\n`andlang` on `PATH`, or the one the `ANDLANG` variable names. The toolchain\nmust have the compiler revision\n\n    {rev}\n\nNothing is downloaded. Only the host target is supported. A panic in the\nAndlang code ends the process.\n\n## Supported surface\n\n| Rust | C symbol |\n|---|---|\n"
+    for e in projected {
+        readme.push_str("| `{rust_signature(e)}` | `{e.c_name}` |\n")
+    }
+    if !skipped.is_empty() {
+        readme.push_str("\nNot projected, though the library still exports the symbol:\n\n")
+        for s in skipped {
+            readme.push_str("- `{s.name}` (`{s.c_name}`): {s.reason}.\n")
+        }
+    }
+    files.push(("README.md".to_string(), readme))
+    // Cargo.toml.
+    var include = List[String].new()
+    for f in files {
+        include.push(toml_str(f.0.as_str()))
+    }
+    include.push(toml_str("Cargo.toml"))
+    include.sort()
+    const sep = ", "
+    const description = toml_str("Rust bindings to the Andlang library {p.name}, built from its Andlang sources".as_str())
+    var cargo = "# Generated by `andlang package --for cargo` from the Andlang package\n# {p.name} {p.version}.\n[package]\nname = {toml_str(p.name.as_str())}\nversion = {toml_str(p.version.as_str())}\nedition = \"2021\"\ndescription = {description}\nreadme = \"README.md\"\nlinks = {toml_str(lib.as_str())}\nbuild = \"build.rs\"\n"
+    if !licenses.is_empty() {
+        cargo.push_str("license-file = {toml_str(licenses[0].as_str())}\n")
+    }
+    cargo.push_str("include = [{include.join(sep)}]\n\n[lib]\npath = \"src/lib.rs\"\n\n[package.metadata.andlang]\ncompiler = {toml_str(rev)}\nprotocol = 1\n")
+    files.push(("Cargo.toml".to_string(), cargo))
+    files.sort_by(by_path)
+    Ok(files)
+}
+
+fn by_path(a: (String, String), b: (String, String)) -> Ordering {
+    a.0.as_str().cmp(b.0.as_str())
+}
+
+/// What the shim needs from a crate's interface file.
+pub struct Interface {
+    pub package: String
+    pub compiler: String
+    pub library: String
+}
+
+pub fn read_interface(path: str) -> Result[Interface, String] {
+    const text = match fs.read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {path}: {e}"),
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{path}: {e}"),
+    }
+    var out = Interface { package: String.new(), compiler: String.new(), library: String.new() }
+    for key in ["package", "compiler", "library"] {
+        const s = match v.get(key) {
+            Some(x) => match x.as_str() {
+                Some(s) => s.to_string(),
+                None => return Err("{path}: `{key}` is not a string"),
+            },
+            None => return Err("{path}: `{key}` is missing"),
+        }
+        if key == "package" { out.package = s } else if key == "compiler" { out.compiler = s } else { out.library = s }
+    }
+    Ok(out)
+}
+
+/// The Rust source naming the archive at `archive`, for lib.rs to include.
+pub fn identity_rs(archive: str) -> Result[String, String] {
+    match read_bytes(archive) {
+        Ok(b) => Ok("/// The SHA-256 of the Andlang library this crate links. Compiling it into\n/// the crate makes every change to the library change the crate.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"{sha256_hex(b[..])}\";\n"),
+        Err(e) => Err("{e}"),
+    }
+}
