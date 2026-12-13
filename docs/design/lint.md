@@ -250,10 +250,50 @@ output whether or not it goes to a terminal.
 the findings for those files are the full run's findings. A rule that
 reads other files would need their readers too, and none does yet.
 
+## Kept results
+
+Both commands read one source file at a time, so each file's result is
+kept in the shared build store (`store.md`) as an action with one output,
+and a repeat run reads it back instead of parsing or scanning again.
+
+| | Key | Applied afterwards |
+|---|---|---|
+| metrics | andlang-build's digest, the compiler's digest (its parser reads the file), a schema number, the file's digest | budgets and `allow` entries |
+| lint | andlang-build's, ast-grep's and the parser's digests, ast-grep's `--version`, a digest of every file in the rule directories, the file's path and digest | rule levels |
+
+- **The path is in the lint key** because an ast-grep rule can choose files
+  by path (`files`, `ignores`). Metrics do not depend on the path, so
+  worktrees share them.
+- **ast-grep's `--version`** is in the key besides its digest, since an
+  `ast-grep` installed by npm can be a small launcher whose bytes stay the
+  same when the binary it starts is upgraded.
+- **A file that does not parse** is kept as such, with the parser's error
+  and the line, so it is reported again without parsing.
+- **A file that changed while it was read** is not kept: its digest is
+  taken again after the scan or parse, and the result is stored only if it
+  is the same.
+- **Each run says what it took from the store** on stderr: `lint       N
+  files: K from the store, S scanned`, or `metrics    N files: K from the
+  store, P parsed`.
+
+On `pkgs/build` (24 files), `andlang metrics` took 3,436 ms with an empty
+store and 22 ms on the repeat, with the same output.
+
+`tests/cli` section 20 checks:
+
+- a repeat runs no scan and prints the same;
+- an edited file alone is scanned again;
+- a change of level, or of budget, takes everything from the store;
+- adding a rule scans every file, and removing it brings the earlier
+  findings back from the store;
+- a file edited during its scan is not kept;
+- a file that does not parse is reported again from the store.
+
+Three negative controls each fail their check: the rules left out of the
+lint key, findings kept without the second digest, and the file's digest
+left out of the metrics key.
+
 ## Not yet
 
-- Caching lint findings and per-file measurements in the store (#20). The key would be the
-  compiler, the file's digest and the metrics schema. Budgets would stay
-  out of it.
 - Semantic rules over the compiler's resolved types, moves and effects,
   as those facts become available to tools.

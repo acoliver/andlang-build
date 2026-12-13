@@ -6,7 +6,7 @@
 import std.env
 import std.fs
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic}
-import json.{Value}
+import json.{Value, parse as parse_json}
 import toml.{parse as parse_toml}
 import sha256.{digest, hex}
 
@@ -524,10 +524,14 @@ pub fn read_levels(dir: str, known: [(String, String)], mut out: List[Level]) ->
     Ok(())
 }
 
-/// Adds `found` to `out` with the levels applied: a rule's last level in
-/// `levels` sets its findings' severity, and `off` removes them.
-pub fn with_levels(found: [Finding], levels: [Level], mut out: List[Finding]) {
+/// Adds the findings in `found` whose file is under `prefix` to `out`,
+/// with the levels applied: a rule's last level in `levels` sets its
+/// findings' severity, and `off` removes them.
+pub fn with_levels(found: [Finding], prefix: str, levels: [Level], mut out: List[Finding]) {
     for f in found {
+        if !f.file.as_str().starts_with(prefix) {
+            continue
+        }
         var severity = f.severity.clone()
         for l in levels {
             if l.rule == f.rule {
@@ -543,4 +547,84 @@ pub fn with_levels(found: [Finding], levels: [Level], mut out: List[Finding]) {
         }
         out.push(Finding { rule: f.rule.clone(), severity, message: f.message.clone(), note: f.note.clone(), file: f.file.clone(), line: f.line, column: f.column, end_line: f.end_line, end_column: f.end_column, byte_start: f.byte_start, byte_end: f.byte_end, text: f.text.clone(), fix, fix_start: f.fix_start, fix_end: f.fix_end })
     }
+}
+
+/// The findings in `file` as kept in the store: everything but the
+/// file's path, which the reader supplies, and with each rule's own
+/// severity, before levels.
+pub fn kept_findings_text(found: [Finding], file: str) -> String {
+    var list = Value.array()
+    for f in found {
+        if f.file.as_str() != file {
+            continue
+        }
+        var e = Value.object()
+        e.set("rule", Value.str(f.rule.as_str()))
+        e.set("severity", Value.str(f.severity.as_str()))
+        e.set("message", Value.str(f.message.as_str()))
+        e.set("note", Value.str(f.note.as_str()))
+        e.set("text", Value.str(f.text.as_str()))
+        var nums = Value.array()
+        for n in [f.line, f.column, f.end_line, f.end_column, f.byte_start, f.byte_end, f.fix_start, f.fix_end] {
+            nums.push(Value.Int(n as! i64))
+        }
+        e.set("at", take nums)
+        match f.fix {
+            Some(x) => e.set("fix", Value.str(x.as_str())),
+            None => e.set("fix", Value.Null),
+        }
+        list.push(take e)
+    }
+    list.to_json()
+}
+
+/// The findings `kept_findings_text` wrote, in the file at `file`.
+pub fn kept_findings_from(text: str, file: str) -> Result[List[Finding], String] {
+    const v = match parse_json(text) {
+        Ok(v) => v,
+        Err(_) => return Err("a kept lint result is not JSON".to_string()),
+    }
+    const items = match v.as_array() {
+        Some(a) => a,
+        None => return Err("a kept lint result is not a list".to_string()),
+    }
+    var out = List[Finding].new()
+    for e in items {
+        const at_v = match e.get("at") {
+            Some(a) => a,
+            None => return Err("a kept lint result has no positions".to_string()),
+        }
+        const at = match at_v.as_array() {
+            Some(l) => l,
+            None => return Err("a kept lint result has no positions".to_string()),
+        }
+        if at.len() != 8 {
+            return Err("a kept lint result has {at.len()} positions, not 8")
+        }
+        var n = List[u64].new()
+        for x in at {
+            match x.as_i64() {
+                Some(i) if i >= 0 => n.push(i as! u64),
+                _ => return Err("a kept lint result has a position that is not a number".to_string()),
+            }
+        }
+        const fix: String? = match e.get("fix") {
+            Some(x) => match x.as_str() {
+                Some(t) => Some(t.to_string()),
+                None => None,
+            },
+            None => None,
+        }
+        out.push(Finding { rule: str_at(e, "rule"), severity: str_at(e, "severity"), message: str_at(e, "message"), note: str_at(e, "note"), file: file.to_string(), line: n[0], column: n[1], end_line: n[2], end_column: n[3], byte_start: n[4], byte_end: n[5], text: str_at(e, "text"), fix, fix_start: n[6], fix_end: n[7] })
+    }
+    Ok(out)
+}
+
+/// A copy of `f`.
+pub fn copy_finding(f: Finding) -> Finding {
+    const fix: String? = match f.fix {
+        Some(x) => Some(x.clone()),
+        None => None,
+    }
+    Finding { rule: f.rule.clone(), severity: f.severity.clone(), message: f.message.clone(), note: f.note.clone(), file: f.file.clone(), line: f.line, column: f.column, end_line: f.end_line, end_column: f.end_column, byte_start: f.byte_start, byte_end: f.byte_end, text: f.text.clone(), fix, fix_start: f.fix_start, fix_end: f.fix_end }
 }

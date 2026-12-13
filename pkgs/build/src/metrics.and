@@ -6,7 +6,7 @@
 import std.fs
 import sys.fs.{metadata, symlink_metadata, read_dir}
 import toml.{parse}
-import json.{Value}
+import json.{Value, parse as parse_json}
 
 /// One node of the dump.
 pub struct Node {
@@ -610,4 +610,102 @@ fn walk(dir: str, rel: str, mut out: List[String]) -> Result[(), String] {
         }
     }
     Ok(())
+}
+
+/// What measuring one file gave, as kept in the store.
+pub enum Kept {
+    Measured(List[Measured]),
+    /// The file does not parse: the parser's error code, and the line.
+    Unparsed(String, usize),
+}
+
+/// The measurements of one file, as kept in the store.
+pub fn kept_measured_text(ms: [Measured]) -> String {
+    var list = Value.array()
+    for m in ms {
+        var e = Value.object()
+        e.set("name", Value.str(m.name.as_str()))
+        var nums = Value.array()
+        for n in [m.line as u64, m.end_line as u64, m.cyclomatic, m.cognitive, m.nesting, m.length, m.params] {
+            nums.push(Value.Int(n as! i64))
+        }
+        e.set("values", take nums)
+        list.push(take e)
+    }
+    var v = Value.object()
+    v.set("functions", take list)
+    v.to_json()
+}
+
+/// A file that does not parse, as kept in the store.
+pub fn kept_unparsed_text(code: str, line: usize) -> String {
+    var v = Value.object()
+    var e = Value.object()
+    e.set("code", Value.str(code))
+    e.set("line", Value.Int(line as! i64))
+    v.set("unparsed", take e)
+    v.to_json()
+}
+
+/// What `kept_measured_text` or `kept_unparsed_text` wrote.
+pub fn kept_from(text: str) -> Result[Kept, String] {
+    const v = match parse_json(text) {
+        Ok(v) => v,
+        Err(_) => return Err("a kept measurement is not JSON".to_string()),
+    }
+    if v.get("unparsed") is Some(u) {
+        const code = match u.get("code") {
+            Some(c) => match c.as_str() {
+                Some(t) => t.to_string(),
+                None => return Err("a kept measurement has no error code".to_string()),
+            },
+            None => return Err("a kept measurement has no error code".to_string()),
+        }
+        const line = match u.get("line") {
+            Some(l) => match l.as_i64() {
+                Some(i) if i > 0 => i as! usize,
+                _ => return Err("a kept measurement has no line".to_string()),
+            },
+            None => return Err("a kept measurement has no line".to_string()),
+        }
+        return Ok(Kept.Unparsed(code, line))
+    }
+    const items_v = match v.get("functions") {
+        Some(f) => f,
+        None => return Err("a kept measurement has no functions".to_string()),
+    }
+    const items = match items_v.as_array() {
+        Some(a) => a,
+        None => return Err("a kept measurement has no functions".to_string()),
+    }
+    var out = List[Measured].new()
+    for e in items {
+        const name = match e.get("name") {
+            Some(n) => match n.as_str() {
+                Some(t) => t.to_string(),
+                None => return Err("a kept measurement has a function without a name".to_string()),
+            },
+            None => return Err("a kept measurement has a function without a name".to_string()),
+        }
+        var n = List[u64].new()
+        match e.get("values") {
+            Some(vs) => match vs.as_array() {
+                Some(l) => {
+                    for x in l {
+                        match x.as_i64() {
+                            Some(i) if i >= 0 => n.push(i as! u64),
+                            _ => return Err("a kept measurement has a value that is not a number".to_string()),
+                        }
+                    }
+                },
+                None => return Err("a kept measurement has no values".to_string()),
+            },
+            None => return Err("a kept measurement has no values".to_string()),
+        }
+        if n.len() != 7 {
+            return Err("a kept measurement has {n.len()} values, not 7")
+        }
+        out.push(Measured { name, line: n[0] as! usize, end_line: n[1] as! usize, cyclomatic: n[2], cognitive: n[3], nesting: n[4], length: n[5], params: n[6] })
+    }
+    Ok(Kept.Measured(out))
 }
