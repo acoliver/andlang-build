@@ -50,7 +50,7 @@ Rust function of the same name:
 ```rust
 /// Adds two numbers.
 pub fn add(a: i32, b: i32) -> i32 {
-    // SAFETY: Andlang code is memory-safe, and these arguments are scalars passed by value.
+    // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.
     unsafe { sys::calc_add(a, b) }
 }
 ```
@@ -80,13 +80,35 @@ are projected too, in one of two forms:
   doc comment: the pointers are passed as they are, and must be valid for
   what the function does with them.
 
+`@repr(C)` structs and `extern "C" fn` pointers are projected as well:
+
+- **Structs.** Each `@repr(C)` struct with named fields that an export
+  uses, directly or through another struct's field, is mirrored in the
+  façade as `#[repr(C)] #[derive(Clone, Copy, Debug)] pub struct`, field
+  for field, with its doc comment. Rust then lays it out as C does, which
+  is what the Andlang compiler promises for `@repr(C)`. A struct can be
+  passed and returned by value, pointed to, or passed as a slice
+  (`total(rects: *Rect, count: usize)` becomes `fn total(rects: &[Rect])`).
+  A struct is not mirrored, and an export using it is not projected, when
+  it is not `@repr(C)`, has a private field, has a field of another type
+  the façade cannot write, or shares its name with another struct of the
+  library. The reason is reported, and it spreads to the structs that
+  hold it.
+- **Function pointers.** `extern "C" fn(i32) -> i32` is written as the same
+  Rust type, so a Rust program passes its own `extern "C" fn`.
+- **When a function is unsafe.** A raw pointer anywhere in a value it
+  takes or returns makes it `unsafe`. That includes a struct holding a
+  raw pointer by value, such as `peek(pair: Pair)` where `Pair` has a
+  `p: *u8`, since the Andlang code will follow that pointer.
+
 The interface file records each parameter's C type and role (`slice`,
-`slice_mut`, `len`), and whether the function is `unsafe`.
+`slice_mut`, `len`), whether the function is `unsafe`, and each mirrored
+struct's fields.
 
 - **Rust keywords.** A parameter or function named with a Rust keyword is
   written as a raw identifier (`r#box`).
 - **Exports that are not projected.** Any other export, such as one taking
-  a function pointer or a struct, is left out of the façade. It is listed
+  a `char`, is left out of the façade. It is listed
   in `README.md` and the interface file with the reason. Its symbol is
   still in the archive.
 - **Panics.** A panic in the library ends the process, as for any Andlang
@@ -180,8 +202,8 @@ key does not change. The interface lists the crates under
 ## Tests
 
 `tests/cargo` section 15 (+13) uses `tests/cargo/export-fixture`, a library
-with three scalar exports, one taking a function pointer, a Rust keyword as
-a parameter name, and doc comments. It checks:
+with three scalar exports, one taking a `char`, a Rust keyword as a
+parameter name, and doc comments. It checks:
 
 - the crate is made, and verified;
 - it holds exactly the expected files;
@@ -229,6 +251,20 @@ functions, the last two `unsafe fn`s with a Safety section. A Rust program
 calls all four and gets the right answers, and the crate builds without
 warnings.
 
+Section 15g uses `tests/cargo/export-structs/geom`, with structs `Rect`,
+`Pair` (a `Rect` and a `*u8`) and `Sealed` (a private field):
+
+- six exports are projected and Cargo verifies the crate;
+- `Rect` and `Pair` are mirrored field for field with `#[repr(C)]`, and
+  `Sealed` is not;
+- `area(Rect)`, `make() -> Rect`, `total(&[Rect])` and
+  `apply(extern "C" fn(i32) -> i32, i32)` are safe;
+- `grow(*mut Rect)` and `peek(Pair)` are `unsafe`;
+- `open(Sealed)` is reported as not projected, naming the private field;
+- a Rust program builds a `Rect`, passes structs both ways, passes a
+  slice of them and a Rust function, and gets `tag 7 w 3 area 9 total 10
+  apply 42 peek 12` with no warnings.
+
 Section 15b checks how the crate reaches its users:
 
 - a `.env` file and a key beside the Andlang sources are not in the crate;
@@ -253,6 +289,13 @@ it. Two negative controls fail these checks:
 - **No revision check:** it fails the mismatched-toolchain check.
 - **No doc comments in the façade:** it fails the façade check and the
   `cargo doc` check.
+- **Mirrored structs without `#[repr(C)]`:** the struct check fails, and
+  the consumer gets rustc's warning that `Rect` is not FFI-safe. Its
+  answers are still right, because Rust happened to keep C's field order;
+  nothing promises that it would.
+- **A raw pointer inside a struct ignored:** `peek` becomes safe, which
+  fails the unsafe check, and the consumer's `unsafe` block around it
+  draws an "unnecessary `unsafe`" warning.
 - **Any `usize` after a pointer taken as its length:** `at` becomes a safe
   slice function, which fails the raw-pointer check and the consumer.
 - **No `extern crate` line:** the program that names only the Andlang
@@ -268,6 +311,6 @@ it. Two negative controls fail these checks:
   the crate.
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
-- Function pointers, `@repr(C)` structs and enums, `char`, features and
-  macros.
+- `@repr(C)` enums, which the compiler does not build yet (E0200 in
+  stage 0); `char`; unions; generic and tuple structs; features and macros.
 - `cargo-andlang` and the managed edit loop.

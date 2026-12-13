@@ -1190,10 +1190,10 @@ fn main() {
     const sep = " "
     expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
     const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
-    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_apply") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the function-pointer export out, and includes the library's identity")
+    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && !lib_rs.as_str().contains("calc_same") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, leaves the `char` export out, and includes the library's identity")
     const readme = read("{crate_dir}/README.md".as_str())
     const iface = read("{crate_dir}/andlang-interface.json".as_str())
-    expect(mut failed, readme.as_str().contains("- `apply` (`calc_apply`): a parameter is not a scalar or a raw pointer; only scalars and raw pointers to them are projected so far.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_apply\""), "what is not projected is reported, with why, in the README and the interface")
+    expect(mut failed, readme.as_str().contains("- `same` (`calc_same`): a parameter is not a scalar, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_same\""), "what is not projected is reported, with why, in the README and the interface")
     expect(mut failed, !made.as_str().contains(work.as_str()) && !made.as_str().contains("/Users/") && !made.as_str().contains("/home/"), "no file names a path on this machine")
     const x2 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     expect(mut failed, x2.ok && tree_text(crate_dir.as_str(), "") == made, "made again, it is the same bytes")
@@ -1384,6 +1384,27 @@ fn main() {
     write("{puse}/src/main.rs".as_str(), "fn main() {{\n    let mut buf = [0i32; 4];\n    bytes::fill(&mut buf, 7);\n    let text = b\"abc\";\n    let mut p: *const u8 = text.as_ptr();\n    let (at, held) = unsafe {{ (bytes::at(text.as_ptr(), 2), bytes::deref(&mut p)) }};\n    println!(\"sum {{}} fill {{:?}} at {{}} same {{}}\", bytes::sum(b\"abc\"), buf, at, held == text.as_ptr());\n}}\n")
     const v2 = ran(c, puse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
     expect(mut failed, v2.ok && v2.out == "sum 294 fill [7, 7, 7, 7] at 99 same true\n" && !v2.err.as_str().contains("warning"), "a Rust program calls each form and gets the right answers, with no warnings ({v2.out.as_str().trim()})")
+
+    println("15g. @repr(C) structs and function pointers in exports")
+    const gd = "{xd}/structs"
+    fs.create_dir_all(gd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), "{gd}/geom".as_str())
+    const u1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{gd}/geom".as_str()][..], tool_env[..])
+    const gcrate = "{gd}/geom/target/andl/package/cargo/geom-0.1.0"
+    const grs = read("{gcrate}/src/lib.rs".as_str())
+    const greadme = read("{gcrate}/README.md".as_str())
+    const giface = read("{gcrate}/andlang-interface.json".as_str())
+    expect(mut failed, u1.ok && u1.err.as_str().contains("6 functions projected, 1 not") && u1.err.as_str().contains("verified   geom:"), "six exports are projected, one is not, and Cargo verifies the crate")
+    expect(mut failed, grs.as_str().contains("/// A rectangle.\n#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct Rect {{\n    pub w: f64,\n    pub h: f64,\n    pub tag: u8,\n}}") && grs.as_str().contains("pub struct Pair {{\n    pub r: Rect,\n    pub p: *const u8,\n}}") && !grs.as_str().contains("Sealed") && giface.as_str().contains("\"structs\":[{{\"name\":\"Rect\""), "the structs the exports use are mirrored with C layout, field for field, and the one with a private field is not")
+    expect(mut failed, grs.as_str().contains("pub fn area(r: Rect) -> f64 {{") && grs.as_str().contains("pub fn make(w: f64, h: f64) -> Rect {{") && grs.as_str().contains("pub fn total(rects: &[Rect]) -> f64 {{") && grs.as_str().contains("pub fn apply(f: extern \"C\" fn(i32) -> i32, x: i32) -> i32 {{"), "structs by value, a slice of structs and a function pointer stay safe")
+    expect(mut failed, grs.as_str().contains("pub unsafe fn grow(r: *mut Rect, by: f64) {{") && grs.as_str().contains("pub unsafe fn peek(pair: Pair) -> u8 {{"), "a pointer to a struct, and a struct holding a raw pointer, make the function unsafe")
+    expect(mut failed, greadme.as_str().contains("- `open` (`geom_open`): a parameter uses `Sealed`, which cannot be mirrored: its field `hidden` is private."), "the export using the struct with a private field is reported, with why")
+    const guse = "{xd}/structs-consumer"
+    fs.create_dir_all("{guse}/src".as_str()).unwrap()
+    write("{guse}/Cargo.toml".as_str(), "[package]\nname = \"guse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"{gcrate}\" }}\n".as_str())
+    write("{guse}/src/main.rs".as_str(), "extern \"C\" fn triple(x: i32) -> i32 {{\n    x * 3\n}}\n\nfn main() {{\n    let mut r = geom::make(2.0, 3.0);\n    unsafe {{ geom::grow(&mut r, 1.0) }};\n    let rects = [r, geom::Rect {{ w: 1.0, h: 1.0, tag: 0 }}];\n    let b = 5u8;\n    let pair = geom::Pair {{ r, p: &b }};\n    let peeked = unsafe {{ geom::peek(pair) }};\n    println!(\"tag {{}} w {{}} area {{}} total {{}} apply {{}} peek {{}}\", r.tag, r.w, geom::area(r), geom::total(&rects), geom::apply(triple, 14), peeked);\n}}\n")
+    const u2 = ran(c, guse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, u2.ok && u2.out == "tag 7 w 3 area 9 total 10 apply 42 peek 12\n" && !u2.err.as_str().contains("warning"), "a Rust program builds structs, passes them both ways, and passes a Rust function for Andlang to call ({u2.out.as_str().trim()})")
 
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"

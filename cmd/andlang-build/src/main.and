@@ -2260,7 +2260,7 @@ fn cargo_package_command(o: Options) -> i32 {
                 return 2
             },
         }
-        const (projected, skipped) = match find_exports(compiler.as_str(), mb.dir.as_str(), p.files[..], "{tmp}/parse.out".as_str()) {
+        const (projected, skipped, structs) = match find_exports(compiler.as_str(), mb.dir.as_str(), p.files[..], "{tmp}/parse.out".as_str()) {
             Ok(f) => f,
             Err(m) => {
                 const _ = remove_dir_all(tmp.as_str())
@@ -2273,7 +2273,7 @@ fn cargo_package_command(o: Options) -> i32 {
             eprintln("andlang-build: {mb.name} has no `@export` function the Rust façade can offer ({skipped.len()} not projected); the crate would offer nothing")
             return 2
         }
-        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..]) {
+        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..], structs[..]) {
             Ok(f) => f,
             Err(m) => {
                 const _ = remove_dir_all(tmp.as_str())

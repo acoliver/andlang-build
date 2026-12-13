@@ -20,10 +20,10 @@ pub extern "C" fn positive(box: i64) -> bool {
     box > 0
 }
 
-/// Not projected yet: it takes a function pointer.
-@export("calc_apply")
-pub extern "C" fn apply(f: extern "C" fn(i32) -> i32, x: i32) -> i32 {
-    f(x)
+/// Not projected yet: it takes a `char`.
+@export("calc_same")
+pub extern "C" fn same(c: char) -> char {
+    c
 }
 
 fn helper() -> i32 {
