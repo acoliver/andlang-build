@@ -52,7 +52,7 @@ import build.view.{Made}
 import build.view.{materialize}
 import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
 import build.tests.{run_some_tests}
-import build.targets.{targets_in, target_package, program_package, replaced}
+import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
@@ -1080,7 +1080,21 @@ fn target_options(o: Options, dir: str, is_library: bool, sub: str, name: str) -
         },
     }
     var po = with_package(o, made.as_str())
-    po.shown.push(("src/main.and:".to_string(), "{sub}/{name}.and:"))
+    if is_directory(dir, sub, name) {
+        var files = List[String].new()
+        match files_of("{dir}/{sub}/{name}".as_str(), "", mut files) {
+            Ok(()) => {},
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for f in files {
+            po.shown.push(("src/{f}:", "{sub}/{name}/{f}:"))
+        }
+    } else {
+        po.shown.push(("src/main.and:".to_string(), "{sub}/{name}.and:"))
+    }
     Ok(po)
 }
 

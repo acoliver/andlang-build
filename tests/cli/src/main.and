@@ -1696,7 +1696,7 @@ fn main() {
     fs.remove_file("{shapes}/examples/Bad-Name.and".as_str()).unwrap()
     const x11 = run(c, c.andlang.as_str(), strs(["run", "--example", "circle"][..])[..], shapes.as_str(), null, xenv[..])
     const x12 = run(c, c.andlang.as_str(), strs(["test", "--test", "circle"][..])[..], shapes.as_str(), null, xenv[..])
-    expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a file in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
+    expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a program in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
 
     println("22. doc tests")
     // tests/cli/fixtures/doctests: a library whose doc comments hold a
@@ -1732,6 +1732,40 @@ fn main() {
     const d6 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
     write(dlib.as_str(), good_lib.as_str())
     expect(mut failed, d6.status == "exit status 2" && d6.err.as_str().contains("src/lib.and:34: a code block in a doc comment has no closing ```"), "a code block with no closing fence is an error naming its line")
+
+    println("21b. examples and integration tests of several files")
+    fs.create_dir_all("{shapes}/examples/report".as_str()).unwrap()
+    write("{shapes}/examples/report/main.and".as_str(), "import self.fmt.{{line}}\n\nfn main() {{\n    println(line(3, 4))\n}}\n")
+    const fmt_good = "import shapes.{{area}}\n\npub fn line(w: i32, h: i32) -> String {{\n    \"area {{area(w, h)}}\"\n}}\n"
+    write("{shapes}/examples/report/fmt.and".as_str(), fmt_good)
+    const y1 = run(c, c.andlang.as_str(), strs(["run", "--example", "report"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, y1.status == "exit status 0" && y1.out == "area 12\n", "an example directory with main.and runs, with its own module and the library")
+    write("{shapes}/examples/report/fmt.and".as_str(), "import shapes.{{area}}\n\npub fn line(w: i32, h: i32) -> String {{\n    const bad: i32 = true\n    \"area {{area(w, h)}}\"\n}}\n")
+    const y2 = run(c, c.andlang.as_str(), strs(["build", "--example", "report"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/examples/report/fmt.and".as_str(), fmt_good)
+    expect(mut failed, y2.status != "exit status 0" && y2.err.as_str().contains("examples/report/fmt.and:4:22: error[E0401]") && !y2.err.as_str().contains(" src/fmt.and"), "an error in one of its modules names that file in the example's directory")
+    // The same name, first one file and then a directory: the package
+    // written for it follows.
+    write("{shapes}/examples/square.and".as_str(), "fn main() {{\n    println(\"one file\")\n}}\n")
+    const y3 = run(c, c.andlang.as_str(), strs(["run", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/square.and".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/examples/square".as_str()).unwrap()
+    write("{shapes}/examples/square/main.and".as_str(), "fn main() {{\n    println(\"a directory\")\n}}\n")
+    const y4 = run(c, c.andlang.as_str(), strs(["run", "--example", "square"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/examples/square.and".as_str(), "fn main() {{}}\n")
+    const y5 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    fs.remove_file("{shapes}/examples/square.and".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/examples/empty".as_str()).unwrap()
+    const y6 = run(c, c.andlang.as_str(), strs(["build", "--examples"][..])[..], shapes.as_str(), null, xenv[..])
+    remove_dir_all("{shapes}/examples/empty".as_str()).unwrap()
+    expect(mut failed, y3.out == "one file\n" && y4.status == "exit status 0" && y4.out == "a directory\n" && y5.status == "exit status 2" && y5.err.as_str().contains("examples/square.and and ") && y5.err.as_str().contains("are both programs named `square`") && y6.status == "exit status 2" && y6.err.as_str().contains("examples/empty/ has no main.and"), "a name can change from one file to a directory; a name used both ways, and a directory without main.and, are errors")
+    fs.create_dir_all("{shapes}/tests/suite".as_str()).unwrap()
+    write("{shapes}/tests/suite/main.and".as_str(), "import self.cases.{{expected}}\nimport shapes.{{area}}\n\n@test\nfn from_a_module() {{\n    assert_eq(area(2, 2), expected())\n}}\n")
+    write("{shapes}/tests/suite/cases.and".as_str(), "pub fn expected() -> i32 {{\n    5\n}}\n")
+    const y7 = run(c, c.andlang.as_str(), strs(["test", "--test", "suite"][..])[..], shapes.as_str(), null, xenv[..])
+    write("{shapes}/tests/suite/cases.and".as_str(), "pub fn expected() -> i32 {{\n    4\n}}\n")
+    const y8 = run(c, c.andlang.as_str(), strs(["test", "--test", "suite"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, y7.status == "exit status 1" && y7.out.as_str().contains("at tests/suite/main.and:6:5") && y8.status == "exit status 0" && y8.out.as_str().contains("test from_a_module ... ok"), "an integration test directory runs with its modules, and a failure names its file there")
 
     if failed == 0 {
         println("\nall expectations met")
