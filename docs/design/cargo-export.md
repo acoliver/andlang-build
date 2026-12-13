@@ -87,6 +87,7 @@ Unless `--no-verify`, `package --for cargo` then runs Cargo on a copy, offline:
   Cargo adds itself (`Cargo.toml.orig`, `Cargo.lock`).
 - `cargo package` builds the packaged crate as a registry would unpack it.
 - `cargo test` in that unpacked copy runs the façade's link test.
+- `cargo doc` in that copy must produce the crate's documentation.
 
 Cargo missing is an error, exit 2, unless `--no-verify`.
 
@@ -123,6 +124,21 @@ parameter name, and doc comments. It checks:
 - a missing toolchain, and a compiler of another revision, are named;
 - a program, and a library of two files, are refused.
 
+Section 15b checks how the crate reaches its users:
+
+- a `.env` file and a key beside the Andlang sources are not in the crate;
+- `cargo publish --dry-run` to an isolated test registry, a Git index on
+  the local disk, packages and builds the crate and stops before uploading;
+- published there by hand (the `.crate` and its index entry with the
+  checksum), it is used by a program that depends on
+  `calc = { version = "0.3.0", registry = "test" }`;
+- a program that depends on it through `git = "file://..."` builds and
+  calls it;
+- `cargo doc` renders the Andlang doc comments on the Rust functions.
+
+No network is used. Public publishing stays explicit: nothing here talks to
+crates.io.
+
 The tests run the build tool itself as the crate's `andlang`, with the
 compiler named in `ANDLANG_COMPILER`, as the `andlang` command would run
 it. Two negative controls fail these checks:
@@ -130,12 +146,16 @@ it. Two negative controls fail these checks:
 - **A stale provider:** a shim that keeps an archive it already built fails
   the edit check, since the program still prints the old sum.
 - **No revision check:** it fails the mismatched-toolchain check.
+- **No doc comments in the façade:** it fails the façade check and the
+  `cargo doc` check.
 
 ## Not yet
 
 - Keeping the archive in the shared store (#20), so consumers share one
   build.
-- Dependencies, Git and registry consumers, `cargo doc` and `cargo publish
-  --dry-run`. These are the rest of #22's ordinary-Cargo list.
+- Dependencies, including a Rust → Andlang → Rust graph sharing a host
+  dependency.
+- crates.io itself: its index cannot be reached offline, so the dry run
+  uses the test registry.
 - Types beyond scalars, features and macros.
 - `cargo-andlang` and the managed edit loop.

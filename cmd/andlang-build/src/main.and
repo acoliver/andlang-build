@@ -2333,7 +2333,7 @@ fn cargo_package_command(o: Options) -> i32 {
                 const _ = remove_dir_all(tmp.as_str())
                 return status
             }
-            eprintln("verified   {mb.name}: cargo package lists only the generated files, and the packaged crate builds and passes its tests")
+            eprintln("verified   {mb.name}: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents")
         }
         const _ = remove_dir_all(tmp.as_str())
     }
@@ -2441,6 +2441,20 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
         Ok((e, _, err)) => {
             if !e.success() {
                 eprintln("andlang-build: the packaged crate's tests fail: {err.as_str().trim()}")
+                return 1
+            }
+        },
+        Err(m) => {
+            eprintln("andlang-build: cannot run cargo: {m}")
+            return 2
+        },
+    }
+    const doc_target = "{tmp}/doc-target"
+    const doc = Command.new("cargo").arg("doc").arg("--no-deps").arg("--offline").current_dir(unpacked.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", doc_target.as_str())
+    match captured(take doc, tmp, "doc") {
+        Ok((e, _, err)) => {
+            if !e.success() || !fs.exists("{doc_target}/doc/{name}/index.html".as_str()).unwrap_or(false) {
+                eprintln("andlang-build: cargo doc fails on the packaged crate: {err.as_str().trim()}")
                 return 1
             }
         },

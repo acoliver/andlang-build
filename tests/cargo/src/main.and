@@ -1179,7 +1179,7 @@ fn main() {
     tool_env.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
     const x1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", ex.as_str()][..], tool_env[..])
     const crate_dir = "{ex}/target/andl/package/cargo/calc-0.3.0"
-    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 3 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds and passes its tests"), "the crate is made, and Cargo packages it, builds the packaged copy offline and passes its link test")
+    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 3 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents"), "the crate is made, and Cargo packages it, builds, tests and documents the packaged copy offline")
     const made = tree_text(crate_dir.as_str(), "")
     var names = List[String].new()
     for line in made.as_str().lines() {
@@ -1245,6 +1245,86 @@ fn main() {
     write("{ex}/src/more.and".as_str(), "pub fn more() -> i32 {{\n    1\n}}\n")
     const x5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     expect(mut failed, !x5.ok && x5.err.as_str().contains("has 2 source files; `package --for cargo` takes a library whose sources are src/lib.and alone"), "a library of more than one file is refused, saying why")
+
+    println("15b. The crate through Git, an isolated test registry, and the docs")
+    const ex2 = "{xd}/calc2"
+    copy_tree("{args[2]}/../export-fixture".as_str(), ex2.as_str())
+    // Files that must never travel: a secret and a key beside the sources.
+    write("{ex2}/.env".as_str(), "API_TOKEN=do-not-publish\n")
+    fs.create_dir_all("{ex2}/secrets".as_str()).unwrap()
+    write("{ex2}/secrets/key.pem".as_str(), "-----BEGIN PRIVATE KEY-----\n")
+    const y1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex2.as_str()][..], tool_env[..])
+    const crate2 = "{ex2}/target/andl/package/cargo/calc-0.3.0"
+    const made2 = tree_text(crate2.as_str(), "")
+    expect(mut failed, y1.ok && !made2.as_str().contains("do-not-publish") && !made2.as_str().contains("PRIVATE KEY") && !fs.exists("{crate2}/.env".as_str()).unwrap(), "a secret and a key file beside the sources are not in the crate")
+    // A registry of our own: a Git index on this disk, which Cargo reads
+    // without a network.
+    const reg = "{xd}/registry"
+    fs.create_dir_all("{reg}/index/ca/lc".as_str()).unwrap()
+    fs.create_dir_all("{reg}/dl".as_str()).unwrap()
+    write("{reg}/index/config.json".as_str(), "{{\"dl\":\"file://{reg}/dl/{{crate}}-{{version}}.crate\",\"api\":\"file://{reg}/api\"}}\n".as_str())
+    var git_env = List[(String, String)].new()
+    for kv in [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] {
+        git_env.push((kv.0.to_string(), kv.1.to_string()))
+    }
+    const g1 = ran(c, "{reg}/index".as_str(), "git", ["init", "-q"][..], git_env[..])
+    const g2 = ran(c, "{reg}/index".as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g3 = ran(c, "{reg}/index".as_str(), "git", ["commit", "-qm", "registry"][..], git_env[..])
+    const reg_home = "{xd}/registry-home"
+    fs.create_dir_all(reg_home.as_str()).unwrap()
+    write("{reg_home}/config.toml".as_str(), "[registries.test]\nindex = \"file://{reg}/index\"\n".as_str())
+    var renv = List[(String, String)].new()
+    for v in cenv {
+        renv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), reg_home.clone()) } else { (v.0.clone(), v.1.clone()) })
+    }
+    renv.push(("CARGO_TARGET_DIR".to_string(), "{xd}/publish-target"))
+    const p1 = ran(c, crate2.as_str(), "cargo", ["publish", "--dry-run", "--registry", "test", "--allow-dirty"][..], renv[..])
+    expect(mut failed, g1.ok && g2.ok && g3.ok && p1.ok && p1.err.as_str().contains("aborting upload due to dry run"), "cargo publish --dry-run to the test registry packages, builds and stops before uploading")
+    // Publish it there by hand, as a registry would: the .crate, and its
+    // index entry with the checksum.
+    const p2 = ran(c, crate2.as_str(), "cargo", ["package", "--offline", "--allow-dirty", "--no-verify"][..], renv[..])
+    const packed = "{xd}/publish-target/package/calc-0.3.0.crate"
+    const _ = ran(c, xd.as_str(), "/bin/cp", [packed.as_str(), "{reg}/dl/calc-0.3.0.crate".as_str()][..], [][..])
+    const sum = ran(c, xd.as_str(), "/bin/sh", ["-c", "shasum -a 256 \"$0\" 2>/dev/null || sha256sum \"$0\"", packed.as_str()][..], [][..])
+    const cksum = match sum.out.as_str().find(" ") {
+        Some(at) => sum.out.as_str()[0..at].to_string(),
+        None => String.new(),
+    }
+    write("{reg}/index/ca/lc/calc".as_str(), "{{\"name\":\"calc\",\"vers\":\"0.3.0\",\"deps\":[],\"cksum\":\"{cksum}\",\"features\":{{}},\"yanked\":false,\"links\":\"andlang_calc\"}}\n".as_str())
+    const g4 = ran(c, "{reg}/index".as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g5 = ran(c, "{reg}/index".as_str(), "git", ["commit", "-qm", "calc 0.3.0"][..], git_env[..])
+    const regc = "{xd}/registry-consumer"
+    fs.create_dir_all("{regc}/src".as_str()).unwrap()
+    write("{regc}/Cargo.toml".as_str(), "[package]\nname = \"regc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ version = \"0.3.0\", registry = \"test\" }}\n")
+    write("{regc}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}}\", calc::add(2, 3));\n}}\n")
+    var rcenv = List[(String, String)].new()
+    for v in renv {
+        if v.0.as_str() != "CARGO_TARGET_DIR" {
+            rcenv.push((v.0.clone(), v.1.clone()))
+        }
+    }
+    const q1 = ran(c, regc.as_str(), "cargo", ["run", "-q"][..], rcenv[..])
+    expect(mut failed, p2.ok && cksum.len() == 64 && g4.ok && g5.ok && q1.ok && q1.out == "add 5\n", "a program depending on `calc = \"0.3.0\"` from the test registry builds the extracted crate and calls it ({q1.out.as_str().trim()})")
+    // Through Git.
+    const gitcrate = "{xd}/calc-git"
+    copy_tree(crate2.as_str(), gitcrate.as_str())
+    const g6 = ran(c, gitcrate.as_str(), "git", ["init", "-q"][..], git_env[..])
+    const g7 = ran(c, gitcrate.as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g8 = ran(c, gitcrate.as_str(), "git", ["commit", "-qm", "calc"][..], git_env[..])
+    const gitc = "{xd}/git-consumer"
+    fs.create_dir_all("{gitc}/src".as_str()).unwrap()
+    write("{gitc}/Cargo.toml".as_str(), "[package]\nname = \"gitc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ git = \"file://{gitcrate}\" }}\n".as_str())
+    write("{gitc}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}}\", calc::add(2, 3));\n}}\n")
+    var genv = List[(String, String)].new()
+    for v in cenv {
+        genv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), "{xd}/git-home") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const q2 = ran(c, gitc.as_str(), "cargo", ["run", "-q"][..], genv[..])
+    expect(mut failed, g6.ok && g7.ok && g8.ok && q2.ok && q2.out == "add 5\n", "a program depending on the crate through Git builds it and calls it ({q2.out.as_str().trim()})")
+    // The docs, as docs.rs would build them.
+    const q3 = ran(c, gitc.as_str(), "cargo", ["doc", "-q"][..], genv[..])
+    const doc_add = "{gitc}/target/doc/calc/fn.add.html"
+    expect(mut failed, q3.ok && fs.exists(doc_add.as_str()).unwrap() && read(doc_add.as_str()).as_str().contains("Wraps on overflow"), "cargo doc renders the Andlang doc comments on the Rust functions")
 
     if failed == 0 {
         println("\nall expectations met")
