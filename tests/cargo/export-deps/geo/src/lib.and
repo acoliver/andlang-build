@@ -1,0 +1,10 @@
+// A library of two files, with a dependency that has its own, exported
+// to Rust by tests/cargo section 15d.
+import self.more.{twice}
+import helper.{triple}
+
+/// Six times `x`.
+@export("geo_six")
+pub extern "C" fn six(x: i32) -> i32 {
+    triple(twice(x))
+}

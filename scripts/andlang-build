@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs andlang-build (cmd/andlang-build) with the bootstrapped compiler as
-# its toolchain. The tool itself is built by the compiler's own `build`
-# here; building it with itself is a later step (#18).
+# its toolchain. This wrapper uses the compiler's own `build` for the first
+# tool. scripts/self-host.sh tests two rebuilds via the installed dispatcher.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 src="$root/third_party/andlang"

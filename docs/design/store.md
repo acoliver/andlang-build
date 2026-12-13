@@ -111,7 +111,16 @@ dir = "/Volumes/fast/andlang-store"
 #20 asks to "isolate mutually untrusted users". Anyone who can write into
 a store can publish a result for a key someone else will build, and so
 choose the program that person runs. So `Store.open` (`store.private`)
-uses a store only when no other user can change it:
+checks the store before trusting cached results.
+
+On Windows, the store must be below `%LOCALAPPDATA%` after resolving
+links in both paths. An existing `v1` must be a directory. This relies
+on the default Windows access rules for the user's local application
+data, which grant access to that user, SYSTEM and Administrators.
+The driver does not inspect or repair access control lists. Keep the
+store out of shared directories, even inside that tree.
+
+On Unix the driver makes these checks.
 
 | Checked | Refused when |
 |---|---|
@@ -494,7 +503,9 @@ test covers it, and with the old store this suite fails at the
 truncation.
 
 Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
-worktrees (tests/worktrees), a crash of the whole machine, and Windows.
+worktrees (tests/worktrees) and a crash of the whole machine.
+The Windows job checks native builds with a per-user store. It does
+not run this fault injection suite.
 
 ## 20 worktrees (`tests/worktrees`, `tests/diskfull`)
 

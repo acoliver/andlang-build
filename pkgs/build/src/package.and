@@ -95,6 +95,14 @@ fn strings_of(v: Value, what: str) -> Result[String, String] {
 /// The manifest `text` rewritten from its meaning, with the package's name
 /// and version. `file` names it in messages.
 pub fn normalize_manifest(text: str, file: str) -> Result[(String, String, String), String] {
+    normalize_manifest_with(text, file, [][..], false)
+}
+
+/// As `normalize_manifest`, for a manifest whose path dependencies travel
+/// with it: `paths` maps each such dependency's alias to its new relative
+/// path. With `cargo_export`, a Cargo provider dependency is refused: the
+/// Rust side of an Andlang library is not carried into a crate yet.
+pub fn normalize_manifest_with(text: str, file: str, paths: [(String, String)], cargo_export: bool) -> Result[(String, String, String), String] {
     const v = match parse(text) {
         Ok(v) => v,
         Err(e) => return Err("{file}: {e}"),
@@ -154,6 +162,26 @@ pub fn normalize_manifest(text: str, file: str) -> Result[(String, String, Strin
                     if f.0.as_str() == "provider" {
                         provider = f.1.clone()
                     }
+                }
+                if has_path && provider.is_empty() {
+                    var moved: String? = None
+                    for pm in paths {
+                        if pm.0.as_str() == alias {
+                            moved = Some(pm.1.clone())
+                        }
+                    }
+                    if moved is Some(to) {
+                        for f in fields {
+                            if f.0.as_str() != "path" {
+                                return Err("{file}: unknown key `dependencies.{alias}.{f.0}`")
+                            }
+                        }
+                        deps.push((alias.to_string(), "{alias} = {{ path = {quote(to.as_str())} }}"))
+                        continue
+                    }
+                }
+                if cargo_export && !provider.is_empty() && has_path {
+                    return Err("{file}: dependency `{alias}` is a local Cargo package; a crate made by `package --for cargo` can depend only on crates from crates.io, since a published crate cannot depend on a path. Publish it, then name it with `package` and `version`")
                 }
                 if has_path {
                     return Err("{file}: dependency `{alias}` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
@@ -243,12 +271,18 @@ fn sources(dir: str, rel: str, mut files: List[String], mut left_out: List[Strin
 
 /// What `package` would put in an archive of the package in `dir`.
 pub fn plan(dir: str) -> Result[Plan, String] {
+    plan_with(dir, [][..], false)
+}
+
+/// As `plan`, with the path dependencies in `paths` carried along (see
+/// `normalize_manifest_with`).
+pub fn plan_with(dir: str, paths: [(String, String)], cargo_export: bool) -> Result[Plan, String] {
     const file = "{dir}/andlang.toml"
     const text = match fs.read_to_string(file.as_str()) {
         Ok(t) => t,
         Err(e) => return Err("cannot read {file}: {e}"),
     }
-    const (manifest, name, version) = normalize_manifest(text.as_str(), file.as_str())?
+    const (manifest, name, version) = normalize_manifest_with(text.as_str(), file.as_str(), paths, cargo_export)?
     var files = List[String].new()
     var left_out = List[String].new()
     var license = false

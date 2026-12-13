@@ -1,0 +1,37 @@
+// Raw pointers in exports, projected to Rust by tests/cargo section 15f:
+// pointer-and-length pairs as slices, any other pointer as `unsafe fn`.
+
+/// The sum of the bytes in `data`.
+@export("bytes_sum")
+pub extern "C" fn sum(data: *u8, len: usize) -> u64 {
+    var total: u64 = 0
+    var i: usize = 0
+    while i < len {
+        total += unsafe { *data.add(i) } as u64
+        i += 1
+    }
+    total
+}
+
+/// Sets every element of `out` to `v`.
+@export("bytes_fill")
+pub extern "C" fn fill(out: *mut i32, count: usize, v: i32) {
+    var i: usize = 0
+    while i < count {
+        const slot = unsafe { out.add(i) }
+        unsafe { *slot = v }
+        i += 1
+    }
+}
+
+/// The byte at index `i` of `p`.
+@export("bytes_at")
+pub extern "C" fn at(p: *u8, i: usize) -> u8 {
+    unsafe { *p.add(i) }
+}
+
+/// The pointer `p` holds.
+@export("bytes_deref")
+pub extern "C" fn deref(p: *mut *u8) -> *u8 {
+    unsafe { *p }
+}

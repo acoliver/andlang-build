@@ -1,0 +1,7 @@
+[package]
+name = "zsum"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+zlib = { provider = "cargo", package = "libz-sys", version = "1", features = ["static"] }
