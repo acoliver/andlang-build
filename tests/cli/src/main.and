@@ -826,6 +826,19 @@ fn main() {
         }
     }
     expect(mut failed, measured && cold.err.as_str().contains("\n  memory     at most "), "every built action records its CPU time and a peak memory of at least 1 MiB, and --timings sums them")
+    // Every output a built action made was written once by its tool and
+    // copied once into the store; besides them, only result records and
+    // the tools' message files.
+    var outputs_bytes: i64 = 0
+    for st in steps {
+        const outs = st.get("outputs").unwrap()
+        for o in outs.as_array().unwrap() {
+            outputs_bytes += o.get("size").unwrap().as_i64().unwrap()
+        }
+    }
+    const written = trace.get("bytes_written").unwrap()
+    const (scratch_w, store_w, views_w) = (written.get("scratch").unwrap().as_i64().unwrap(), written.get("store").unwrap().as_i64().unwrap(), written.get("views").unwrap().as_i64().unwrap())
+    expect(mut failed, scratch_w >= outputs_bytes && scratch_w - outputs_bytes < 65536 && store_w >= outputs_bytes && store_w - outputs_bytes < 65536 && views_w == 0, "bytes written: the outputs ({outputs_bytes}) once in scratch ({scratch_w}) and once into the store ({store_w}), and no view copied ({views_w})")
     const warm = via(c, strs(["build", "--timings"][..])[..], timed.as_str(), null)
     const warm_text = fs.read_to_string("{timed}/target/andl/debug/build.json".as_str()).unwrap()
     var warm_trace = parse(warm_text.as_str()).unwrap()
@@ -838,6 +851,8 @@ fn main() {
         }
     }
     expect(mut failed, table_rows(warm.err.as_str(), "hit") == rows && instant, "a warm build: every row a hit, each stored result starting and ending together")
+    const warm_written = warm_trace.get("bytes_written").unwrap()
+    expect(mut failed, warm_written.get("scratch").unwrap().as_i64() == Some(0) && warm_written.get("store").unwrap().as_i64() == Some(0) && warm_written.get("views").unwrap().as_i64() == Some(0), "a warm build writes no bytes")
 
     println("8. add and remove")
     const ed = "{s}/edits"

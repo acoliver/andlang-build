@@ -444,7 +444,7 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const ran = run_generator(mut st, g, program.as_str(), inputs[..], key.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used) = ran?
     Ok(step_of(key.as_str(), key_inputs.as_str(), "built", label, take damaged, asked, begin, origin.elapsed_ns(), Some(used), take outputs))
 }

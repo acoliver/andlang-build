@@ -355,7 +355,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const made = run_emit_c(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used) = made?
     Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: inputs.clone() })
 }
@@ -451,7 +451,7 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const made = run_check(mut st, g, tc, p, key.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used) = made?
     Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: inputs.clone() })
 }
@@ -692,7 +692,7 @@ fn start_job(mut st: Store, j: Job, tc: Toolchain, pins: str) -> Result[(Child, 
     match take started {
         Ok(c) => Ok((c, work)),
         Err(f) => {
-            const _ = remove_dir_all(work.as_str())
+            st.discard(work.as_str())
             Err(f)
         },
     }
@@ -905,7 +905,7 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
                             return Err(fail(e.as_str()))
                         }
                     }
-                    const _ = remove_dir_all(works[i].as_str())
+                    st.discard(works[i].as_str())
                     match take finished {
                         Ok(outputs) => {
                             const damaged = std.mem.replace(mut damages[i], None)

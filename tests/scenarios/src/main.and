@@ -3,7 +3,9 @@
 // scenario the issue names is run RUNS times. A run's wall time, the CPU
 // time and peak resident memory of the whole build (andlang-build and every
 // process it waited for), the actions it ran and took from the store,
-// their phase times and queue time, and the physical bytes of the store
+// their phase times and queue time, the bytes the build wrote (its
+// record's bytes_written: scratch, copies into the store, views), and the
+// physical bytes of the store
 // and views are printed as a Markdown table. The machine, pins and load
 // are printed by scripts/scenarios.sh. Exits 1 if a build fails or its
 // program does not start.
@@ -44,6 +46,8 @@ struct Run {
     queue_ns: u64
     /// C units compiled rather than taken from the store.
     cc_built: u64
+    /// Bytes the build wrote: scratch, copies into the store and views.
+    written: u64
 }
 
 fn number(s: str) -> u64? {
@@ -146,7 +150,7 @@ fn measure(c: Ctx, args: [str], dir: str, store: str, record: str) -> Run {
         eprintln("scenarios: andlang-build {args[0]} in {dir} ended with {e}:\n{read(out.as_str())}{read(err.as_str())}")
         process.exit(1)
     }
-    var r = Run { wall_ns: wall, cpu_ns: e.user_ns + e.system_ns, max_rss: e.max_rss_bytes, built: 0, hits: 0, emit_ns: 0, cc_ns: 0, link_ns: 0, queue_ns: 0, cc_built: 0 }
+    var r = Run { wall_ns: wall, cpu_ns: e.user_ns + e.system_ns, max_rss: e.max_rss_bytes, built: 0, hits: 0, emit_ns: 0, cc_ns: 0, link_ns: 0, queue_ns: 0, cc_built: 0, written: 0 }
     const trace = match parse(read(record).as_str()) {
         Ok(t) => t,
         Err(_) => {
@@ -154,6 +158,8 @@ fn measure(c: Ctx, args: [str], dir: str, store: str, record: str) -> Run {
             process.exit(1)
         },
     }
+    const bw = trace.get("bytes_written").unwrap()
+    r.written = field_u64(bw, "scratch") + field_u64(bw, "store") + field_u64(bw, "views")
     const steps = trace.get("steps").unwrap()
     var cc_begin: u64 = 0
     var cc_end: u64 = 0
@@ -267,6 +273,7 @@ fn row(name: str, runs: [Run], bytes: u64) {
     var cc = List[u64].new()
     var link = List[u64].new()
     var queue = List[u64].new()
+    var written = List[u64].new()
     var rss: u64 = 0
     for r in runs {
         wall.push(r.wall_ns)
@@ -275,13 +282,14 @@ fn row(name: str, runs: [Run], bytes: u64) {
         cc.push(r.cc_ns)
         link.push(r.link_ns)
         queue.push(r.queue_ns)
+        written.push(r.written)
         if r.max_rss > rss {
             rss = r.max_rss
         }
     }
     wall.sort()
     ref last = runs[runs.len() - 1]
-    println("| {name} | {ms(median(wall[..]))} | {ms(wall[0])} to {ms(wall[wall.len() - 1])} | {ms(median(cpu[..]))} | {mb(rss)} | {last.built} / {last.hits} | {ms(median(emit[..]))} | {ms(median(cc[..]))} | {ms(median(link[..]))} | {ms(median(queue[..]))} | {mb(bytes)} |")
+    println("| {name} | {ms(median(wall[..]))} | {ms(wall[0])} to {ms(wall[wall.len() - 1])} | {ms(median(cpu[..]))} | {mb(rss)} | {last.built} / {last.hits} | {ms(median(emit[..]))} | {ms(median(cc[..]))} | {ms(median(link[..]))} | {ms(median(queue[..]))} | {mb(median(written[..]))} | {mb(bytes)} |")
 }
 
 fn main() {
@@ -317,8 +325,8 @@ fn main() {
     var peak: u64 = 0
     const load_before = load_average()
 
-    println("| Scenario | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB | Last run: built / from store | emit-c ms | cc-compile ms | link ms | Queue ms, summed over actions | Store and views MB after |")
-    println("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    println("| Scenario | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB | Last run: built / from store | emit-c ms | cc-compile ms | link ms | Queue ms, summed over actions | MB written, median | Store and views MB after |")
+    println("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 
     // Cold, as clean CI is: an empty store and no build products. The
     // last one's store is the store the later scenarios use.

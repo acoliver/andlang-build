@@ -1005,7 +1005,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         .Own(_) => Jobs.Own(slots.len()),
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
@@ -1751,7 +1751,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         .Own(_) => Jobs.Own(slots.len()),
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?

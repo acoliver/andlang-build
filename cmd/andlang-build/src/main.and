@@ -634,6 +634,13 @@ fn failed(f: Failure) -> i32 {
 struct Ran {
     steps: List[Step]
     view: Made
+    /// Bytes copied to make the views, where a link was not possible.
+    view_bytes: u64
+}
+
+/// The bytes `m` copied.
+fn copied_bytes(m: Made) -> u64 {
+    if m is .Copied(n) { n } else { 0 }
 }
 
 /// Fails if a function the program calls through `extern "C"` is defined
@@ -760,6 +767,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
     }
     eprintln("view       {made}  {exe}")
+    var view_bytes = copied_bytes(made)
     const bundle = "{exe}.dSYM"
     if dsym && env.target_os().as_str() != "macos" {
         return Err(Failure { message: "--dsym is for macOS; elsewhere the linker puts the debug information in the program".to_string(), status: 2 })
@@ -780,7 +788,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const views = [(d.outputs[0].digest.clone(), "{bundle}/{DSYM_INFO}"), (d.outputs[1].digest.clone(), "{bundle}/Contents/Resources/DWARF/{name}")]
         for v in views {
             match materialize(pinned(pins, v.0.as_str()).as_str(), v.1.as_str()) {
-                Ok(_) => {},
+                Ok(m) => { view_bytes += copied_bytes(m) },
                 Err(e) => return Err(Failure { message: "cannot write {v.1}: {e}", status: 2 }),
             }
         }
@@ -791,7 +799,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const _ = remove_dir_all(bundle.as_str())
     }
     steps.push(take l)
-    Ok(Ran { steps, view: made })
+    Ok(Ran { steps, view: made, view_bytes })
 }
 
 /// Builds the package; the path of its program, or the exit status.
@@ -930,6 +938,14 @@ fn build(o: Options) -> Result[String, i32] {
     trace.set("tools_detail_ns", take parts)
     trace.set("steps", take step_values)
     trace.set("view", Value.str("{done.view}".as_str()))
+    // What the build wrote: files tools left in their work directories,
+    // copies into the store and its records, and views that had to be
+    // copied. Cargo's target directory is not counted.
+    var written = Value.object()
+    written.set("scratch", Value.Int(st.scratch_bytes() as! i64))
+    written.set("store", Value.Int(st.stored_bytes() as! i64))
+    written.set("views", Value.Int(done.view_bytes as! i64))
+    trace.set("bytes_written", take written)
     // The previous successful trace of this variant is kept for
     // `explain`; a failed build's trace replaces only build.json.
     const last = "{dir}/build.json"

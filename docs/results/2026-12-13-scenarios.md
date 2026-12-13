@@ -114,10 +114,47 @@ numbers above are from local runs.
 The Linux run used the `rust:1` image with the repository copied in, as
 the other Linux checks here do.
 
+## Bytes written
+
+Added after the runs above. Each build record now has `bytes_written`,
+and the table a "MB written" column:
+
+- **`scratch`:** the files tools left in their work directories,
+  counted when the directory is removed. Inputs hard-linked in from the
+  store are not counted.
+- **`store`:** bytes copied into the store, and its result records.
+- **`views`:** view files that had to be copied because a link was not
+  possible.
+
+Not counted: bytes a tool writes and removes itself, Cargo's own target
+directory, and the build record itself. `tests/cli` section 7 checks that
+a cold build writes each output once in scratch and once into the store,
+and that a warm build writes nothing. With `discard` not counting, that
+check fails.
+
+One macOS run of `scripts/scenarios.sh 2` at `andlang-build` with these
+changes, compiler `827bcbf6` (load average 7 to 8 on 16 cores):
+
+| Scenario | Built / from store | MB written, median |
+|---|---:|---:|
+| cold (clean CI) | 64 / 0 | 43.0 |
+| warm no-op | 0 / 64 | 0.0 |
+| restored CI | 0 / 64 | 0.0 |
+| private body edit in a dependency (`toml`) | 3 / 61 | 22.3 |
+| body edit in the program | 3 / 61 | 27.7 |
+| public interface edit in a dependency (`json`) | 64 / 0 | 43.0 |
+| dependency update (`sha256` version) | 3 / 61 | 21.8 |
+| body edit in `json`, then its tests | 3 / 0 | 1.7 |
+| release, first in a debug store | 64 / 0 | 41.2 |
+
+A body edit runs 3 of 64 actions but writes about half of what a cold
+build writes. `emit-c` writes the whole program's C, about 9 MB, each
+time, and it is written twice, in scratch and into the store; the new
+link is another 2.3 MB, twice. This is the same whole-program cost the
+times show.
+
 ## Not measured
 
-- **Bytes written.** The table gives physical bytes after each scenario.
-  Bytes written and then removed, such as scratch files, are not counted.
 - **Process counts.** The actions run are counted. Each starts at least one
   process, and the processes those start, such as the C compiler's own
   stages, are not counted.

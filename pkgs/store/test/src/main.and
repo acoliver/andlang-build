@@ -766,3 +766,33 @@ fn blobs_kept_by_the_grace_period_or_a_view_are_named() {
     }
     remove_dir_all(root.as_str()).unwrap()
 }
+
+@test
+fn bytes_written_are_counted_and_linked_inputs_are_not() {
+    const root = scratch("written")
+    var st = Store.open(root.as_str()).unwrap()
+    assert_eq(st.stored_bytes(), 0)
+    assert_eq(st.scratch_bytes(), 0)
+    // Stored: bytes put, a file copied in, and a result record.
+    const id = st.put_bytes(hello()[..]).unwrap()
+    assert_eq(st.stored_bytes(), 5)
+    const plain = "{root}/plain"
+    fs.write_file(plain.as_str(), "seven b").unwrap()
+    const (copied, size) = st.put_file(plain.as_str(), false).unwrap()
+    assert_eq(size, 7)
+    assert_eq(st.stored_bytes(), 12)
+    var outs = List[Output].new()
+    outs.push(Output { name: "out".to_string(), digest: copied.clone(), size: 7 })
+    st.publish(key("written").as_str(), Manifest { outputs: outs, created_ns: 0 }).unwrap()
+    assert(st.stored_bytes() > 12)
+    // Scratch: a file a tool wrote counts; an input linked in from the
+    // store does not.
+    const work = st.scratch_path(".work")
+    fs.create_dir_all("{work}/sub".as_str()).unwrap()
+    fs.write_file("{work}/sub/out.o".as_str(), "0123456789").unwrap()
+    hard_link(st.blob_path(id.as_str()).as_str(), "{work}/input".as_str()).unwrap()
+    st.discard(work.as_str())
+    assert_eq(st.scratch_bytes(), 10)
+    assert(metadata(work.as_str()).is_err())
+    remove_dir_all(root.as_str()).unwrap()
+}
