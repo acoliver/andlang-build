@@ -5,7 +5,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
-import build.cargo_export.{rust_ident, exports_of, Export, Skipped}
+import build.cargo_export.{rust_ident, exports_of, Export, Skipped, without_target_dirs}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest, safe_path, header, read_archive, archive, plan}
@@ -444,4 +444,15 @@ fn exports_are_read_from_the_parse() {
     assert(projected[0].docs[0].as_str() == "Doubles.")
     assert_eq(skipped.len(), 1)
     assert(skipped[0].c_name.as_str() == "pee")
+}
+
+@test
+fn cargo_target_directories_leave_the_library_path() {
+    const out_old = "/w/app/target/debug/build/calc-0123/out"
+    const out_new = "/w/app/target/debug/build/calc/0123/out"
+    const path = "/w/app/target/debug/deps:/w/app/target/debug:/usr/local/lib:/opt/rust/lib"
+    assert(without_target_dirs(path, out_old).as_str() == "/usr/local/lib:/opt/rust/lib")
+    assert(without_target_dirs(path, out_new).as_str() == "/usr/local/lib:/opt/rust/lib")
+    assert(without_target_dirs("/w/app/targets/x", out_old).as_str() == "/w/app/targets/x")
+    assert(without_target_dirs(path, "/elsewhere/out").as_str() == path)
 }

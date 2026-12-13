@@ -1246,6 +1246,29 @@ fn main() {
     const x5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     expect(mut failed, !x5.ok && x5.err.as_str().contains("has 2 source files; `package --for cargo` takes a library whose sources are src/lib.and alone"), "a library of more than one file is refused, saying why")
 
+    println("15c. The crate's archive is shared through the build store")
+    // What the shim did in the last build: "built KEY" or "hit KEY". Found
+    // with `find`, since Cargo versions lay out build directories differently.
+    const shim_said = "cat \"$(ls -t $(find target -name andlang-build.txt) | head -1)\""
+    const s1 = ran(c, consumer.as_str(), "/bin/sh", ["-c", shim_said][..], [][..])
+    const second = "{xd}/second-consumer"
+    fs.create_dir_all("{second}/src".as_str()).unwrap()
+    fs.create_dir_all("{xd}/second-home".as_str()).unwrap()
+    write("{second}/Cargo.toml".as_str(), "[package]\nname = \"second\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ path = \"{crate_dir}\" }}\n".as_str())
+    write("{second}/src/main.rs".as_str(), "fn main() {{\n    println!(\"second {{}} {{}}\", calc::add(2, 3), calc::ANDLANG_LIBRARY_DIGEST);\n}}\n")
+    var senv = List[(String, String)].new()
+    for v in cenv {
+        senv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), "{xd}/second-home") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const s2 = ran(c, second.as_str(), "cargo", ["run", "-q", "--offline"][..], senv[..])
+    const s3 = ran(c, second.as_str(), "/bin/sh", ["-c", shim_said][..], [][..])
+    const first_key = if s1.out.as_str().starts_with("built ") { s1.out.as_str()[6..s1.out.len()].trim().to_string() } else { String.new() }
+    expect(mut failed, s1.ok && !first_key.is_empty() && s2.ok && s2.out.as_str().starts_with("second 105 ") && s3.out.as_str().trim() == "hit {first_key}".as_str(), "a second consumer, with its own target directory and Cargo home, takes the archive the first one's build stored: [{s1.out.as_str().trim()}] then [{s3.out.as_str().trim()}]")
+    // Both programs link the same library: the digest compiled into each.
+    const s5 = ran(c, consumer.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
+    const s6 = ran(c, second.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
+    expect(mut failed, s5.ok && s6.ok && s5.out.as_str().contains("ANDLANG_LIBRARY_DIGEST") && s5.out == s6.out, "both link the same archive, by the digest compiled into each")
+
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"
     copy_tree("{args[2]}/../export-fixture".as_str(), ex2.as_str())

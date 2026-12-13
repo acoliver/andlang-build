@@ -66,9 +66,22 @@ runs `andlang cargo-shim`, which:
    do. A missing toolchain is reported by `build.rs` itself: it cannot run
    `andlang`, and says to install the toolchain or set `ANDLANG`. Nothing is
    downloaded.
-3. **Builds the archive** with the compiler's `build --lib` on
-   `andlang/src/lib.and` (release when Cargo's `PROFILE` is `release`) into
-   `OUT_DIR`.
+3. **Takes the archive from the shared store (#20), or builds it there.**
+   The key holds the compiler and C compiler identities, the `CC_KEYED`
+   variables, the profile, the library name and each Andlang source's
+   digest. On a hit the stored archive is linked into `OUT_DIR`. On a miss
+   the shim takes the key's producer lock, builds with the compiler's
+   `build --lib` on `andlang/src/lib.and` (release when Cargo's `PROFILE`
+   is `release`), stores and publishes the result, and links it in. So
+   every consumer, target directory and checkout that builds the same
+   library with the same toolchain shares one build. The outcome, `built`,
+   `waited` or `hit`, and the key are written to `OUT_DIR/andlang-build.txt`.
+   On Linux, Cargo puts the consumer's own target directories on
+   `LD_LIBRARY_PATH` for build scripts. That variable is keyed, since it
+   changes what the C tools load, so the shim first removes the entries
+   inside the target directory, for the key and for the tools alike.
+   Otherwise every consumer had its own key: section 15c found this on
+   Linux and not on macOS, where Cargo uses another variable.
 4. **Writes the identity.** It writes the archive's SHA-256 into
    `OUT_DIR/andlang_identity.rs`, which `lib.rs` includes as
    `ANDLANG_LIBRARY_DIGEST`. D025 found that a crate which only links an
@@ -124,6 +137,11 @@ parameter name, and doc comments. It checks:
 - a missing toolchain, and a compiler of another revision, are named;
 - a program, and a library of two files, are refused.
 
+Section 15c checks the sharing: a second consumer, with its own target
+directory and Cargo home, takes the archive the first consumer's build
+stored (`hit` with the same key), and both link the same archive by the
+digest compiled into each.
+
 Section 15b checks how the crate reaches its users:
 
 - a `.env` file and a key beside the Andlang sources are not in the crate;
@@ -148,11 +166,11 @@ it. Two negative controls fail these checks:
 - **No revision check:** it fails the mismatched-toolchain check.
 - **No doc comments in the façade:** it fails the façade check and the
   `cargo doc` check.
+- **Sources left out of the store key:** the build after an Andlang edit
+  takes the old archive, so the edit check and the sharing check fail.
 
 ## Not yet
 
-- Keeping the archive in the shared store (#20), so consumers share one
-  build.
 - Dependencies, including a Rust → Andlang → Rust graph sharing a host
   dependency.
 - crates.io itself: its index cannot be reached offline, so the dry run
