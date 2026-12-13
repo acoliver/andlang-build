@@ -1,0 +1,454 @@
+// `andlang lint` (docs/design/lint.md): stock ast-grep, with the Andlang
+// parser the toolchain installed and a configuration this file writes.
+// A checkout's own sgconfig.yml is never read, so no checkout can make
+// ast-grep load a parser or other native code.
+
+import std.env
+import std.fs
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic}
+import json.{Value}
+import sha256.{digest, hex}
+
+/// One thing a rule found.
+pub struct Finding {
+    pub rule: String
+    pub severity: String
+    pub message: String
+    pub note: String
+    pub file: String
+    /// From 1; columns count characters, as the compiler's do.
+    pub line: u64
+    pub column: u64
+    pub end_line: u64
+    pub end_column: u64
+    pub byte_start: u64
+    pub byte_end: u64
+    /// The matched text.
+    pub text: String
+    /// The fix's replacement for [fix_start, fix_end), if the rule has one.
+    pub fix: String?
+    pub fix_start: u64
+    pub fix_end: u64
+}
+
+/// `name` on PATH, if there is an executable file of that name there.
+pub fn find_on_path(name: str) -> String? {
+    const path = match env.get("PATH") {
+        Some(p) => p,
+        None => return None,
+    }
+    for dir in path.as_str().split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        const candidate = "{dir}/{name}"
+        if metadata(candidate.as_str()) is Ok(m) && m.is_file() && (m.permissions & 0o111) != 0 {
+            return Some(candidate)
+        }
+    }
+    None
+}
+
+fn number_at(s: str, from: usize) -> u64? {
+    var at = from
+    var n: u64 = 0
+    var digits = 0
+    while at < s.len() {
+        const b = s.byte_at(at)
+        if b < 0x30 || b > 0x39 {
+            break
+        }
+        n = n * 10 + (b - 0x30) as u64
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { None } else { Some(n) }
+}
+
+/// The version `ast-grep --version` printed, as (major, minor), if it
+/// reads as one.
+pub fn version_of(out: str) -> (u64, u64)? {
+    const t = out.trim()
+    const at = t.find(" ")?
+    const v = t[at + 1..t.len()]
+    const dot = v.find(".")?
+    const major = number_at(v, 0)?
+    const minor = number_at(v, dot + 1)?
+    Some((major, minor))
+}
+
+/// The oldest ast-grep `lint` is tested with.
+pub const MIN_VERSION: (u64, u64) = (0, 40)
+
+/// The `id:` of each rule file under `dir`, with the file.
+pub fn rule_ids(dir: str) -> Result[List[(String, String)], String] {
+    var out = List[(String, String)].new()
+    var names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for n in names {
+        const path = "{dir}/{n}"
+        const m = match symlink_metadata(path.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            for x in rule_ids(path.as_str())? {
+                out.push((x.0.clone(), x.1.clone()))
+            }
+            continue
+        }
+        if !(n.as_str().ends_with(".yml") || n.as_str().ends_with(".yaml")) {
+            continue
+        }
+        const text = match fs.read_to_string(path.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read {path}: {e}"),
+        }
+        var id = String.new()
+        for line in text.as_str().lines() {
+            if line.starts_with("id:") {
+                var v = line[3..line.len()].trim()
+                if v.len() >= 2 && (v.starts_with("\"") || v.starts_with("'")) {
+                    v = v[1..v.len() - 1]
+                }
+                id = v.to_string()
+            }
+        }
+        if id.is_empty() {
+            return Err("{path}: a rule needs an `id`")
+        }
+        out.push((id, path))
+    }
+    Ok(out)
+}
+
+fn yaml_str(s: str) -> String {
+    var out = "\"".to_string()
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out.push('"')
+    out
+}
+
+/// The sgconfig.yml for the parser at `parser`, the rule directories
+/// `rules`, and the test directories `tests`.
+pub fn config(parser: str, rules: [String], tests: [String]) -> String {
+    var out = "customLanguages:\n  andlang:\n    libraryPath: {yaml_str(parser)}\n    extensions: [and]\n    expandoChar: _\nruleDirs:\n"
+    for r in rules {
+        out.push_str("  - {yaml_str(r.as_str())}\n")
+    }
+    if !tests.is_empty() {
+        out.push_str("testConfigs:\n")
+        for t in tests {
+            out.push_str("  - testDir: {yaml_str(t.as_str())}\n")
+        }
+    }
+    out
+}
+
+fn int_at(v: Value, keys: [str]) -> Result[u64, String] {
+    int_from(v, keys, 0)
+}
+
+fn int_from(v: Value, keys: [str], i: usize) -> Result[u64, String] {
+    if i < keys.len() {
+        return match v.get(keys[i]) {
+            Some(x) => int_from(x, keys, i + 1),
+            None => Err("ast-grep's output has no `{keys[i]}`"),
+        }
+    }
+    match v.as_i64() {
+        Some(n) => if n >= 0 { Ok(n as! u64) } else { Err("ast-grep's output has a negative number".to_string()) },
+        None => Err("ast-grep's output has a field that is not a number".to_string()),
+    }
+}
+
+fn str_at(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(x) => match x.as_str() {
+            Some(s) => s.to_string(),
+            None => String.new(),
+        },
+        None => String.new(),
+    }
+}
+
+/// The findings in `ast-grep scan --json` output, ordered by file and
+/// position.
+pub fn findings_of(v: Value) -> Result[List[Finding], String] {
+    const items = match v.as_array() {
+        Some(a) => a,
+        None => return Err("ast-grep's output is not a list of matches".to_string()),
+    }
+    var out = List[Finding].new()
+    for m in items {
+        const fix: String? = match m.get("replacement") {
+            Some(r) => match r.as_str() {
+                Some(s) => Some(s.to_string()),
+                None => None,
+            },
+            None => None,
+        }
+        const (fs0, fe0) = if fix is Some(_) {
+            (int_at(m, ["replacementOffsets", "start"][..])?, int_at(m, ["replacementOffsets", "end"][..])?)
+        } else {
+            (0, 0)
+        }
+        out.push(Finding {
+            rule: str_at(m, "ruleId"),
+            severity: str_at(m, "severity"),
+            message: str_at(m, "message"),
+            note: str_at(m, "note"),
+            file: str_at(m, "file"),
+            line: int_at(m, ["range", "start", "line"][..])? + 1,
+            column: int_at(m, ["range", "start", "column"][..])? + 1,
+            end_line: int_at(m, ["range", "end", "line"][..])? + 1,
+            end_column: int_at(m, ["range", "end", "column"][..])? + 1,
+            byte_start: int_at(m, ["range", "byteOffset", "start"][..])?,
+            byte_end: int_at(m, ["range", "byteOffset", "end"][..])?,
+            text: str_at(m, "text"),
+            fix,
+            fix_start: fs0,
+            fix_end: fe0,
+        })
+    }
+    out.sort_by(by_place)
+    Ok(out)
+}
+
+fn by_place(a: Finding, b: Finding) -> Ordering {
+    const f = a.file.as_str().cmp(b.file.as_str())
+    if f != Ordering.Equal {
+        return f
+    }
+    if a.byte_start != b.byte_start {
+        return if a.byte_start < b.byte_start { Ordering.Less } else { Ordering.Greater }
+    }
+    a.rule.as_str().cmp(b.rule.as_str())
+}
+
+/// Whether a finding of this severity fails the run.
+pub fn fails(severity: str) -> bool {
+    severity == "error" || severity == "warning"
+}
+
+/// The findings as `andlang lint --json` prints them, version 1.
+pub fn findings_json(fs_: [Finding]) -> Value {
+    var list = Value.array()
+    for f in fs_ {
+        var e = Value.object()
+        e.set("rule", Value.str(f.rule.as_str()))
+        e.set("severity", Value.str(f.severity.as_str()))
+        e.set("file", Value.str(f.file.as_str()))
+        e.set("line", Value.Int(f.line as! i64))
+        e.set("column", Value.Int(f.column as! i64))
+        e.set("end_line", Value.Int(f.end_line as! i64))
+        e.set("end_column", Value.Int(f.end_column as! i64))
+        e.set("byte_start", Value.Int(f.byte_start as! i64))
+        e.set("byte_end", Value.Int(f.byte_end as! i64))
+        e.set("message", Value.str(f.message.as_str()))
+        e.set("note", Value.str(f.note.as_str()))
+        match f.fix {
+            Some(x) => e.set("fix", Value.str(x.as_str())),
+            None => e.set("fix", Value.Null),
+        }
+        list.push(take e)
+    }
+    var v = Value.object()
+    v.set("version", Value.Int(1))
+    v.set("findings", take list)
+    v
+}
+
+fn level(severity: str) -> str {
+    if severity == "error" { "error" } else if severity == "warning" { "warning" } else { "note" }
+}
+
+/// The findings as SARIF 2.1.0. Columns count Unicode code points, as the
+/// run declares; `byteOffset` and `byteLength` give the exact bytes.
+pub fn sarif(fs_: [Finding], base: str) -> Value {
+    var rules = Value.array()
+    var seen = List[String].new()
+    for f in fs_ {
+        var known = false
+        for s in seen {
+            if s == f.rule {
+                known = true
+            }
+        }
+        if known {
+            continue
+        }
+        seen.push(f.rule.clone())
+        var r = Value.object()
+        r.set("id", Value.str(f.rule.as_str()))
+        var short = Value.object()
+        short.set("text", Value.str(f.message.as_str()))
+        r.set("shortDescription", take short)
+        if !f.note.is_empty() {
+            var help = Value.object()
+            help.set("text", Value.str(f.note.as_str()))
+            r.set("help", take help)
+        }
+        rules.push(take r)
+    }
+    var results = Value.array()
+    for f in fs_ {
+        var region = Value.object()
+        region.set("startLine", Value.Int(f.line as! i64))
+        region.set("startColumn", Value.Int(f.column as! i64))
+        region.set("endLine", Value.Int(f.end_line as! i64))
+        region.set("endColumn", Value.Int(f.end_column as! i64))
+        region.set("byteOffset", Value.Int(f.byte_start as! i64))
+        region.set("byteLength", Value.Int((f.byte_end - f.byte_start) as! i64))
+        var artifact = Value.object()
+        const uri = if f.file.as_str().starts_with("{base}/".as_str()) { f.file.as_str()[base.len() + 1..f.file.len()].to_string() } else { f.file.clone() }
+        artifact.set("uri", Value.str(uri.as_str()))
+        var physical = Value.object()
+        physical.set("artifactLocation", take artifact)
+        physical.set("region", take region)
+        var location = Value.object()
+        location.set("physicalLocation", take physical)
+        var locations = Value.array()
+        locations.push(take location)
+        var message = Value.object()
+        message.set("text", Value.str(f.message.as_str()))
+        var r = Value.object()
+        r.set("ruleId", Value.str(f.rule.as_str()))
+        r.set("level", Value.str(level(f.severity.as_str())))
+        r.set("message", take message)
+        r.set("locations", take locations)
+        results.push(take r)
+    }
+    var driver = Value.object()
+    driver.set("name", Value.str("andlang lint"))
+    driver.set("informationUri", Value.str("https://github.com/acoliver/andlang-build/blob/main/docs/design/lint.md"))
+    driver.set("rules", take rules)
+    var tool = Value.object()
+    tool.set("driver", take driver)
+    var run = Value.object()
+    run.set("tool", take tool)
+    run.set("columnKind", Value.str("unicodeCodePoints"))
+    var base_uri = Value.object()
+    var src = Value.object()
+    src.set("uri", Value.str("file://{base}/".as_str()))
+    base_uri.set("SRCROOT", take src)
+    run.set("originalUriBaseIds", take base_uri)
+    run.set("results", take results)
+    var runs = Value.array()
+    runs.push(take run)
+    var v = Value.object()
+    v.set("$schema", Value.str("https://json.schemastore.org/sarif-2.1.0.json"))
+    v.set("version", Value.str("2.1.0"))
+    v.set("runs", take runs)
+    v
+}
+
+/// The SHA-256 of `path`'s bytes, in hex.
+pub fn file_digest(path: str) -> Result[String, String] {
+    match read_bytes(path) {
+        Ok(b) => Ok(hex(digest(b[..])[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Whether `b` is exactly the bytes of `s`.
+fn holds(b: [u8], s: str) -> bool {
+    if b.len() != s.len() {
+        return false
+    }
+    var i: usize = 0
+    for c in s.bytes() {
+        if b[i] != c {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// What applying the fixes for one file did.
+pub struct FixResult {
+    pub applied: u64
+    /// Why none were applied, if so.
+    pub refused: String?
+}
+
+/// Applies the fixes among `found` for `file`, if its bytes still have
+/// the digest `scanned` they had when ast-grep read them, each fixed
+/// range still holds what ast-grep matched, and no two ranges overlap.
+/// Otherwise applies none, and says why.
+pub fn apply_fixes(file: str, scanned: str, found: [Finding]) -> Result[FixResult, String] {
+    var fixes = List[usize].new()
+    var k: usize = 0
+    while k < found.len() {
+        if found[k].file.as_str() == file && found[k].fix is Some(_) {
+            fixes.push(k)
+        }
+        k += 1
+    }
+    if fixes.is_empty() {
+        return Ok(FixResult { applied: 0, refused: None })
+    }
+    const now = file_digest(file)?
+    if now.as_str() != scanned {
+        return Ok(FixResult { applied: 0, refused: Some("{file} changed after it was scanned; no fix applied to it. Run `andlang lint --fix` again") })
+    }
+    // In order of position; any overlap refuses the file's fixes.
+    var j: usize = 1
+    while j < fixes.len() {
+        ref a = found[fixes[j - 1]]
+        ref b = found[fixes[j]]
+        if b.fix_start < a.fix_end {
+            return Ok(FixResult { applied: 0, refused: Some("{file}: the fixes for {a.rule} at {a.line}:{a.column} and {b.rule} at {b.line}:{b.column} overlap; no fix applied to it. Fix one by hand and run `andlang lint --fix` again") })
+        }
+        j += 1
+    }
+    const bytes = match read_bytes(file) {
+        Ok(b) => b,
+        Err(e) => return Err("{e}"),
+    }
+    var out = List[u8].new()
+    var at: usize = 0
+    for i in fixes {
+        ref f = found[i]
+        const start = f.fix_start as! usize
+        const end = f.fix_end as! usize
+        if end > bytes.len() || start > end {
+            return Ok(FixResult { applied: 0, refused: Some("{file}: a fix for {f.rule} lies outside the file; no fix applied to it") })
+        }
+        // What ast-grep matched must still be there, byte for byte.
+        if f.fix_start == f.byte_start && f.fix_end == f.byte_end && !holds(bytes[start..end], f.text.as_str()) {
+            return Ok(FixResult { applied: 0, refused: Some("{file}: {f.line}:{f.column} no longer holds what {f.rule} matched; no fix applied to it") })
+        }
+        while at < start {
+            out.push(bytes[at])
+            at += 1
+        }
+        match f.fix {
+            Some(x) => {
+                for c in x.as_str().bytes() {
+                    out.push(c)
+                }
+            },
+            None => {},
+        }
+        at = end
+    }
+    while at < bytes.len() {
+        out.push(bytes[at])
+        at += 1
+    }
+    match write_atomic(file, "{file}.lint-fix".as_str(), out[..]) {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    Ok(FixResult { applied: fixes.len() as u64, refused: None })
+}

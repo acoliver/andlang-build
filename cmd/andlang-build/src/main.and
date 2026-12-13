@@ -18,7 +18,7 @@
 import std.env
 import std.fs
 import std.process
-import sys.proc.{Command, environment}
+import sys.proc.{Command, Exit, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file}
 import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
@@ -38,6 +38,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env}
+import build.lint.{Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, archive, read_archive, verify_archive, sha256_hex}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
@@ -53,7 +54,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -117,6 +118,8 @@ struct Options {
     no_verify: bool
     /// `package --no-license`, `package verify --no-license`.
     no_license: bool
+    /// `lint --sarif`, `--fix`, `--changed`, `--test`, `--update-snapshots`.
+    lint_flags: List[String]
 }
 
 /// `o` acting on the package in `dir`.
@@ -134,7 +137,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, no_run: o.no_run, against: match o.against {
             Some(a) => Some(a.clone()),
             None => None,
-        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false,
+        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(),
     }
 }
 
@@ -144,7 +147,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
-        root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false,
+        root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(),
     }
     var have_package = false
     var k: usize = 1
@@ -202,6 +205,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.no_verify = true
         } else if a == "--no-license" {
             o.no_license = true
+        } else if a == "--sarif" || a == "--fix" || a == "--changed" || a == "--test" || a == "--update-snapshots" {
+            o.lint_flags.push(a.to_string())
         } else if a == "--root" {
             if k >= args.len() {
                 return Err("`--root` needs a directory".to_string())
@@ -2407,6 +2412,315 @@ fn metrics_command(o: Options) -> i32 {
     0
 }
 
+fn lint_flag(o: Options, flag: str) -> bool {
+    for f in o.lint_flags {
+        if f.as_str() == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `cmd` with its output in files under `work`: (exit, stdout,
+/// stderr). A failure to start is an Err.
+fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, String), String] {
+    const out = "{work}/{name}.out"
+    const err = "{work}/{name}.err"
+    match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
+        Ok(e) => Ok((e, fs.read_to_string(out.as_str()).unwrap_or(String.new()), fs.read_to_string(err.as_str()).unwrap_or(String.new()))),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The paths under `src/`, from `dir`, that git says differ from HEAD or
+/// are new and not ignored.
+fn changed_sources(dir: str, work: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    for (name, args) in [("diff", ["diff", "--name-only", "--relative", "HEAD", "--"]), ("new", ["ls-files", "--others", "--exclude-standard", "--", "."])] {
+        const (e, text, err) = captured(Command.new("git").arg("-C").arg(dir).args(strings(args[..])[..]), work, name)?
+        if !e.success() {
+            return Err("--changed asks git what changed in {dir}, and it said: {err.as_str().trim()}")
+        }
+        for line in text.as_str().lines() {
+            if line.starts_with("src/") && line.ends_with(".and") && !has(out[..], line) {
+                out.push(line.to_string())
+            }
+        }
+    }
+    out.sort()
+    Ok(out)
+}
+
+fn strings(items: [str]) -> List[String] {
+    var out = List[String].new()
+    for i in items {
+        out.push(i.to_string())
+    }
+    out
+}
+
+/// `lint` (docs/design/lint.md): stock ast-grep with the installed Andlang
+/// parser and rules, and the repository's own rules.
+fn lint_command(o: Options) -> i32 {
+    const exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln("andlang-build: cannot find this program's own path: {e}")
+            return 2
+        },
+    }
+    const lint_dir = "{parent_dir(exe.as_str())}/lint"
+    const parser = "{lint_dir}/parser.so"
+    if !fs.exists(parser.as_str()).unwrap_or(false) {
+        eprintln("andlang-build: andlang lint is not installed: {lint_dir} has no parser. scripts/install-lint.sh PREFIX adds it, and needs Node.js; nothing else in the toolchain does")
+        return 2
+    }
+    const sg = match find_on_path("ast-grep") {
+        Some(p) => p,
+        None => {
+            eprintln("andlang-build: andlang lint runs ast-grep {MIN_VERSION.0}.{MIN_VERSION.1} or later, and there is none on PATH. Install it with `npm install -g @ast-grep/cli`, `brew install ast-grep` or `cargo install ast-grep`; nothing else needs it")
+            return 2
+        },
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{tmp}/andlang-lint-{process.id()}-{wall_ns()}"
+    match fs.create_dir_all(work.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: create {work}: {e}")
+            return 2
+        },
+    }
+    const status = lint_in(o, sg.as_str(), lint_dir.as_str(), parser.as_str(), work.as_str())
+    const _ = remove_dir_all(work.as_str())
+    status
+}
+
+fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
+    const version = match captured(Command.new(sg).arg("--version"), work, "version") {
+        Ok((_, out, _)) => out,
+        Err(e) => {
+            eprintln("andlang-build: cannot run {sg}: {e}")
+            return 2
+        },
+    }
+    match version_of(version.as_str()) {
+        Some(v) if v.0 > MIN_VERSION.0 || (v.0 == MIN_VERSION.0 && v.1 >= MIN_VERSION.1) => {},
+        _ => {
+            eprintln("andlang-build: {sg} says it is `{version.as_str().trim()}`; andlang lint needs ast-grep {MIN_VERSION.0}.{MIN_VERSION.1} or later")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    // The shipped rules, then the repository's: the root's and each
+    // selected member's lint-rules and lint-tests directories.
+    var places = List[String].new()
+    if ws.root is Some(r) {
+        places.push(r.clone())
+    }
+    for k in selected {
+        if !has(places[..], ws.members[k].dir.as_str()) {
+            places.push(ws.members[k].dir.clone())
+        }
+    }
+    var rule_dirs = List[String].new()
+    rule_dirs.push("{lint_dir}/rules")
+    var test_dirs = List[String].new()
+    if !lint_flag(o, "--update-snapshots") {
+        test_dirs.push("{lint_dir}/rule-tests")
+    }
+    var ids = match rule_ids("{lint_dir}/rules".as_str()) {
+        Ok(i) => i,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    for p in places {
+        const rd = "{p}/lint-rules"
+        if fs.exists(rd.as_str()).unwrap_or(false) {
+            const found = match rule_ids(rd.as_str()) {
+                Ok(i) => i,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            for f in found {
+                if f.0.as_str().starts_with("andlang.") {
+                    eprintln("andlang-build: {f.1}: rule ids starting with `andlang.` belong to the rules the toolchain ships; name this one for your project")
+                    return 2
+                }
+                for i in ids {
+                    if i.0 == f.0 {
+                        eprintln("andlang-build: {f.1}: the rule id `{f.0}` is also used by {i.1}")
+                        return 2
+                    }
+                }
+                ids.push((f.0.clone(), f.1.clone()))
+            }
+            rule_dirs.push(take rd)
+        }
+        const td = "{p}/lint-tests"
+        if fs.exists(td.as_str()).unwrap_or(false) {
+            test_dirs.push(take td)
+        }
+    }
+    const cfg = "{work}/sgconfig.yml"
+    match fs.write_file(cfg.as_str(), config(parser, rule_dirs[..], test_dirs[..]).as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: cannot write {cfg}: {e}")
+            return 2
+        },
+    }
+    if lint_flag(o, "--test") || lint_flag(o, "--update-snapshots") {
+        var cmd = Command.new(sg).arg("test").arg("-c").arg(cfg.as_str())
+        if lint_flag(o, "--update-snapshots") {
+            if test_dirs.is_empty() {
+                eprintln("andlang-build: there is no lint-tests directory to update")
+                return 2
+            }
+            cmd = cmd.arg("--update-all")
+        }
+        return match cmd.status() {
+            // ast-grep test exits 4 when a test fails.
+            Ok(e) => match e.code {
+                Some(0) => 0,
+                Some(_) => 1,
+                None => {
+                    eprintln("andlang-build: ast-grep test stopped abnormally ({e})")
+                    2
+                },
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {sg}: {e}")
+                2
+            },
+        }
+    }
+    // The files: every source of the selected packages, or the changed ones.
+    var files = List[String].new()
+    for k in selected {
+        ref mb = ws.members[k]
+        const rel = if lint_flag(o, "--changed") { changed_sources(mb.dir.as_str(), work) } else { sources_under(mb.dir.as_str()) }
+        match rel {
+            Ok(list) => {
+                for f in list {
+                    files.push("{mb.dir}/{f}")
+                }
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    var found = List[Finding].new()
+    var digests = List[String].new()
+    if !files.is_empty() {
+        for f in files {
+            match file_digest(f.as_str()) {
+                Ok(d) => digests.push(take d),
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+        }
+        const (e, out, err) = match captured(Command.new(sg).arg("scan").arg("-c").arg(cfg.as_str()).arg("--json=compact").args(files[..]), work, "scan") {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: cannot run {sg}: {m}")
+                return 2
+            },
+        }
+        const parsed = match e.code {
+            Some(0) | Some(1) => parse(out.as_str()),
+            _ => {
+                eprintln("andlang-build: ast-grep stopped abnormally ({e}), so nothing was checked: {err.as_str().trim()}")
+                return 2
+            },
+        }
+        found = match parsed {
+            Ok(v) => match findings_of(v) {
+                Ok(f) => f,
+                Err(m) => {
+                    eprintln("andlang-build: {m}; {err.as_str().trim()}")
+                    return 2
+                },
+            },
+            Err(_) => {
+                eprintln("andlang-build: ast-grep printed something other than its JSON report ({e}): {err.as_str().trim()}")
+                return 2
+            },
+        }
+    }
+    const here = match current_dir() {
+        Ok(d) => match canonical(d.as_str()) {
+            Ok(c) => c,
+            Err(_) => d,
+        },
+        Err(_) => String.new(),
+    }
+    const base = match ws.root {
+        Some(r) => r.clone(),
+        None => ws.members[selected[0]].dir.clone(),
+    }
+    if o.json {
+        println("{findings_json(found[..]).to_json()}")
+    } else if lint_flag(o, "--sarif") {
+        println("{sarif(found[..], base.as_str()).to_json()}")
+    } else {
+        for f in found {
+            const shown = if !here.is_empty() && f.file.as_str().starts_with("{here}/".as_str()) { f.file.as_str()[here.len() + 1..f.file.len()].to_string() } else { f.file.clone() }
+            println("{shown}:{f.line}:{f.column}: {f.severity}[{f.rule}]: {f.message}")
+            if !f.note.is_empty() {
+                println("    {f.note}")
+            }
+        }
+    }
+    if lint_flag(o, "--fix") {
+        var applied: u64 = 0
+        var refused = 0
+        var k: usize = 0
+        while k < files.len() {
+            match apply_fixes(files[k].as_str(), digests[k].as_str(), found[..]) {
+                Ok(r) => {
+                    applied += r.applied
+                    if r.refused is Some(why) {
+                        eprintln("andlang-build: {why}")
+                        refused += 1
+                    }
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            k += 1
+        }
+        eprintln("lint       {applied} fixes applied")
+        return if refused > 0 { 1 } else { 0 }
+    }
+    var failing = 0
+    for f in found {
+        if fails(f.severity.as_str()) {
+            failing += 1
+        }
+    }
+    if !o.json && !lint_flag(o, "--sarif") {
+        eprintln("lint       {found.len()} findings in {files.len()} files")
+    }
+    if failing > 0 { 1 } else { 0 }
+}
+
 /// The tool protocols this program speaks (docs/design/dispatcher.md).
 const PROTOCOLS: [str; 1] = ["1"]
 
@@ -2450,6 +2764,10 @@ fn main() {
         eprintln("andlang-build: `--list` applies to install and package")
         process.exit(2)
     }
+    if !o.lint_flags.is_empty() && o.command.as_str() != "lint" {
+        eprintln("andlang-build: `{o.lint_flags[0]}` applies to lint")
+        process.exit(2)
+    }
     if (o.no_verify || o.no_license) && !packaging {
         eprintln("andlang-build: `--no-verify` and `--no-license` apply to package")
         process.exit(2)
@@ -2488,6 +2806,7 @@ fn main() {
         "uninstall" => uninstall_command(o),
         "package" => package_command(o),
         "metrics" => metrics_command(o),
+        "lint" => lint_command(o),
         "fmt" => fmt_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")

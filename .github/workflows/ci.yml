@@ -51,6 +51,27 @@ jobs:
       - run: cargo -vV && rustc -vV
       - run: scripts/cargo.sh
 
+  # andlang lint (acoliver/andlang#23): the parser is generated with Node.js
+  # and ast-grep runs it, so this job installs both, then runs the CLI
+  # tests with lint installed.
+  lint:
+    name: lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install -g @ast-grep/cli@0.40.5 && ast-grep --version
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
+      - run: env ANDLANG_INSTALL_LINT=1 scripts/cli.sh
+
   andlang-main:
     name: andlang main (${{ matrix.os }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

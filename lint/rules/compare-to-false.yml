@@ -1,0 +1,10 @@
+id: andlang.compare-to-false
+language: andlang
+severity: warning
+message: "`== false` is `!` written out"
+note: Negating the condition says the same in one character.
+rule:
+  pattern:
+    context: 'fn __() { $X == false }'
+    selector: binary_expression
+fix: "!($X)"

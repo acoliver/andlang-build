@@ -5,6 +5,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
+import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest, safe_path, header, read_archive, archive, plan}
 import std.env
 import std.fs
@@ -384,4 +385,33 @@ fn a_long_path_is_split_into_prefix_and_name() {
         },
         Err(e) => panic(e.as_str()),
     }
+}
+
+@test
+fn ast_grep_versions_are_read() {
+    assert(version_of("ast-grep 0.40.5\n") == Some((0, 40)))
+    assert(version_of("ast-grep 1.2.3") == Some((1, 2)))
+    assert(version_of("ast-grep") == None)
+    assert(version_of("") == None)
+}
+
+@test
+fn the_configuration_names_only_the_installed_parser() {
+    var rules = List[String].new()
+    rules.push("/p/lib/andlang/lint/rules".to_string())
+    rules.push("/w/lint-rules".to_string())
+    var tests = List[String].new()
+    tests.push("/w/lint-tests".to_string())
+    assert_eq(config("/p/lib/andlang/lint/parser.so", rules[..], tests[..]), "customLanguages:\n  andlang:\n    libraryPath: \"/p/lib/andlang/lint/parser.so\"\n    extensions: [and]\n    expandoChar: _\nruleDirs:\n  - \"/p/lib/andlang/lint/rules\"\n  - \"/w/lint-rules\"\ntestConfigs:\n  - testDir: \"/w/lint-tests\"\n")
+}
+
+@test
+fn findings_are_read_from_ast_grep_json_and_ordered() {
+    const text = "[{{\"text\":\"b == true\",\"range\":{{\"byteOffset\":{{\"start\":40,\"end\":49}},\"start\":{{\"line\":2,\"column\":4}},\"end\":{{\"line\":2,\"column\":13}}}},\"file\":\"a.and\",\"replacement\":\"b\",\"replacementOffsets\":{{\"start\":40,\"end\":49}},\"ruleId\":\"r.one\",\"severity\":\"warning\",\"note\":null,\"message\":\"m\"}},{{\"text\":\"x\",\"range\":{{\"byteOffset\":{{\"start\":3,\"end\":4}},\"start\":{{\"line\":0,\"column\":3}},\"end\":{{\"line\":0,\"column\":4}}}},\"file\":\"a.and\",\"ruleId\":\"r.two\",\"severity\":\"hint\",\"message\":\"n\"}}]"
+    const found = findings_of(parse(text).unwrap()).unwrap()
+    assert_eq(found.len(), 2)
+    assert(found[0].rule.as_str() == "r.two" && found[0].line == 1 && found[0].column == 4 && found[0].fix is None)
+    assert(found[1].rule.as_str() == "r.one" && found[1].line == 3 && found[1].column == 5 && found[1].byte_start == 40 && found[1].fix_end == 49)
+    assert(fails("warning") && fails("error") && !fails("hint") && !fails("info"))
+    assert(findings_of(parse("{{}}").unwrap()).is_err())
 }

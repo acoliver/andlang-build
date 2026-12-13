@@ -1,0 +1,9 @@
+id: andlang.compare-to-true
+valid:
+  - "fn f(a: bool) -> bool { a }"
+  - "fn f(a: i32) -> bool { a == 1 }"
+  - "fn f() {\n    // a == true\n}"
+  - "fn f() -> str { \"a == true\" }"
+invalid:
+  - "fn f(a: bool) -> bool { a == true }"
+  - "fn f(a: bool) {\n    if a == true {\n        g()\n    }\n}"

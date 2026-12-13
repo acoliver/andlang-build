@@ -1,0 +1,7 @@
+id: andlang.compare-to-false
+valid:
+  - "fn f(a: bool) -> bool { !a }"
+  - "fn f() -> str { \"a == false\" }"
+invalid:
+  - "fn f(a: bool) -> bool { a == false }"
+  - "fn f(a: bool, b: bool) -> bool { (a || b) == false }"

@@ -1,0 +1,16 @@
+id: andlang.compare-to-false
+snapshots:
+  'fn f(a: bool) -> bool { a == false }':
+    fixed: 'fn f(a: bool) -> bool { !(a) }'
+    labels:
+    - source: a == false
+      style: primary
+      start: 24
+      end: 34
+  'fn f(a: bool, b: bool) -> bool { (a || b) == false }':
+    fixed: 'fn f(a: bool, b: bool) -> bool { !((a || b)) }'
+    labels:
+    - source: (a || b) == false
+      style: primary
+      start: 33
+      end: 50

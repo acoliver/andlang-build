@@ -1,0 +1,6 @@
+id: andlang.if-true-else-false
+valid:
+  - "fn f(a: bool) -> bool { if a { false } else { true } }"
+  - "fn f(a: bool) -> bool { if a { true } else { g() } }"
+invalid:
+  - "fn f(a: i32) -> bool { if a > 1 { true } else { false } }"

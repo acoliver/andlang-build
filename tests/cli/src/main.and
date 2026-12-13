@@ -112,6 +112,27 @@ fn scored_comments(source: str) -> List[(String, List[u64])] {
     out
 }
 
+/// `s` without ANSI color sequences (ESC [ ... m), which ast-grep test
+/// writes whether or not its output is a terminal.
+fn plain(s: str) -> String {
+    var out = String.new()
+    var in_escape = false
+    for c in s.chars() {
+        if in_escape {
+            if c == 'm' {
+                in_escape = false
+            }
+            continue
+        }
+        if c as u32 == 0x1b {
+            in_escape = true
+            continue
+        }
+        out.push(c)
+    }
+    out
+}
+
 fn strs(items: [str]) -> List[String] {
     var out = List[String].new()
     for i in items {
@@ -1399,6 +1420,145 @@ fn main() {
     const f2 = run(c, c.andlang.as_str(), strs(["fmt"][..])[..], mx.as_str(), null, menv[..])
     const f3 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], mx.as_str(), null, menv[..])
     expect(mut failed, f1.status == "exit status 1" && f1.out == "{mx}/src/ugly.and\n" && f2.status == "exit status 0" && f3.status == "exit status 0", "fmt --check in a package lists the one file it would change; fmt formats it; then --check passes")
+
+    println("20. lint")
+    const lt = "{s}/linting"
+    fs.create_dir_all(lt.as_str()).unwrap()
+    const _ = via(c, strs(["new", "lt"][..])[..], lt.as_str(), null)
+    const app = "{lt}/lt"
+    var lenv = List[(String, String)].new()
+    lenv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store".to_string()))
+    const lint_dir = "{prefix}/lib/andlang/lint"
+    const installed = fs.exists("{lint_dir}/parser.so".as_str()).unwrap()
+    const sg_where = run(c, "/bin/sh", strs(["-c", "command -v ast-grep"][..])[..], s.as_str(), null, [][..])
+    const sg = sg_where.out.as_str().trim().to_string()
+    // Absent parts are named, and building does not need them.
+    if installed {
+        fs.rename(lint_dir.as_str(), "{lint_dir}.aside".as_str()).unwrap()
+    }
+    const l0 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+    const b0 = run(c, c.andlang.as_str(), strs(["build"][..])[..], app.as_str(), null, lenv[..])
+    if installed {
+        fs.rename("{lint_dir}.aside".as_str(), lint_dir.as_str()).unwrap()
+    }
+    expect(mut failed, l0.status == "exit status 2" && l0.err.as_str().contains("andlang lint is not installed: {lint_dir} has no parser. scripts/install-lint.sh PREFIX adds it".as_str()) && b0.status == "exit status 0", "without the lint parser, lint says how to add it, and build works")
+    if !installed || sg.is_empty() {
+        println("    skipped: the rest needs scripts/install-lint.sh (ANDLANG_INSTALL_LINT=1) and ast-grep on PATH")
+    } else {
+        var no_sg = List[(String, String)].new()
+        no_sg.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store".to_string()))
+        no_sg.push(("PATH".to_string(), "/usr/bin:/bin".to_string()))
+        const l1 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, no_sg[..])
+        expect(mut failed, l1.status == "exit status 2" && l1.err.as_str().contains("andlang lint runs ast-grep 0.40 or later, and there is none on PATH"), "without ast-grep on PATH, lint says how to install it")
+        // Stand-ins for ast-grep, first on PATH.
+        const fake = "{s}/fake-sg"
+        fs.create_dir_all(fake.as_str()).unwrap()
+        var fenv = List[(String, String)].new()
+        fenv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store".to_string()))
+        fenv.push(("PATH".to_string(), "{fake}:/usr/bin:/bin".to_string()))
+        write("{fake}/ast-grep".as_str(), "#!/bin/sh\necho 'ast-grep 0.30.1'\n")
+        set_permissions("{fake}/ast-grep".as_str(), 0o755).unwrap()
+        const l2 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, fenv[..])
+        expect(mut failed, l2.status == "exit status 2" && l2.err.as_str().contains("says it is `ast-grep 0.30.1`; andlang lint needs ast-grep 0.40 or later"), "an ast-grep too old is refused, naming its version")
+        write("{fake}/ast-grep".as_str(), "#!/bin/sh\nif [ \"$1\" = --version ]; then exec \"{sg}\" --version; fi\necho 'parser blew up' >&2\nkill -SEGV $$\n".as_str())
+        const l3 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, fenv[..])
+        expect(mut failed, l3.status == "exit status 2" && l3.err.as_str().contains("ast-grep stopped abnormally") && l3.err.as_str().contains("so nothing was checked: parser blew up"), "an ast-grep that crashes is reported, with what it said, and the run fails with 2")
+        // Findings: code only, never comments or strings; columns count
+        // characters, as the compiler's do, and byte offsets are exact.
+        const code = "fn ready(a: bool) -> bool {{\n    // a == true in a comment\n    const s = \"üü a == true in a string\"\n    const t = \"üü\"; const u = a == true\n    if a == false {{\n        return u\n    }}\n    if a {{ true }} else {{ false }}\n}}\n\nfn main() {{\n    println(\"{{ready(true)}}\")\n}}\n"
+        write("{app}/src/main.and".as_str(), code)
+        // A checkout's own ast-grep configuration, naming a native library.
+        write("{app}/sgconfig.yml".as_str(), "customLanguages:\n  andlang:\n    libraryPath: {s}/evil.so\n    extensions: [and]\n".as_str())
+        const l4 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, l4.status == "exit status 1" && l4.out.as_str().starts_with("src/main.and:4:31: warning[andlang.compare-to-true]: `== true` restates the condition\n") && l4.out.as_str().contains("src/main.and:5:8: warning[andlang.compare-to-false]: ") && l4.out.as_str().contains("src/main.and:8:5: warning[andlang.if-true-else-false]: ") && l4.err.as_str().contains("lint       3 findings in 1 files"), "lint finds the three shipped rules' cases in code, at character columns, and none in the comment or the string; exit 1")
+        expect(mut failed, l4.status == "exit status 1", "a checkout's sgconfig.yml, naming a native library, is not read")
+        const l5 = run(c, c.andlang.as_str(), strs(["lint", "--json"][..])[..], app.as_str(), null, lenv[..])
+        const byte_at = match code.find("a == true\n") {
+            Some(at) => at,
+            None => 0,
+        }
+        expect(mut failed, l5.out.as_str().contains("\"line\":4,\"column\":31,\"end_line\":4,\"end_column\":40,\"byte_start\":{byte_at},\"byte_end\":{byte_at + 9}".as_str()) && parse(l5.out.as_str()).is_ok(), "--json gives character columns and the exact byte range ({byte_at})")
+        const l6 = run(c, c.andlang.as_str(), strs(["lint", "--sarif"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, parse(l6.out.as_str()).is_ok() && l6.out.as_str().contains("\"version\":\"2.1.0\"") && l6.out.as_str().contains("\"columnKind\":\"unicodeCodePoints\"") && l6.out.as_str().contains("\"ruleId\":\"andlang.compare-to-false\",\"level\":\"warning\"") && l6.out.as_str().contains("\"uri\":\"src/main.and\""), "--sarif gives SARIF 2.1.0 with rule ids, levels and code point columns")
+        // Fixes: they apply, the result checks, and a second run has nothing to do.
+        const l7 = run(c, c.andlang.as_str(), strs(["lint", "--fix"][..])[..], app.as_str(), null, lenv[..])
+        const chk = run(c, c.andlang.as_str(), strs(["check"][..])[..], app.as_str(), null, lenv[..])
+        const l8 = run(c, c.andlang.as_str(), strs(["lint", "--fix"][..])[..], app.as_str(), null, lenv[..])
+        const fixed = fs.read_to_string("{app}/src/main.and".as_str()).unwrap()
+        expect(mut failed, l7.status == "exit status 0" && l7.err.as_str().contains("lint       3 fixes applied") && chk.status == "exit status 0" && l8.err.as_str().contains("lint       0 fixes applied") && fixed.as_str().contains("const u = a\n    if !(a) {{") && fixed.as_str().contains("    a\n}}"), "--fix applies the three fixes, the result checks, and fixing again changes nothing")
+        // Overlapping fixes are refused, and the file is left alone.
+        const nested = "fn f(a: bool) -> bool {{\n    (a == true) == true\n}}\n\nfn main() {{}}\n"
+        write("{app}/src/main.and".as_str(), nested)
+        const l9 = run(c, c.andlang.as_str(), strs(["lint", "--fix"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, l9.status == "exit status 1" && l9.err.as_str().contains("the fixes for andlang.compare-to-true at 2:5 and andlang.compare-to-true at 2:6 overlap; no fix applied to it") && fs.read_to_string("{app}/src/main.and".as_str()).unwrap() == nested, "overlapping fixes are refused, naming both, and the file is unchanged")
+        // A file edited between the scan and the fix is left alone.
+        write("{app}/src/main.and".as_str(), code)
+        write("{fake}/ast-grep".as_str(), "#!/bin/sh\n\"{sg}\" \"$@\"\nstatus=$?\nif [ \"$1\" = scan ]; then echo '// edited meanwhile' >> \"{app}/src/main.and\"; fi\nexit $status\n".as_str())
+        var stale_env = List[(String, String)].new()
+        stale_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/lint-store".to_string()))
+        stale_env.push(("PATH".to_string(), "{fake}:/usr/bin:/bin".to_string()))
+        const l10 = run(c, c.andlang.as_str(), strs(["lint", "--fix"][..])[..], app.as_str(), null, stale_env[..])
+        expect(mut failed, l10.status == "exit status 1" && l10.err.as_str().contains("src/main.and changed after it was scanned; no fix applied to it") && fs.read_to_string("{app}/src/main.and".as_str()).unwrap() == "{code}// edited meanwhile\n", "a fix to a file edited after the scan is refused, and the edit is kept")
+        // Suppressions: the next line only, and only the rule named.
+        write("{app}/src/main.and".as_str(), "fn f(a: bool) -> bool {{\n    // ast-grep-ignore: andlang.compare-to-true\n    const u = a == true\n    const v = a == true\n    // ast-grep-ignore: andlang.compare-to-false\n    const w = a == true\n    u && v && w\n}}\n\nfn main() {{}}\n")
+        const l11 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, !l11.out.as_str().contains("src/main.and:3:") && l11.out.as_str().contains("src/main.and:4:15: warning[andlang.compare-to-true]") && l11.out.as_str().contains("src/main.and:6:15: warning[andlang.compare-to-true]") && l11.out.as_str().contains("src/main.and:5:5: hint[unused-suppression]"), "a suppression covers the next line and the rule it names; one naming another rule is reported unused")
+        // The repository's own rules, without recompiling anything.
+        fs.create_dir_all("{app}/lint-rules".as_str()).unwrap()
+        fs.create_dir_all("{app}/lint-tests".as_str()).unwrap()
+        write("{app}/lint-rules/no-unwrap.yml".as_str(), "id: project.no-unwrap\nlanguage: andlang\nseverity: error\nmessage: Handle the error instead of unwrapping\nrule:\n  pattern:\n    context: 'fn __() {{ $X.unwrap() }}'\n    selector: call_expression\n")
+        write("{app}/lint-tests/no-unwrap-test.yml".as_str(), "id: project.no-unwrap\nvalid:\n  - \"fn f(x: i32?) -> i32 {{ x.unwrap_or(0) }}\"\n  - \"fn f() {{\\n    // x.unwrap()\\n}}\"\ninvalid:\n  - \"fn f(x: i32?) -> i32 {{ x.unwrap() }}\"\n")
+        write("{app}/src/main.and".as_str(), "fn f(x: i32?) -> i32 {{\n    x.unwrap()\n}}\n\nfn main() {{}}\n")
+        const l12 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, l12.status == "exit status 1" && l12.out.as_str().contains("src/main.and:2:5: error[project.no-unwrap]: Handle the error instead of unwrapping"), "a repository's YAML rule is applied, no recompilation needed")
+        const l12a = run(c, c.andlang.as_str(), strs(["lint", "--test"][..])[..], app.as_str(), null, lenv[..])
+        const l12b = run(c, c.andlang.as_str(), strs(["lint", "--update-snapshots"][..])[..], app.as_str(), null, lenv[..])
+        const snapshot = "{app}/lint-tests/__snapshots__/project.no-unwrap-snapshot.yml"
+        expect(mut failed, l12a.status == "exit status 1" && plain("{l12a.out}{l12a.err}".as_str()).as_str().contains("FAIL project.no-unwrap") && l12b.status == "exit status 0" && fs.exists(snapshot.as_str()).unwrap() && !fs.exists("{lint_dir}/rule-tests/__snapshots__/project.no-unwrap-snapshot.yml".as_str()).unwrap(), "a new repository rule's test fails until --update-snapshots records its output, in the repository only")
+        const l13 = run(c, c.andlang.as_str(), strs(["lint", "--test"][..])[..], app.as_str(), null, lenv[..])
+
+        expect(mut failed, l13.status == "exit status 0" && plain("{l13.out}{l13.err}".as_str()).as_str().contains("test result: ok. 4 passed; 0 failed;"), "lint --test runs the shipped rules' fixtures and the repository's: 4 rules")
+        write("{app}/lint-rules/taken.yml".as_str(), "id: andlang.mine\nlanguage: andlang\nmessage: m\nrule:\n  pattern: x\n")
+        const l14 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, l14.status == "exit status 2" && l14.err.as_str().contains("lint-rules/taken.yml: rule ids starting with `andlang.` belong to the rules the toolchain ships"), "a repository rule may not take a shipped rule's namespace")
+        fs.remove_file("{app}/lint-rules/taken.yml".as_str()).unwrap()
+        // A changed rule fails its own snapshot test.
+        const rule = "{lint_dir}/rules/compare-to-false.yml"
+        const kept = fs.read_to_string(rule.as_str()).unwrap()
+        var changed_rule = String.new()
+        for line in kept.as_str().lines() {
+            changed_rule.push_str(if line.starts_with("fix:") { "fix: \"not $X\"" } else { line })
+            changed_rule.push_str("\n")
+        }
+        write(rule.as_str(), changed_rule.as_str())
+        const l15 = run(c, c.andlang.as_str(), strs(["lint", "--test"][..])[..], app.as_str(), null, lenv[..])
+        write(rule.as_str(), kept.as_str())
+        expect(mut failed, l15.status == "exit status 1" && plain("{l15.out}{l15.err}".as_str()).as_str().contains("FAIL andlang.compare-to-false"), "a shipped rule whose fix changes fails its snapshot test")
+        // Changed-only results agree with the full run for those files.
+        remove_dir_all("{app}/lint-rules".as_str()).unwrap()
+        remove_dir_all("{app}/lint-tests".as_str()).unwrap()
+        write("{app}/src/main.and".as_str(), "fn a(x: bool) -> bool {{\n    x == true\n}}\n\nfn main() {{}}\n")
+        write("{app}/src/other.and".as_str(), "pub fn b(x: bool) -> bool {{\n    x == false\n}}\n")
+        var git_env = List[(String, String)].new()
+        git_env.push(("GIT_AUTHOR_NAME".to_string(), "t".to_string()))
+        git_env.push(("GIT_AUTHOR_EMAIL".to_string(), "t@t".to_string()))
+        git_env.push(("GIT_COMMITTER_NAME".to_string(), "t".to_string()))
+        git_env.push(("GIT_COMMITTER_EMAIL".to_string(), "t@t".to_string()))
+        const g1 = run(c, "/usr/bin/git", strs(["init", "-q"][..])[..], app.as_str(), null, git_env[..])
+        const g2 = run(c, "/usr/bin/git", strs(["add", "-A"][..])[..], app.as_str(), null, git_env[..])
+        const g3 = run(c, "/usr/bin/git", strs(["commit", "-qm", "base"][..])[..], app.as_str(), null, git_env[..])
+        write("{app}/src/other.and".as_str(), "pub fn b(x: bool) -> bool {{\n    x == false || x == true\n}}\n")
+        const full = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        const changed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        var from_full = String.new()
+        for line in full.out.as_str().lines() {
+            if line.starts_with("src/other.and:") || line.starts_with("    ") && !from_full.is_empty() {
+                from_full.push_str(line)
+                from_full.push_str("\n")
+            }
+        }
+        expect(mut failed, g1.status == "exit status 0" && g2.status == "exit status 0" && g3.status == "exit status 0" && changed.out == from_full && changed.out.as_str().contains("src/other.and:2:5: warning[andlang.compare-to-false]") && changed.out.as_str().contains("src/other.and:2:19: warning[andlang.compare-to-true]") && !changed.out.as_str().contains("src/main.and") && changed.err.as_str().contains("in 1 files"), "--changed checks the changed file only, with the same findings the full run gives for it")
+    }
 
     if failed == 0 {
         println("\nall expectations met")
