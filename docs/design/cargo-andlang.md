@@ -207,7 +207,7 @@ start.
   edit reaches it with no Cargo, and the debug program stays the debug
   one.
 
-Section 16b (+3):
+Section 16b (+5):
 
 - one program uses three managed libraries (`geom`, `bytes`, and `geo`,
   which has Andlang dependencies two deep), and one manifest selects all
@@ -215,6 +215,10 @@ Section 16b (+3):
 - an edit to `geo`'s dependency's dependency rebuilds `geo`'s provider
   alone, with no Cargo or rustc, and the others are hits;
 - a second program that uses `geo` gets its provider from the shared
+  store.
+- an interface change the program cannot use (`six` takes a second
+  parameter) is diagnosed by rustc at the call (`E0061`), and nothing is
+  published or launched; undoing it runs again with the provider from the
   store.
 
 The CLI suite checks that an installation has `cargo-andlang` and that it
@@ -269,9 +273,10 @@ the difference says little.
   check its freshness once, since Cargo and rustup name the toolchain for a
   subcommand (`CARGO`, `RUSTUP_TOOLCHAIN`). Asking rustc which toolchain
   that is would itself start rustc.
-- An interface change rebuilds the crate and every program that uses it.
-  Rebuilding only the programs that use the changed function would need
-  Cargo to track a finer grain than a crate.
+- An interface change rebuilds the crate and every program that uses it,
+  and a change a program cannot use is diagnosed by rustc. Rebuilding only
+  the programs that call the changed function would need Cargo to track a
+  finer grain than a crate.
 - macOS and Linux. Windows would need unique DLL names, which the provider
   names already are, and its own loader calls.
 - The Cargo digest covers the files of local packages. A build script that

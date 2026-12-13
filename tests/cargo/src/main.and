@@ -1745,6 +1745,15 @@ fn main() {
     write("{other}/src/main.rs".as_str(), "fn main() {{\n    println!(\"other six {{}}\", geo::six(1));\n}}\n")
     const n3 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
     expect(mut failed, n3.ok && n3.out == "other six 16\n" && n3.err.as_str().contains("provider   geo: hit"), "a second program using the same library gets its provider from the shared store, built once ({n3.out.as_str().trim()})")
+    // An interface change the program cannot use: rustc says where, and
+    // nothing is published or launched.
+    const published = read("{other}/target/andl/managed/current.launch".as_str())
+    edit("{md2}/geo/src/lib.and".as_str(), "pub extern \"C\" fn six(x: i32) -> i32 {{", "pub extern \"C\" fn six(x: i32, y: i32) -> i32 {{\n    const _ = y")
+    const n4 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, !n4.ok && n4.out.is_empty() && n4.err.as_str().contains("error[E0061]") && n4.err.as_str().contains("geo::six") && n4.err.as_str().contains("nothing was published or launched") && read("{other}/target/andl/managed/current.launch".as_str()) == published, "a change to a function the program calls is diagnosed by rustc at the call, and nothing is published or launched")
+    edit("{md2}/geo/src/lib.and".as_str(), "pub extern \"C\" fn six(x: i32, y: i32) -> i32 {{\n    const _ = y", "pub extern \"C\" fn six(x: i32) -> i32 {{")
+    const n5 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n5.ok && n5.out == "other six 16\n" && n5.err.as_str().contains("provider   geo: hit"), "undoing it builds and runs again, with the provider from the store ({n5.out.as_str().trim()})")
 
     if failed == 0 {
         println("\nall expectations met")
