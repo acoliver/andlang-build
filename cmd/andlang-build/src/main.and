@@ -175,7 +175,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         k += 1
         if a == "--release" {
             o.release = true
-        } else if a == "--example" || a == "--test" {
+        } else if a == "--example" || (a == "--test" && o.command.as_str() == "test") {
+            // `lint --test` runs the rule tests and takes no value.
             if k >= args.len() {
                 return Err("`{a}` needs a name")
             }
