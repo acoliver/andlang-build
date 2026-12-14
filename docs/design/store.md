@@ -439,6 +439,10 @@ compiler's diagnostics, and the bytes of every output: the C and its
 header, each object the link reads, and the program. Each step also
 bounds how many units were compiled and whether the program was linked.
 
+The header's bytes stand in for the interface today, since the compiler
+emits no other. When it emits D022's interface projections, those are to
+be compared too.
+
 Three further checks don't rest on the build's own record or on the
 clean build agreeing:
 

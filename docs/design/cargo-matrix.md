@@ -36,7 +36,7 @@ every command the records run must be cited by a row that names it.
 | `cargo remove` | `andlang remove ALIAS` | done | cli 8; conformance | Restores the manifest exactly as it was written |
 | Workspaces: members, globs, `exclude`, `default-members`, root package | `[workspace]` in `andlang.toml` | done | cli 4 | Only a trailing `/*` glob. A package below a workspace that does not list it is an error, not silently separate (`workspaces.md`) |
 | `-p`, `--workspace`, nearest package | `andlang build -p NAME`, `--workspace`, and the same for the other commands | done | cli 4; conformance | A name that is no member, or an excluded one, is an error that builds nothing |
-| Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | Each member states its own version and dependencies. The compiler reads each member's manifest itself and stops at `version.workspace = true` (E0203), and andlang-build rejects `[workspace.package]`, so both would change (#19) |
+| Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | Each member states its own version and dependencies. The compiler reads each member's manifest itself and stops at `version.workspace = true` (E0203), and andlang-build rejects `[workspace.package]`. Revisit in v0.3 with D022: `version.workspace = true` changes package identity, so root selection, effective member manifests, lock identity and identical results from the compiler and the driver come first ([#19](https://github.com/acoliver/andlang/issues/19#issuecomment-7703996509)) |
 
 ## Building and running
 
@@ -44,7 +44,7 @@ every command the records run must be cited by a row that names it.
 |---|---|---|---|---|
 | `cargo build` | `andlang build` | done | cli 2, 4; first-result; incremental; conformance | Every action is cached in one store per user, shared by all checkouts (`store.md`) |
 | `cargo build --release` | `andlang build --release` | done | cli 6, 11; variants; conformance | Builds the release profile only |
-| `--profile NAME`, custom profiles | none | not yet | | Debug and release only |
+| `--profile NAME`, custom profiles | none | not yet | | Debug and release only, with `--release` and `--contracts` meanwhile. Planned after Gate 3: one driver-owned `[profile]` table with inline values, read alike by the compiler and the driver, validated by the driver, with the resolved settings in action keys ([#19](https://github.com/acoliver/andlang/issues/19#issuecomment-7703996509)) |
 | Contract levels | `--contracts=all\|safety\|none` | done | variants | Andlang only |
 | `cargo check` | `andlang check` | done | cli 11; conformance | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
 | `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2; conformance | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
@@ -111,13 +111,14 @@ every command the records run must be cited by a row that names it.
 
 The rows above that are not done, by what they wait on:
 
-- **On the compiler:** custom profiles, `[dev-dependencies]`, message
+- **On the compiler:** `[dev-dependencies]`, message
   formats other than `--error-format=short`, `compile_fail` doc tests,
   semantic lint rules, a benchmark attribute, more than one program per
   package (`--bin`), `@repr(C)` enums for the Cargo export (E0200), and
   running generators from `build` (acoliver/andlang#112).
-- **On both:** workspace inheritance, which the compiler's manifest
-  reader and andlang-build's would each have to accept.
+- **On both:** workspace inheritance, in v0.3 with D022, and custom
+  profiles, after Gate 3. The compiler's manifest reader and
+  andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
 - **On this repository:** `cargo doc`; a `char` behind a pointer or in a
