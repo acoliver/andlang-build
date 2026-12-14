@@ -17,13 +17,16 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{metadata, read_dir, remove_dir_all}
+import sys.fs.{metadata, read_dir, remove_dir_all, set_permissions, set_modified}
 import sys.proc.{Command}
 import json.{Value, parse}
 
 struct Ctx {
     tool: String
     work: String
+    /// Where the wrapped compiler and C compiler log each process they
+    /// start: `compiler ARGS` or `cc ARGS`, one line each.
+    log: String
 }
 
 fn expect(mut failed: u64, ok: bool, what: str) {
@@ -73,6 +76,11 @@ struct Built {
     outcomes: List[String]
     /// `kind label output` and blob of every output.
     outputs: List[(String, String)]
+    /// The processes the build started, from the tools' own log, not the
+    /// build's record: emit-c runs of the compiler, C compiles, and links.
+    emits: usize
+    compiles: usize
+    links: usize
 }
 
 impl Built {
@@ -139,12 +147,35 @@ fn diagnostics_of(stderr: str) -> String {
     out
 }
 
+/// How many emit-c runs, C compiles and links the log `text` records.
+/// A cc process with `-c` compiles; one with `-o` and no `-c` links; the
+/// others ask the C compiler what it is.
+fn processes(text: str) -> (usize, usize, usize) {
+    var (emits, compiles, links) = (0usize, 0usize, 0usize)
+    for line in text.lines() {
+        if line.starts_with("compiler emit-c") {
+            emits += 1
+        } else if line.starts_with("cc ") {
+            const words = " {line} "
+            if words.as_str().contains(" -c ") {
+                compiles += 1
+            } else if words.as_str().contains(" -o ") {
+                links += 1
+            }
+        }
+    }
+    (emits, compiles, links)
+}
+
 fn build(c: Ctx, app: str, store: str) -> Built {
     const err = "{c.work}/build.stderr"
+    write(c.log.as_str(), "")
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store).env("ANDLANG_SPLIT_FUNCTIONS", "0")
+        .env("ANDLANG_COMPILER", "{c.work}/bin/compiler".as_str()).env("CC", "{c.work}/bin/cc".as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
     const stderr = read(err.as_str())
-    var b = Built { status: exit.code.unwrap_or(-1), diagnostics: diagnostics_of(stderr.as_str()), output: String.new(), names: List.new(), outcomes: List.new(), outputs: List.new() }
+    const (emits, compiles, links) = processes(read(c.log.as_str()).as_str())
+    var b = Built { status: exit.code.unwrap_or(-1), diagnostics: diagnostics_of(stderr.as_str()), output: String.new(), names: List.new(), outcomes: List.new(), outputs: List.new(), emits, compiles, links }
     if b.status != 0 {
         return b
     }
@@ -221,6 +252,11 @@ fn step(c: Ctx, mut failed: u64, mut k: usize, app: str, what: str, most_units: 
         expect(mut failed, differ.is_empty(), "every output the same bytes as the clean build's ({listed})")
         const (units, _) = inc.units("cc-compile")
         expect(mut failed, units <= most_units && inc.outcome("link") == link, "ran no more than the edit needs: {inc.counts()}; at most {most_units} units, link {link}")
+        // The tools' own log agrees with the record, so a build that ran
+        // more than it says fails too.
+        const emitted = if inc.outcome("emit-c").as_str() == "built" { 1usize } else { 0usize }
+        const linked = if inc.outcome("link").as_str() == "built" { 1usize } else { 0usize }
+        expect(mut failed, inc.emits == emitted && inc.compiles == units && inc.links == linked, "the processes started match: {inc.emits} emit-c, {inc.compiles} C compiles, {inc.links} links")
     } else {
         expect(mut failed, !inc.diagnostics.is_empty(), "the failure is the compiler's diagnostic:\n{inc.diagnostics}")
     }
@@ -238,7 +274,25 @@ fn main() {
         remove_dir_all(work.as_str()).unwrap()
     }
     fs.create_dir_all(work.as_str()).unwrap()
-    const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    // The compiler and the C compiler are wrapped, so every process the
+    // build starts is logged, and so an edit can be made while emit-c runs:
+    // the compiler wrapper copies RACE_FROM over RACE_TO once, when the
+    // marker exists.
+    const real_compiler = env.get("ANDLANG_COMPILER").unwrap()
+    const real_cc = match env.get("CC") {
+        Some(v) if !v.is_empty() => v,
+        _ => "cc".to_string(),
+    }
+    const log = "{work}/processes.log"
+    const marker = "{work}/edit-now"
+    const race_from = "{work}/race-source"
+    const lib_path = "{work}/app/lib/src/lib.and"
+    fs.create_dir_all("{work}/bin".as_str()).unwrap()
+    write("{work}/bin/compiler".as_str(), "#!/bin/sh\necho \"compiler $*\" >> {log}\nif [ \"$1\" = emit-c ] && [ -f {marker} ]; then\n  rm {marker}\n  cp {race_from} {lib_path}\nfi\nexec {real_compiler} \"$@\"\n".as_str())
+    write("{work}/bin/cc".as_str(), "#!/bin/sh\necho \"cc $*\" >> {log}\nexec {real_cc} \"$@\"\n".as_str())
+    set_permissions("{work}/bin/compiler".as_str(), 0o755).unwrap()
+    set_permissions("{work}/bin/cc".as_str(), 0o755).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone(), log }
     var failed: u64 = 0
     var k: usize = 0
     const app = "{work}/app"
@@ -254,12 +308,18 @@ fn main() {
     const (_, all_units) = b0.units("cc-compile")
     table.push("cold                              {b0.counts()}")
 
-    write(lib.as_str(), replaced(LIB, "x * 3\n", "x * 3 + 0\n").as_str())
+    // The program's output is a sentinel the test knows on its own: the
+    // oracle could agree with an incremental build that missed the edit if
+    // both ran the same broken tool.
+    expect(mut failed, b0.output.as_str().trim() == "hello w 6 6 3", "the sentinel: the program prints `hello w 6 6 3` ({b0.output.trim()})")
+    write(lib.as_str(), replaced(LIB, "x * 3\n", "x * 3 + 1\n").as_str())
     const b1 = step(c, mut failed, mut k, app.as_str(), "a body edit in one library function", 1, "built")
+    expect(mut failed, b1.output.as_str().trim() == "hello w 6 7 3", "the sentinel sees the edit: `hello w 6 7 3` ({b1.output.trim()})")
     table.push("one function's body               {b1.counts()}")
 
     write(lib.as_str(), LIB)
     const b2 = step(c, mut failed, mut k, app.as_str(), "the edit reverted", 0, "hit")
+    expect(mut failed, b2.output.as_str().trim() == "hello w 6 6 3", "the sentinel is back: `hello w 6 6 3` ({b2.output.trim()})")
     expect(mut failed, b2.outcome("emit-c").as_str() == "hit", "the reverted tree is a hit from emit-c on ({b2.counts()})")
     table.push("reverted                          {b2.counts()}")
 
@@ -306,6 +366,35 @@ fn main() {
     write(lib.as_str(), replaced(LIB, "pub fn double(x: i32) -> i32 {{", "pub fn double(x: i64) -> i64 {{").as_str())
     const b9 = step(c, mut failed, mut k, app.as_str(), "a signature change", all_units, "built")
     table.push("a signature                       {b9.counts()}")
+
+    // Different contents, the same size and the same modification time:
+    // a build that trusted file times would take the old result.
+    write(lib.as_str(), replaced(LIB, "x * 2\n", "x * 5\n").as_str())
+    set_modified(lib.as_str(), 1_700_000_000).unwrap()
+    const t1 = step(c, mut failed, mut k, app.as_str(), "an edit, its time set to a fixed second", 1, "built")
+    expect(mut failed, t1.output.as_str().trim() == "hello w 15 6 3", "the sentinel: `hello w 15 6 3` ({t1.output.trim()})")
+    write(lib.as_str(), replaced(LIB, "x * 2\n", "x * 7\n").as_str())
+    set_modified(lib.as_str(), 1_700_000_000).unwrap()
+    const size_before = metadata(lib.as_str()).unwrap().len
+    const t2 = step(c, mut failed, mut k, app.as_str(), "another edit, the same size and the same time", 1, "built")
+    expect(mut failed, t2.output.as_str().trim() == "hello w 21 6 3" && metadata(lib.as_str()).unwrap().len == size_before && metadata(lib.as_str()).unwrap().modified_ns == 1_700_000_000_000_000_000, "the sentinel sees it: `hello w 21 6 3` ({t2.output.trim()})")
+    table.push("same size and time                {t2.counts()}")
+
+    // An edit while emit-c runs. The build must fail and say so, store
+    // nothing for either text, and the next build must match the oracle
+    // for what the file then holds.
+    // A text never built before, so emit-c runs and the wrapper edits.
+    write(lib.as_str(), replaced(LIB, "x * 2\n", "x * 4\n").as_str())
+    write(race_from.as_str(), replaced(LIB, "x * 2\n", "x * 9\n").as_str())
+    write(marker.as_str(), "")
+    k += 1
+    println("{k}. an edit while the compiler runs")
+    const raced = build(c, app.as_str(), "{work}/store".as_str())
+    expect(mut failed, raced.status == 2 && raced.diagnostics.as_str().contains("lib/src/lib.and changed while the compiler was running"), "the build fails and names the file (status {raced.status})")
+    expect(mut failed, metadata(marker.as_str()).is_err(), "the edit was made during the build")
+    const r1 = step(c, mut failed, mut k, app.as_str(), "the next build, after the edit made during the last", all_units, "built")
+    expect(mut failed, r1.output.as_str().trim() == "hello w 27 6 3", "the sentinel sees the edit made during the build: `hello w 27 6 3` ({r1.output.trim()})")
+    table.push("after an edit during a build      {r1.counts()}")
 
     println("\nWhat each edit ran (incremental build, {all_units} units in all)")
     for line in table {

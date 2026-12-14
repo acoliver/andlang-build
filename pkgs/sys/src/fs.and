@@ -596,6 +596,21 @@ fn mode_t(mode: u32) -> u16 { (mode & 0o7777) as! u16 }
 @cfg(target_os = "linux")
 fn mode_t(mode: u32) -> u32 { mode & 0o7777 }
 
+/// Sets the access and modification times of `path` to `seconds` after
+/// 1970, with no fraction, so a later call can give another file exactly
+/// the same time.
+@cfg(not(target_os = "windows"))
+pub fn set_modified(path: str, seconds: u64) -> Result[(), Error] {
+    const c = cpath(path, "utimes")?
+    // Two struct timevals, access then modification: seconds, then
+    // microseconds (a 4-byte field and padding on macOS, 8 bytes on Linux).
+    const times = [seconds, 0u64, seconds, 0u64]
+    if unsafe { utimes(c.as_ptr(), times.as_ptr()) } != 0 {
+        return Err(last_error("utimes {path}"))
+    }
+    Ok(())
+}
+
 /// Sets the access and modification times of `path` to now.
 @cfg(not(target_os = "windows"))
 pub fn touch(path: str) -> Result[(), Error] {

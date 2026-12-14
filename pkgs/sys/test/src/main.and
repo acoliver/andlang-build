@@ -4,7 +4,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified}
 import sys.os.{effective_uid}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical}
@@ -466,4 +466,18 @@ fn a_new_file_belongs_to_this_user() {
     assert_eq(owner, effective_uid())
     // Temporary directories are on volumes that keep ownership.
     assert(!ignores_ownership(dir.as_str()).unwrap())
+}
+
+@test
+fn a_modification_time_can_be_set_exactly() {
+    const dir = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const f = "{dir}/sys-mtime-{process.id()}"
+    fs.write_file(f.as_str(), "x").unwrap()
+    set_modified(f.as_str(), 1_700_000_000).unwrap()
+    const m = metadata(f.as_str()).unwrap().modified_ns
+    remove_file(f.as_str()).unwrap()
+    assert_eq(m, 1_700_000_000_000_000_000)
 }
