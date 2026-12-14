@@ -48,3 +48,28 @@ the environment and simulates a changed rustc version. The provider suite
 checks a clean rebuild, omitted inputs, checkout paths and racing edits.
 For broader automatic coverage, a next step is to constrain host code
 reads and record those dependencies on supported platforms.
+
+## macOS, 14 December 2026
+
+The same script, after merging main into this change and removing the
+input re-check on cache hits, on an Apple M4 Max (16 cores, 128 GiB,
+macOS 26.4). The load average was 29 to 33 throughout, from other work
+on the machine, so these times are higher than an idle machine would
+give. Same columns as above.
+
+| Graph | Policy | Cold ms | Warm ms | Edit ms | Cold store KiB | Final store KiB | Cold Cargo / rustc launches | Cold non-fresh artifacts |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| script | ordinary | 2711 | 234.6 | 452.8 | 61548 | 70248 | 4 / 10 | 3 |
+| script | reviewed | 1237 | 21.1 | 231.6 | 20384 | 29084 | 4 / 10 | 3 |
+| serde | ordinary | 4873 | 249.4 | 462.2 | 88904 | 97724 | 4 / 26 | 12 |
+| serde | reviewed | 3995 | 21.8 | 234.0 | 20684 | 29504 | 4 / 26 | 12 |
+| large | ordinary | 4266 | 385.6 | 643.1 | 250408 | 290708 | 4 / 49 | 34 |
+| large | reviewed | 4918 | 33.3 | 353.0 | 51880 | 92180 | 4 / 49 | 34 |
+
+As on Linux, every reviewed warm and edit run started no Cargo and no
+rustc, and the ordinary policy started three Cargo and two rustc
+commands each time. Reviewed warm builds took 21 to 33 ms here against
+3.1 ms on Linux. This run does not show where the difference goes; the
+load is one candidate, and the per-step trace was removed with the
+temporary directory.
+
