@@ -69,7 +69,7 @@ scripts/      bootstrap, the compiler wrapper and the test runner
 third_party/
   andlang/    pinned compiler, standard library and runtime (submodule)
 docs/design/  store and driver designs
-docs/results/ measured runs
+docs/results/ measured runs, indexed with their status per platform in docs/results/README.md
 docs/notes/   working notes: CLI baseline, standard library requests, compiler gaps
 ```
 

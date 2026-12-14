@@ -108,6 +108,12 @@ which fails if the table:
 Three negative controls fail it: a section that does not exist, the
 `tree` row no longer citing the records, and an unknown status.
 
+The same step checks the results index, `docs/results/README.md`: every
+results file must be listed, every link and script it names must exist,
+and every platform cell of its workload table must start with one of its
+statuses. Four negative controls fail it: an unlisted results file, a
+broken link, an unknown status and a script that does not exist.
+
 ## Not in records yet
 
 - **Rows that need a network or a registry:** Git dependencies, `fetch`,

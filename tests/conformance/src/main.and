@@ -583,7 +583,107 @@ fn check_matrix(root: str, recorded: [String]) -> (List[String], usize, usize) {
     (problems, rows, citing)
 }
 
-/// `conformance --matrix ROOT CASES`: checks the table, then exits.
+// The results index (docs/results/README.md) is checked the same way:
+// every results file is listed, every link and script it names exists,
+// and every platform cell of the workload table starts with a status.
+
+const RESULT_STATUSES: [str; 5] = ["representative", "smoke", "checked", "not run", "unsupported"]
+
+/// The text between each `open` and the next `close` in `text`.
+fn between(text: str, open: str, close: str) -> List[String] {
+    var out = List[String].new()
+    var rest = text
+    loop {
+        match rest.find(open) {
+            Some(at) => {
+                const after = rest[at + open.len()..rest.len()]
+                match after.find(close) {
+                    Some(end) => {
+                        out.push(after[0..end].to_string())
+                        rest = after[end + close.len()..after.len()]
+                    },
+                    None => return out,
+                }
+            },
+            None => return out,
+        }
+    }
+}
+
+fn check_results(root: str) -> (List[String], usize) {
+    var problems = List[String].new()
+    const dir = "{root}/docs/results"
+    const index = read("{dir}/README.md".as_str())
+    if index.is_empty() {
+        problems.push("docs/results/README.md is missing or empty".to_string())
+        return (problems, 0)
+    }
+    for name in read_dir(dir.as_str()).unwrap() {
+        if name.as_str().ends_with(".md") && name.as_str() != "README.md" {
+            const link = "]({name}"
+            if !index.as_str().contains(link.as_str()) {
+                problems.push("docs/results/{name} is not listed in the index")
+            }
+        }
+    }
+    for target in between(index.as_str(), "](", ")") {
+        if target.as_str().starts_with("http") {
+            continue
+        }
+        const file = match target.as_str().find("#") {
+            Some(at) => target.as_str()[0..at].to_string(),
+            None => target.clone(),
+        }
+        const path = "{dir}/{file}"
+        if !exists(path.as_str()) {
+            problems.push("the index links to {target}, which does not exist")
+        }
+    }
+    for script in between(index.as_str(), "`scripts/", ".sh") {
+        const path = "{root}/scripts/{script}.sh"
+        if !exists(path.as_str()) {
+            problems.push("the index names scripts/{script}.sh, which does not exist")
+        }
+    }
+    var rows: usize = 0
+    var in_table = false
+    for line in index.as_str().lines() {
+        if line.starts_with("| Workload |") {
+            in_table = true
+            continue
+        }
+        if !line.starts_with("|") {
+            in_table = false
+            continue
+        }
+        if !in_table || line.starts_with("|---") {
+            continue
+        }
+        const c = cells(line)
+        if c.len() != 6 {
+            problems.push("a workload row has {c.len()} cells, not 6: {line}")
+            continue
+        }
+        rows += 1
+        var k: usize = 2
+        while k < 6 {
+            var known = false
+            for s in RESULT_STATUSES {
+                if c[k].as_str().starts_with(s) {
+                    known = true
+                }
+            }
+            if !known {
+                problems.push("workload {c[0]}: a platform cell starts with no status: {c[k]}")
+            }
+            k += 1
+        }
+    }
+    (problems, rows)
+}
+
+/// `conformance --matrix ROOT CASES`: checks the table and the results
+/// index, then exits.
 fn matrix_main(root: str, cases_file: str) {
     const cases = parse(read(cases_file).as_str()).unwrap()
     var recorded = List[String].new()
@@ -594,14 +694,19 @@ fn matrix_main(root: str, cases_file: str) {
         }
     }
     const (problems, rows, citing) = check_matrix(root, recorded[..])
+    const (index_problems, workloads) = check_results(root)
     for p in problems {
         println("  FAIL  {p}")
     }
-    if !problems.is_empty() {
-        println("cargo-matrix.md: {problems.len()} problems")
+    for p in index_problems {
+        println("  FAIL  {p}")
+    }
+    if !problems.is_empty() || !index_problems.is_empty() {
+        println("cargo-matrix.md and docs/results/README.md: {problems.len() + index_problems.len()} problems")
         process.exit(1)
     }
     println("cargo-matrix.md: {rows} rows well formed; {citing} cite the records, which run {recorded.len()} commands, all cited")
+    println("docs/results/README.md: every results file listed, every link and script there; {workloads} workloads, each platform with a status")
     process.exit(0)
 }
 
