@@ -317,4 +317,6 @@ it. Two negative controls fail these checks:
   uses the test registry.
 - `@repr(C)` enums, which the compiler does not build yet (E0200 in
   stage 0); `char`; unions; generic and tuple structs; features and macros.
-- `cargo-andlang` and the managed edit loop.
+
+`cargo-andlang` and the managed edit loop, once listed here, are built
+(`cargo-andlang.md`).

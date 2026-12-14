@@ -5,6 +5,7 @@
 // file it changed are checked. Exits 1 if a record fails.
 //
 //   conformance PREFIX FIXTURES CASES
+//   conformance --matrix ROOT CASES     checks docs/design/cargo-matrix.md
 
 import std.env
 import std.fs
@@ -384,8 +385,231 @@ fn run_case(c: Ctx, k: usize, case: Value) -> List[String] {
     why
 }
 
+// The Cargo-equivalence table (docs/design/cargo-matrix.md) is checked
+// against what exists, so it cannot drift from the tests it cites:
+//
+// - every row has five cells and a known status;
+// - a row that is done or partial names where it is tested, and a row
+//   that is not done says what is missing or why;
+// - every suite it names is scripts/SUITE.sh or a workflow, and every
+//   section is one that suite prints;
+// - a row citing `conformance` names an `andlang` command a record runs,
+//   and every command the records run is cited by such a row.
+
+const STATUSES: [str; 5] = ["done", "partial", "not yet", "by design", "by design for now"]
+
+/// The cells of a table row, with `\|` kept inside its cell.
+fn cells(line: str) -> List[String] {
+    const inner = line[2..line.len() - 2]
+    var out = List[String].new()
+    var cur = String.new()
+    var i: usize = 0
+    while i < inner.len() {
+        const b = inner.byte_at(i)
+        if b == b'\\' && i + 1 < inner.len() && inner.byte_at(i + 1) == b'|' {
+            cur.push_str("\\|")
+            i += 2
+        } else if b == b'|' {
+            out.push(cur.trim().to_string())
+            cur = String.new()
+            i += 1
+        } else {
+            cur.push(b as char)
+            i += 1
+        }
+    }
+    out.push(cur.trim().to_string())
+    out
+}
+
+/// `text` without parenthesized remarks.
+fn without_remarks(text: str) -> String {
+    var out = String.new()
+    var depth: usize = 0
+    for b in text.bytes() {
+        if b == b'(' {
+            depth += 1
+        } else if b == b')' && depth > 0 {
+            depth -= 1
+        } else if depth == 0 {
+            out.push(b as char)
+        }
+    }
+    out
+}
+
+/// The words that follow "andlang " in `text`: the commands it names.
+fn commands_named(text: str) -> List[String] {
+    var out = List[String].new()
+    var rest = text
+    loop {
+        match rest.find("andlang ") {
+            Some(at) => {
+                var end = at + 8
+                while end < rest.len() && ((rest.byte_at(end) >= b'a' && rest.byte_at(end) <= b'z') || rest.byte_at(end) == b'-') {
+                    end += 1
+                }
+                if end > at + 8 {
+                    out.push(rest[at + 8..end].to_string())
+                }
+                rest = rest[end..rest.len()]
+            },
+            None => return out,
+        }
+    }
+}
+
+fn has(list: [String], s: str) -> bool {
+    for x in list {
+        if x.as_str() == s {
+            return true
+        }
+    }
+    false
+}
+
+fn exists(path: str) -> bool {
+    symlink_metadata(path).is_ok()
+}
+
+/// Checks one suite reference: `suite` is a script or workflow, and it
+/// prints `section` if one is given.
+fn check_suite(root: str, suite: str, section: str, row: str, mut problems: List[String]) {
+    const script = "{root}/scripts/{suite}.sh"
+    const workflow = "{root}/.github/workflows/{suite}.yml"
+    if !exists(script.as_str()) && !exists(workflow.as_str()) {
+        problems.push("row {row}: no suite `{suite}` (scripts/{suite}.sh or a workflow)")
+        return
+    }
+    if section.is_empty() {
+        return
+    }
+    const source = read("{root}/tests/{suite}/src/main.and".as_str())
+    const printed = "println(\"{section}. "
+    if !source.as_str().contains(printed.as_str()) {
+        problems.push("row {row}: `{suite}` has no section {section}")
+    }
+}
+
+/// The problems with the table at `root`, given the commands the records
+/// run, and how many rows it has and cite the records.
+fn check_matrix(root: str, recorded: [String]) -> (List[String], usize, usize) {
+    var problems = List[String].new()
+    var rows: usize = 0
+    var citing: usize = 0
+    var cited = List[String].new()
+    const text = read("{root}/docs/design/cargo-matrix.md".as_str())
+    for line in text.as_str().lines() {
+        if !line.starts_with("| ") || line.starts_with("| Cargo |") || line.starts_with("|---") {
+            continue
+        }
+        rows += 1
+        const c = cells(line)
+        if c.len() != 5 {
+            problems.push("a row has {c.len()} cells, not 5: {line}")
+            continue
+        }
+        const row = c[0].as_str()
+        const status = c[2].as_str()
+        var known = false
+        for s in STATUSES {
+            if status == s {
+                known = true
+            }
+        }
+        if !known {
+            problems.push("row {row}: unknown status `{status}`")
+        }
+        if status != "done" && c[4].is_empty() {
+            problems.push("row {row}: {status}, but it says neither what is missing nor why")
+        }
+        if (status == "done" || status == "partial") && c[3].is_empty() {
+            problems.push("row {row}: {status}, but it names no test")
+        }
+        var suite = String.new()
+        var cites = false
+        const tested = without_remarks(c[3].as_str())
+        for piece in tested.as_str().split(";") {
+            for part in piece.split(",") {
+                const p = part.trim()
+                if p.is_empty() {
+                    continue
+                }
+                const first = p.byte_at(0)
+                if first >= b'0' && first <= b'9' {
+                    for s in p.split(" to ") {
+                        check_suite(root, suite.as_str(), s.trim(), row, mut problems)
+                    }
+                    continue
+                }
+                match p.find(" ") {
+                    Some(at) => {
+                        suite = p[0..at].to_string()
+                        for s in p[at + 1..p.len()].split(" to ") {
+                            check_suite(root, suite.as_str(), s.trim(), row, mut problems)
+                        }
+                    },
+                    None => {
+                        suite = p.to_string()
+                        check_suite(root, suite.as_str(), "", row, mut problems)
+                    },
+                }
+                if suite.as_str() == "conformance" {
+                    cites = true
+                }
+            }
+        }
+        if cites {
+            citing += 1
+            var any = false
+            for name in commands_named(c[1].as_str()) {
+                if has(recorded, name.as_str()) {
+                    any = true
+                    if !has(cited[..], name.as_str()) {
+                        cited.push(name.clone())
+                    }
+                }
+            }
+            if !any {
+                problems.push("row {row} cites conformance, but no record runs a command it names")
+            }
+        }
+    }
+    for name in recorded {
+        if !has(cited[..], name.as_str()) {
+            problems.push("the records run `andlang {name}`, but no row citing conformance names it")
+        }
+    }
+    (problems, rows, citing)
+}
+
+/// `conformance --matrix ROOT CASES`: checks the table, then exits.
+fn matrix_main(root: str, cases_file: str) {
+    const cases = parse(read(cases_file).as_str()).unwrap()
+    var recorded = List[String].new()
+    for case in cases.as_array().unwrap() {
+        const args = strings(case, "args")
+        if !args.is_empty() && !has(recorded[..], args[0].as_str()) {
+            recorded.push(args[0].clone())
+        }
+    }
+    const (problems, rows, citing) = check_matrix(root, recorded[..])
+    for p in problems {
+        println("  FAIL  {p}")
+    }
+    if !problems.is_empty() {
+        println("cargo-matrix.md: {problems.len()} problems")
+        process.exit(1)
+    }
+    println("cargo-matrix.md: {rows} rows well formed; {citing} cite the records, which run {recorded.len()} commands, all cited")
+    process.exit(0)
+}
+
 fn main() {
     const args = env.args()
+    if args.len() == 4 && args[1].as_str() == "--matrix" {
+        matrix_main(args[2].as_str(), args[3].as_str())
+    }
     if args.len() != 4 {
         eprintln("usage: conformance PREFIX FIXTURES CASES")
         process.exit(2)

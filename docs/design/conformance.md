@@ -90,6 +90,24 @@ Writing them found two faults, fixed with them:
   created the root,** its `bin` and a lock file before saying the program
   was not installed. It now changes nothing.
 
+## The Cargo-equivalence table
+
+`cargo-matrix.md` maps each Cargo use case to its Andlang command, with
+its status, where it is tested and how it differs. Before the records
+run, `scripts/conformance.sh` runs `conformance --matrix ROOT CASES`,
+which fails if the table:
+
+- has a row without five cells or with an unknown status;
+- has a row that is done or partial but names no test, or a row that is
+  not done but says neither what is missing nor why;
+- names a suite that is not a script or a workflow, or a section its
+  suite does not print;
+- has a row citing `conformance` that names no command a record runs;
+- leaves a command the records run uncited.
+
+Three negative controls fail it: a section that does not exist, the
+`tree` row no longer citing the records, and an unknown status.
+
 ## Not in records yet
 
 - **Rows that need a network or a registry:** Git dependencies, `fetch`,

@@ -1,8 +1,10 @@
 # Cargo use cases and their Andlang commands
 
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
-Andlang commands, intentional differences and tested status". This is it,
-as of andlang-build main after #59. `andlang` is the installed dispatcher
+Andlang commands, intentional differences and tested status", and
+acoliver/andlang#24 for "a Cargo-equivalence table with explicit
+differences and missing features". This is both, as of andlang-build main
+after #68. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -13,32 +15,40 @@ Status is one of:
 - **not yet**: planned in #19, #20, #22 or #23;
 - **by design**: deliberately different from Cargo, with the reason.
 
-Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
+Suites are `scripts/NAME.sh` or a CI workflow, and "cli N" means section
+N of `tests/cli`. `conformance` is the table-driven records of
+`tests/conformance` (`conformance.md`), run against the installed
+`andlang` with a store and HOME of their own.
+
+`scripts/conformance.sh` checks this table before it runs the records.
+Every row must have a known status, a row that is done or partial must
+name where it is tested, every suite and section it names must exist, and
+every command the records run must be cited by a row that names it.
 
 ## Projects
 
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
-| `cargo new`, `cargo new --lib`, `--name` | `andlang new DIR [--lib] [--name NAME]` | done | cli 6 | Refuses an existing directory and invalid names, creating nothing |
-| `cargo init` | `andlang init [DIR] [--lib]` | done | cli 6 | Keeps an existing `src/main.and`; refuses a directory with a manifest |
-| `cargo add --path` | `andlang add --path DIR [--rename ALIAS] [-p NAME]` | done | cli 8 | Writes one line, keeps comments and spacing, rolls back a cycle |
+| `cargo new`, `cargo new --lib`, `--name` | `andlang new DIR [--lib] [--name NAME]` | done | cli 6; conformance | Refuses an existing directory and invalid names, creating nothing |
+| `cargo init` | `andlang init [DIR] [--lib]` | done | cli 6; conformance | Keeps an existing `src/main.and`; refuses a directory with a manifest |
+| `cargo add --path` | `andlang add --path DIR [--rename ALIAS] [-p NAME]` | done | cli 8; conformance | Writes one line, keeps comments and spacing, rolls back a cycle |
 | `cargo add NAME`, `--git` | none | not yet | | No registry or Git dependencies yet (#19 C) |
-| `cargo remove` | `andlang remove ALIAS` | done | cli 8 | Restores the manifest exactly as it was written |
+| `cargo remove` | `andlang remove ALIAS` | done | cli 8; conformance | Restores the manifest exactly as it was written |
 | Workspaces: members, globs, `exclude`, `default-members`, root package | `[workspace]` in `andlang.toml` | done | cli 4 | Only a trailing `/*` glob. A package below a workspace that does not list it is an error, not silently separate (`workspaces.md`) |
-| `-p`, `--workspace`, nearest package | the same | done | cli 4 | |
-| Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | |
+| `-p`, `--workspace`, nearest package | `andlang build -p NAME`, `--workspace`, and the same for the other commands | done | cli 4; conformance | A name that is no member, or an excluded one, is an error that builds nothing |
+| Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | Each member states its own version and dependencies. The compiler reads each member's manifest itself and stops at `version.workspace = true` (E0203), and andlang-build rejects `[workspace.package]`, so both would change (#19) |
 
 ## Building and running
 
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
-| `cargo build` | `andlang build` | done | cli 2, 4; first-result | Every action is cached in one store per user, shared by all checkouts (`store.md`) |
-| `cargo build --release` | `--release` | done | cli 6, 11; variants | |
+| `cargo build` | `andlang build` | done | cli 2, 4; first-result; incremental; conformance | Every action is cached in one store per user, shared by all checkouts (`store.md`) |
+| `cargo build --release` | `andlang build --release` | done | cli 6, 11; variants; conformance | Builds the release profile only |
 | `--profile NAME`, custom profiles | none | not yet | | Debug and release only |
 | Contract levels | `--contracts=all\|safety\|none` | done | variants | Andlang only |
-| `cargo check` | `andlang check` | done | cli 11 | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
-| `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2 | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
-| `--bin`, `--example`, `examples/` | `build --example NAME`, `build --examples`, `run --example NAME` | partial | cli 21, 21b | `examples/NAME.and` or `examples/NAME/main.and` with its modules, built as programs of their own that import the library (`targets.md`). One `src/main.and` per package, so no `--bin` |
+| `cargo check` | `andlang check` | done | cli 11; conformance | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
+| `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2; conformance | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
+| `--bin`, `--example`, `examples/` | `andlang build --example NAME`, `andlang build --examples`, `andlang run --example NAME` | partial | cli 21, 21b; conformance | `examples/NAME.and` or `examples/NAME/main.and` with its modules, built as programs of their own that import the library (`targets.md`). One `src/main.and` per package, so no `--bin` |
 | `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
 | `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
 | `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5 | The lock records the package graph, without digests. Source edits do not change it |
@@ -46,7 +56,7 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | `--timings` | `--timings`, and `target/andl/*/build.json` | done | cli 7 | Per action: wait, run, CPU, peak memory, outcome |
 | Why something rebuilt | `andlang explain [--release] [--tests] [--against V]` | done | cli 2; variants | Names the input that changed for each rebuilt action |
 | `--message-format=json` | `--error-format=short` | partial | cli 11 | The compiler has not ported other formats; they are refused, naming the one there is |
-| `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6 | Removes the worktree's views only. The shared store and other checkouts stay usable |
+| `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6; conformance | Removes the worktree's views only. The shared store and other checkouts stay usable |
 | Shared cache across projects (sccache) | built in | done | worktrees; first-result | |
 | `CARGO_TARGET_DIR` | `--cache-dir`, `ANDLANG_CACHE_DIR`, the user setting | done | cli 2 | Selects the store. Views always go under `target/andl` |
 | `build.rs`, code generation | `andlang generate DIR`, `generate.toml` | partial | cli 12 | Declared tools, inputs and outputs only. `build` does not run generators yet (acoliver/andlang#112) (`generated.md`) |
@@ -57,13 +67,13 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
-| `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4 | `@test` functions in the entry module. A filter that matches nothing is an error |
+| `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4; conformance | `@test` functions in the entry module. A filter that matches nothing is an error |
 | Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
 | Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `ignore` and hidden lines; failures at their line and column (`doctests.md`). No `compile_fail` |
-| `cargo test --no-run` | `andlang test --no-run` | done | cli 15 | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
+| `cargo test --no-run` | `andlang test --no-run` | done | cli 15; conformance | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
-| `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23 | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
-| `cargo doc` | none | not yet | | |
+| `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23; conformance | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
+| `cargo doc` | none | not yet | | Doc comments are tested (`andlang test --doc`) but not rendered. Planned in #19 |
 
 ## Dependencies and the graph
 
@@ -73,14 +83,14 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Git dependencies | none | not yet | | Waits on the compiler reading them (#19 C) |
 | Registry dependencies, version ranges | none | by design for now | | Deferred until needed (#19 C) |
 | Features | none | by design | | §9.5 restricts native features. Cargo features belong to Cargo providers |
-| `[patch]`, `[replace]` | none | not yet | | |
-| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4 | Packages are named by directory, so two packages with one name are told apart |
-| Why a package is in the graph | `andlang why NAME` | done | cli 4 | Lists every path from each member to it. Cargo has no direct equivalent; `cargo tree -i` is the closest |
-| `cargo metadata` | `andlang metadata` | done | cli 4 | JSON, version 1 |
+| `[patch]`, `[replace]` | none | not yet | | With path dependencies only, a dependency is changed by editing its path. Needed once Git or registry dependencies exist (#19 C) |
+| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4; conformance | Packages are named by directory, so two packages with one name are told apart |
+| Why a package is in the graph | `andlang why NAME` | done | cli 4; conformance | Lists every path from each member to it. A workspace member outside the selection, and a name in no graph, are told apart. Cargo has no direct equivalent; `cargo tree -i` is the closest |
+| `cargo metadata` | `andlang metadata` | done | cli 4; conformance | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
 | A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
-| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test`, `cargo andlang run`/`test` | done | cargo 16, cli 16 | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. macOS and Linux (`cargo-andlang.md`) |
+| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test` with `-p NAME` and `--lib`, `cargo andlang run`/`test` | done | cargo 16, cli 16; workloads | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. macOS and Linux (`cargo-andlang.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation
@@ -88,11 +98,30 @@ Suites are `scripts/NAME.sh`, and "cli N" means section N of `tests/cli`.
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
 | Installing the toolchain (rustup) | `scripts/install.sh PREFIX` | done | cli (every run installs into a fresh prefix) | Built from the C seed with only a C compiler |
-| `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16 | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
+| `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16; conformance | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
 | External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang` and `PATH`; never the working directory; built-ins cannot be shadowed |
 | `cargo --version` | `andlang --version` | done | cli 2, 17 | Names the compiler and build tool, and the tool protocol. A tool from another installation refuses to run, naming both protocols (`dispatcher.md`) |
 | `cargo fmt`, `--check`, `-p`, `--all` | `andlang fmt [--check]`, with files or for the selected packages | done | cli 1, 19 | The compiler's own formatter |
 | Complexity budgets (clippy's `cognitive_complexity`, `too_many_arguments`, `too_many_lines`) | `andlang metrics` | done | cli 19 | Five metrics per function from the compiler's own parse, budgets in `andlang-lint.toml` with explained suppressions, `--json` and `--against` (`lint.md`) |
 | `cargo clippy`, `--fix`, `--message-format=json` | `andlang lint`, `--fix`, `--json`, `--sarif` | partial | cli 20 | Stock ast-grep with the installed tree-sitter parser; three shipped syntax rules plus a repository's YAML rules; no semantic rules yet; installed separately by `scripts/install-lint.sh` (`lint.md`) |
 | Cache status and cleanup (`cargo cache`, `cargo-sweep`) | `andlang cache status\|gc\|verify`, `ledger` | done | faults; diskfull; cli 2 | Size cap, free-space reserve, verification |
-| Windows | none | not yet | reference-machines | macOS and Linux only |
+| Windows | `andlang` built with MinGW-w64 GCC | partial | windows | Pure Andlang builds, warm reuse, invalidation, diagnostics and rebuilding the compiler. No Cargo providers, Cargo export, managed mode or fault suites yet (`reference-machines.md`) |
+
+## Missing features
+
+The rows above that are not done, by what they wait on:
+
+- **On the compiler:** custom profiles, `[dev-dependencies]`, message
+  formats other than `--error-format=short`, `compile_fail` doc tests,
+  semantic lint rules, a benchmark attribute, more than one program per
+  package (`--bin`), `@repr(C)` enums for the Cargo export (E0200), and
+  running generators from `build` (acoliver/andlang#112).
+- **On both:** workspace inheritance, which the compiler's manifest
+  reader and andlang-build's would each have to accept.
+- **On remote dependencies (#19 C):** Git and registry dependencies,
+  `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
+- **On this repository:** `cargo doc`; `char`, unions, generic and tuple
+  structs in the Cargo export (`cargo-export.md`, #22); and Windows
+  support for Cargo providers, the Cargo export and managed mode.
+- **By design, for now:** one target, the host. Features belong to Cargo
+  providers, since §9.5 restricts native features.

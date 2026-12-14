@@ -13,4 +13,5 @@ ANDLANG_CACHE_DIR="$root/out/cache" "$root/scripts/andlang" build --release --er
 mkdir "$work/fixtures"
 cp -R "$root/tests/cli/fixtures/." "$root/tests/conformance/fixtures/." "$work/fixtures/"
 prefix=$(cd "$work/prefix" && pwd -P)
+"$root/out/bin/conformance" --matrix "$root" "$root/tests/conformance/cases.json"
 "$root/out/bin/conformance" "$prefix" "$work/fixtures" "$root/tests/conformance/cases.json"
