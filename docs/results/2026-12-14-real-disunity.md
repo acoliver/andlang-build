@@ -87,12 +87,79 @@ step. They add about 3 s to each step, so its managed provider edits took
 3.6 s median against Rust's 61.8 s, under heavier load. It is superseded
 by the run above, whose command CI can repeat without a GPU.
 
+## With the rust-shared control, CPU, memory and disk
+
+A second representative run the same day added `tools/one_crate`'s
+control arm, `rust-shared`: the same C interface from a Rust `cdylib`
+that a separate `cargo build` replaces. It also recorded each step's CPU,
+the peak RSS of its largest process, Cargo lock waits, and each arm's
+disk use. Same pins and machine; `scripts/workloads.sh 5` at andlang-build
+`981da65` with this change. The load average at the end of each step
+ranged from 5.5 to 32.5, higher than in the first run. Cargo reported no
+lock wait in any step.
+
+| Arm | Edit | Wall s, median | Wall s, fastest | CPU s, median | CPU s, least | Peak RSS MB, most | rustc compiles | Cargo started |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rust | provider | 123.2 | 55.1 | 92.4 | 41.3 | 2682.9 | 5 | 5 of 5 |
+| rust-shared | provider | 0.55 | 0.51 | 0.28 | 0.28 | 96.2 | 1 | 5 of 5 |
+| andlang-static | provider | 120.9 | 25.9 | 108.5 | 41.4 | 2685.3 | 7 | 5 of 5 |
+| andlang-managed | provider | **0.42** | **0.28** | **0.28** | **0.27** | **58.6** | **0** | **0 of 5** |
+| rust | caller | 92.9 | 24.8 | 140.5 | 40.1 | 2680.8 | 2 | 5 of 5 |
+| rust-shared | caller | 260.0 | 25.1 | 106.1 | 40.2 | 2620.7 | 2 | 5 of 5 |
+| andlang-static | caller | 25.8 | 24.1 | 40.1 | 39.1 | 2658.7 | 2 | 5 of 5 |
+| andlang-managed | caller | 157.4 | 26.5 | 135.1 | 40.5 | 2780.6 | 2 | 5 of 5 |
+
+Cold builds, single runs: 427.7 s for rust, 291.5 s for rust-shared,
+678.6 s for andlang-static and 400.6 s for andlang-managed, with 135 to 138
+rustc compiles each.
+
+Disk, MB allocated, each hard-linked file counted once:
+
+| Arm | When | target/ | Provider | Andlang store | Total |
+|---|---|---:|---:|---:|---:|
+| rust | after the cold build | 1767.02 | 0.00 | 0.00 | 1767.02 |
+| rust-shared | after the cold build | 1768.14 | 1.28 | 0.00 | 1769.42 |
+| andlang-static | after the cold build | 1786.64 | 0.05 | 0.03 | 1786.73 |
+| andlang-managed | after the cold build | 1837.34 | 0.05 | 0.05 | 1837.45 |
+| rust | after the last edit | 1767.02 | 0.00 | 0.00 | 1767.02 |
+| rust-shared | after the last edit | 1783.08 | 1.28 | 0.00 | 1784.36 |
+| andlang-static | after the last edit | 1800.98 | 0.05 | 0.06 | 1801.10 |
+| andlang-managed | after the last edit | 1805.24 | 0.05 | 0.09 | 1805.39 |
+
+A Linux smoke run of the same four arms (one edit of each kind, `rust:1`
+container on the same Mac, load 1.6 to 2.0) passed every step with the
+same compile counts. A provider edit took 29.2 s for rust, 0.27 s for
+rust-shared, 28.2 s for andlang-static and 1.13 s for andlang-managed;
+its disk use was 1.91 to 1.92 GB per arm. These are single samples.
+
+What this run adds:
+
+- **The gain is the boundary's, as `tools/one_crate` found.** A provider
+  edit behind a replaceable library costs about the same whether rustc or
+  Andlang builds it: 0.28 s of CPU in both shared arms, 0.55 s and 0.42 s
+  of wall time at the median. Rust's in-place edit took 41.3 s of CPU at
+  the least, about 150 times as much, and 92.4 s at the median.
+  What managed mode adds over the Rust control here is that it starts no
+  Cargo at all, and its largest process peaks at 58.6 MB rather than 96 MB.
+- **Memory.** Every step that runs rustc peaks at 2.6 to 2.8 GB, set by
+  rustc compiling the renderer. Neither shared arm runs it on a provider
+  edit.
+- **Disk.** The arms are within 4% of one another. Cargo's `target/` is
+  1.77 to 1.84 GB in every arm; the Andlang store for this one small
+  library is under 0.1 MB, and the Rust provider's own target directory
+  1.3 MB.
+- **The static arm's slow caller edits did not recur.** In the first run
+  it never edited the caller faster than 49.9 s. Here its fastest is
+  24.1 s, beside 24.8 s for Rust, so that was load and not the arm.
+- **Caller edits** cost the same everywhere when the machine allowed:
+  39 to 41 s of CPU at the least, 2 compiles. Their medians differ by up
+  to 10 times in wall time, which tracks the load; the CPU minimums do
+  not.
+
 ## Not measured here
 
-- **Bytes and memory.** `target/` sizes, bytes written and peak memory
-  are not recorded per step yet.
-- **The `rust-shared` control,** a Rust `cdylib` behind the same C
-  interface, which separates the boundary's gain from the compiler's. The
-  kit's results include it: 0.83 s against Andlang's 0.94 s.
+- **Bytes written per step.** Disk use is recorded after the cold builds
+  and after the last edit, and memory per step, but not the bytes Cargo
+  and rustc write in each step.
 - **Linux and Windows** representative runs. CI runs the smoke level on
   macOS and Ubuntu.

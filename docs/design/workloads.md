@@ -41,6 +41,7 @@ script. Here the replacement goes through the build tools:
 | Arm | The policy | After a policy edit |
 |---|---|---|
 | `rust` | the original Rust, edited in place | `cargo test` |
+| `rust-shared` | `tools/one_crate`'s control: the same C interface from a Rust `cdylib`, through the kit's `policy-sys` crate | `cargo build` of the provider on its own, then `cargo test` |
 | `andlang-static` | the exported crate, linked statically | `andlang package --for cargo --no-verify`, then `cargo test` |
 | `andlang-managed` | the same crate in managed mode | `andlang cargo test` |
 
@@ -76,12 +77,33 @@ the run fails at that arm's first provider edit: its probe still
 answers `Capture`.
 
 The edits are interleaved across arms, so load that drifts during a run
-falls on every arm alike. Each step records:
+falls on every arm alike. `rust-shared` separates what the boundary gains from what Andlang's
+compiler gains. Its provider is replaced the way the managed arm's is,
+but built by rustc. The difference between `rust-shared` and
+`andlang-managed` is Andlang's part.
 
-- its wall time;
+Each step records:
+
+- its wall time, and the CPU of every process it started;
+- the peak RSS of its largest process, from `wait4`;
 - the load average;
 - every crate rustc compiled, logged through `RUSTC_WRAPPER`;
-- for the managed arm, whether Cargo was started at all.
+- for the managed arm, whether Cargo was started at all;
+- how often Cargo said it was waiting for a lock. Its package cache is
+  shared with any other Cargo on the machine.
+
+After the cold builds and after the last edit, each arm's disk use is
+recorded: Cargo's `target/`, the provider directory, and the arm's own
+Andlang store, as allocated blocks with each hard-linked file counted
+once.
+
+Wall time on a busy machine can be mostly waiting. In one smoke run at
+load average 17 to 33, a `rust-shared` provider edit took 66 s of wall
+time and 0.33 s of CPU, and a managed one 44.6 s and 0.5 s. Repeated by
+hand at load 20 with a provider that had been launched before, the
+managed edit took 0.26 s. One possible cause is macOS checking a new
+library when it is first loaded. That is not confirmed, so the CPU column
+is the figure to compare when the load is high.
 
 Everything after setup runs offline. A step that fails, including one
 killed by a signal from outside, fails the run, and `scripts/workloads.sh`
@@ -115,7 +137,3 @@ tests. It now takes `-p NAME`, repeated, and `--lib`
   types their APIs use.
 - **Windows.** The exported crate and managed mode have not been tested
   there yet.
-- **The `rust-shared` control** of `tools/one_crate`, a Rust `cdylib`
-  behind the same C interface. It separates what the boundary gains from
-  what Andlang's compiler gains, and the kit's results already include
-  it.
