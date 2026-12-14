@@ -360,6 +360,14 @@ fn host_triple(mut st: Store, dir: str) -> Result[String, String] {
 /// the host, and a library built for another target cannot be linked into
 /// it. Without this check the link fails, saying nothing of the cause.
 fn check_host_target(mut st: Store, dir: str, who: str) -> Result[(), String] {
+    // Andlang programs are linked by MinGW-w64 gcc on Windows, which
+    // links the GNU target's `.a` libraries, not the MSVC target's `.lib`.
+    if env.target_os().as_str() == "windows" {
+        const host = host_triple(mut st, dir)?
+        if host.as_str().ends_with("-windows-msvc") {
+            return Err("{who}: rustc builds for {host}, and Andlang programs on Windows are linked by MinGW-w64 gcc, which cannot link that target's libraries. Use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then `rustup default stable-x86_64-pc-windows-gnu`, or set RUSTUP_TOOLCHAIN to it")
+        }
+    }
     const (targets, file) = match configured_target(dir)? {
         Some(t) => t,
         None => return Ok(()),

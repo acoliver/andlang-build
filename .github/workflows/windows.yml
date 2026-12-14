@@ -86,4 +86,29 @@ jobs:
           & $tool build 2> warm.log
           Get-Content warm.log
           if (!(Select-String '^cargo +hit' warm.log)) { throw 'missing cargo hit' }
+          # An Andlang-only edit takes the Rust library from the store.
+          (Get-Content src/main.and) -replace '"commas"', '"count"' | Set-Content src/main.and
+          & $tool build 2> edit.log
+          Get-Content edit.log
+          if (!(Select-String '^cargo +hit' edit.log)) { throw 'an Andlang edit rebuilt the Rust library' }
+          $out = & $tool run
+          if ($out -ne 'count: 3') { throw "bad output after an Andlang edit: $out" }
+          # A Rust edit rebuilds it, and the program sees the change.
+          (Get-Content rust/glue/src/lib.rs) -replace 'const BONUS: usize = 0;', 'const BONUS: usize = 100;' | Set-Content rust/glue/src/lib.rs
+          & $tool build 2> rust.log
+          Get-Content rust.log
+          if (!(Select-String '^cargo +built' rust.log)) { throw 'a Rust edit did not rebuild the library' }
+          $out = & $tool run
+          if ($out -ne 'count: 103') { throw "bad output after a Rust edit: $out" }
+          # rustc for the MSVC target is refused, saying what to use.
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $tool build 2> msvc.log
+          $status = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          Remove-Item Env:RUSTUP_TOOLCHAIN
+          Get-Content msvc.log
+          if ($status -ne 2) { throw "MSVC rustc: expected status 2, got $status" }
+          if (!(Select-String 'MinGW-w64 gcc, which cannot link' msvc.log)) { throw 'the MSVC refusal does not say why' }
           Pop-Location
