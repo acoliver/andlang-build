@@ -560,6 +560,13 @@ fn andlang_cargo_reads_its_arguments_strictly() {
     assert(parse_cargo_args(strings(["run", "--release"][..])[..]).unwrap().release)
     assert(!a.release)
     assert(parse_cargo_args(strings(["run", "stray"][..])[..]).is_err())
+    // Packages in a workspace, sorted and once each, and library tests.
+    const t = parse_cargo_args(strings(["test", "-p", "b", "--package", "a", "-p", "b", "--lib", "--", "refresh::"][..])[..]).unwrap()
+    assert(t.packages.len() == 2 && t.packages[0].as_str() == "a" && t.packages[1].as_str() == "b" && t.lib && t.args.len() == 1)
+    assert(parse_cargo_args(strings(["test", "-p"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["test", "-p", "--lib"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--lib"][..])[..]).is_err())
+    assert(a.packages.is_empty() && !a.lib)
 }
 
 @test

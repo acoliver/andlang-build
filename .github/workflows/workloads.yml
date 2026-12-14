@@ -1,0 +1,40 @@
+name: workloads
+
+# The real-workload layer of acoliver/andlang#24 (tests/workloads): real-
+# disunity with one policy replaced by an Andlang library. Each run builds
+# the workspace three times from cold, so it runs when the workload or the
+# Cargo export changes, weekly, and on demand, with one edit of each kind
+# per arm: smoke evidence that every arm still builds, passes the tests and
+# sees each edit. Representative numbers come from local runs with
+# `scripts/workloads.sh 5` (docs/results/).
+on:
+  pull_request:
+    paths:
+      - tests/workloads/**
+      - scripts/workloads.sh
+      - pkgs/build/src/cargo_export.and
+      - pkgs/build/src/managed.and
+      - .github/workflows/workloads.yml
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-disunity:
+    name: real-disunity (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
+      - run: cargo -vV && rustc -vV
+      - run: scripts/workloads.sh 1

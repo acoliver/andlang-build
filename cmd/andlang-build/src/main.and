@@ -3534,11 +3534,19 @@ fn cargo_command(args: [String]) -> i32 {
     // 3: Cargo, only if something it reads changed.
     const tests = ca.sub.as_str() == "test"
     const profile = if ca.release { "release" } else { "debug" }
-    const which = if tests { "test-{profile}" } else {
+    var which = if tests { "test-{profile}" } else {
         match ca.bin {
             Some(b) => "run-{profile}-{b}",
             None => "run-{profile}",
         }
+    }
+    // A different selection builds different executables, so it keeps a
+    // record of its own.
+    for name in ca.packages {
+        which.push_str("-p-{name}".as_str())
+    }
+    if ca.lib {
+        which.push_str("-lib")
     }
     const state_path = "{managed}/state-{which}.txt"
     const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str())
@@ -3598,6 +3606,12 @@ fn cargo_command(args: [String]) -> i32 {
         }
         if ca.bin is Some(b) {
             cmd = cmd.arg("--bin").arg(b.as_str())
+        }
+        for name in ca.packages {
+            cmd = cmd.arg("-p").arg(name.as_str())
+        }
+        if ca.lib {
+            cmd = cmd.arg("--lib")
         }
         const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
         match ran {

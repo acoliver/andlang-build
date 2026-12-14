@@ -22,10 +22,17 @@ change rebuilds what depends on it or says why it cannot.
 ## Commands
 
 ```
-andlang cargo run [--bin NAME] [--release] [--cargo] [-- ARGS]
-andlang cargo test [--release] [--cargo] [-- ARGS]
+andlang cargo run [--bin NAME] [-p NAME]... [--release] [--cargo] [-- ARGS]
+andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
+
+`-p NAME` selects a package of a Cargo workspace, and may be repeated;
+`--lib` tests only the libraries. Both are passed to Cargo, and each
+selection keeps its own record of what Cargo last built, so switching
+between selections never launches another selection's executables. In a
+large workspace they keep a test run from building every package's tests:
+`tests/workloads` runs three packages of real-disunity's 33.
 
 `cargo-andlang` is a small installed program, `PREFIX/bin/cargo-andlang`,
 that Cargo finds on `PATH` for `cargo andlang`. It runs `andlang cargo`

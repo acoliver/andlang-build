@@ -24,6 +24,10 @@ pub struct CargoArgs {
     pub force: bool
     /// `--release`: the release profile, for the provider and for Cargo.
     pub release: bool
+    /// `-p NAME`, in a workspace: the packages Cargo builds, in order.
+    pub packages: List[String]
+    /// `--lib`: for `test`, only the library tests of those packages.
+    pub lib: bool
     /// What follows `--`, for the program.
     pub args: List[String]
 }
@@ -40,6 +44,8 @@ pub fn parse_cargo_args(args: [String]) -> Result[CargoArgs, String] {
     var bin: String? = None
     var force = false
     var release = false
+    var packages = List[String].new()
+    var lib = false
     var rest = List[String].new()
     var k: usize = 1
     while k < args.len() {
@@ -64,12 +70,26 @@ pub fn parse_cargo_args(args: [String]) -> Result[CargoArgs, String] {
             bin = Some(args[k].clone())
         } else if a == "--release" {
             release = true
+        } else if a == "-p" || a == "--package" {
+            if k + 1 >= args.len() || args[k + 1].as_str().starts_with("-") {
+                return Err("`{a}` needs the name of a package".to_string())
+            }
+            k += 1
+            if !packages.contains(args[k]) {
+                packages.push(args[k].clone())
+            }
+        } else if a == "--lib" {
+            if sub.as_str() != "test" {
+                return Err("`--lib` is for `andlang cargo test`".to_string())
+            }
+            lib = true
         } else {
             return Err("`andlang cargo {sub}` does not take `{a}`; the program's own arguments go after `--`")
         }
         k += 1
     }
-    Ok(CargoArgs { sub, bin, force, release, args: rest })
+    packages.sort()
+    Ok(CargoArgs { sub, bin, force, release, packages, lib, args: rest })
 }
 
 /// The Andlang library packages `andlang-managed.toml` lists, as written.
