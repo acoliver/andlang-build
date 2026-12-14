@@ -93,6 +93,10 @@ pub struct TypeRef {
     pub direct: List[String]
     /// Whether it holds a raw pointer at its top level.
     pub has_ptr: bool
+    /// Whether it holds an Andlang `char` anywhere, written as its `u32`
+    /// code: Rust's `char` has no C type, and memory read back from
+    /// Andlang could not be checked as a `char` without copying it.
+    pub has_char: bool
 }
 
 /// A `@repr(C)` struct of the library, which the façade may mirror.
@@ -116,7 +120,7 @@ fn is_scalar(t: str) -> bool {
 }
 
 fn copy_type(t: TypeRef) -> TypeRef {
-    TypeRef { rust: t.rust.clone(), names: t.names.clone(), direct: t.direct.clone(), has_ptr: t.has_ptr }
+    TypeRef { rust: t.rust.clone(), names: t.names.clone(), direct: t.direct.clone(), has_ptr: t.has_ptr, has_char: t.has_char }
 }
 
 fn has_word(ws: [String], w: str) -> bool {
@@ -140,33 +144,40 @@ fn type_at(nodes: [Node], t: usize) -> TypeRef? {
         }
         const name = before_at(w[1].as_str())
         if is_scalar(name.as_str()) {
-            return Some(TypeRef { rust: name, names: List.new(), direct: List.new(), has_ptr: false })
+            return Some(TypeRef { rust: name, names: List.new(), direct: List.new(), has_ptr: false, has_char: false })
         }
-        if name.as_str() == "char" || name.as_str().contains(".") {
+        if name.as_str() == "char" {
+            return Some(TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true })
+        }
+        if name.as_str().contains(".") {
             return None
         }
         var names = List[String].new()
         names.push(name.clone())
         var direct = List[String].new()
         direct.push(name.clone())
-        return Some(TypeRef { rust: rust_ident(name.as_str()), names, direct, has_ptr: false })
+        return Some(TypeRef { rust: rust_ident(name.as_str()), names, direct, has_ptr: false, has_char: false })
     }
     if k == "tptr" && nodes[t].children.len() == 1 {
         const inner = type_at(nodes, nodes[t].children[0])?
         const is_mut = w.len() >= 2 && w[1].as_str() == "mut"
         const rust = if is_mut { "*mut {inner.rust}" } else { "*const {inner.rust}" }
-        return Some(TypeRef { rust, names: inner.names.clone(), direct: List.new(), has_ptr: true })
+        return Some(TypeRef { rust, names: inner.names.clone(), direct: List.new(), has_ptr: true, has_char: inner.has_char })
     }
     if k == "tfn" && has_word(w[..], "extern_c") {
         var args = List[String].new()
         var names = List[String].new()
         var ret = String.new()
+        var has_char = false
         for c in nodes[t].children {
             const ck = nodes[c].kind.as_str()
             if ck != "param" && ck != "ret" {
                 return None
             }
             const inner = type_of(nodes, c)?
+            if inner.has_char {
+                has_char = true
+            }
             for n in inner.names {
                 names.push(n.clone())
             }
@@ -177,7 +188,7 @@ fn type_at(nodes: [Node], t: usize) -> TypeRef? {
             }
         }
         const sep = ", "
-        return Some(TypeRef { rust: "extern \"C\" fn({args.join(sep)}){ret}", names, direct: List.new(), has_ptr: false })
+        return Some(TypeRef { rust: "extern \"C\" fn({args.join(sep)}){ret}", names, direct: List.new(), has_ptr: false, has_char })
     }
     None
 }
@@ -206,24 +217,6 @@ fn is_char(nodes: [Node], i: usize) -> bool {
         }
         if k == "tptr" || k == "tfn" {
             return false
-        }
-    }
-    false
-}
-
-/// Whether the type under node `i` names `char` anywhere: behind a
-/// pointer, or in a function pointer's signature.
-fn mentions_char(nodes: [Node], i: usize) -> bool {
-    for c in nodes[i].children {
-        const k = nodes[c].kind.as_str()
-        if k == "tpath" {
-            const w = words(nodes[c].rest.as_str())
-            if w.len() >= 2 && before_at(w[1].as_str()) == "char" {
-                return true
-            }
-        }
-        if mentions_char(nodes, c) {
-            return true
         }
     }
     false
@@ -475,7 +468,7 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
         for c in nodes[i].children {
             const k = nodes[c].kind.as_str()
             if (k == "param" || k == "ret") && is_char(nodes, c) {
-                const code = TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false }
+                const code = TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true }
                 if k == "ret" {
                     ret = Some(code)
                     ret_char = true
@@ -502,9 +495,6 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
                         }
                     },
                     None => {
-                        if reason.is_empty() && mentions_char(nodes, c) {
-                            reason = "{what} has a `char` behind a pointer or in a function type; a `char` is projected only when passed by value"
-                        }
                         if reason.is_empty() {
                             reason = "{what} is not a scalar, a `char`, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far"
                         }
@@ -841,6 +831,9 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         } else {
             rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())} {{\n")
             for f in st.fields {
+                if f.1.has_char {
+                    rs.push_str("    /// An Andlang `char`, as its code (`char::from_u32` reads it).\n")
+                }
                 rs.push_str("    pub {rust_ident(f.0.as_str())}: {f.1.rust},\n")
             }
             rs.push_str("}}\n\n")
@@ -976,6 +969,9 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             var one = Value.object()
             one.set("name", Value.str(f.0.as_str()))
             one.set("type", Value.str(f.1.rust.as_str()))
+            if f.1.has_char {
+                one.set("role", Value.str("char"))
+            }
             fv.push(take one)
         }
         v.set("fields", take fv)

@@ -26,10 +26,44 @@ pub extern "C" fn upper(c: char) -> char {
     c.to_ascii_uppercase()
 }
 
-/// Not projected yet: it takes a pointer to a `char`.
-@export("calc_first")
-pub extern "C" fn first(p: *char) -> bool {
-    unsafe { p as usize != 0 }
+/// A character and how many columns it takes.
+@repr(C)
+pub struct Glyph {
+    pub c: char
+    pub width: u8
+}
+
+/// `g` with its character in upper case.
+@export("calc_shout")
+pub extern "C" fn shout(g: Glyph) -> Glyph {
+    Glyph { c: g.c.to_ascii_uppercase(), width: g.width }
+}
+
+/// How many of `text`'s characters are ASCII capitals.
+@export("calc_capitals")
+pub extern "C" fn capitals(text: *char, len: usize) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < len {
+        const c = unsafe { *text.add(i) }
+        if c >= 'A' && c <= 'Z' {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+/// Not mirrored: Rust could not build one.
+@repr(C)
+pub struct Sealed {
+    hidden: i32
+}
+
+/// Not projected: `Sealed` has a private field.
+@export("calc_open")
+pub extern "C" fn open(s: Sealed) -> i32 {
+    s.hidden
 }
 
 fn helper() -> i32 {

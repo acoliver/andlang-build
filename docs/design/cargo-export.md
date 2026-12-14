@@ -74,10 +74,24 @@ pub fn upper(c: char) -> char {
 
 The interface records such a parameter as `"type": "u32", "role":
 "char"`, and such a result as `"returns": "u32", "returns_role":
-"char"`. A `char` behind a pointer, in a struct, or in a function
-pointer's signature is not projected: memory Rust can write through a
-`*mut char` may hold a value that is not a scalar value, and checking it
-would mean copying.
+"char"`.
+
+Anywhere else, a `char` is written as its `u32` code: a struct field, a
+pointer or slice (`capitals(text: *char, len: usize)` becomes
+`fn capitals(text: &[u32])`), or a function pointer's signature. Mirroring
+it as Rust's `char` there would mean trusting, unchecked, every value
+Rust reads back from Andlang memory, where the by-value case checks it.
+rustc also reports `char` as not FFI-safe in all three places, and
+suggests `u32`. A struct field holding one carries a doc line saying so,
+and `"role": "char"` in the interface:
+
+```rust
+pub struct Glyph {
+    /// An Andlang `char`, as its code (`char::from_u32` reads it).
+    pub c: u32,
+    pub width: u8,
+}
+```
 
 Raw pointers to scalars, at any depth (`*u8`, `*mut i32`, `*mut *u8`),
 are projected too, in one of two forms:
@@ -140,8 +154,8 @@ struct's fields.
 
 - **Rust keywords.** A parameter or function named with a Rust keyword is
   written as a raw identifier (`r#box`).
-- **Exports that are not projected.** Any other export, such as one taking
-  a pointer to a `char`, is left out of the façade. It is listed
+- **Exports that are not projected.** Any other export, such as one using
+  a struct with a private field, is left out of the façade. It is listed
   in `README.md` and the interface file with the reason. Its symbol is
   still in the archive.
 - **Panics.** A panic in the library ends the process, as for any Andlang
@@ -240,24 +254,33 @@ key does not change. The interface lists the crates under
 
 `tests/cargo` section 15 (+13) uses `tests/cargo/export-fixture`, a library
 with three scalar exports, one taking and returning a `char`, one taking
-a pointer to a `char`, a Rust keyword as a parameter name, and doc
-comments. It checks:
+and returning a struct `Glyph` that holds a `char`, one taking a slice of
+`char`s, one using a struct with a private field, a Rust keyword as a
+parameter name, and doc comments. It checks:
 
 - the crate is made, and verified;
 - it holds exactly the expected files;
 - the façade has doc comments and a raw identifier, takes and returns a
-  `char` as Rust's own type over its `u32` code, and leaves the export
-  with a `char` behind a pointer out;
+  `char` as Rust's own type over its `u32` code, writes `Glyph.c` and the
+  slice as `u32` codes, and leaves out the export using the struct with a
+  private field;
 - the README and interface report the export left out, and why;
 - no file names a path on this machine;
 - the same bytes on a second run;
 - a consumer crate outside the repository, with its own empty
   `CARGO_HOME` and incremental compilation on, calls the exports with
-  plain `cargo run`, including `upper('q')` and `upper('é')`;
+  plain `cargo run`, including `upper('q')`, `upper('é')` and
+  `upper('😀')`, a `Glyph` round trip, and `capitals` over the codes of
+  `"AbÉZ"`;
 - an edit to the Andlang source reaches the consumer's next `cargo run`;
 - a consumer-only edit leaves the library `Fresh`;
 - a missing toolchain, and a compiler of another revision, are named;
 - a program, and a library of two files, are refused.
+
+Two negative controls fail these checks. With the façade narrowing a
+`char` to a byte, `upper('😀')` came back as `\0`. With a `char` in a
+struct or slice mirrored as Rust's `char`, the façade read `pub c: char`
+and `&[char]`, and the consumer failed to compile.
 
 Section 15c checks the sharing: a second consumer, with its own target
 directory and Cargo home, takes the archive the first consumer's build
@@ -358,8 +381,10 @@ it. Two negative controls fail these checks:
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
 - `@repr(C)` enums, which the compiler does not build yet (E0200 in
-  stage 0); a `char` behind a pointer or in a struct; unions; generic
-  structs; features and macros.
+  stage 0); features and macros.
+- Unions and generic `@repr(C)` structs, which the compiler refuses:
+  `union` is reserved (E0104) and a `@repr(C)` struct cannot be generic
+  (E0910). A library cannot export them, so there is nothing to project.
 
 `cargo-andlang` and the managed edit loop, once listed here, are built
 (`cargo-andlang.md`).

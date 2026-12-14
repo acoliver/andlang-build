@@ -1247,7 +1247,7 @@ fn main() {
     tool_env.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
     const x1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", ex.as_str()][..], tool_env[..])
     const crate_dir = "{ex}/target/andl/package/cargo/calc-0.3.0"
-    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 4 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents"), "the crate is made, and Cargo packages it, builds, tests and documents the packaged copy offline")
+    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 6 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents"), "the crate is made, and Cargo packages it, builds, tests and documents the packaged copy offline")
     const made = tree_text(crate_dir.as_str(), "")
     var names = List[String].new()
     for line in made.as_str().lines() {
@@ -1258,10 +1258,10 @@ fn main() {
     const sep = " "
     expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
     const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
-    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && lib_rs.as_str().contains("pub fn upper(c: char) -> char {{\n    // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.\n    let code = unsafe {{ sys::calc_upper(c as u32) }};\n    char::from_u32(code).expect(") && lib_rs.as_str().contains("pub fn calc_upper(c: u32) -> u32;") && !lib_rs.as_str().contains("calc_first(") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, takes and returns a `char` as Rust's own type over its `u32` code, leaves out the export with a `char` behind a pointer, and includes the library's identity")
+    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && lib_rs.as_str().contains("pub fn upper(c: char) -> char {{\n    // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.\n    let code = unsafe {{ sys::calc_upper(c as u32) }};\n    char::from_u32(code).expect(") && lib_rs.as_str().contains("pub fn calc_upper(c: u32) -> u32;") && lib_rs.as_str().contains("pub struct Glyph {{\n    /// An Andlang `char`, as its code (`char::from_u32` reads it).\n    pub c: u32,\n    pub width: u8,\n}}") && lib_rs.as_str().contains("pub fn shout(g: Glyph) -> Glyph {{") && lib_rs.as_str().contains("pub fn capitals(text: &[u32]) -> usize {{") && !lib_rs.as_str().contains("calc_open(") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, takes and returns a `char` as Rust's own type over its `u32` code, writes a `char` in a struct or behind a pointer as its `u32` code, leaves out the export using a struct with a private field, and includes the library's identity")
     const readme = read("{crate_dir}/README.md".as_str())
     const iface = read("{crate_dir}/andlang-interface.json".as_str())
-    expect(mut failed, readme.as_str().contains("- `first` (`calc_first`): a parameter has a `char` behind a pointer or in a function type; a `char` is projected only when passed by value.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_first\"") && iface.as_str().contains("{{\"name\":\"c\",\"type\":\"u32\",\"role\":\"char\"}}],\"returns\":\"u32\",\"returns_role\":\"char\""), "what is not projected is reported, with why, in the README and the interface")
+    expect(mut failed, readme.as_str().contains("- `open` (`calc_open`): a parameter uses `Sealed`, which cannot be mirrored: its field `hidden` is private.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("{{\"name\":\"c\",\"type\":\"u32\",\"role\":\"char\"}},{{\"name\":\"width\",\"type\":\"u8\"}}") && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_open\"") && iface.as_str().contains("{{\"name\":\"c\",\"type\":\"u32\",\"role\":\"char\"}}],\"returns\":\"u32\",\"returns_role\":\"char\""), "what is not projected is reported, with why, in the README and the interface")
     expect(mut failed, !made.as_str().contains(work.as_str()) && !made.as_str().contains("/Users/") && !made.as_str().contains("/home/"), "no file names a path on this machine")
     const x2 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     expect(mut failed, x2.ok && tree_text(crate_dir.as_str(), "") == made, "made again, it is the same bytes")
@@ -1271,24 +1271,24 @@ fn main() {
     fs.create_dir_all("{consumer}/src".as_str()).unwrap()
     fs.create_dir_all("{xd}/cargo-home".as_str()).unwrap()
     write("{consumer}/Cargo.toml".as_str(), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ path = \"{crate_dir}\" }}\n".as_str())
-    write("{consumer}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}} scale {{}} positive {{}} upper {{}}{{}}{{}}\", calc::add(2, 3), calc::scale(1.5, 2.0), calc::positive(-1), calc::upper('q'), calc::upper('\\u{{e9}}'), calc::upper('\\u{{1F600}}'));\n}}\n")
+    write("{consumer}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}} scale {{}} positive {{}} upper {{}}{{}}{{}} shout {{}} capitals {{}}\", calc::add(2, 3), calc::scale(1.5, 2.0), calc::positive(-1), calc::upper('q'), calc::upper('\\u{{e9}}'), calc::upper('\\u{{1F600}}'), char::from_u32(calc::shout(calc::Glyph {{ c: 'q' as u32, width: 1 }}).c).unwrap(), calc::capitals(&\"Ab\\u{{c9}}Z\".chars().map(|c| c as u32).collect::<Vec<u32>>()));\n}}\n")
     var cenv = List[(String, String)].new()
     cenv.push(("CARGO_HOME".to_string(), "{xd}/cargo-home"))
     cenv.push(("CARGO_INCREMENTAL".to_string(), "1".to_string()))
     cenv.push(("ANDLANG".to_string(), c.tool.clone()))
     cenv.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
     const r1 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
-    expect(mut failed, r1.ok && r1.out == "add 5 scale 3 positive false upper Qé😀\n", "a Rust program outside the repository calls the exports through plain cargo run ({r1.out.as_str().trim()})")
+    expect(mut failed, r1.ok && r1.out == "add 5 scale 3 positive false upper Qé😀 shout Q capitals 2\n", "a Rust program outside the repository calls the exports through plain cargo run ({r1.out.as_str().trim()})")
     // An edit to the Andlang library reaches the program.
     edit("{ex}/src/lib.and".as_str(), "    a.wrapping_add(b)\n", "    a.wrapping_add(b).wrapping_add(100)\n")
     const x3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
     const r2 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
-    expect(mut failed, x3.ok && r2.ok && r2.out == "add 105 scale 3 positive false upper Qé😀\n", "after an edit to the Andlang source and making the crate again, the next cargo run shows the new behavior, with incremental compilation on ({r2.out.as_str().trim()})")
+    expect(mut failed, x3.ok && r2.ok && r2.out == "add 105 scale 3 positive false upper Qé😀 shout Q capitals 2\n", "after an edit to the Andlang source and making the crate again, the next cargo run shows the new behavior, with incremental compilation on ({r2.out.as_str().trim()})")
     // An edit to the consumer alone leaves the library as it was built.
     edit("{consumer}/src/main.rs".as_str(), "add {{}} scale", "sum {{}} scale")
     const r3 = ran(c, consumer.as_str(), "cargo", ["build", "-v", "--offline"][..], cenv[..])
     const r4 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
-    expect(mut failed, r3.ok && r3.err.as_str().contains("Fresh calc v0.3.0") && r4.out == "sum 105 scale 3 positive false upper Qé😀\n", "a consumer-only edit rebuilds the consumer and not the library")
+    expect(mut failed, r3.ok && r3.err.as_str().contains("Fresh calc v0.3.0") && r4.out == "sum 105 scale 3 positive false upper Qé😀 shout Q capitals 2\n", "a consumer-only edit rebuilds the consumer and not the library")
     // No toolchain, and the wrong one.
     var missing = List[(String, String)].new()
     for v in cenv {

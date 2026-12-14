@@ -121,9 +121,7 @@ The rows above that are not done, by what they wait on:
   andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** `cargo doc`; a `char` behind a pointer or in a
-  struct, unions, and generic structs in the Cargo export
-  (`cargo-export.md`, #22); and Windows
+- **On this repository:** `cargo doc`; and Windows
   support for Cargo providers, the Cargo export and managed mode.
 - **By design, for now:** one target, the host. Features belong to Cargo
   providers, since §9.5 restricts native features.

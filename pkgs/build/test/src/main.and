@@ -524,7 +524,7 @@ fn struct_holding(name: str, field: str, ty: str) -> CStruct {
         direct.push(ty.to_string())
     }
     var fields = List[(String, TypeRef)].new()
-    fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false }))
+    fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false, has_char: false }))
     CStruct { name: name.to_string(), tuple: false, fields, docs: List.new(), reason: String.new() }
 }
 
