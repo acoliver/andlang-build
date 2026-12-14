@@ -105,7 +105,7 @@ every command the records run must be cited by a row that names it.
 | Complexity budgets (clippy's `cognitive_complexity`, `too_many_arguments`, `too_many_lines`) | `andlang metrics` | done | cli 19 | Five metrics per function from the compiler's own parse, budgets in `andlang-lint.toml` with explained suppressions, `--json` and `--against` (`lint.md`) |
 | `cargo clippy`, `--fix`, `--message-format=json` | `andlang lint`, `--fix`, `--json`, `--sarif` | partial | cli 20 | Stock ast-grep with the installed tree-sitter parser; three shipped syntax rules plus a repository's YAML rules; no semantic rules yet; installed separately by `scripts/install-lint.sh` (`lint.md`) |
 | Cache status and cleanup (`cargo cache`, `cargo-sweep`) | `andlang cache status\|gc\|verify`, `ledger` | done | faults; diskfull; cli 2 | Size cap, free-space reserve, verification |
-| Windows | `andlang` built with MinGW-w64 GCC | partial | windows | Pure Andlang builds, warm reuse, invalidation, diagnostics and rebuilding the compiler. No Cargo providers, Cargo export, managed mode or fault suites yet (`reference-machines.md`) |
+| Windows | `andlang` built with MinGW-w64 GCC | partial | windows | Pure Andlang builds, warm reuse, invalidation, diagnostics and rebuilding the compiler. Cargo providers with Rust's GNU toolchain: cold, warm, Andlang and Rust edits, and MSVC refused (`cargo.md`). No Cargo export, managed mode or fault suites yet (`reference-machines.md`) |
 
 ## Missing features
 
@@ -121,7 +121,7 @@ The rows above that are not done, by what they wait on:
   andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** `cargo doc`; and Windows
-  support for Cargo providers, the Cargo export and managed mode.
+- **On this repository:** `cargo doc`; and on Windows, the Cargo export,
+  managed mode, Rust's MSVC toolchain, and running `tests/cargo`.
 - **By design, for now:** one target, the host. Features belong to Cargo
   providers, since §9.5 restricts native features.

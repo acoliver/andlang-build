@@ -431,6 +431,41 @@ The archive size matters for the store's limit. Each distinct version of the
 Rust source stores a new 19 MB library, against about 0.5 MB for a distinct
 Andlang change. The default 10 GiB cap holds roughly 500 of them.
 
+## On Windows
+
+A `provider = "cargo"` dependency builds on Windows x64 with Rust's GNU
+toolchain (`x86_64-pc-windows-gnu`). Andlang programs there are linked by
+MinGW-w64 gcc, which links the GNU target's `.a` static libraries and
+not the MSVC target's `.lib`. So when `rustc -vV` names a
+`*-windows-msvc` host, the build stops before Cargo runs and says which
+toolchain to install and how to select it.
+
+Three things differ from Linux and macOS:
+
+- **The environment Cargo gets** also holds `SystemRoot`, `SystemDrive`,
+  `windir`, `USERPROFILE`, `LOCALAPPDATA`, `TEMP` and `TMP`. Without
+  `SystemRoot`, Cargo cannot resolve the registry's host name. Without
+  `USERPROFILE`, Cargo and rustup cannot find their homes.
+- **Dep-info paths** carry backslashes and a drive letter. Cargo escapes
+  only a space, as `\ `, on every platform, so any other backslash is
+  read as part of the name, and `D:\...` counts as absolute.
+- **Paths are compared after `canonical`**, which gives `D:/...` with
+  forward slashes, as the store does everywhere else on Windows.
+
+The `windows` workflow checks it with the memchr fixture from
+`tests/cargo`:
+
+- a cold build, and the program's answer;
+- a warm build that takes the Rust library from the store;
+- an Andlang-only edit that does the same, with the new answer;
+- a Rust edit that rebuilds it, with the new answer;
+- rustc for the MSVC target, which is refused with that advice.
+
+The rest of `tests/cargo` is a POSIX program and does not run there.
+Before these changes, the same step failed in two ways. Cargo could not
+resolve crates.io, and the build rejected `D:\a\...` in Cargo's dep-info
+as a relative path.
+
 ## Limits of this version
 
 - **`extern "C"` only.** No Rust API is projected into Andlang, so the
@@ -454,3 +489,6 @@ Andlang change. The default 10 GiB cap holds roughly 500 of them.
   bound builds that share no parent.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.
+- **On Windows**, the GNU Rust toolchain only (see "On Windows"). The
+  Cargo export and managed mode are not supported there yet, and
+  `tests/cargo` runs only on Linux and macOS.

@@ -55,8 +55,10 @@ notes come from.
 
 The native job uses MinGW-w64 GCC and local storage under LOCALAPPDATA.
 It covers pure Andlang builds, warm reuse, invalidation, diagnostics and
-rebuilding the compiler. The POSIX fault suite, Cargo integration and
-performance measurements above still apply only to Linux and macOS.
+rebuilding the compiler, and a Cargo provider built with Rust's GNU
+toolchain (`cargo.md`). The POSIX fault suite, the rest of the Cargo
+integration and the performance measurements above still apply only to
+Linux and macOS.
 
 ## Unsupported, and published as such
 
