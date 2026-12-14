@@ -1,0 +1,89 @@
+// Rebuild the complete toolchain twice through the installed dispatcher.
+// The seed and both rebuilt toolchains use the same std and runtime.
+import std.env
+import std.fs
+import std.process
+import sys.fs.{rename_file}
+import sys.proc.{Command}
+
+// Source package, executable in its release view, installed name.
+const TOOLS: [(str, str, str); 3] = [
+    ("compiler", "andlang", "lib/andlang/compiler"),
+    ("cmd/andlang-build", "andlang_build", "lib/andlang/andlang-build"),
+    ("cmd/andlang", "andlang", "bin/andlang"),
+]
+
+fn fail(reason: str) -> Never {
+    eprintln("self-host: {reason}")
+    process.exit(1)
+}
+
+fn installed(work: str, store: str) -> Command {
+    Command.new("{work}/prefix/bin/andlang".as_str()).env("ANDLANG_CACHE_DIR", store)
+}
+
+fn run(cmd: Command, what: str) {
+    const exit = cmd.status().unwrap()
+    if !exit.success() {
+        fail("{what}: {exit}".as_str())
+    }
+}
+
+fn rebuild(work: str, generation: str) {
+    // A separate empty store forces the second generation to compile
+    // even when the compiler is byte-identical to its predecessor.
+    const store = "{work}/{generation}-build"
+    for tool in TOOLS {
+        eprintln("self-host: {generation} build {tool.0}")
+        // In a package, with no path argument, build goes to andlang-build.
+        const cmd = installed(work, store.as_str()).current_dir("{work}/{tool.0}".as_str())
+            .arg("build").arg("--release")
+        run(cmd, tool.0)
+    }
+    // Only switch after all three builds, so each uses the same tools.
+    // Moving the executables out of the views leaves no stale program
+    // in place that could pass for the next generation's output.
+    for tool in TOOLS {
+        const from = "{work}/{tool.0}/target/andl/release/{tool.1}"
+        rename_file(from.as_str(), "{work}/prefix/{tool.2}".as_str()).unwrap()
+    }
+
+    // Exercise all three new executables before trusting this generation.
+    const out = "{work}/{generation}.stdout"
+    const cmd = installed(work, "{work}/{generation}-smoke".as_str()).current_dir("{work}/hello".as_str())
+        .arg("run").stdout_to(out.as_str())
+    run(cmd, "run hello")
+    if fs.read_to_string(out.as_str()).unwrap().as_str() != "Hello, world!\n" {
+        fail("{generation} produced unexpected output from hello".as_str())
+    }
+
+    // Match the compiler's bootstrap check. Native executables can
+    // carry platform-specific metadata, so compare the emitted C.
+    for tool in TOOLS {
+        const path = "{work}/{tool.0}/{generation}.c"
+        const emit = installed(work, store.as_str()).current_dir(work)
+            .arg("emit-c").arg(tool.0).arg("-o").arg(path.as_str())
+        run(emit, "emit-c {tool.0}".as_str())
+        if generation == "second" {
+            const previous = "{work}/{tool.0}/first.c"
+            const a = fs.read_to_string(previous.as_str()).unwrap()
+            const b = fs.read_to_string(path.as_str()).unwrap()
+            if a.is_empty() || a.as_str() != b.as_str() {
+                fail("generated C differs for {tool.0}".as_str())
+            }
+            println("self-host: identical generated C for {tool.0}")
+        }
+    }
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 2 {
+        fail("run scripts/self-host.sh")
+    }
+    const work = args[1].as_str()
+    fs.write_file("{work}/hello/andlang.toml".as_str(), "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2027\"\n").unwrap()
+    rebuild(work, "first")
+    rebuild(work, "second")
+    println("self-host: both toolchains built and ran hello")
+}

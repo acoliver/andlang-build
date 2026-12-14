@@ -17,8 +17,10 @@
 // others, it is closed to them; otherwise it is refused.
 
 import std.path
-import sys.fs.{Metadata, symlink_metadata, read_dir, set_permissions, ignores_ownership}
-import sys.os.{effective_uid}
+import sys.fs.{Metadata, symlink_metadata, read_dir, set_permissions}
+import sys.fs
+import sys.os
+import sys.dirs.{user_cache_dir}
 import sys.dirs.{canonical}
 
 /// `mode` in octal, as `ls` and `chmod` write it.
@@ -87,14 +89,15 @@ fn first_exposed(dir: str, me: u32) -> Result[String?, String] {
 /// Checks that the store at `root`, with its layout directory named
 /// `layout`, is this user's alone, closing it to others when that is
 /// safe. `root` exists; the layout directory may not yet.
+@cfg(not(target_os = "windows"))
 pub fn make_private(root: str, layout: str) -> Result[(), String] {
     const real = match canonical(root) {
         Ok(r) => r,
         Err(e) => return Err("{e}"),
     }
-    const me = effective_uid()
+    const me = os.effective_uid()
     const fix = "Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR."
-    match ignores_ownership(real.as_str()) {
+    match fs.ignores_ownership(real.as_str()) {
         Ok(true) => return Err("the store at {real} is on a volume that ignores ownership, so any user of this machine could change the results it holds. {fix}"),
         Ok(false) => {},
         Err(e) => return Err("{e}"),
@@ -149,6 +152,34 @@ pub fn make_private(root: str, layout: str) -> Result[(), String] {
             Ok(()) => {},
             Err(e) => return Err("{e}"),
         }
+    }
+    Ok(())
+}
+
+// Only use a store within the current user's private application data.
+// Follow filesystem aliases before checking containment; refuse a redirected
+// layout. Never infer Windows permissions from Unix mode bits.
+@cfg(target_os = "windows")
+pub fn make_private(root: str, layout: str) -> Result[(), String] {
+    const local = match user_cache_dir() {
+        Some(d) => d,
+        None => return Err("LOCALAPPDATA is required for the Windows store".to_string()),
+    }
+    const base = match canonical(local.as_str()) {
+        Ok(p) => p,
+        Err(e) => return Err("{e}"),
+    }
+    const real = match canonical(root) {
+        Ok(p) => p,
+        Err(e) => return Err("{e}"),
+    }
+    if !real.as_str().starts_with("{base}/".as_str()) {
+        return Err("use a private cache below {base} on Windows")
+    }
+    const dir = "{real}/{layout}"
+    match symlink_metadata(dir.as_str()) {
+        Ok(m) => if !m.is_dir() { return Err("expected a local store directory at {dir}") },
+        Err(e) => if !e.is_not_found() { return Err("{e}") },
     }
     Ok(())
 }

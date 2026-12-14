@@ -1,0 +1,37 @@
+// A small library exported to Rust by `andlang package --for cargo`
+// (tests/cargo section 15).
+
+/// Adds two numbers.
+///
+/// Wraps on overflow, as Andlang's `+` panics instead.
+@export("calc_add")
+pub extern "C" fn add(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+
+/// `x` times `k`.
+@export("calc_scale")
+pub extern "C" fn scale(x: f64, k: f64) -> f64 {
+    x * k
+}
+
+@export("calc_positive")
+pub extern "C" fn positive(box: i64) -> bool {
+    box > 0
+}
+
+/// `c` in upper case, if it is an ASCII letter.
+@export("calc_upper")
+pub extern "C" fn upper(c: char) -> char {
+    c.to_ascii_uppercase()
+}
+
+/// Not projected yet: it takes a pointer to a `char`.
+@export("calc_first")
+pub extern "C" fn first(p: *char) -> bool {
+    unsafe { p as usize != 0 }
+}
+
+fn helper() -> i32 {
+    1
+}

@@ -6,6 +6,12 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-cli.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$root/scripts/install.sh" "$work/prefix" > /dev/null
+# With ANDLANG_INSTALL_LINT=1, also `andlang lint` (needs Node.js), so
+# section 20 checks it with ast-grep; otherwise section 20 checks the
+# minimal installation, without it.
+if [ "${ANDLANG_INSTALL_LINT:-}" = 1 ]; then
+    "$root/scripts/install-lint.sh" "$work/prefix" > /dev/null
+fi
 ANDLANG_CACHE_DIR="$root/out/cache" "$root/scripts/andlang" build --release --error-format=short \
     "$root/tests/cli" -o "$root/out/bin/cli"
 mkdir "$work/scratch"

@@ -16,6 +16,7 @@ repository; this repository consumes a pinned revision of it.
 git clone --recurse-submodules https://github.com/acoliver/andlang-build
 cd andlang-build
 scripts/test.sh
+scripts/self-host.sh      # rebuild the compiler and both tools twice with andlang-build (#19)
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/variants.sh       # the variant matrix: repositories, versions, flags, CPU, toolchain, environment (#20)
@@ -37,6 +38,27 @@ so needs Rust; a program without a `provider = "cargo"` dependency never
 starts a Rust tool.
 `scripts/andlang` runs that compiler from any directory.
 
+## Rebuild the toolchain with itself
+
+Run `env PATH=/usr/bin:/bin scripts/self-host.sh` after checking out the
+submodule. CI runs this on Linux and macOS against the pin and, in the
+daily job, against Andlang main. The check needs only the same tools as
+the [C seed bootstrap](https://github.com/acoliver/andlang/blob/main/bootstrap/README.md)
+and the system shell utilities.
+
+The first installation comes from `scripts/install.sh`. In a temporary
+copy of each source package, the installed dispatcher runs
+`andlang build --release` with no path argument. This routes the build
+through `andlang-build`. It builds the compiler, the build tool and the
+dispatcher before replacing any of them. The rebuilt tools repeat the
+entire build with an empty store.
+
+Each generation builds and runs a Hello World package. The check compares
+the C emitted by the two rebuilt compilers for all three packages byte
+for byte, so differences in native linker metadata do not affect it.
+All installations, lockfiles and build views used by the check are
+temporary. To keep a development installation, use `scripts/install.sh PREFIX`.
+
 ## Layout
 
 ```
@@ -47,7 +69,7 @@ scripts/      bootstrap, the compiler wrapper and the test runner
 third_party/
   andlang/    pinned compiler, standard library and runtime (submodule)
 docs/design/  store and driver designs
-docs/results/ measured runs
+docs/results/ measured runs, indexed with their status per platform in docs/results/README.md
 docs/notes/   working notes: CLI baseline, standard library requests, compiler gaps
 ```
 
@@ -83,6 +105,42 @@ repository as an issue or PR
 [#26](https://github.com/acoliver/andlang/issues/26)). Work does not wait for
 it: until the change lands, the `sys` package carries its own binding, and
 the pin can point at a branch containing the PR.
+
+## Windows x64
+
+Use a fresh PowerShell 7.3+ session and 64-bit MinGW-w64 GCC. Start from a recursive checkout
+on a local drive. The compiler, dispatcher and build driver are Andlang
+packages. Only the initial compiler seed comes from checked-in C.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$src = "$pwd/third_party/andlang"
+$prefix = "$pwd/out/windows"
+$lib = "$prefix/lib/andlang"
+New-Item -ItemType Directory -Force -Path "$prefix/bin", $lib
+gcc -std=c11 -O1 -w -fno-strict-aliasing -fwrapv -ffp-contract=off '-Wa,-mbig-obj' '-Wl,--stack,33554432' "$src/bootstrap/windows.c" -o "$prefix/seed.exe"
+$env:ANDLANG_STD_DIR = "$src/stage0/std"
+$env:ANDLANG_RUNTIME_DIR = "$src/stage0/runtime"
+$env:CC = 'gcc -Wl,--stack,33554432'
+& "$prefix/seed.exe" build --release --error-format=short "$src/compiler" -o "$lib/compiler.exe"
+& "$lib/compiler.exe" build --release cmd/andlang -o "$prefix/bin/andlang.exe"
+& "$lib/compiler.exe" build --release cmd/andlang-build -o "$lib/andlang-build.exe"
+Copy-Item -Recurse -Force "$src/stage0/std","$src/stage0/runtime" "$lib/"
+git -C $src rev-parse HEAD | Set-Content "$lib/compiler.rev"
+Remove-Item Env:ANDLANG_STD_DIR, Env:ANDLANG_RUNTIME_DIR, Env:CC
+$env:PATH = "$prefix/bin;$env:PATH"
+andlang --version
+Push-Location "$src/compiler"
+andlang build --release
+Pop-Location
+```
+
+Keep the installed bin and lib directories together. For pure Andlang
+packages run `andlang build` or `andlang run` inside the package directory.
+Use a private cache under LOCALAPPDATA. Windows support currently covers
+local paths in the system code page. MSVC, network shares, Windows Cargo
+integration and process group cancellation are outside this test.
 
 ## Build store location
 

@@ -111,7 +111,16 @@ dir = "/Volumes/fast/andlang-store"
 #20 asks to "isolate mutually untrusted users". Anyone who can write into
 a store can publish a result for a key someone else will build, and so
 choose the program that person runs. So `Store.open` (`store.private`)
-uses a store only when no other user can change it:
+checks the store before trusting cached results.
+
+On Windows, the store must be below `%LOCALAPPDATA%` after resolving
+links in both paths. An existing `v1` must be a directory. This relies
+on the default Windows access rules for the user's local application
+data, which grant access to that user, SYSTEM and Administrators.
+The driver does not inspect or repair access control lists. Keep the
+store out of shared directories, even inside that tree.
+
+On Unix the driver makes these checks.
 
 | Checked | Refused when |
 |---|---|
@@ -330,9 +339,18 @@ Flags override the environment. A malformed value is an error.
 
 ## When live work does not fit
 
-Some of the store cannot be freed while it is in use: a scratch area a
-tool holds, the staging of a running build, and results whose blobs are
-linked outside the store by checkouts' views or a running build's pins.
+Some of the store cannot be freed yet:
+
+- a scratch area a tool holds;
+- the staging of a running build;
+- results whose blobs are linked outside the store by checkouts' views or
+  a running build's pins;
+- blobs no result names that are younger than the grace period, which a
+  build may be about to publish, including the blobs of results this
+  collection just evicted;
+- blobs removed from the store whose space a view still holds through a
+  hard link.
+
 When collection cannot reach the cap or the reserve, it frees what it may
 and then says how far short it fell and what holds the rest, largest
 first. `cache gc`, and the collections a build runs, print it:
@@ -342,9 +360,11 @@ first. `cache gc`, and the collections a build runs, print it:
   45056 bytes: 1 results whose blobs are linked outside the store, by checkouts' views or running builds
 ```
 
-The space stays in use until its holders finish, or their checkouts are
-cleaned (`clean`). Collection never takes it from them. A store unit test
-covers all three kinds of holder.
+The space stays in use until its holders finish, their checkouts are
+cleaned (`clean`), or the grace period passes (`--grace-seconds 0` for a
+collection that does not wait). Collection never takes it from them. Two
+store unit tests cover every kind of holder. Until #36 the last two kinds
+were not named, so a collection could report a shortfall held by nothing.
 
 A finishing build marks the results it used before it releases its pins
 (#28). Before that change, a result it had just used looked unpinned and
@@ -415,8 +435,30 @@ and its library are edited step by step and built through one store,
 with every function its own C unit (`ANDLANG_SPLIT_FUNCTIONS=0`). After
 each edit the same tree is copied and built from nothing in an empty
 store. The two must agree on exit status, the program's output, the
-compiler's diagnostics, and the bytes of every output. Each step also
+compiler's diagnostics, and the bytes of every output: the C and its
+header, each object the link reads, and the program. Each step also
 bounds how many units were compiled and whether the program was linked.
+
+The header's bytes stand in for the interface today, since the compiler
+emits no other. When it emits D022's interface projections, those are to
+be compared too.
+
+Three further checks don't rest on the build's own record or on the
+clean build agreeing:
+
+- **Processes.** The compiler and the C compiler are run through
+  wrappers that log every process they start. In each step the emit-c
+  runs, C compiles and links in that log must equal what the build
+  record says it built. A build that ran more than it reports fails.
+- **A sentinel.** The test knows what the program must print after each
+  edit that changes behavior, and checks it. A clean build made by the
+  same broken tool could agree with a wrong incremental one; the
+  sentinel would not.
+- **Edits the file system can hide.** One edit is given a fixed
+  modification time. The next has the same size and the same time, and
+  must still be built. Another edit is made by the compiler wrapper while
+  emit-c runs. That build must fail and name the file, and the next one
+  must match a clean build of what the file then holds.
 
 | Edit | Incremental build |
 |---|---|
@@ -427,11 +469,15 @@ bounds how many units were compiled and whether the program was linked.
 | a comment at the top of the library | emit-c built, 1 of 4, link built |
 | a call to a function not defined yet | fails, status 1, `error[E0305]: unknown name` |
 | the function added | emit-c built, 4 of 4, link built |
-| an import the library does not have yet | fails, status 3 |
+| an import the library does not have yet | fails, status 1, `error[E0305]: no item named` |
 | the name added to the library | emit-c built, 4 of 4, link built |
-| the name removed again | fails, status 3; no stored result answers |
+| the name removed again | fails, status 1; no stored result answers |
 | back to the first program | emit-c hit, 0 of 4, link hit |
 | a signature change | emit-c built, 4 of 4, link built |
+| an edit with a fixed modification time | emit-c built, 1 of 4, link built |
+| another edit, same size and same time | emit-c built, 1 of 4, link built |
+| an edit made while emit-c runs | fails, status 2, naming the file |
+| the next build | emit-c built, 1 of 4, link built |
 
 - **Comment at the top:** the lines below it move, and the C records
   source lines for panics, so the library's unit is compiled again.
@@ -441,13 +487,20 @@ bounds how many units were compiled and whether the program was linked.
   work.
 - **Not measured:** checks and specializations happen inside the
   compiler's one emit-c action, so they need the compiler's own counts.
-- **An import the library lacks** gets the compiler's `not yet ported:
-  E0305, E0306 or E0200 for an imported name`, incrementally and from
-  nothing alike.
+- **An import the library lacks** gets the compiler's `E0305`,
+  incrementally and from nothing alike.
 
-With the packages left out of the emit-c key, as a negative control, 23
-checks fail: the incremental build reuses C that the clean build does
-not produce, and passes where the clean build fails.
+Negative controls, each restored afterwards:
+
+- With the packages left out of the emit-c key, 23 checks failed when the
+  suite had its first 12 steps: the incremental build reuses C that the
+  clean build does not produce, and passes where the clean build fails.
+- With a compile key that never repeats, 7 checks fail: every step that
+  should compile at most one unit compiles all 4.
+- With each source's digest taken from its size and modification time
+  instead of its contents, 5 checks fail. The same-size, same-time edit
+  is taken from the store: its output differs from the clean build's, and
+  the sentinel shows the old answer.
 
 ## Faults (`tests/faults`)
 
@@ -483,7 +536,9 @@ test covers it, and with the old store this suite fails at the
 truncation.
 
 Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
-worktrees (tests/worktrees), a crash of the whole machine, and Windows.
+worktrees (tests/worktrees) and a crash of the whole machine.
+The Windows job checks native builds with a per-user store. It does
+not run this fault injection suite.
 
 ## 20 worktrees (`tests/worktrees`, `tests/diskfull`)
 

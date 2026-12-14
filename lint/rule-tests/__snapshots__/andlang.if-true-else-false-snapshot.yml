@@ -1,0 +1,9 @@
+id: andlang.if-true-else-false
+snapshots:
+  'fn f(a: i32) -> bool { if a > 1 { true } else { false } }':
+    fixed: 'fn f(a: i32) -> bool { a > 1 }'
+    labels:
+    - source: if a > 1 { true } else { false }
+      style: primary
+      start: 23
+      end: 55

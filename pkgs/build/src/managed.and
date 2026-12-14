@@ -1,0 +1,434 @@
+// The managed edit loop's pure parts (docs/design/cargo-andlang.md): its
+// arguments and configuration, the launch manifest, what Cargo says it
+// built, and the digest of what Cargo reads.
+
+import std.path
+import sys.fs.{symlink_metadata, read_dir, read_bytes}
+import json.{Value, parse as parse_json}
+import toml.{parse as parse_toml}
+import self.package.{sha256_hex}
+import sha256.{digest_str, hex}
+
+/// The configuration file, in the Rust program's directory.
+pub const CONFIG: str = "andlang-managed.toml"
+
+/// The first line of every launch manifest this version writes.
+pub const LAUNCH_PROTOCOL: str = "andlang-launch 1"
+
+/// What `andlang cargo` was asked to do.
+pub struct CargoArgs {
+    /// "run" or "test".
+    pub sub: String
+    pub bin: String?
+    /// `--cargo`: run Cargo even when nothing it reads has changed.
+    pub force: bool
+    /// `--release`: the release profile, for the provider and for Cargo.
+    pub release: bool
+    /// `-p NAME`, in a workspace: the packages Cargo builds, in order.
+    pub packages: List[String]
+    /// `--lib`: for `test`, only the library tests of those packages.
+    pub lib: bool
+    /// What follows `--`, for the program.
+    pub args: List[String]
+}
+
+/// Reads `andlang cargo`'s arguments, without the word `cargo`.
+pub fn parse_cargo_args(args: [String]) -> Result[CargoArgs, String] {
+    if args.is_empty() {
+        return Err("`andlang cargo` takes `run` or `test`".to_string())
+    }
+    const sub = args[0].clone()
+    if sub.as_str() != "run" && sub.as_str() != "test" {
+        return Err("`andlang cargo` takes `run` or `test`, not `{sub}`")
+    }
+    var bin: String? = None
+    var force = false
+    var release = false
+    var packages = List[String].new()
+    var lib = false
+    var rest = List[String].new()
+    var k: usize = 1
+    while k < args.len() {
+        const a = args[k].as_str()
+        if a == "--" {
+            k += 1
+            while k < args.len() {
+                rest.push(args[k].clone())
+                k += 1
+            }
+            break
+        } else if a == "--cargo" {
+            force = true
+        } else if a == "--bin" {
+            if sub.as_str() != "run" {
+                return Err("`--bin` is for `andlang cargo run`".to_string())
+            }
+            if k + 1 >= args.len() {
+                return Err("`--bin` needs the name of a binary".to_string())
+            }
+            k += 1
+            bin = Some(args[k].clone())
+        } else if a == "--release" {
+            release = true
+        } else if a == "-p" || a == "--package" {
+            if k + 1 >= args.len() || args[k + 1].as_str().starts_with("-") {
+                return Err("`{a}` needs the name of a package".to_string())
+            }
+            k += 1
+            if !packages.contains(args[k]) {
+                packages.push(args[k].clone())
+            }
+        } else if a == "--lib" {
+            if sub.as_str() != "test" {
+                return Err("`--lib` is for `andlang cargo test`".to_string())
+            }
+            lib = true
+        } else {
+            return Err("`andlang cargo {sub}` does not take `{a}`; the program's own arguments go after `--`")
+        }
+        k += 1
+    }
+    packages.sort()
+    Ok(CargoArgs { sub, bin, force, release, packages, lib, args: rest })
+}
+
+/// The Andlang library packages `andlang-managed.toml` lists, as written.
+pub fn read_config(text: str) -> Result[List[String], String] {
+    const v = match parse_toml(text) {
+        Ok(v) => v,
+        Err(e) => return Err("{CONFIG}:{e.line}:{e.column}: {e.message}"),
+    }
+    match v.as_object() {
+        Some(members) => {
+            for m in members {
+                if m.key.as_str() != "libraries" {
+                    return Err("{CONFIG}: unknown key `{m.key}`; it takes `libraries` only")
+                }
+            }
+        },
+        None => return Err("{CONFIG} is not a table"),
+    }
+    var out = List[String].new()
+    match v.get("libraries") {
+        Some(l) => match l.as_array() {
+            Some(items) => {
+                for it in items {
+                    match it.as_str() {
+                        Some(s) => out.push(s.to_string()),
+                        None => return Err("{CONFIG}: `libraries` holds the paths of Andlang packages, as strings"),
+                    }
+                }
+            },
+            None => return Err("{CONFIG}: `libraries` is a list of paths"),
+        },
+        None => return Err("{CONFIG} names no `libraries`"),
+    }
+    if out.is_empty() {
+        return Err("{CONFIG}: `libraries` is empty")
+    }
+    Ok(out)
+}
+
+/// One library a launch manifest selects.
+pub struct Selected {
+    pub name: String
+    pub interface: String
+    pub digest: String
+    pub path: String
+}
+
+/// The launch manifest selecting `libs`.
+pub fn launch_text(libs: [Selected]) -> String {
+    var out = "{LAUNCH_PROTOCOL}\n".to_string()
+    for l in libs {
+        out.push_str("library {l.name} {l.interface} {l.digest} {l.path}\n")
+    }
+    out
+}
+
+/// The libraries a launch manifest selects, if it is one this version
+/// writes.
+pub fn read_launch(text: str) -> Result[List[Selected], String] {
+    var out = List[Selected].new()
+    var first = true
+    for line in text.lines() {
+        if first {
+            if line != LAUNCH_PROTOCOL {
+                return Err("it starts `{line}`, not `{LAUNCH_PROTOCOL}`")
+            }
+            first = false
+            continue
+        }
+        var parts = List[String].new()
+        var rest = line
+        while parts.len() < 4 {
+            match rest.find(" ") {
+                Some(at) => {
+                    parts.push(rest[0..at].to_string())
+                    rest = rest[at + 1..rest.len()]
+                },
+                None => break,
+            }
+        }
+        if parts.len() != 4 || parts[0].as_str() != "library" || rest.is_empty() {
+            return Err("its line `{line}` is not a library")
+        }
+        out.push(Selected { name: parts[1].clone(), interface: parts[2].clone(), digest: parts[3].clone(), path: rest.to_string() })
+    }
+    if first {
+        return Err("it is empty".to_string())
+    }
+    Ok(out)
+}
+
+/// The provider file's name: unique to its bytes, so it is never written
+/// twice or replaced in place.
+pub fn provider_name(library: str, digest: str, os: str) -> String {
+    const ext = if os == "macos" { "dylib" } else { "so" }
+    const head = digest[0..16]
+    "{library}-{head}.{ext}"
+}
+
+/// The interface ID of a crate: the SHA-256 of its interface file, which
+/// its `src/lib.rs` holds as `ANDLANG_INTERFACE`.
+pub fn interface_id(interface_text: str) -> String {
+    hex(digest_str(interface_text)[..])
+}
+
+/// One executable Cargo built: its target's name, path, and the stamp
+/// of the file then.
+pub struct Built {
+    pub name: String
+    pub path: String
+    /// Modification time, size and inode, as `stamp` gives them, so a
+    /// program another build replaced (plain `cargo run` builds it
+    /// statically) is not launched as the managed one.
+    pub stamp: String
+}
+
+/// The stamp of the file at `p`, or empty if there is none.
+pub fn stamp(p: str) -> String {
+    match symlink_metadata(p) {
+        Ok(m) => "{m.modified_ns}-{m.len}-{m.ino}",
+        Err(_) => String.new(),
+    }
+}
+
+/// The executables in Cargo's JSON messages `lines`: binaries, or test
+/// programs when `tests`.
+pub fn executables(lines: str, tests: bool) -> List[Built] {
+    var out = List[Built].new()
+    for line in lines.lines() {
+        if !line.starts_with("{{") {
+            continue
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        }
+        if !(v.get("reason") is Some(r) && r.as_str() is Some(rs) && rs == "compiler-artifact") {
+            continue
+        }
+        const exe = match v.get("executable") {
+            Some(e) => match e.as_str() {
+                Some(s) => s.to_string(),
+                None => continue,
+            },
+            None => continue,
+        }
+        var is_test = false
+        if v.get("profile") is Some(p) && p.get("test") is Some(t) && t.as_bool() is Some(b) {
+            is_test = b
+        }
+        if is_test != tests {
+            continue
+        }
+        var name = String.new()
+        if v.get("target") is Some(t) && t.get("name") is Some(n) && n.as_str() is Some(s) {
+            name = s.to_string()
+        }
+        out.push(Built { name, path: exe, stamp: String.new() })
+    }
+    out
+}
+
+/// The directories of the local packages in `cargo metadata`'s output: the
+/// ones with no source, which Cargo reads from disk.
+pub fn local_roots(metadata: str) -> Result[List[String], String] {
+    const v = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    var out = List[String].new()
+    match v.get("packages") {
+        Some(ps) => match ps.as_array() {
+            Some(items) => {
+                for p in items {
+                    const local = match p.get("source") {
+                        Some(s) => s is .Null,
+                        None => true,
+                    }
+                    if !local {
+                        continue
+                    }
+                    if p.get("manifest_path") is Some(m) && m.as_str() is Some(mp) && path.parent(mp) is Some(dir) {
+                        out.push(dir.to_string())
+                    }
+                }
+            },
+            None => {},
+        },
+        None => {},
+    }
+    out.sort()
+    Ok(out)
+}
+
+fn contains(list: [String], s: str) -> bool {
+    for x in list {
+        if x.as_str() == s {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds `path digest` for every file under `dir` to `out`, skipping
+/// `target`, `.git` and the directories in `skip`.
+fn hash_tree(dir: str, skip: [String], mut out: List[String]) -> Result[(), String] {
+    var names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for name in names {
+        const p = "{dir}/{name}"
+        if name.as_str() == "target" || name.as_str() == ".git" || contains(skip, p.as_str()) {
+            continue
+        }
+        const m = match symlink_metadata(p.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            hash_tree(p.as_str(), skip, mut out)?
+        } else if m.is_symlink() {
+            // Recorded, not followed: a link to a directory could loop.
+            out.push("{p} link")
+        } else {
+            match read_bytes(p.as_str()) {
+                Ok(b) => out.push("{p} {sha256_hex(b[..])}"),
+                Err(e) => return Err("{e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The files of a managed crate that Cargo reads in managed mode: not its
+/// Andlang sources, which only the provider is built from.
+pub const CRATE_RUST_FILES: [str; 4] = ["Cargo.toml", "build.rs", "src/lib.rs", "andlang-interface.json"]
+
+/// The digest of what Cargo reads, as far as the driver can name it:
+/// every file of the local packages `roots`, the Rust side of the managed
+/// crates `crates`, the Cargo and toolchain settings in `program` and
+/// above, and `vars`. `skip` are directories under the roots that Cargo
+/// does not read, such as Andlang packages.
+pub fn cargo_inputs(program: str, roots: [String], crates: [String], skip: [String], vars: [(String, String)]) -> Result[String, String] {
+    var lines = List[String].new()
+    for root in roots {
+        if contains(crates, root.as_str()) {
+            continue
+        }
+        hash_tree(root.as_str(), skip, mut lines)?
+    }
+    for c in crates {
+        for f in CRATE_RUST_FILES {
+            const p = "{c}/{f}"
+            match read_bytes(p.as_str()) {
+                Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
+                Err(_) => lines.push("{p} absent"),
+            }
+        }
+    }
+    var dir: str? = Some(program)
+    while dir is Some(d) {
+        for f in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
+            const p = "{d}/{f}"
+            if read_bytes(p.as_str()) is Ok(b) {
+                lines.push("{p} {sha256_hex(b[..])}")
+            }
+        }
+        dir = if d == "/" || d.is_empty() { None } else { path.parent(d) }
+    }
+    for v in vars {
+        lines.push("env {v.0}={v.1}")
+    }
+    const sep = "\n"
+    Ok(hex(digest_str(lines.join(sep).as_str())[..]))
+}
+
+/// Whether the variable `name` can change what Cargo builds: `PATH`, and
+/// the `CARGO*` and `RUST*` ones, but not rustup's own bookkeeping, which
+/// differs between `cargo andlang` and `andlang cargo` without choosing
+/// anything.
+pub fn cargo_var(name: str) -> bool {
+    if name == "RUST_RECURSION_COUNT" || name == "RUSTUP_TOOLCHAIN_SOURCE" {
+        return false
+    }
+    name == "PATH" || name.starts_with("CARGO") || name.starts_with("RUST")
+}
+
+/// What the driver recorded after the last successful Cargo build of one
+/// kind: the digest of Cargo's inputs then, the local packages, and the
+/// executables.
+pub struct State {
+    pub inputs: String
+    pub roots: List[String]
+    pub built: List[Built]
+}
+
+/// A copy of `bs`.
+pub fn copy_built(bs: [Built]) -> List[Built] {
+    var out = List[Built].new()
+    for b in bs {
+        out.push(Built { name: b.name.clone(), path: b.path.clone(), stamp: b.stamp.clone() })
+    }
+    out
+}
+
+pub fn state_text(s: State) -> String {
+    var out = "inputs {s.inputs}\n".to_string()
+    for r in s.roots {
+        out.push_str("root {r}\n")
+    }
+    for b in s.built {
+        out.push_str("exe {b.name} {b.stamp} {b.path}\n")
+    }
+    out
+}
+
+pub fn read_state(text: str) -> State {
+    var s = State { inputs: String.new(), roots: List.new(), built: List.new() }
+    for line in text.lines() {
+        if line.starts_with("inputs ") {
+            s.inputs = line[7..line.len()].to_string()
+        } else if line.starts_with("root ") {
+            s.roots.push(line[5..line.len()].to_string())
+        } else if line.starts_with("exe ") {
+            const rest = line[4..line.len()]
+            match rest.find(" ") {
+                Some(at) => {
+                    const name = rest[0..at].to_string()
+                    const tail = rest[at + 1..rest.len()]
+                    match tail.find(" ") {
+                        Some(at2) => s.built.push(Built { name, path: tail[at2 + 1..tail.len()].to_string(), stamp: tail[0..at2].to_string() }),
+                        None => {},
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+    s
+}

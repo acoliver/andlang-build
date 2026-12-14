@@ -1,0 +1,287 @@
+// The dependency-graph fixtures of acoliver/andlang#24, as an executable
+// check: a diamond, one generic with 500 callers, two versions of a
+// package and an alias, two programs sharing some packages through one
+// store, and a lookup that fails and then succeeds. Each program's
+// output is checked, and so is the C the build compiled, read from the
+// store: each function must be defined once however many paths reach
+// it, and once per type a generic is used at. Edits must change what
+// they reach and leave the rest from the store. Exits 1 if an
+// expectation fails.
+//
+//   graphs TOOL
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set (scripts/graphs.sh does this).
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{remove_dir_all, remove_file}
+import sys.proc.{Command}
+import json.{Value, parse}
+
+struct Ctx {
+    tool: String
+    work: String
+    store: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+/// `text` with the first `from` replaced by `to`; `from` must be there.
+fn swap(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(i) => i,
+        None => panic("`{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap_or(String.new())
+}
+
+/// A package manifest: `deps` holds `alias = { path = "..." }` lines.
+fn manifest(name: str, version: str, deps: str) -> String {
+    "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2027\"\n\n[dependencies]\n{deps}"
+}
+
+/// What one build did and made.
+struct Built {
+    status: i32
+    stderr: String
+    output: String
+    /// The outcome of the emit-c and link actions.
+    emit: String
+    link: String
+    /// The C the build compiled, every unit together.
+    c: String
+}
+
+fn field(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// Builds and runs the program in `dir`, named `name`.
+fn build(c: Ctx, dir: str, name: str) -> Built {
+    const err = "{c.work}/build.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("build").arg(dir).env("ANDLANG_CACHE_DIR", c.store.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), output: String.new(), emit: "none".to_string(), link: "none".to_string(), c: String.new() }
+    if b.status != 0 {
+        return b
+    }
+    const out = "{c.work}/run.stdout"
+    const _ = Command.new("{dir}/target/andl/debug/{name}".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    b.output = read(out.as_str())
+    const trace = parse(read("{dir}/target/andl/debug/build.json".as_str()).as_str()).unwrap()
+    const steps = trace.get("steps").unwrap()
+    for s in steps.as_array().unwrap() {
+        const kind = field(s, "kind")
+        if kind.as_str() == "emit-c" {
+            b.emit = field(s, "outcome")
+            const outputs = s.get("outputs").unwrap()
+            for o in outputs.as_array().unwrap() {
+                if field(o, "name").as_str().ends_with(".c") {
+                    const blob = field(o, "blob")
+                    b.c.push_str(read("{c.store}/v1/blobs/{blob[0..2]}/{blob}".as_str()).as_str())
+                }
+            }
+        } else if kind.as_str() == "link" {
+            b.link = field(s, "outcome")
+        }
+    }
+    b
+}
+
+/// The C functions defined in `c` whose names contain `part`, one line
+/// each: a definition is a top-level line that opens a body. Only `.c`
+/// files are read, so declarations in `common.h` are not counted, and a
+/// program split into several units, whose functions are not `static`,
+/// is counted the same way.
+fn defined(c: str, part: str) -> List[String] {
+    var out = List[String].new()
+    for line in c.lines() {
+        if !line.starts_with(" ") && line.ends_with(") {{") && line.contains(part) {
+            out.push(line.to_string())
+        }
+    }
+    out
+}
+
+fn distinct(lines: [String]) -> usize {
+    var seen = List[String].new()
+    for l in lines {
+        var known = false
+        for s in seen {
+            if s == l {
+                known = true
+            }
+        }
+        if !known {
+            seen.push(l.clone())
+        }
+    }
+    seen.len()
+}
+
+const BASE: str = "pub fn largest_at[T: Ord](xs: [T]) -> usize {{\n    var best: usize = 0\n    var i: usize = 1\n    while i < xs.len() {{\n        if xs[i] > xs[best] {{\n            best = i\n        }}\n        i += 1\n    }}\n    best\n}}\n\npub fn base_tag() -> i32 {{\n    7\n}}\n"
+
+fn side(name: str, op: str) -> String {
+    "import base.{{largest_at, base_tag}}\n\npub fn {name}_max(xs: [i32]) -> i32 {{\n    xs[largest_at(xs)] {op} base_tag()\n}}\n"
+}
+
+const APP: str = "import left.{{left_max}}\nimport right.{{right_max}}\n\nfn main() {{\n    const xs = [3, 9, 4]\n    println(\"{{left_max(xs[..])}} {{right_max(xs[..])}}\")\n}}\n"
+
+/// A program with `n` functions calling `largest_at` on `i32` slices,
+/// and one calling it on `i64`.
+fn many_callers(n: usize) -> String {
+    var s = "import base.{{largest_at}}\n\n".to_string()
+    var k: usize = 0
+    while k < n {
+        s.push_str("fn caller_{k}(xs: [i32]) -> usize {{\n    largest_at(xs) + {k % 2}\n}}\n\n")
+        k += 1
+    }
+    s.push_str("fn wide(xs: [i64]) -> usize {{\n    largest_at(xs)\n}}\n\nfn main() {{\n    const xs = [4, 8, 1]\n    var total: usize = 0\n")
+    k = 0
+    while k < n {
+        s.push_str("    total += caller_{k}(xs[..])\n")
+        k += 1
+    }
+    s.push_str("    const ws: [i64; 2] = [5, 2]\n    println(\"{{total}} {{wide(ws[..])}}\")\n}}\n")
+    s
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 2 {
+        eprintln("usage: graphs TOOL")
+        process.exit(2)
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{tmp}/andlang-graphs-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone(), store: "{work}/store" }
+    var failed: u64 = 0
+
+    println("1. A diamond: app uses left and right, which both use base")
+    const g = "{work}/diamond"
+    write("{g}/base/andlang.toml".as_str(), manifest("base", "0.1.0", "").as_str())
+    write("{g}/base/src/lib.and".as_str(), BASE)
+    write("{g}/left/andlang.toml".as_str(), manifest("left", "0.1.0", "base = {{ path = \"../base\" }}\n").as_str())
+    write("{g}/left/src/lib.and".as_str(), side("left", "+").as_str())
+    write("{g}/right/andlang.toml".as_str(), manifest("right", "0.1.0", "base = {{ path = \"../base\" }}\n").as_str())
+    write("{g}/right/src/lib.and".as_str(), side("right", "-").as_str())
+    const app = "{g}/app"
+    write("{app}/andlang.toml".as_str(), manifest("app", "0.1.0", "left = {{ path = \"../left\" }}\nright = {{ path = \"../right\" }}\n").as_str())
+    write("{app}/src/main.and".as_str(), APP)
+    const d1 = build(c, app.as_str(), "app")
+    const tags = defined(d1.c.as_str(), "base_tag(")
+    const instances = defined(d1.c.as_str(), "largest_at")
+    expect(mut failed, d1.status == 0 && d1.output == "16 2\n", "it runs: 9 + 7 and 9 - 7 ({d1.output.as_str().trim()})")
+    expect(mut failed, tags.len() == 1 && instances.len() == 1, "base reached by two paths is compiled once: base_tag defined {tags.len()} times, largest_at[i32] {instances.len()}")
+    write("{g}/base/src/lib.and".as_str(), swap(BASE, "    7\n", "    8\n").as_str())
+    const d2 = build(c, app.as_str(), "app")
+    write("{g}/right/src/lib.and".as_str(), side("right", "*").as_str())
+    const d3 = build(c, app.as_str(), "app")
+    expect(mut failed, d2.output == "17 1\n" && d2.emit.as_str() == "built" && d3.output == "17 72\n" && d3.emit.as_str() == "built", "an edit to base changes both results, and an edit to right changes only right's; emit-c is whole-program, so both rebuild it ({d2.output.as_str().trim()}, {d3.output.as_str().trim()})")
+    write("{g}/base/src/lib.and".as_str(), BASE)
+    write("{g}/right/src/lib.and".as_str(), side("right", "-").as_str())
+    const d4 = build(c, app.as_str(), "app")
+    expect(mut failed, d4.output == "16 2\n" && d4.emit.as_str() == "hit" && d4.link.as_str() == "hit", "undoing both edits takes the first build from the store")
+
+    println("2. One generic, 500 callers")
+    const many = "{g}/many"
+    write("{many}/andlang.toml".as_str(), manifest("many", "0.1.0", "base = {{ path = \"../base\" }}\n").as_str())
+    write("{many}/src/main.and".as_str(), many_callers(500).as_str())
+    const m1 = build(c, many.as_str(), "many")
+    const generic = defined(m1.c.as_str(), "largest_at")
+    const callers = defined(m1.c.as_str(), "caller_")
+    // Each of the 500 adds largest_at, 1, and every other one 1 more.
+    expect(mut failed, m1.status == 0 && m1.output == "750 0\n", "500 callers and one at another type run ({m1.output.as_str().trim()})")
+    expect(mut failed, callers.len() == 500 && generic.len() == 2 && distinct(generic[..]) == 2, "largest_at is defined once per type it is used at, {generic.len()} in all, for 500 callers at one type and one at another")
+    write("{g}/base/src/lib.and".as_str(), swap(BASE, "if xs[i] > xs[best]", "if xs[i] < xs[best]").as_str())
+    const m2 = build(c, many.as_str(), "many")
+    write("{g}/base/src/lib.and".as_str(), BASE)
+    const m3 = build(c, many.as_str(), "many")
+    expect(mut failed, m2.output == "1250 1\n" && m2.emit.as_str() == "built" && m3.output == "750 0\n" && m3.emit.as_str() == "hit", "a change to the generic reaches every caller at both types, and undoing it is a hit ({m2.output.as_str().trim()})")
+
+    println("3. Two versions of a package, and an alias")
+    const tv = "{work}/versions"
+    var v: usize = 1
+    while v <= 2 {
+        write("{tv}/v{v}/codec/andlang.toml".as_str(), manifest("codec", "{v}.0.0".as_str(), "").as_str())
+        write("{tv}/v{v}/codec/src/lib.and".as_str(), "pub struct Token {{\n    pub n: i32\n}}\n\npub fn make(n: i32) -> Token {{\n    Token {{ n }}\n}}\n\npub fn show(t: Token) -> i32 {{\n    t.n * {v}\n}}\n".as_str())
+        v += 1
+    }
+    const two = "{tv}/two"
+    write("{two}/andlang.toml".as_str(), manifest("two", "0.1.0", "old = {{ path = \"../v1/codec\" }}\nnew = {{ path = \"../v2/codec\" }}\nsame = {{ path = \"../v2/codec\" }}\n").as_str())
+    const two_main = "import old\nimport new\nimport same\n\nfn main() {{\n    println(\"{{old.show(old.make(5))}} {{new.show(new.make(5))}} {{same.show(new.make(5))}}\")\n}}\n"
+    write("{two}/src/main.and".as_str(), two_main)
+    const t1 = build(c, two.as_str(), "two")
+    const shows = defined(t1.c.as_str(), "show(")
+    expect(mut failed, t1.status == 0 && t1.output == "5 10 10\n", "two versions under two aliases run side by side, and a third alias of one is that one ({t1.output.as_str().trim()})")
+    expect(mut failed, shows.len() == 2, "show is defined once per version, {shows.len()} in all, not once per alias")
+    write("{two}/src/main.and".as_str(), "import old\nimport new\n\nfn main() {{\n    println(\"{{new.show(old.make(5))}}\")\n}}\n")
+    const t2 = build(c, two.as_str(), "two")
+    write("{two}/src/main.and".as_str(), two_main)
+    expect(mut failed, t2.status != 0 && t2.stderr.as_str().contains("error[E0401]: mismatched types"), "a Token of one version is not a Token of the other")
+
+    println("4. Two programs sharing some packages through one store")
+    const tool = "{g}/tool"
+    write("{tool}/andlang.toml".as_str(), manifest("tool", "0.1.0", "base = {{ path = \"../base\" }}\n").as_str())
+    write("{tool}/src/main.and".as_str(), "import base.{{base_tag}}\n\nfn main() {{\n    println(\"tag {{base_tag()}}\")\n}}\n")
+    const r1 = build(c, tool.as_str(), "tool")
+    write("{g}/left/src/lib.and".as_str(), side("left", "*").as_str())
+    const r2 = build(c, app.as_str(), "app")
+    const r3 = build(c, tool.as_str(), "tool")
+    write("{g}/left/src/lib.and".as_str(), side("left", "+").as_str())
+    write("{g}/base/src/lib.and".as_str(), swap(BASE, "    7\n", "    3\n").as_str())
+    const r4 = build(c, tool.as_str(), "tool")
+    const r5 = build(c, app.as_str(), "app")
+    write("{g}/base/src/lib.and".as_str(), BASE)
+    expect(mut failed, r1.output == "tag 7\n" && r2.output == "63 2\n" && r2.emit.as_str() == "built" && r3.emit.as_str() == "hit" && r3.link.as_str() == "hit", "an edit to left, which only app uses, leaves tool's build in the store")
+    expect(mut failed, r4.output == "tag 3\n" && r4.emit.as_str() == "built" && r5.output == "12 6\n" && r5.emit.as_str() == "built", "an edit to base, which both use, reaches both ({r4.output.as_str().trim()}, {r5.output.as_str().trim()})")
+
+    println("5. A lookup that fails, then succeeds")
+    write("{tool}/src/main.and".as_str(), "import base.{{base_tag, base_name}}\nimport self.extra.{{suffix}}\n\nfn main() {{\n    println(\"{{base_name()}} {{base_tag()}}{{suffix()}}\")\n}}\n")
+    const n1 = build(c, tool.as_str(), "tool")
+    write("{g}/base/src/lib.and".as_str(), "{BASE}\npub fn base_name() -> str {{\n    \"base\"\n}}\n".as_str())
+    const n2 = build(c, tool.as_str(), "tool")
+    write("{tool}/src/extra.and".as_str(), "pub fn suffix() -> str {{\n    \"!\"\n}}\n")
+    const n3 = build(c, tool.as_str(), "tool")
+    remove_file("{tool}/src/extra.and".as_str()).unwrap()
+    const n4 = build(c, tool.as_str(), "tool")
+    expect(mut failed, n1.status != 0 && n2.status != 0 && n3.status == 0 && n3.output == "base 7!\n" && n4.status != 0, "a missing name, then a missing module, fail until each is added; the program then runs, and removing the module fails it again")
+    expect(mut failed, !n2.stderr.as_str().contains("base_name") && n2.stderr.as_str().contains("extra"), "once base_name exists, the error is about the module still missing")
+
+    const _ = remove_dir_all(work.as_str())
+    if failed == 0 {
+        println("\nall expectations met")
+    } else {
+        println("\n{failed} expectations failed")
+        process.exit(1)
+    }
+}

@@ -724,3 +724,75 @@ fn another_users_store_is_refused() {
     remove_dir_all(base.as_str()).unwrap()
     assert_eq(said, "the store at R belongs to user 12345, and this is user {effective_uid()}. Each user needs a store of their own, since anyone who can write to one chooses the programs the others run. Use a store of your own: the default, or one named with --cache-dir or ANDLANG_CACHE_DIR.")
 }
+
+@test
+fn blobs_kept_by_the_grace_period_or_a_view_are_named() {
+    const root = scratch("shortfall-young")
+    var st = Store.open(root.as_str()).unwrap()
+    // One result whose blob is new, so its eviction leaves the blob for
+    // the grace period; one whose blob a view links.
+    const _ = publish_blob(mut st, "young", 50000)
+    const viewed = publish_blob(mut st, "viewed", 40000)
+    hard_link(st.blob_path(viewed.as_str()).as_str(), "{root}/view".as_str()).unwrap()
+    var p = policy(1)
+    p.grace_ns = 3600 * 1_000_000_000
+    const r = collect(st, p, true, wall_ns()).unwrap()
+    assert(r.short_bytes > 0)
+    var names = List[String].new()
+    for h in r.holders {
+        names.push(h.what.clone())
+    }
+    // The young result is evicted on paper, its blob staying for the
+    // grace period; the viewed result frees nothing.
+    assert_eq(names.len(), 2)
+    assert(names[0].as_str().starts_with("1 blobs no result names, younger than the grace period of 3600s"))
+    assert(names[1].as_str().starts_with("1 results whose blobs are linked outside the store"))
+    // A real collection says the same about the young blob.
+    const r2 = collect(st, p, false, wall_ns()).unwrap()
+    assert(r2.short_bytes > 0)
+    var young = false
+    for h in r2.holders {
+        if h.what.as_str().starts_with("1 blobs no result names, younger than the grace period of 3600s") && h.bytes >= 50000 {
+            young = true
+        }
+    }
+    assert(young)
+    // With no grace period the young blob goes; the viewed one is still
+    // linked, and is named.
+    const r3 = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert(r3.short_bytes > 0 && !r3.holders.is_empty())
+    for h in r3.holders {
+        assert(!h.what.as_str().contains("younger than the grace period"))
+    }
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn bytes_written_are_counted_and_linked_inputs_are_not() {
+    const root = scratch("written")
+    var st = Store.open(root.as_str()).unwrap()
+    assert_eq(st.stored_bytes(), 0)
+    assert_eq(st.scratch_bytes(), 0)
+    // Stored: bytes put, a file copied in, and a result record.
+    const id = st.put_bytes(hello()[..]).unwrap()
+    assert_eq(st.stored_bytes(), 5)
+    const plain = "{root}/plain"
+    fs.write_file(plain.as_str(), "seven b").unwrap()
+    const (copied, size) = st.put_file(plain.as_str(), false).unwrap()
+    assert_eq(size, 7)
+    assert_eq(st.stored_bytes(), 12)
+    var outs = List[Output].new()
+    outs.push(Output { name: "out".to_string(), digest: copied.clone(), size: 7 })
+    st.publish(key("written").as_str(), Manifest { outputs: outs, created_ns: 0 }).unwrap()
+    assert(st.stored_bytes() > 12)
+    // Scratch: a file a tool wrote counts; an input linked in from the
+    // store does not.
+    const work = st.scratch_path(".work")
+    fs.create_dir_all("{work}/sub".as_str()).unwrap()
+    fs.write_file("{work}/sub/out.o".as_str(), "0123456789").unwrap()
+    hard_link(st.blob_path(id.as_str()).as_str(), "{work}/input".as_str()).unwrap()
+    st.discard(work.as_str())
+    assert_eq(st.scratch_bytes(), 10)
+    assert(metadata(work.as_str()).is_err())
+    remove_dir_all(root.as_str()).unwrap()
+}

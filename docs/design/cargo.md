@@ -108,7 +108,10 @@ Andlang edit.
 ## Reuse after reviewing host code
 
 For a single local Cargo provider, a developer or CI owner can approve reuse across
-Andlang edits and checkouts. This requires reviewing the build scripts,
+Andlang edits and checkouts. It is for a fixed Rust dependency graph:
+the digest covers the provider's own Rust sources, so any Rust edit in
+the provider expires the approval, and builds use ordinary policy until
+the new digest is reviewed. This requires reviewing the build scripts,
 proc macros and their transitive dependencies. Leave approval unset for
 code whose inputs you cannot account for. The default policy below then
 delegates freshness to Cargo.
@@ -142,7 +145,10 @@ covers package contents including Cargo.lock, the tracked Cargo settings
 and ancestor manifests, profile, requested features, keyed C tool environment
 and declared input names. A mismatch reports the new digest and uses ordinary policy.
 The archive key also covers the Rust toolchain identity, the contents of
-the declared files and hashes of the environment passed to Cargo. A data
+the declared files and hashes of the environment passed to Cargo. That
+environment includes `PATH` and `HOME`, since build scripts can search
+`PATH`, so two shells with different values do not share a reviewed
+result. A data
 edit therefore causes a miss under the same review. An Andlang-only edit
 can reuse the archive and native link arguments with zero Rust processes
 once that checkout's toolchain is known.
@@ -164,8 +170,10 @@ On a reviewed miss the driver starts with an empty Cargo target. This
 costs a full Rust build but prevents an old generated file from surviving
 a declared input change that Cargo missed. The store retains the archive
 and link metadata, then discards the temporary target. Concurrent callers
-share the existing per-key producer lock. A waiting caller checks inputs
-again before accepting the result.
+share the existing per-key producer lock. A stored result, whether found
+at once or after waiting for that lock, is the one for the inputs as they
+were hashed, as for every other action; an edit made since is seen by the
+next build.
 
 The driver rejects missing declared files, directory links, dangling
 links and dep-info paths outside the package, named inputs and fresh

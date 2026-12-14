@@ -1,0 +1,10 @@
+id: andlang.compare-to-true
+language: andlang
+severity: warning
+message: "`== true` restates the condition"
+note: A `bool` is already the condition; the comparison adds nothing.
+rule:
+  pattern:
+    context: 'fn __() { $X == true }'
+    selector: binary_expression
+fix: $X

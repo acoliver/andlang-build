@@ -1,0 +1,257 @@
+// Examples and integration tests (docs/design/targets.md): each file in
+// a package's `examples/` or `tests/` is built as a small package that
+// andlang-build writes under `target/andl/`, whose `src/main.and` links to
+// the file and whose dependencies are the package and its own.
+import std.fs
+import sys.fs.{metadata, symlink_metadata, read_dir, symlink_to, remove_dir_all}
+import toml.{parse, quote}
+import self.graph.{Graph}
+
+/// Whether `s` can name an example or test: `[a-z][a-z0-9_]*`.
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    var first = true
+    for b in s.bytes() {
+        const lower = b >= 0x61 && b <= 0x7a
+        const digit = b >= 0x30 && b <= 0x39
+        if first && !lower {
+            return false
+        }
+        if !(lower || digit || b == 0x5f) {
+            return false
+        }
+        first = false
+    }
+    true
+}
+
+/// The names of the programs in `dir/sub`, sorted: each `NAME.and`, and
+/// each directory `NAME/` holding a `main.and`. A name that cannot name a
+/// package is an error naming it, as is a directory without `main.and`
+/// and a name used both ways.
+pub fn targets_in(dir: str, sub: str) -> Result[List[String], String] {
+    const d = "{dir}/{sub}"
+    if metadata(d.as_str()).is_err() {
+        return Ok(List.new())
+    }
+    var names = match read_dir(d.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    var out = List[String].new()
+    for n in names {
+        const m = match metadata("{d}/{n}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        const stem = if m.is_dir() {
+            if metadata("{d}/{n}/main.and".as_str()).is_err() {
+                return Err("{d}/{n}/ has no main.and: a directory in {sub}/ is a program of several files, and main.and is its root module")
+            }
+            n.as_str()
+        } else if n.as_str().ends_with(".and") {
+            n[0..n.len() - 4]
+        } else {
+            continue
+        }
+        if !valid_name(stem) {
+            return Err("{d}/{n}: the name of a program in {sub}/ must be lowercase letters, digits and `_`, starting with a letter, since it names the program")
+        }
+        if has_name(out[..], stem) {
+            return Err("{d}/{stem}.and and {d}/{stem}/ are both programs named `{stem}`; keep one")
+        }
+        out.push(stem.to_string())
+    }
+    out.sort()
+    Ok(out)
+}
+
+fn has_name(names: [String], name: str) -> bool {
+    for n in names {
+        if n.as_str() == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `sub/name` of the package at `dir` is a directory program.
+pub fn is_directory(dir: str, sub: str, name: str) -> bool {
+    metadata("{dir}/{sub}/{name}/main.and".as_str()).is_ok()
+}
+
+/// The `.and` files under `dir`, as paths relative to it.
+pub fn files_of(dir: str, rel: str, mut out: List[String]) -> Result[(), String] {
+    const here = if rel.is_empty() { dir.to_string() } else { "{dir}/{rel}" }
+    const names = match read_dir(here.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for n in names {
+        const r = if rel.is_empty() { n.clone() } else { "{rel}/{n}" }
+        const m = match metadata("{dir}/{r}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            files_of(dir, r.as_str(), mut out)?
+        } else if n.as_str().ends_with(".and") {
+            out.push(take r)
+        }
+    }
+    Ok(())
+}
+
+/// The edition in the manifest of the package at `dir`.
+fn edition_of(dir: str) -> Result[String, String] {
+    const file = "{dir}/andlang.toml"
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+    }
+    const table = match v.get("package") {
+        Some(p) => p,
+        None => return Err("{file} has no [package] table"),
+    }
+    match table.get("edition") {
+        Some(e) => match e.as_str() {
+            Some(s) => Ok(s.to_string()),
+            None => Err("{file}: `package.edition` must be a string"),
+        },
+        None => Err("{file} has no `package.edition`"),
+    }
+}
+
+/// The manifest of the package that builds `sub/name.and` of the package
+/// whose graph is `g`.
+pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, is_library: bool) -> Result[String, String] {
+    ref root = g.packages[0]
+    var out = "[package]\nname = {quote(name)}\nversion = \"0.0.0\"\nedition = {quote(edition)}\n\n[dependencies]\n"
+    if is_library {
+        if root.name.as_str() == name {
+            return Err("{root.dir}/{sub}/{name}.and has the name of its package, `{name}`, which it imports; rename the file")
+        }
+        out.push_str("{root.name} = {{ path = {quote(root.dir.as_str())} }}\n")
+    }
+    for d in root.deps {
+        if d.alias.as_str() == name {
+            return Err("{root.dir}/{sub}/{name}.and has the name of the dependency `{name}`; rename the file")
+        }
+        out.push_str("{d.alias} = {{ path = {quote(g.packages[d.package].dir.as_str())} }}\n")
+    }
+    Ok(out)
+}
+
+/// Writes the manifest of the package that builds `sub/name` of the
+/// package at `dir`, whose graph is `g`, only if its bytes change, and
+/// returns the package's directory.
+fn prepare(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
+    const root = "{dir}/target/andl/{sub}/{name}"
+    match fs.create_dir_all(root.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {root}: {e}"),
+    }
+    const edition = edition_of(dir)?
+    const manifest = target_manifest(g, sub, name, edition.as_str(), is_library)?
+    write_if_changed("{root}/andlang.toml".as_str(), manifest.as_str())?
+    Ok(root)
+}
+
+fn write_if_changed(file: str, text: str) -> Result[(), String] {
+    const same = match fs.read_to_string(file) {
+        Ok(t) => t.as_str() == text,
+        Err(_) => false,
+    }
+    if same {
+        return Ok(())
+    }
+    match fs.write_file(file, text) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("write {file}: {e}"),
+    }
+}
+
+/// Writes the package that builds `sub/name.and` of the package at `dir`,
+/// whose graph is `g`, and returns its directory. Its `src/main.and`
+/// links to the file.
+pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
+    const root = prepare(dir, g, sub, name, is_library)?
+    const src = "{root}/src"
+    const src_is_link = match symlink_metadata(src.as_str()) {
+        Ok(m) => Some(m.is_symlink()),
+        Err(_) => None,
+    }
+    if is_directory(dir, sub, name) {
+        // `src` is a link to the program's directory. A directory left
+        // from when it was one file is removed; links are not followed.
+        if src_is_link == Some(false) {
+            match remove_dir_all(src.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("{e}"),
+            }
+        }
+        if src_is_link != Some(true) {
+            match symlink_to("../../../../{sub}/{name}".as_str(), src.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("{e}"),
+            }
+        }
+        return Ok(root)
+    }
+    if src_is_link == Some(true) {
+        match remove_dir_all(src.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    match fs.create_dir_all(src.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {src}: {e}"),
+    }
+    const link = "{src}/main.and"
+    if symlink_metadata(link.as_str()).is_err() {
+        match symlink_to("../../../../../{sub}/{name}.and".as_str(), link.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(root)
+}
+
+/// Writes a package under `target/andl/sub/name` of the package at `dir`
+/// whose `src/main.and` is `program`, and returns its directory.
+pub fn program_package(dir: str, g: Graph, sub: str, name: str, is_library: bool, program: str) -> Result[String, String] {
+    const root = prepare(dir, g, sub, name, is_library)?
+    match fs.create_dir_all("{root}/src".as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("create {root}/src: {e}"),
+    }
+    write_if_changed("{root}/src/main.and".as_str(), program)?
+    Ok(root)
+}
+
+/// `text` with every `from` replaced by `to`.
+pub fn replaced(text: str, from: str, to: str) -> String {
+    var out = String.new()
+    var rest = text
+    loop {
+        match rest.find(from) {
+            Some(at) => {
+                out.push_str(rest[0..at])
+                out.push_str(to)
+                rest = rest[at + from.len()..rest.len()]
+            },
+            None => {
+                out.push_str(rest)
+                return out
+            },
+        }
+    }
+}

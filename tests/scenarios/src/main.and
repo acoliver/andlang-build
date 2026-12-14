@@ -1,0 +1,491 @@
+// The measurement protocol of acoliver/andlang#24 on one real workload:
+// andlang-build's own source, seven packages and about 20,000 lines. Each
+// scenario the issue names is run RUNS times. A run's wall time, the CPU
+// time and peak resident memory of the whole build (andlang-build and every
+// process it waited for), the actions it ran and took from the store,
+// their phase times and queue time, the bytes the build wrote (its
+// record's bytes_written: scratch, copies into the store, views), and the
+// physical bytes of the store
+// and views are printed as a Markdown table. The machine, pins and load
+// are printed by scripts/scenarios.sh. Exits 1 if a build fails or its
+// program does not start.
+//
+//   scenarios TOOL ROOT [RUNS]
+//
+// TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
+// ANDLANG_RUNTIME_DIR set. ROOT is the repository the workload is copied
+// from. RUNS defaults to 5.
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{symlink_metadata, read_dir, remove_dir_all, rename_file}
+import sys.proc.{Command}
+import sys.time.{Instant}
+import sys.os.{load_average, Error}
+import json.{Value, parse}
+
+const PACKAGES: [str; 6] = ["build", "store", "sys", "json", "toml", "sha256"]
+
+struct Ctx {
+    tool: String
+    work: String
+}
+
+/// One measured command.
+struct Run {
+    wall_ns: u64
+    cpu_ns: u64
+    max_rss: u64
+    built: u64
+    hits: u64
+    emit_ns: u64
+    cc_ns: u64
+    link_ns: u64
+    queue_ns: u64
+    /// C units compiled rather than taken from the store.
+    cc_built: u64
+    /// Bytes the build wrote: scratch, copies into the store and views.
+    written: u64
+}
+
+fn number(s: str) -> u64? {
+    if s.is_empty() {
+        return None
+    }
+    var n: u64 = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        n = n * 10 + (b - 0x30) as u64
+    }
+    Some(n)
+}
+
+/// A load average with two decimals, or `unknown`.
+fn load_text(l: Result[f64, Error]) -> String {
+    match l {
+        Ok(x) => {
+            const h = (x * 100.0) as! u64
+            "{h / 100}.{h % 100:02}"
+        },
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap_or(String.new())
+}
+
+fn write(file: str, text: str) {
+    fs.write_file(file, text).unwrap()
+}
+
+/// `text` with the first `from` replaced by `to`; `from` must be there.
+fn swap(text: str, from: str, to: str) -> String {
+    const at = match text.find(from) {
+        Some(i) => i,
+        None => panic("`{from}` is not in the text"),
+    }
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
+fn sh(args: [str]) {
+    var cmd = Command.new(args[0])
+    var k: usize = 1
+    while k < args.len() {
+        cmd = cmd.arg(args[k])
+        k += 1
+    }
+    const e = cmd.stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    if !e.success() {
+        panic("{args[0]} {args[1]} failed: {e}")
+    }
+}
+
+/// Copies the workload from `root` to `to`, without build products.
+fn copy_workload(root: str, to: str) {
+    fs.create_dir_all("{to}/cmd".as_str()).unwrap()
+    fs.create_dir_all("{to}/pkgs".as_str()).unwrap()
+    sh(["cp", "-R", "{root}/cmd/andlang-build".as_str(), "{to}/cmd/".as_str()][..])
+    const _ = remove_dir_all("{to}/cmd/andlang-build/target".as_str())
+    for p in PACKAGES {
+        sh(["cp", "-R", "{root}/pkgs/{p}".as_str(), "{to}/pkgs/".as_str()][..])
+        const _ = remove_dir_all("{to}/pkgs/{p}/target".as_str())
+        const _ = remove_dir_all("{to}/pkgs/{p}/test/target".as_str())
+    }
+}
+
+fn field_u64(v: Value, key: str) -> u64 {
+    match v.get(key) {
+        Some(n) => n.as_i64().unwrap_or(0) as! u64,
+        None => 0,
+    }
+}
+
+fn field(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(s) => s.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+}
+
+/// Runs the tool with `args` in `dir` against `store`, and reads the
+/// record the build wrote under `record`. Exits 1 if it fails.
+fn measure(c: Ctx, args: [str], dir: str, store: str, record: str) -> Run {
+    const out = "{c.work}/tool.stdout"
+    const err = "{c.work}/tool.stderr"
+    var cmd = Command.new(c.tool.as_str())
+    var i: usize = 0
+    while i < args.len() {
+        cmd = cmd.arg(args[i])
+        i += 1
+    }
+    const start = Instant.now()
+    const e = cmd.current_dir(dir).env("ANDLANG_CACHE_DIR", store).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
+    const wall = start.elapsed_ns()
+    if !e.success() {
+        eprintln("scenarios: andlang-build {args[0]} in {dir} ended with {e}:\n{read(out.as_str())}{read(err.as_str())}")
+        process.exit(1)
+    }
+    var r = Run { wall_ns: wall, cpu_ns: e.user_ns + e.system_ns, max_rss: e.max_rss_bytes, built: 0, hits: 0, emit_ns: 0, cc_ns: 0, link_ns: 0, queue_ns: 0, cc_built: 0, written: 0 }
+    const trace = match parse(read(record).as_str()) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln("scenarios: no build record at {record}")
+            process.exit(1)
+        },
+    }
+    const bw = trace.get("bytes_written").unwrap()
+    r.written = field_u64(bw, "scratch") + field_u64(bw, "store") + field_u64(bw, "views")
+    const steps = trace.get("steps").unwrap()
+    var cc_begin: u64 = 0
+    var cc_end: u64 = 0
+    for s in steps.as_array().unwrap() {
+        const kind = field(s, "kind")
+        const begin = field_u64(s, "begin_ns")
+        const end = field_u64(s, "end_ns")
+        const asked = field_u64(s, "asked_ns")
+        if field(s, "outcome").as_str() == "built" {
+            r.built += 1
+            if kind.as_str() == "cc-compile" {
+                r.cc_built += 1
+            }
+        } else {
+            r.hits += 1
+        }
+        if begin > asked {
+            r.queue_ns += begin - asked
+        }
+        if kind.as_str() == "emit-c" {
+            r.emit_ns += end - begin
+        } else if kind.as_str() == "link" {
+            r.link_ns += end - begin
+        } else if kind.as_str() == "cc-compile" {
+            if cc_begin == 0 || begin < cc_begin {
+                cc_begin = begin
+            }
+            if end > cc_end {
+                cc_end = end
+            }
+        }
+    }
+    r.cc_ns = cc_end - cc_begin
+    r
+}
+
+/// An edit's build must compile some C: one that compiles to the same C
+/// as before measures nothing an edit costs.
+fn changed(take r: Run, what: str) -> Run {
+    if r.cc_built == 0 {
+        eprintln("scenarios: the {what} compiled to the same C as before, so it measures no edit; it must change code the program reaches")
+        process.exit(1)
+    }
+    r
+}
+
+/// The program a build of the workload made must start: run without
+/// arguments, andlang-build prints its usage and exits 2.
+fn check_usable(c: Ctx, exe: str) {
+    const out = "{c.work}/exe.stderr"
+    const e = Command.new(exe).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(out.as_str()).status().unwrap()
+    if e.code != Some(2) || !read(out.as_str()).contains("usage: andlang-build") {
+        eprintln("scenarios: {exe} did not start: {e}")
+        process.exit(1)
+    }
+}
+
+/// Allocated bytes under `dirs`, each file counted once however many
+/// links it has.
+fn physical(dirs: [String]) -> u64 {
+    var seen = Set[String].new()
+    var total: u64 = 0
+    for d in dirs {
+        walk(d.as_str(), mut seen, mut total)
+    }
+    total
+}
+
+fn walk(p: str, mut seen: Set[String], mut total: u64) {
+    const m = match symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return,
+    }
+    if seen.insert("{m.dev}:{m.ino}") {
+        total += m.blocks * 512
+    }
+    if m.is_dir() {
+        for name in read_dir(p).unwrap() {
+            walk("{p}/{name}".as_str(), mut seen, mut total)
+        }
+    }
+}
+
+fn median(xs: [u64]) -> u64 {
+    var v = List[u64].new()
+    var i: usize = 0
+    while i < xs.len() {
+        v.push(xs[i])
+        i += 1
+    }
+    v.sort()
+    v[v.len() / 2]
+}
+
+fn ms(ns: u64) -> String {
+    const h = ns / 10_000
+    "{h / 100}.{h % 100:02}"
+}
+
+fn mb(bytes: u64) -> String {
+    const t = bytes * 10 / (1024 * 1024)
+    "{t / 10}.{t % 10}"
+}
+
+/// One table row: the medians of `runs`, the range of their wall times,
+/// and what the last one ran.
+fn row(name: str, runs: [Run], bytes: u64) {
+    var wall = List[u64].new()
+    var cpu = List[u64].new()
+    var emit = List[u64].new()
+    var cc = List[u64].new()
+    var link = List[u64].new()
+    var queue = List[u64].new()
+    var written = List[u64].new()
+    var rss: u64 = 0
+    for r in runs {
+        wall.push(r.wall_ns)
+        cpu.push(r.cpu_ns)
+        emit.push(r.emit_ns)
+        cc.push(r.cc_ns)
+        link.push(r.link_ns)
+        queue.push(r.queue_ns)
+        written.push(r.written)
+        if r.max_rss > rss {
+            rss = r.max_rss
+        }
+    }
+    wall.sort()
+    ref last = runs[runs.len() - 1]
+    println("| {name} | {ms(median(wall[..]))} | {ms(wall[0])} to {ms(wall[wall.len() - 1])} | {ms(median(cpu[..]))} | {mb(rss)} | {last.built} / {last.hits} | {ms(median(emit[..]))} | {ms(median(cc[..]))} | {ms(median(link[..]))} | {ms(median(queue[..]))} | {mb(median(written[..]))} | {mb(bytes)} |")
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() < 3 || args.len() > 4 {
+        eprintln("usage: scenarios TOOL ROOT [RUNS]")
+        process.exit(2)
+    }
+    const runs: u64 = if args.len() == 4 {
+        match number(args[3].as_str()) {
+            Some(n) => n,
+            None => {
+                eprintln("scenarios: RUNS must be a number")
+                process.exit(2)
+            },
+        }
+    } else { 5 }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{tmp}/andlang-scenarios-{process.id()}"
+    const _ = remove_dir_all(work.as_str())
+    fs.create_dir_all(work.as_str()).unwrap()
+    const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    const root = args[2].clone()
+    const src = "{work}/src"
+    copy_workload(root.as_str(), src.as_str())
+    const app = "{src}/cmd/andlang-build"
+    const debug_record = "{app}/target/andl/debug/build.json"
+    const exe = "{app}/target/andl/debug/andlang_build"
+    const store = "{work}/store"
+    var peak: u64 = 0
+    const load_before = load_average()
+
+    println("| Scenario | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB | Last run: built / from store | emit-c ms | cc-compile ms | link ms | Queue ms, summed over actions | MB written, median | Store and views MB after |")
+    println("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+
+    // Cold, as clean CI is: an empty store and no build products. The
+    // last one's store is the store the later scenarios use.
+    var cold = List[Run].new()
+    var k: u64 = 0
+    while k < runs {
+        const s = "{work}/cold-{k}"
+        const _ = remove_dir_all("{app}/target".as_str())
+        cold.push(measure(c, ["build"][..], app.as_str(), s.as_str(), debug_record.as_str()))
+        check_usable(c, exe.as_str())
+        if k + 1 < runs {
+            remove_dir_all(s.as_str()).unwrap()
+        } else {
+            rename_file(s.as_str(), store.as_str()).unwrap()
+        }
+        k += 1
+    }
+    var dirs = List[String].new()
+    dirs.push(store.clone())
+    dirs.push(src.clone())
+    var bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("cold (clean CI)", cold[..], bytes)
+
+    var warm = List[Run].new()
+    k = 0
+    while k < runs {
+        warm.push(measure(c, ["build"][..], app.as_str(), store.as_str(), debug_record.as_str()))
+        k += 1
+    }
+    check_usable(c, exe.as_str())
+    row("warm no-op", warm[..], physical(dirs[..]))
+
+    // Restored CI: a fresh checkout in another directory, with a copy of
+    // the store a previous job saved.
+    var restored = List[Run].new()
+    k = 0
+    while k < runs {
+        const there = "{work}/restored-{k}"
+        copy_workload(root.as_str(), "{there}/src".as_str())
+        sh(["cp", "-R", store.as_str(), "{there}/store".as_str()][..])
+        const there_app = "{there}/src/cmd/andlang-build"
+        restored.push(measure(c, ["build"][..], there_app.as_str(), "{there}/store".as_str(), "{there_app}/target/andl/debug/build.json".as_str()))
+        check_usable(c, "{there_app}/target/andl/debug/andlang_build".as_str())
+        remove_dir_all(there.as_str()).unwrap()
+        k += 1
+    }
+    row("restored CI", restored[..], physical(dirs[..]))
+
+    // Edits. Each run makes a different edit, so none is a store hit, and
+    // the file is restored afterwards.
+    const toml_lib = "{src}/pkgs/toml/src/lib.and"
+    const toml_good = read(toml_lib.as_str())
+    var private_edit = List[Run].new()
+    k = 0
+    while k < runs {
+        write(toml_lib.as_str(), swap(toml_good.as_str(), "            out.push('.')\n", "            out.push('.')\n            if out.len() == {100 + k} {{\n                eprintln(\"probe\")\n            }}\n").as_str())
+        private_edit.push(changed(measure(c, ["build"][..], app.as_str(), store.as_str(), debug_record.as_str()), "private edit"))
+        k += 1
+    }
+    write(toml_lib.as_str(), toml_good.as_str())
+    check_usable(c, exe.as_str())
+    bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("private body edit in a dependency (`toml`)", private_edit[..], bytes)
+
+    const main_src = "{app}/src/main.and"
+    const main_good = read(main_src.as_str())
+    var caller_edit = List[Run].new()
+    k = 0
+    while k < runs {
+        write(main_src.as_str(), swap(main_good.as_str(), "    const ms = ns / 1_000_000\n", "    const ms = ns / 1_000_000\n    if ms == {200 + k} {{\n        eprintln(\"probe\")\n    }}\n").as_str())
+        caller_edit.push(changed(measure(c, ["build"][..], app.as_str(), store.as_str(), debug_record.as_str()), "program edit"))
+        k += 1
+    }
+    write(main_src.as_str(), main_good.as_str())
+    check_usable(c, exe.as_str())
+    bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("body edit in the program", caller_edit[..], bytes)
+
+    const json_lib = "{src}/pkgs/json/src/lib.and"
+    const json_good = read(json_lib.as_str())
+    var public_edit = List[Run].new()
+    k = 0
+    while k < runs {
+        // A new public function of `json`, which the program calls.
+        write(json_lib.as_str(), "{json_good}\n/// Added by the measurement.\npub fn probe_{300 + k}() -> u64 {{\n    {300 + k}\n}}\n".as_str())
+        write(main_src.as_str(), swap(swap(main_good.as_str(), "import toml.{{", "import json.{{probe_{300 + k}}}\nimport toml.{{").as_str(), "    const ms = ns / 1_000_000\n", "    const ms = ns / 1_000_000\n    if ms == probe_{300 + k}() {{\n        eprintln(\"probe\")\n    }}\n").as_str())
+        public_edit.push(changed(measure(c, ["build"][..], app.as_str(), store.as_str(), debug_record.as_str()), "public interface edit"))
+        k += 1
+    }
+    write(json_lib.as_str(), json_good.as_str())
+    write(main_src.as_str(), main_good.as_str())
+    check_usable(c, exe.as_str())
+    bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("public interface edit in a dependency (`json`)", public_edit[..], bytes)
+
+    // A path dependency is updated by changing its manifest.
+    const sha_manifest = "{src}/pkgs/sha256/andlang.toml"
+    const sha_good = read(sha_manifest.as_str())
+    const sha_lib = "{src}/pkgs/sha256/src/lib.and"
+    const sha_lib_good = read(sha_lib.as_str())
+    var update = List[Run].new()
+    k = 0
+    while k < runs {
+        // A new version of `sha256`, whose code changed.
+        write(sha_manifest.as_str(), swap(sha_good.as_str(), "version = \"0.1.0\"", "version = \"0.1.{400 + k}\"").as_str())
+        write(sha_lib.as_str(), swap(sha_lib_good.as_str(), "    for b in bytes {{\n", "    for b in bytes {{\n        if out.len() == {400 + k} {{\n            eprintln(\"probe\")\n        }}\n").as_str())
+        update.push(changed(measure(c, ["build"][..], app.as_str(), store.as_str(), debug_record.as_str()), "dependency update"))
+        k += 1
+    }
+    write(sha_manifest.as_str(), sha_good.as_str())
+    write(sha_lib.as_str(), sha_lib_good.as_str())
+    check_usable(c, exe.as_str())
+    bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("dependency update (`sha256` version)", update[..], bytes)
+
+    // Tests: `json`'s test package after an edit to `json`, built and run.
+    const json_test = "{src}/pkgs/json/test"
+    var tests = List[Run].new()
+    k = 0
+    while k < runs {
+        write(json_lib.as_str(), swap(json_good.as_str(), "pub fn parse(text: str) -> Result[Value, ParseError] {{\n", "pub fn parse(text: str) -> Result[Value, ParseError] {{\n    if text.len() == {500 + k} {{\n        eprintln(\"probe\")\n    }}\n").as_str())
+        tests.push(changed(measure(c, ["test"][..], json_test.as_str(), store.as_str(), "{json_test}/target/andl/debug-test/build.json".as_str()), "edit before the tests"))
+        k += 1
+    }
+    write(json_lib.as_str(), json_good.as_str())
+    bytes = physical(dirs[..])
+    if bytes > peak { peak = bytes }
+    row("body edit in `json`, then its tests", tests[..], bytes)
+
+    // Release: the first release build, into a store holding only debug
+    // results, as a release job after a debug one.
+    var release = List[Run].new()
+    k = 0
+    while k < runs {
+        const s = "{work}/release-{k}"
+        sh(["cp", "-R", store.as_str(), s.as_str()][..])
+        const _ = remove_dir_all("{app}/target/andl/release".as_str())
+        release.push(measure(c, ["build", "--release"][..], app.as_str(), s.as_str(), "{app}/target/andl/release/build.json".as_str()))
+        check_usable(c, "{app}/target/andl/release/andlang_build".as_str())
+        dirs.push(s.clone())
+        bytes = physical(dirs[..])
+        if bytes > peak { peak = bytes }
+        const _ = dirs.pop()
+        remove_dir_all(s.as_str()).unwrap()
+        k += 1
+    }
+    row("release, first in a debug store", release[..], bytes)
+
+    const before_gc = physical(dirs[..])
+    const gc = Command.new(c.tool.as_str()).arg("cache").arg("gc").arg("--grace-seconds").arg("0").env("ANDLANG_CACHE_DIR", store.as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    const after_gc = physical(dirs[..])
+    const load_after = load_average()
+    println("")
+    println("Runs per scenario: {runs}. Peak physical bytes of store and views: {mb(peak)} MB. Before `cache gc --grace-seconds 0`: {mb(before_gc)} MB; after ({gc}): {mb(after_gc)} MB.")
+    println("Load average: {load_text(load_before)} before, {load_text(load_after)} after.")
+    remove_dir_all(work.as_str()).unwrap()
+}

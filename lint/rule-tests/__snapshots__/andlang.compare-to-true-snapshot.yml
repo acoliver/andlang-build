@@ -1,0 +1,26 @@
+id: andlang.compare-to-true
+snapshots:
+  'fn f(a: bool) -> bool { a == true }':
+    fixed: 'fn f(a: bool) -> bool { a }'
+    labels:
+    - source: a == true
+      style: primary
+      start: 24
+      end: 33
+  ? |-
+    fn f(a: bool) {
+        if a == true {
+            g()
+        }
+    }
+  : fixed: |-
+      fn f(a: bool) {
+          if a {
+              g()
+          }
+      }
+    labels:
+    - source: a == true
+      style: primary
+      start: 23
+      end: 32

@@ -16,9 +16,10 @@
 import std.env
 import std.fs
 import std.process
-import sys.fs.{metadata, read_dir, remove_dir_all, remove_file, set_permissions, symlink_to}
+import sys.fs.{metadata, read_dir, read_bytes, remove_dir_all, remove_file, set_permissions, symlink_to}
 import sys.proc.{Command, Child}
-import sys.time.{sleep_ns}
+import sys.time.{sleep_ns, wall_ns}
+import sha256.{digest, hex}
 import json.{Value, parse}
 
 struct Ctx {
@@ -437,6 +438,79 @@ const MANY: usize = 20
 
 const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
 const ALL_HIT: str = "emit-c=hit cargo=hit cc-compile=hit link=hit"
+
+/// What a command printed and how it ended.
+struct Ran {
+    ok: bool
+    out: String
+    err: String
+}
+
+/// Runs `program` with `args` in `dir`, with `vars` added to the
+/// environment, PATH set to the logging one.
+fn ran(c: Ctx, dir: str, program: str, args: [str], vars: [(String, String)]) -> Ran {
+    const out = "{c.work}/ran.out"
+    const err = "{c.work}/ran.err"
+    var cmd = Command.new(program).current_dir(dir).env("PATH", c.path.as_str())
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    for v in vars {
+        cmd = cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    const e = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
+    Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()) }
+}
+
+/// The directory holding `p`.
+fn parent_of(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    if cut == 0 { ".".to_string() } else { p[0..cut].to_string() }
+}
+
+/// Line `n` of `text`, counting from 0, or empty.
+fn line_of(text: str, n: usize) -> String {
+    var k: usize = 0
+    for line in text.lines() {
+        if k == n {
+            return line.to_string()
+        }
+        k += 1
+    }
+    String.new()
+}
+
+/// The words of `s`, split at single spaces.
+fn words_of(s: str) -> List[String] {
+    var out = List[String].new()
+    for w in s.split(" ") {
+        out.push(w.to_string())
+    }
+    out
+}
+
+/// Every file under `dir`, with its contents, in name order.
+fn tree_text(dir: str, prefix: str) -> String {
+    var names = read_dir(dir).unwrap()
+    names.sort()
+    var out = String.new()
+    for n in names {
+        const path = "{dir}/{n}"
+        if metadata(path.as_str()).unwrap().is_dir() {
+            out.push_str(tree_text(path.as_str(), "{prefix}{n}/".as_str()).as_str())
+        } else {
+            out.push_str("== {prefix}{n}\n{read(path.as_str())}")
+        }
+    }
+    out
+}
 
 fn main() {
     const args = env.args()
@@ -1164,75 +1238,625 @@ fn main() {
     const after = build(c, dirs[0].as_str(), many_store.as_str())
     expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())
 
-    println("15. A proc macro reads a tracked file outside the Rust package")
-    const app = "{work}/macro-app"
-    copy_tree("{args[2]}/app".as_str(), app.as_str())
-    const glue = "{app}/rust/glue"
+    println("15. An Andlang library exported as a Cargo crate (package --for cargo)")
+    const xd = "{work}/export"
+    const ex = "{xd}/calc"
+    fs.create_dir_all(xd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-fixture".as_str(), ex.as_str())
+    var tool_env = List[(String, String)].new()
+    tool_env.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
+    const x1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", ex.as_str()][..], tool_env[..])
+    const crate_dir = "{ex}/target/andl/package/cargo/calc-0.3.0"
+    expect(mut failed, x1.ok && x1.err.as_str().contains("crate calc 0.3.0, 4 functions projected, 1 not") && x1.err.as_str().contains("verified   calc: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents"), "the crate is made, and Cargo packages it, builds, tests and documents the packaged copy offline")
+    const made = tree_text(crate_dir.as_str(), "")
+    var names = List[String].new()
+    for line in made.as_str().lines() {
+        if line.starts_with("== ") {
+            names.push(line[3..line.len()].to_string())
+        }
+    }
+    const sep = " "
+    expect(mut failed, names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang-interface.json build.rs src/lib.rs", "it holds the manifest, license, README, Andlang sources, interface, build shim and façade, and nothing else: {names.join(sep)}")
+    const lib_rs = read("{crate_dir}/src/lib.rs".as_str())
+    expect(mut failed, lib_rs.as_str().contains("/// Adds two numbers.\n///\n/// Wraps on overflow, as Andlang's `+` panics instead.\npub fn add(a: i32, b: i32) -> i32 {{") && lib_rs.as_str().contains("pub fn positive(r#box: i64) -> bool {{") && lib_rs.as_str().contains("pub fn upper(c: char) -> char {{\n    // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.\n    let code = unsafe {{ sys::calc_upper(c as u32) }};\n    char::from_u32(code).expect(") && lib_rs.as_str().contains("pub fn calc_upper(c: u32) -> u32;") && !lib_rs.as_str().contains("calc_first(") && lib_rs.as_str().contains("include!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));"), "the façade has a safe function per scalar export, with its doc comment and a raw identifier for a Rust keyword, takes and returns a `char` as Rust's own type over its `u32` code, leaves out the export with a `char` behind a pointer, and includes the library's identity")
+    const readme = read("{crate_dir}/README.md".as_str())
+    const iface = read("{crate_dir}/andlang-interface.json".as_str())
+    expect(mut failed, readme.as_str().contains("- `first` (`calc_first`): a parameter has a `char` behind a pointer or in a function type; a `char` is projected only when passed by value.") && parse(iface.as_str()).is_ok() && iface.as_str().contains("\"skipped\":[{{\"c_name\":\"calc_first\"") && iface.as_str().contains("{{\"name\":\"c\",\"type\":\"u32\",\"role\":\"char\"}}],\"returns\":\"u32\",\"returns_role\":\"char\""), "what is not projected is reported, with why, in the README and the interface")
+    expect(mut failed, !made.as_str().contains(work.as_str()) && !made.as_str().contains("/Users/") && !made.as_str().contains("/home/"), "no file names a path on this machine")
+    const x2 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    expect(mut failed, x2.ok && tree_text(crate_dir.as_str(), "") == made, "made again, it is the same bytes")
+    // A consumer elsewhere, with its own empty Cargo home and incremental
+    // compilation on, through the toolchain the build script finds.
+    const consumer = "{xd}/consumer"
+    fs.create_dir_all("{consumer}/src".as_str()).unwrap()
+    fs.create_dir_all("{xd}/cargo-home".as_str()).unwrap()
+    write("{consumer}/Cargo.toml".as_str(), "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ path = \"{crate_dir}\" }}\n".as_str())
+    write("{consumer}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}} scale {{}} positive {{}} upper {{}}{{}}{{}}\", calc::add(2, 3), calc::scale(1.5, 2.0), calc::positive(-1), calc::upper('q'), calc::upper('\\u{{e9}}'), calc::upper('\\u{{1F600}}'));\n}}\n")
+    var cenv = List[(String, String)].new()
+    cenv.push(("CARGO_HOME".to_string(), "{xd}/cargo-home"))
+    cenv.push(("CARGO_INCREMENTAL".to_string(), "1".to_string()))
+    cenv.push(("ANDLANG".to_string(), c.tool.clone()))
+    cenv.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
+    const r1 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, r1.ok && r1.out == "add 5 scale 3 positive false upper Qé😀\n", "a Rust program outside the repository calls the exports through plain cargo run ({r1.out.as_str().trim()})")
+    // An edit to the Andlang library reaches the program.
+    edit("{ex}/src/lib.and".as_str(), "    a.wrapping_add(b)\n", "    a.wrapping_add(b).wrapping_add(100)\n")
+    const x3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    const r2 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, x3.ok && r2.ok && r2.out == "add 105 scale 3 positive false upper Qé😀\n", "after an edit to the Andlang source and making the crate again, the next cargo run shows the new behavior, with incremental compilation on ({r2.out.as_str().trim()})")
+    // An edit to the consumer alone leaves the library as it was built.
+    edit("{consumer}/src/main.rs".as_str(), "add {{}} scale", "sum {{}} scale")
+    const r3 = ran(c, consumer.as_str(), "cargo", ["build", "-v", "--offline"][..], cenv[..])
+    const r4 = ran(c, consumer.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, r3.ok && r3.err.as_str().contains("Fresh calc v0.3.0") && r4.out == "sum 105 scale 3 positive false upper Qé😀\n", "a consumer-only edit rebuilds the consumer and not the library")
+    // No toolchain, and the wrong one.
+    var missing = List[(String, String)].new()
+    for v in cenv {
+        missing.push(if v.0.as_str() == "ANDLANG" { ("ANDLANG".to_string(), "{xd}/no-such-andlang") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const r5 = ran(c, consumer.as_str(), "cargo", ["build", "--offline"][..], missing[..])
+    expect(mut failed, !r5.ok && r5.err.as_str().contains("this crate is built from Andlang sources by the Andlang toolchain, and `{xd}/no-such-andlang` could not be run".as_str()) && r5.err.as_str().contains("Install the toolchain (see README.md), or set ANDLANG to its `andlang`"), "without the toolchain, the build says what is missing and how to supply it")
+    const other = "{xd}/other-compiler"
+    const real_compiler = env.get("ANDLANG_COMPILER").unwrap()
+    const _ = ran(c, xd.as_str(), "/bin/cp", [real_compiler.as_str(), other.as_str()][..], [][..])
+    write("{other}.rev".as_str(), "0000000000000000000000000000000000000000\n")
+    var mismatched = List[(String, String)].new()
+    for v in cenv {
+        mismatched.push((v.0.clone(), v.1.clone()))
+    }
+    mismatched.push(("ANDLANG_COMPILER".to_string(), other.clone()))
+    const r6 = ran(c, consumer.as_str(), "cargo", ["build", "--offline"][..], mismatched[..])
+    expect(mut failed, !r6.ok && r6.err.as_str().contains("the crate calc was made for the Andlang compiler ") && r6.err.as_str().contains("and the installed toolchain has 0000000000000000000000000000000000000000"), "with a toolchain of another compiler revision, the build names both revisions")
+    // What is refused.
+    const x4 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", plain.as_str()][..], tool_env[..])
+    expect(mut failed, !x4.ok && x4.err.as_str().contains("is not a library (it has no src/lib.and)"), "a program is refused: only a library is exported")
+    write("{ex}/src/main.and".as_str(), "fn main() {{\n}}\n")
+    const x5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex.as_str()][..], tool_env[..])
+    expect(mut failed, !x5.ok && x5.err.as_str().contains("has both src/lib.and and src/main.and"), "a package with both a library and a program root is refused, saying why")
+    remove_file("{ex}/src/main.and".as_str()).unwrap()
+
+    println("15c. The crate's archive is shared through the build store")
+    // What the shim did in the last build: "built KEY" or "hit KEY". Found
+    // with `find`, since Cargo versions lay out build directories differently.
+    const shim_said = "cat \"$(ls -t $(find target -name andlang-build.txt) | head -1)\""
+    const s1 = ran(c, consumer.as_str(), "/bin/sh", ["-c", shim_said][..], [][..])
+    const second = "{xd}/second-consumer"
+    fs.create_dir_all("{second}/src".as_str()).unwrap()
+    fs.create_dir_all("{xd}/second-home".as_str()).unwrap()
+    write("{second}/Cargo.toml".as_str(), "[package]\nname = \"second\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ path = \"{crate_dir}\" }}\n".as_str())
+    write("{second}/src/main.rs".as_str(), "fn main() {{\n    println!(\"second {{}} {{}}\", calc::add(2, 3), calc::ANDLANG_LIBRARY_DIGEST);\n}}\n")
+    var senv = List[(String, String)].new()
+    for v in cenv {
+        senv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), "{xd}/second-home") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const s2 = ran(c, second.as_str(), "cargo", ["run", "-q", "--offline"][..], senv[..])
+    const s3 = ran(c, second.as_str(), "/bin/sh", ["-c", shim_said][..], [][..])
+    const first_key = if s1.out.as_str().starts_with("built ") { s1.out.as_str()[6..s1.out.len()].trim().to_string() } else { String.new() }
+    expect(mut failed, s1.ok && !first_key.is_empty() && s2.ok && s2.out.as_str().starts_with("second 105 ") && s3.out.as_str().trim() == "hit {first_key}".as_str(), "a second consumer, with its own target directory and Cargo home, takes the archive the first one's build stored: [{s1.out.as_str().trim()}] then [{s3.out.as_str().trim()}]")
+    // Both programs link the same library: the digest compiled into each.
+    const s5 = ran(c, consumer.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
+    const s6 = ran(c, second.as_str(), "/bin/sh", ["-c", "cat \"$(ls -t $(find target -name andlang_identity.rs) | head -1)\""][..], [][..])
+    expect(mut failed, s5.ok && s6.ok && s5.out.as_str().contains("ANDLANG_LIBRARY_DIGEST") && s5.out == s6.out, "both link the same archive, by the digest compiled into each")
+
+    println("15d. A library of several files, with Andlang dependencies, exported")
+    const dd = "{xd}/deps"
+    fs.create_dir_all(dd.as_str()).unwrap()
+    for part in ["base", "helper", "geo"] {
+        copy_tree("{args[2]}/../export-deps/{part}".as_str(), "{dd}/{part}".as_str())
+    }
+    const z1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{dd}/geo".as_str()][..], tool_env[..])
+    const geo_crate = "{dd}/geo/target/andl/package/cargo/geo-0.1.0"
+    const geo_made = tree_text(geo_crate.as_str(), "")
+    var geo_names = List[String].new()
+    for line in geo_made.as_str().lines() {
+        if line.starts_with("== ") {
+            geo_names.push(line[3..line.len()].to_string())
+        }
+    }
+    expect(mut failed, z1.ok && z1.err.as_str().contains("verified   geo:") && geo_names.join(sep) == "Cargo.toml LICENSE README.md andlang/andlang.toml andlang/src/main.and andlang/src/more.and andlang-deps/base/LICENSE andlang-deps/base/andlang.toml andlang-deps/base/src/lib.and andlang-deps/helper/LICENSE andlang-deps/helper/andlang.toml andlang-deps/helper/src/lib.and andlang-interface.json build.rs src/lib.rs", "the crate carries the library's two files and both dependencies, each with its license, and Cargo verifies it: {geo_names.join(sep)}")
+    const geo_toml = read("{geo_crate}/andlang/andlang.toml".as_str())
+    const helper_toml = read("{geo_crate}/andlang-deps/helper/andlang.toml".as_str())
+    expect(mut failed, geo_toml.as_str().contains("helper = {{ path = \"../andlang-deps/helper\" }}") && helper_toml.as_str().contains("base = {{ path = \"../base\" }}") && !geo_made.as_str().contains(dd.as_str()), "the paths between them are rewritten to point inside the crate, and none names this machine")
+    const geo_use = "{xd}/geo-consumer"
+    fs.create_dir_all("{geo_use}/src".as_str()).unwrap()
+    write("{geo_use}/Cargo.toml".as_str(), "[package]\nname = \"geouse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"{geo_crate}\" }}\n".as_str())
+    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n}}\n")
+    const z2 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, z2.ok && z2.out == "six 42\n", "a Rust program calls it ({z2.out.as_str().trim()})")
+    // An edit two dependencies down reaches the program.
+    edit("{dd}/base/src/lib.and".as_str(), "    1\n", "    11\n")
+    const z3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    const z4 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, z3.ok && z4.ok && z4.out == "six 52\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
+    // A local Cargo package cannot travel in a published crate, even two
+    // packages down.
+    fs.create_dir_all("{dd}/helper/rust/glue/src".as_str()).unwrap()
+    write("{dd}/helper/rust/glue/Cargo.toml".as_str(), "[package]\nname = \"glue\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{dd}/helper/andlang.toml".as_str(), "[package]\nname = \"helper\"\nversion = \"0.2.0\"\nedition = \"2027\"\n\n[dependencies]\nbase = {{ path = \"../base\" }}\nglue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n")
+    const z5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    expect(mut failed, !z5.ok && z5.err.as_str().contains("helper/andlang.toml: dependency `glue` is a local Cargo package"), "a local Cargo package in a carried dependency is refused, naming the manifest")
+
+    println("15e. An exported library that calls a crate from crates.io: Rust, Andlang, Rust")
+    const rd = "{xd}/rust-deps"
+    fs.create_dir_all(rd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-rust/zsum".as_str(), "{rd}/zsum".as_str())
+    const w1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{rd}/zsum".as_str()][..], tool_env[..])
+    const zcrate = "{rd}/zsum/target/andl/package/cargo/zsum-0.1.0"
+    const ztoml = read("{zcrate}/Cargo.toml".as_str())
+    const zrs = read("{zcrate}/src/lib.rs".as_str())
+    const ziface = read("{zcrate}/andlang-interface.json".as_str())
+    expect(mut failed, w1.ok && w1.err.as_str().contains("verified   zsum:") && ztoml.as_str().contains("[dependencies]\n\"libz-sys\" = {{ version = \"1\", features = [\"static\"] }}\n") && zrs.as_str().contains("extern crate libz_sys as _;\n") && ziface.as_str().contains("\"rust_dependencies\":[{{\"package\":\"libz-sys\",\"version\":\"1\",\"features\":[\"static\"]}}]"), "the crate depends on libz-sys as the Andlang manifest names it, links it for the Andlang code, records it, and Cargo verifies it")
+    // A program that uses zlib itself and through the Andlang library.
+    var reg_env = List[(String, String)].new()
+    for v in cenv {
+        if v.0.as_str() != "CARGO_HOME" {
+            reg_env.push((v.0.clone(), v.1.clone()))
+        }
+    }
+    const both = "{xd}/zlib-both"
+    fs.create_dir_all("{both}/src".as_str()).unwrap()
+    write("{both}/Cargo.toml".as_str(), "[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzsum = {{ path = \"{zcrate}\" }}\nlibz-sys = {{ version = \"1\", features = [\"static\"] }}\n".as_str())
+    write("{both}/src/main.rs".as_str(), "fn main() {{\n    let text = b\"a,b,,c\";\n    let direct = unsafe {{ libz_sys::crc32(0, text.as_ptr(), text.len() as u32) }};\n    println!(\"andlang {{}} rust {{}}\", zsum::crc(0), direct);\n}}\n")
+    const w2 = ran(c, both.as_str(), "cargo", ["run", "-q"][..], reg_env[..])
+    // zlib.crc32(b"a,b,,c") in Python.
+    expect(mut failed, w2.ok && w2.out == "andlang 1000956953 rust 1000956953\n", "a Rust program calls zlib directly and through the Andlang library, and both agree ({w2.out.as_str().trim()})")
+    const w3 = ran(c, both.as_str(), "cargo", ["tree", "-i", "libz-sys", "-e", "normal", "--prefix", "none"][..], reg_env[..])
+    var tree_lines = List[String].new()
+    for line in w3.out.as_str().lines() {
+        const cut = match line.find(" (") {
+            Some(at) => line[0..at],
+            None => line,
+        }
+        tree_lines.push(cut.trim().to_string())
+    }
+    const tsep = " | "
+    expect(mut failed, w3.ok && tree_lines.len() == 4 && tree_lines[0].as_str().starts_with("libz-sys v1.") && tree_lines[1].as_str() == "both v0.1.0" && tree_lines[2].as_str() == "zsum v0.1.0" && tree_lines[3].as_str() == "both v0.1.0", "Cargo builds one libz-sys for both, the program's own and the Andlang library's: {tree_lines.join(tsep)}")
+    // A program that uses only the Andlang library still gets zlib linked.
+    const only = "{xd}/zlib-only"
+    fs.create_dir_all("{only}/src".as_str()).unwrap()
+    write("{only}/Cargo.toml".as_str(), "[package]\nname = \"only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nzsum = {{ path = \"{zcrate}\" }}\n".as_str())
+    write("{only}/src/main.rs".as_str(), "fn main() {{\n    println!(\"andlang {{}}\", zsum::crc(0));\n}}\n")
+    const w4 = ran(c, only.as_str(), "cargo", ["run", "-q"][..], reg_env[..])
+    expect(mut failed, w4.ok && w4.out == "andlang 1000956953\n", "a program that names only the Andlang library links zlib through it ({w4.out.as_str().trim()}{w4.err.as_str().trim()})")
+    // What cannot travel in a published crate.
+    const zman = "{rd}/zsum/andlang.toml"
+    const zman_text = read(zman.as_str())
+    fs.create_dir_all("{rd}/zsum/rust/glue/src".as_str()).unwrap()
+    write("{rd}/zsum/rust/glue/Cargo.toml".as_str(), "[package]\nname = \"glue\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write(zman.as_str(), "{zman_text}glue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n".as_str())
+    const w5 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{rd}/zsum".as_str()][..], tool_env[..])
+    expect(mut failed, !w5.ok && w5.err.as_str().contains("dependency `glue` is a local Cargo package; a crate made by `package --for cargo` can depend only on crates from crates.io, since a published crate cannot depend on a path"), "a local Cargo package is refused, saying why")
+    write(zman.as_str(), zman_text.as_str())
+    // Two requirements for one crate.
+    fs.create_dir_all("{rd}/pinned/src".as_str()).unwrap()
+    write("{rd}/pinned/andlang.toml".as_str(), "[package]\nname = \"pinned\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nzlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"=1.1.33\" }}\n")
+    write("{rd}/pinned/src/lib.and".as_str(), "pub fn nothing() {{\n}}\n")
+    write(zman.as_str(), "{zman_text}pinned = {{ path = \"../pinned\" }}\n".as_str())
+    const w6 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{rd}/zsum".as_str()][..], tool_env[..])
+    expect(mut failed, !w6.ok && w6.err.as_str().contains("the crate libz-sys is asked for as "), "two version requirements for one crate are refused ({w6.err.as_str().trim()})")
+    write(zman.as_str(), zman_text.as_str())
+
+    println("15f. Raw pointers in exports: slices where a length follows, unsafe fn otherwise")
+    const pd = "{xd}/pointers"
+    fs.create_dir_all(pd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-pointers/bytes".as_str(), "{pd}/bytes".as_str())
+    const v1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{pd}/bytes".as_str()][..], tool_env[..])
+    const pcrate = "{pd}/bytes/target/andl/package/cargo/bytes-0.1.0"
+    const prs = read("{pcrate}/src/lib.rs".as_str())
+    expect(mut failed, v1.ok && v1.err.as_str().contains("4 functions projected, 0 not") && v1.err.as_str().contains("verified   bytes:"), "all four pointer exports are projected, and Cargo verifies the crate")
+    expect(mut failed, prs.as_str().contains("pub fn sum(data: &[u8]) -> u64 {{\n    // SAFETY: each slice is passed as its pointer and its own length, valid for the call.\n    unsafe {{ sys::bytes_sum(data.as_ptr(), data.len()) }}\n}}") && prs.as_str().contains("pub fn fill(out: &mut [i32], v: i32) {{") && prs.as_str().contains("sys::bytes_fill(out.as_mut_ptr(), out.len(), v)"), "a pointer followed by its length becomes a slice, `*T` shared and `*mut T` mutable, and the length comes from the slice")
+    expect(mut failed, prs.as_str().contains("/// The byte at index `i` of `p`.\n///\n/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `at` as they\n/// are, and must be valid for what it does with them.\npub unsafe fn at(p: *const u8, i: usize) -> u8 {{") && prs.as_str().contains("pub unsafe fn deref(p: *mut *const u8) -> *const u8 {{"), "a pointer beside an index, and a pointer to a pointer, stay raw in an unsafe fn with a Safety section")
+    const puse = "{xd}/pointers-consumer"
+    fs.create_dir_all("{puse}/src".as_str()).unwrap()
+    write("{puse}/Cargo.toml".as_str(), "[package]\nname = \"puse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbytes = {{ path = \"{pcrate}\" }}\n".as_str())
+    write("{puse}/src/main.rs".as_str(), "fn main() {{\n    let mut buf = [0i32; 4];\n    bytes::fill(&mut buf, 7);\n    let text = b\"abc\";\n    let mut p: *const u8 = text.as_ptr();\n    let (at, held) = unsafe {{ (bytes::at(text.as_ptr(), 2), bytes::deref(&mut p)) }};\n    println!(\"sum {{}} fill {{:?}} at {{}} same {{}}\", bytes::sum(b\"abc\"), buf, at, held == text.as_ptr());\n}}\n")
+    const v2 = ran(c, puse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, v2.ok && v2.out == "sum 294 fill [7, 7, 7, 7] at 99 same true\n" && !v2.err.as_str().contains("warning"), "a Rust program calls each form and gets the right answers, with no warnings ({v2.out.as_str().trim()})")
+
+    println("15g. @repr(C) structs and function pointers in exports")
+    const gd = "{xd}/structs"
+    fs.create_dir_all(gd.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), "{gd}/geom".as_str())
+    const u1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "{gd}/geom".as_str()][..], tool_env[..])
+    const gcrate = "{gd}/geom/target/andl/package/cargo/geom-0.1.0"
+    const grs = read("{gcrate}/src/lib.rs".as_str())
+    const greadme = read("{gcrate}/README.md".as_str())
+    const giface = read("{gcrate}/andlang-interface.json".as_str())
+    expect(mut failed, u1.ok && u1.err.as_str().contains("6 functions projected, 1 not") && u1.err.as_str().contains("verified   geom:"), "six exports are projected, one is not, and Cargo verifies the crate")
+    expect(mut failed, grs.as_str().contains("/// A rectangle.\n#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct Rect {{\n    pub w: f64,\n    pub h: f64,\n    pub tag: u8,\n}}") && grs.as_str().contains("pub struct Pair {{\n    pub r: Rect,\n    pub p: *const u8,\n}}") && !grs.as_str().contains("Sealed") && giface.as_str().contains("\"structs\":[{{\"name\":\"Rect\""), "the structs the exports use are mirrored with C layout, field for field, and the one with a private field is not")
+    expect(mut failed, grs.as_str().contains("pub fn area(r: Rect) -> f64 {{") && grs.as_str().contains("pub fn make(w: f64, h: f64) -> Rect {{") && grs.as_str().contains("pub fn total(rects: &[Rect]) -> f64 {{") && grs.as_str().contains("pub fn apply(f: extern \"C\" fn(i32) -> i32, x: i32) -> i32 {{"), "structs by value, a slice of structs and a function pointer stay safe")
+    expect(mut failed, grs.as_str().contains("pub unsafe fn grow(r: *mut Rect, by: f64) {{") && grs.as_str().contains("pub unsafe fn peek(pair: Pair) -> u8 {{"), "a pointer to a struct, and a struct holding a raw pointer, make the function unsafe")
+    expect(mut failed, greadme.as_str().contains("- `open` (`geom_open`): a parameter uses `Sealed`, which cannot be mirrored: its field `hidden` is private."), "the export using the struct with a private field is reported, with why")
+    const guse = "{xd}/structs-consumer"
+    fs.create_dir_all("{guse}/src".as_str()).unwrap()
+    write("{guse}/Cargo.toml".as_str(), "[package]\nname = \"guse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"{gcrate}\" }}\n".as_str())
+    write("{guse}/src/main.rs".as_str(), "extern \"C\" fn triple(x: i32) -> i32 {{\n    x * 3\n}}\n\nfn main() {{\n    let mut r = geom::make(2.0, 3.0);\n    unsafe {{ geom::grow(&mut r, 1.0) }};\n    let rects = [r, geom::Rect {{ w: 1.0, h: 1.0, tag: 0 }}];\n    let b = 5u8;\n    let pair = geom::Pair {{ r, p: &b }};\n    let peeked = unsafe {{ geom::peek(pair) }};\n    println!(\"tag {{}} w {{}} area {{}} total {{}} apply {{}} peek {{}}\", r.tag, r.w, geom::area(r), geom::total(&rects), geom::apply(triple, 14), peeked);\n}}\n")
+    const u2 = ran(c, guse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, u2.ok && u2.out == "tag 7 w 3 area 9 total 10 apply 42 peek 12\n" && !u2.err.as_str().contains("warning"), "a Rust program builds structs, passes them both ways, and passes a Rust function for Andlang to call ({u2.out.as_str().trim()})")
+
+    println("15b. The crate through Git, an isolated test registry, and the docs")
+    const ex2 = "{xd}/calc2"
+    copy_tree("{args[2]}/../export-fixture".as_str(), ex2.as_str())
+    // Files that must never travel: a secret and a key beside the sources.
+    write("{ex2}/.env".as_str(), "API_TOKEN=do-not-publish\n")
+    fs.create_dir_all("{ex2}/secrets".as_str()).unwrap()
+    write("{ex2}/secrets/key.pem".as_str(), "-----BEGIN PRIVATE KEY-----\n")
+    const y1 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", ex2.as_str()][..], tool_env[..])
+    const crate2 = "{ex2}/target/andl/package/cargo/calc-0.3.0"
+    const made2 = tree_text(crate2.as_str(), "")
+    expect(mut failed, y1.ok && !made2.as_str().contains("do-not-publish") && !made2.as_str().contains("PRIVATE KEY") && !fs.exists("{crate2}/.env".as_str()).unwrap(), "a secret and a key file beside the sources are not in the crate")
+    // A registry of our own: a Git index on this disk, which Cargo reads
+    // without a network.
+    const reg = "{xd}/registry"
+    fs.create_dir_all("{reg}/index/ca/lc".as_str()).unwrap()
+    fs.create_dir_all("{reg}/dl".as_str()).unwrap()
+    write("{reg}/index/config.json".as_str(), "{{\"dl\":\"file://{reg}/dl/{{crate}}-{{version}}.crate\",\"api\":\"file://{reg}/api\"}}\n".as_str())
+    var git_env = List[(String, String)].new()
+    for kv in [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] {
+        git_env.push((kv.0.to_string(), kv.1.to_string()))
+    }
+    const g1 = ran(c, "{reg}/index".as_str(), "git", ["init", "-q"][..], git_env[..])
+    const g2 = ran(c, "{reg}/index".as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g3 = ran(c, "{reg}/index".as_str(), "git", ["commit", "-qm", "registry"][..], git_env[..])
+    const reg_home = "{xd}/registry-home"
+    fs.create_dir_all(reg_home.as_str()).unwrap()
+    write("{reg_home}/config.toml".as_str(), "[registries.test]\nindex = \"file://{reg}/index\"\n".as_str())
+    var renv = List[(String, String)].new()
+    for v in cenv {
+        renv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), reg_home.clone()) } else { (v.0.clone(), v.1.clone()) })
+    }
+    renv.push(("CARGO_TARGET_DIR".to_string(), "{xd}/publish-target"))
+    const p1 = ran(c, crate2.as_str(), "cargo", ["publish", "--dry-run", "--registry", "test", "--allow-dirty"][..], renv[..])
+    expect(mut failed, g1.ok && g2.ok && g3.ok && p1.ok && p1.err.as_str().contains("aborting upload due to dry run"), "cargo publish --dry-run to the test registry packages, builds and stops before uploading")
+    // Publish it there by hand, as a registry would: the .crate, and its
+    // index entry with the checksum.
+    const p2 = ran(c, crate2.as_str(), "cargo", ["package", "--offline", "--allow-dirty", "--no-verify"][..], renv[..])
+    const packed = "{xd}/publish-target/package/calc-0.3.0.crate"
+    const _ = ran(c, xd.as_str(), "/bin/cp", [packed.as_str(), "{reg}/dl/calc-0.3.0.crate".as_str()][..], [][..])
+    const sum = ran(c, xd.as_str(), "/bin/sh", ["-c", "shasum -a 256 \"$0\" 2>/dev/null || sha256sum \"$0\"", packed.as_str()][..], [][..])
+    const cksum = match sum.out.as_str().find(" ") {
+        Some(at) => sum.out.as_str()[0..at].to_string(),
+        None => String.new(),
+    }
+    write("{reg}/index/ca/lc/calc".as_str(), "{{\"name\":\"calc\",\"vers\":\"0.3.0\",\"deps\":[],\"cksum\":\"{cksum}\",\"features\":{{}},\"yanked\":false,\"links\":\"andlang_calc\"}}\n".as_str())
+    const g4 = ran(c, "{reg}/index".as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g5 = ran(c, "{reg}/index".as_str(), "git", ["commit", "-qm", "calc 0.3.0"][..], git_env[..])
+    const regc = "{xd}/registry-consumer"
+    fs.create_dir_all("{regc}/src".as_str()).unwrap()
+    write("{regc}/Cargo.toml".as_str(), "[package]\nname = \"regc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ version = \"0.3.0\", registry = \"test\" }}\n")
+    write("{regc}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}}\", calc::add(2, 3));\n}}\n")
+    var rcenv = List[(String, String)].new()
+    for v in renv {
+        if v.0.as_str() != "CARGO_TARGET_DIR" {
+            rcenv.push((v.0.clone(), v.1.clone()))
+        }
+    }
+    const q1 = ran(c, regc.as_str(), "cargo", ["run", "-q"][..], rcenv[..])
+    expect(mut failed, p2.ok && cksum.len() == 64 && g4.ok && g5.ok && q1.ok && q1.out == "add 5\n", "a program depending on `calc = \"0.3.0\"` from the test registry builds the extracted crate and calls it ({q1.out.as_str().trim()})")
+    // Through Git.
+    const gitcrate = "{xd}/calc-git"
+    copy_tree(crate2.as_str(), gitcrate.as_str())
+    const g6 = ran(c, gitcrate.as_str(), "git", ["init", "-q"][..], git_env[..])
+    const g7 = ran(c, gitcrate.as_str(), "git", ["add", "-A"][..], git_env[..])
+    const g8 = ran(c, gitcrate.as_str(), "git", ["commit", "-qm", "calc"][..], git_env[..])
+    const gitc = "{xd}/git-consumer"
+    fs.create_dir_all("{gitc}/src".as_str()).unwrap()
+    write("{gitc}/Cargo.toml".as_str(), "[package]\nname = \"gitc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncalc = {{ git = \"file://{gitcrate}\" }}\n".as_str())
+    write("{gitc}/src/main.rs".as_str(), "fn main() {{\n    println!(\"add {{}}\", calc::add(2, 3));\n}}\n")
+    var genv = List[(String, String)].new()
+    for v in cenv {
+        genv.push(if v.0.as_str() == "CARGO_HOME" { ("CARGO_HOME".to_string(), "{xd}/git-home") } else { (v.0.clone(), v.1.clone()) })
+    }
+    const q2 = ran(c, gitc.as_str(), "cargo", ["run", "-q"][..], genv[..])
+    expect(mut failed, g6.ok && g7.ok && g8.ok && q2.ok && q2.out == "add 5\n", "a program depending on the crate through Git builds it and calls it ({q2.out.as_str().trim()})")
+    // The docs, as docs.rs would build them.
+    const q3 = ran(c, gitc.as_str(), "cargo", ["doc", "-q"][..], genv[..])
+    const doc_add = "{gitc}/target/doc/calc/fn.add.html"
+    expect(mut failed, q3.ok && fs.exists(doc_add.as_str()).unwrap() && read(doc_add.as_str()).as_str().contains("Wraps on overflow"), "cargo doc renders the Andlang doc comments on the Rust functions")
+
+    println("16. The managed edit loop: andlang cargo run and test")
+    const md = "{work}/managed"
+    fs.create_dir_all(md.as_str()).unwrap()
+    const lib = "{md}/geom"
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), lib.as_str())
+    const lib_src = "{lib}/src/lib.and"
+    const mcrate = "{lib}/target/andl/package/cargo/geom-0.1.0"
+    const app = "{md}/app"
+    fs.create_dir_all("{app}/src".as_str()).unwrap()
+    write("{app}/Cargo.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\n")
+    write("{app}/andlang-managed.toml".as_str(), "libraries = [\"../geom\"]\n")
+    // `app wait STARTED GO` writes STARTED, waits for GO, and only then
+    // calls the library: a program launched before a publication that
+    // first calls the library after it.
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        while !std::path::Path::new(&args[3]).exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
+    var menv = List[(String, String)].new()
+    for v in cenv {
+        menv.push((v.0.clone(), v.1.clone()))
+    }
+    const exe = "{app}/target/debug/app"
+    const current = "{app}/target/andl/managed/current.launch"
+    const m1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m1.ok && m1.out == "area 6\n" && m1.err.as_str().contains("provider   geom: built") && m1.err.as_str().contains("cargo      ran") && read(current.as_str()).as_str().starts_with("andlang-launch 1\nlibrary geom "), "the first run builds the provider and the program, publishes the launch manifest, and shows the library's answer ({m1.out.as_str().trim()})")
+    const _ = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    clear_log(c)
+    const m2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m2.ok && m2.out == "area 6\n" && m2.err.as_str().contains("provider   geom: hit") && m2.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "with nothing changed, the provider is a hit and no Cargo or rustc starts ({rust_tools(c).as_str().trim()})")
+    // The Rust side of the crate, to show a body edit leaves it alone.
+    var rust_side = List[(String, String, i64)].new()
+    for f in ["Cargo.toml", "build.rs", "src/lib.rs", "andlang-interface.json"] {
+        const p = "{mcrate}/{f}"
+        rust_side.push((p.clone(), read(p.as_str()), metadata(p.as_str()).unwrap().modified_ns))
+    }
+    const v1_launch = read(current.as_str())
+    write("{md}/v1.launch".as_str(), v1_launch.as_str())
+    edit(lib_src.as_str(), "    r.w * r.h\n", "    r.w * r.h + 100.0\n")
+    clear_log(c)
+    const t0 = wall_ns()
+    const m3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    const managed_ms = (wall_ns() - t0) / 1_000_000
+    var untouched = true
+    for r in rust_side {
+        if read(r.0.as_str()) != r.1 || metadata(r.0.as_str()).unwrap().modified_ns != r.2 {
+            untouched = false
+        }
+    }
+    expect(mut failed, m3.ok && m3.out == "area 106\n" && m3.err.as_str().contains("provider   geom: built") && m3.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() && untouched, "a body edit shows the new answer with no Cargo or rustc started, and the crate's Rust files keep their bytes and times ({m3.out.as_str().trim()}, {managed_ms} ms)")
+    // The negative control: the same program, given the manifest from
+    // before the edit, runs the old provider.
+    var stale_env = List[(String, String)].new()
+    stale_env.push(("ANDLANG_LAUNCH_MANIFEST".to_string(), "{md}/v1.launch"))
+    const m4 = ran(c, app.as_str(), exe.as_str(), [][..], stale_env[..])
+    expect(mut failed, m4.ok && m4.out == "area 6\n", "a stale provider, chosen with the manifest saved before the edit, gives the old answer, so the probe tells the builds apart ({m4.out.as_str().trim()})")
+    edit(lib_src.as_str(), "    r.w * r.h + 100.0\n", "    r.w * r.h\n")
+    clear_log(c)
+    const m5 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h\n", "    r.w * r.h + 100.0\n")
+    const m6 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m5.ok && m5.out == "area 6\n" && m5.err.as_str().contains("provider   geom: hit") && m6.ok && m6.out == "area 106\n" && m6.err.as_str().contains("provider   geom: hit") && rust_tools(c).is_empty(), "rolling the edit back and forward takes each provider from the store, with no Rust tool ({m5.out.as_str().trim()}, then {m6.out.as_str().trim()})")
+    // Two programs at once: one launched before an edit, whose first call
+    // comes after the next publication, keeps the provider it was given.
+    const flag = "{md}/go"
+    const started = "{md}/started"
+    const held_out = "{md}/held.out"
+    var held_cmd = Command.new(c.tool.as_str()).arg("cargo").arg("run").arg("--").arg("wait").arg(started.as_str()).arg(flag.as_str()).current_dir(app.as_str()).env("PATH", c.path.as_str())
+    for v in menv {
+        held_cmd = held_cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    var held = held_cmd.stdin_from("/dev/null").stdout_to(held_out.as_str()).stderr_to("{md}/held.err".as_str()).spawn().unwrap()
+    var waited: u64 = 0
+    while !fs.exists(started.as_str()).unwrap() && waited < 600 {
+        sleep_ns(100_000_000)
+        waited += 1
+    }
+    edit(lib_src.as_str(), "    r.w * r.h + 100.0\n", "    r.w * r.h + 200.0\n")
+    const m7 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    write(flag.as_str(), "")
+    const held_exit = held.wait().unwrap()
+    expect(mut failed, m7.ok && m7.out == "area 206\n" && held_exit.success() && read(held_out.as_str()) == "area 106\n", "two programs at once: one launched before an edit uses the provider it was given, though it first calls the library after the next publication ({read(held_out.as_str()).as_str().trim()}), and one launched after it gets the new one ({m7.out.as_str().trim()})")
+    // Manifests that do not match the program or the provider.
+    const good = read(current.as_str())
+    const fields = words_of(line_of(good.as_str(), 1).as_str())
+    const zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    write("{md}/tampered.launch".as_str(), replaced(good.as_str(), " {fields[3]} ".as_str(), " {zeros} ".as_str()).as_str())
+    write("{md}/iface.launch".as_str(), replaced(good.as_str(), " {fields[2]} ".as_str(), " {zeros} ".as_str()).as_str())
+    write("{md}/proto.launch".as_str(), replaced(good.as_str(), "andlang-launch 1", "andlang-launch 2").as_str())
+    var refusals = List[String].new()
+    for m in ["tampered", "iface", "proto"] {
+        var e1 = List[(String, String)].new()
+        e1.push(("ANDLANG_LAUNCH_MANIFEST".to_string(), "{md}/{m}.launch"))
+        const r = ran(c, app.as_str(), exe.as_str(), [][..], e1[..])
+        refusals.push(if r.ok { "ran".to_string() } else { r.err.clone() })
+    }
+    const none = ran(c, app.as_str(), exe.as_str(), [][..], [][..])
+    expect(mut failed, refusals[0].as_str().contains("and the launch manifest {md}/tampered.launch expects {zeros}; it is not loaded".as_str()) && refusals[1].as_str().contains("selects `geom` with interface {zeros}, and this program was built for interface {fields[2]}".as_str()) && refusals[2].as_str().contains("starts `andlang-launch 2`, and this program reads `andlang-launch 1`") && !none.ok && none.err.as_str().contains("in managed mode, where the library is chosen at launch"), "a provider whose bytes differ, another interface, another protocol and no manifest each stop the program, saying which")
+    // Killed while publishing: what is published is always whole and right.
+    var whole = true
+    var kills: i64 = 0
+    while kills < 6 {
+        const from = 200 + kills * 100
+        const to = from + 100
+        edit(lib_src.as_str(), "    r.w * r.h + {from}.0\n".as_str(), "    r.w * r.h + {to}.0\n".as_str())
+        var kcmd = Command.new(c.tool.as_str()).arg("cargo").arg("run").current_dir(app.as_str()).env("PATH", c.path.as_str())
+        for v in menv {
+            kcmd = kcmd.env(v.0.as_str(), v.1.as_str())
+        }
+        var victim = kcmd.stdin_from("/dev/null").stdout_to("{md}/kill.out".as_str()).stderr_to("{md}/kill.err".as_str()).spawn().unwrap()
+        sleep_ns((managed_ms * 1_000_000 * kills / 6) as! u64)
+        const _ = victim.kill(9)
+        const _ = victim.wait()
+        const text = read(current.as_str())
+        if line_of(text.as_str(), 0).as_str() != "andlang-launch 1" || !line_of(text.as_str(), 2).is_empty() {
+            whole = false
+        } else {
+            const parts = words_of(line_of(text.as_str(), 1).as_str())
+            if parts.len() != 5 || !fs.exists(parts[4].as_str()).unwrap() {
+                whole = false
+            } else {
+                const bytes = read_bytes(parts[4].as_str()).unwrap()
+                if hex(digest(bytes[..])[..]) != parts[3] {
+                    whole = false
+                }
+            }
+        }
+        kills += 1
+    }
+    const m8 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, whole && m8.ok && m8.out == "area 806\n", "killed at six points across a run, the published manifest is always whole and names a provider whose bytes match, and the next run shows the last edit ({m8.out.as_str().trim()})")
+    // A consumer-only edit rebuilds the program and keeps the provider.
+    edit("{app}/src/main.rs".as_str(), "    println!(\"area {{}}\", geom::area(r));\n}}\n", "    println!(\"Area {{}}\", geom::area(r));\n}}\n")
+    clear_log(c)
+    const m9 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m9.ok && m9.out == "Area 806\n" && m9.err.as_str().contains("provider   geom: hit") && m9.err.as_str().contains("cargo      ran") && rust_tools(c).as_str().contains("--crate-name app ") && !rust_tools(c).as_str().contains("--crate-name geom "), "a Rust-only edit rebuilds the program alone, and the provider is a hit ({m9.out.as_str().trim()})")
+    // An interface change the program does not use.
+    edit(lib_src.as_str(), "/// `f` applied to `x`.\n", "/// Twice `x`.\n@export(\"geom_double\")\npub extern \"C\" fn double(x: f64) -> f64 {{\n    x * 2.0\n}}\n\n/// `f` applied to `x`.\n")
+    clear_log(c)
+    const m10 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m10.ok && m10.out == "Area 806\n" && m10.err.as_str().contains("cargo      ran") && rust_tools(c).as_str().contains("--crate-name geom ") && rust_tools(c).as_str().contains("--crate-name app ") && read("{mcrate}/src/lib.rs".as_str()).as_str().contains("pub fn double(x: f64) -> f64"), "an interface change regenerates the façade and Cargo rebuilds it and the program ({m10.out.as_str().trim()})")
+    // The tests, against the current provider.
+    var tenv = List[(String, String)].new()
+    for v in menv {
+        tenv.push((v.0.clone(), v.1.clone()))
+    }
+    tenv.push(("EXPECT_AREA".to_string(), "806".to_string()))
+    const m11 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 800.0\n", "    r.w * r.h + 900.0\n")
+    clear_log(c)
+    var tenv2 = List[(String, String)].new()
+    for v in menv {
+        tenv2.push((v.0.clone(), v.1.clone()))
+    }
+    tenv2.push(("EXPECT_AREA".to_string(), "906".to_string()))
+    const m12 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv2[..])
+    const m13 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], tenv[..])
+    expect(mut failed, m11.ok && m12.ok && m12.err.as_str().contains("cargo      skipped") && !m13.ok, "andlang cargo test runs the tests against the current provider: after a body edit they see the new answer with no Rust tool, and the old expectation fails")
+    // Plain Cargo builds the same program statically.
+    const t1 = wall_ns()
+    const m14 = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    // In static mode an edit reaches the program the ordinary way: make
+    // the crate again, then cargo run.
+    edit(lib_src.as_str(), "    r.w * r.h + 900.0\n", "    r.w * r.h + 1000.0\n")
+    const t2 = wall_ns()
+    const m15a = ran(c, md.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", lib.as_str()][..], tool_env[..])
+    const m15 = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    const static_ms = (wall_ns() - t2) / 1_000_000
+    // The program plain Cargo left is the static one: the driver must not
+    // launch it as the managed one.
+    edit(lib_src.as_str(), "    r.w * r.h + 1000.0\n", "    r.w * r.h + 1100.0\n")
+    const m16 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, m14.ok && m14.out == "Area 906\n" && m15a.ok && m15.ok && m15.out == "Area 1006\n", "plain cargo run builds the same program statically, and follows an edit once the crate is made again ({m14.out.as_str().trim()}, then {m15.out.as_str().trim()})")
+    expect(mut failed, m16.ok && m16.out == "Area 1106\n" && m16.err.as_str().contains("cargo      ran"), "after plain Cargo replaced the program with a static build, the managed run rebuilds it rather than launching that one ({m16.out.as_str().trim()})")
+    // Through Cargo itself: `cargo andlang run` finds cargo-andlang on PATH.
+    symlink_to("{parent_of(c.tool.as_str())}/cargo-andlang".as_str(), "{work}/bin/cargo-andlang".as_str()).unwrap()
+    edit(lib_src.as_str(), "    r.w * r.h + 1100.0\n", "    r.w * r.h + 1200.0\n")
+    // Cargo and rustup name the toolchain for a subcommand (CARGO,
+    // RUSTUP_TOOLCHAIN), so the first `cargo andlang` after `andlang cargo`
+    // lets Cargo check its freshness once; after that, no Cargo.
+    const m17 = ran(c, app.as_str(), "cargo", ["andlang", "run"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 1200.0\n", "    r.w * r.h + 1300.0\n")
+    const m18 = ran(c, app.as_str(), "cargo", ["andlang", "run"][..], menv[..])
+    expect(mut failed, m17.ok && m17.out == "Area 1206\n" && m18.ok && m18.out == "Area 1306\n" && m18.err.as_str().contains("provider   geom: built") && m18.err.as_str().contains("cargo      skipped"), "cargo andlang run is the same loop: a body edit shows the new answer with no Cargo build ({m17.out.as_str().trim()}, then {m18.out.as_str().trim()})")
+    // The release profile: its own provider and its own program.
+    const r1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], menv[..])
+    edit(lib_src.as_str(), "    r.w * r.h + 1300.0\n", "    r.w * r.h + 1400.0\n")
+    clear_log(c)
+    const r2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], menv[..])
+    const r3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, r1.ok && r1.out == "Area 1306\n" && r1.err.as_str().contains("/target/release/app") && r2.ok && r2.out == "Area 1406\n" && r2.err.as_str().contains("provider   geom: built") && r2.err.as_str().contains("cargo      skipped") && r3.ok && r3.out == "Area 1406\n" && r3.err.as_str().contains("/target/debug/app"), "--release runs the release program with a release provider, a body edit reaches it with no Cargo, and the debug program is still the debug one ({r2.out.as_str().trim()})")
+    const first_static_ms = (t2 - t1) / 1_000_000
+    println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
+
+    println("16b. Several managed libraries in one program, and one library in two programs")
+    const md2 = "{work}/managed2"
+    fs.create_dir_all(md2.as_str()).unwrap()
+    copy_tree("{args[2]}/../export-structs/geom".as_str(), "{md2}/geom".as_str())
+    copy_tree("{args[2]}/../export-pointers/bytes".as_str(), "{md2}/bytes".as_str())
+    for part in ["base", "helper", "geo"] {
+        copy_tree("{args[2]}/../export-deps/{part}".as_str(), "{md2}/{part}".as_str())
+    }
+    for l in ["geom", "bytes", "geo"] {
+        const _ = ran(c, md2.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{md2}/{l}".as_str()][..], tool_env[..])
+    }
+    const multi = "{md2}/multi"
+    fs.create_dir_all("{multi}/src".as_str()).unwrap()
+    write("{multi}/Cargo.toml".as_str(), "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\nbytes = {{ path = \"../bytes/target/andl/package/cargo/bytes-0.1.0\" }}\ngeo = {{ path = \"../geo/target/andl/package/cargo/geo-0.1.0\" }}\n")
+    write("{multi}/andlang-managed.toml".as_str(), "libraries = [\"../geom\", \"../bytes\", \"../geo\"]\n")
+    write("{multi}/src/main.rs".as_str(), "fn main() {{\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}} sum {{}} six {{}}\", geom::area(r), bytes::sum(&[1, 2, 3]), geo::six(7));\n}}\n")
+    const n1 = ran(c, multi.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    const launch_lines = read("{multi}/target/andl/managed/current.launch".as_str())
+    expect(mut failed, n1.ok && n1.out == "area 6 sum 6 six 42\n" && launch_lines.as_str().contains("\nlibrary geom ") && launch_lines.as_str().contains("\nlibrary bytes ") && launch_lines.as_str().contains("\nlibrary geo "), "one program uses three managed libraries, each its own provider with its own copy of the runtime, and one manifest selects all three ({n1.out.as_str().trim()})")
+    // An edit two dependencies down, inside one of them.
+    edit("{md2}/base/src/lib.and".as_str(), "    1\n", "    11\n")
+    clear_log(c)
+    const n2 = ran(c, multi.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n2.ok && n2.out == "area 6 sum 6 six 52\n" && n2.err.as_str().contains("provider   geom: hit") && n2.err.as_str().contains("provider   bytes: hit") && n2.err.as_str().contains("provider   geo: built") && n2.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "an edit to a dependency of a dependency rebuilds that library's provider alone, with no Cargo or rustc ({n2.out.as_str().trim()})")
+    // A second program, elsewhere, using one of the libraries: its
+    // provider comes from the shared store.
+    const other = "{md2}/other"
+    fs.create_dir_all("{other}/src".as_str()).unwrap()
+    write("{other}/Cargo.toml".as_str(), "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"../geo/target/andl/package/cargo/geo-0.1.0\" }}\n")
+    write("{other}/andlang-managed.toml".as_str(), "libraries = [\"../geo\"]\n")
+    write("{other}/src/main.rs".as_str(), "fn main() {{\n    println!(\"other six {{}}\", geo::six(1));\n}}\n")
+    const n3 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n3.ok && n3.out == "other six 16\n" && n3.err.as_str().contains("provider   geo: hit"), "a second program using the same library gets its provider from the shared store, built once ({n3.out.as_str().trim()})")
+    // An interface change the program cannot use: rustc says where, and
+    // nothing is published or launched.
+    const published = read("{other}/target/andl/managed/current.launch".as_str())
+    edit("{md2}/geo/src/lib.and".as_str(), "pub extern \"C\" fn six(x: i32) -> i32 {{", "pub extern \"C\" fn six(x: i32, y: i32) -> i32 {{\n    const _ = y")
+    const n4 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, !n4.ok && n4.out.is_empty() && n4.err.as_str().contains("error[E0061]") && n4.err.as_str().contains("geo::six") && n4.err.as_str().contains("nothing was published or launched") && read("{other}/target/andl/managed/current.launch".as_str()) == published, "a change to a function the program calls is diagnosed by rustc at the call, and nothing is published or launched")
+    edit("{md2}/geo/src/lib.and".as_str(), "pub extern \"C\" fn six(x: i32, y: i32) -> i32 {{\n    const _ = y", "pub extern \"C\" fn six(x: i32) -> i32 {{")
+    const n5 = ran(c, other.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, n5.ok && n5.out == "other six 16\n" && n5.err.as_str().contains("provider   geo: hit"), "undoing it builds and runs again, with the provider from the store ({n5.out.as_str().trim()})")
+
+    println("17. A proc macro reads a tracked file outside the Rust package")
+    const rv_app = "{work}/macro-app"
+    copy_tree("{args[2]}/app".as_str(), rv_app.as_str())
+    const glue = "{rv_app}/rust/glue"
     remove_dir_all(glue.as_str()).unwrap()
     copy_tree("{args[2]}/macro".as_str(), glue.as_str())
-    const bonus = "{app}/rust/bonus.txt"
+    const bonus = "{rv_app}/rust/bonus.txt"
     write(bonus.as_str(), "4\n")
-    const first = build(c, app.as_str(), store.as_str())
-    expect(mut failed, first.status == 0 && first.stderr.as_str().contains("the proc macro read_bonus") && run(c, app.as_str()) == "commas: 7", "the macro runs and the driver explains the fallback")
-    edit("{app}/src/main.and".as_str(), "\"commas\"", "\"count\"")
+    const first = build(c, rv_app.as_str(), store.as_str())
+    expect(mut failed, first.status == 0 && first.stderr.as_str().contains("the proc macro read_bonus") && run(c, rv_app.as_str()) == "commas: 7", "the macro runs and the driver explains the fallback")
+    edit("{rv_app}/src/main.and".as_str(), "\"commas\"", "\"count\"")
     clear_log(c)
-    const warm = build(c, app.as_str(), store.as_str())
-    expect(mut failed, warm.status == 0 && rust_tools(c).as_str().contains("cargo rustc ") && run(c, app.as_str()) == "count: 7", "an Andlang edit still asks Cargo about the macro")
+    const warm = build(c, rv_app.as_str(), store.as_str())
+    expect(mut failed, warm.status == 0 && rust_tools(c).as_str().contains("cargo rustc ") && run(c, rv_app.as_str()) == "count: 7", "an Andlang edit still asks Cargo about the macro")
     write(bonus.as_str(), "15\n")
-    const changed = build(c, app.as_str(), store.as_str())
-    expect(mut failed, changed.status == 0 && run(c, app.as_str()) == "count: 18", "an external input change reaches the linked program")
-    const clean = build(c, app.as_str(), "{work}/clean-store".as_str())
-    expect(mut failed, clean.status == 0 && run(c, app.as_str()) == "count: 18", "a clean build agrees")
+    const changed = build(c, rv_app.as_str(), store.as_str())
+    expect(mut failed, changed.status == 0 && run(c, rv_app.as_str()) == "count: 18", "an external input change reaches the linked program")
+    const clean = build(c, rv_app.as_str(), "{work}/clean-store".as_str())
+    expect(mut failed, clean.status == 0 && run(c, rv_app.as_str()) == "count: 18", "a clean build agrees")
     write("{work}/edit-during-build".as_str(), "{glue}/src/lib.rs".as_str())
-    const interrupted = build(c, app.as_str(), store.as_str())
+    const interrupted = build(c, rv_app.as_str(), store.as_str())
     expect(mut failed, interrupted.status == 2 && interrupted.stderr.as_str().contains("src/lib.rs changed while Cargo was building"), "reject a mid-build edit even when Cargo runs every time")
 
-    println("16. Review the macro and name its external input")
+    println("18. Review the macro and name its external input")
     const extra = "../bonus.txt"
-    const review = review_digest(configured(c, app.as_str(), store.as_str(), "show", extra))
-    const approved = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
-    expect(mut failed, approved.status == 0 && run(c, app.as_str()) == "count: 18", "reviewed macro produces the clean result")
-    edit("{app}/src/main.and".as_str(), "\"count\"", "\"total\"")
+    const review = review_digest(configured(c, rv_app.as_str(), store.as_str(), "show", extra))
+    const approved = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, approved.status == 0 && run(c, rv_app.as_str()) == "count: 18", "reviewed macro produces the clean result")
+    edit("{rv_app}/src/main.and".as_str(), "\"count\"", "\"total\"")
     clear_log(c)
-    const hit = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
-    expect(mut failed, hit.status == 0 && hit.outcomes[at(hit, "cargo")] == "hit" && rust_tools(c).is_empty() && run(c, app.as_str()) == "total: 18", "private Andlang edit starts neither Cargo nor rustc")
+    const hit = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, hit.status == 0 && hit.outcomes[at(hit, "cargo")] == "hit" && rust_tools(c).is_empty() && run(c, rv_app.as_str()) == "total: 18", "private Andlang edit starts neither Cargo nor rustc")
     write(bonus.as_str(), "25\n")
-    const revised = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
-    expect(mut failed, revised.status == 0 && run(c, app.as_str()) == "total: 28", "a new input digest forces a fresh macro expansion")
-    const oracle = build(c, app.as_str(), "{work}/oracle".as_str())
-    expect(mut failed, oracle.status == 0 && run(c, app.as_str()) == "total: 28", "ordinary clean build agrees")
-    const other = "{work}/macro-copy"
-    copy_tree(app.as_str(), other.as_str())
-    remove_dir_all("{other}/target".as_str()).unwrap()
+    const revised = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, revised.status == 0 && run(c, rv_app.as_str()) == "total: 28", "a new input digest forces a fresh macro expansion")
+    const oracle = build(c, rv_app.as_str(), "{work}/oracle".as_str())
+    expect(mut failed, oracle.status == 0 && run(c, rv_app.as_str()) == "total: 28", "ordinary clean build agrees")
+    const rv_other = "{work}/macro-copy"
+    copy_tree(rv_app.as_str(), rv_other.as_str())
+    remove_dir_all("{rv_other}/target".as_str()).unwrap()
     clear_log(c)
-    const shared = configured(c, other.as_str(), store.as_str(), review.as_str(), extra)
-    expect(mut failed, shared.status == 0 && shared.outcomes[at(shared, "cargo")] == "hit" && !rust_tools(c).as_str().contains("cargo rustc ") && run(c, other.as_str()) == "total: 28", "another checkout reuses the reviewed result")
+    const shared = configured(c, rv_other.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, shared.status == 0 && shared.outcomes[at(shared, "cargo")] == "hit" && !rust_tools(c).as_str().contains("cargo rustc ") && run(c, rv_other.as_str()) == "total: 28", "another checkout reuses the reviewed result")
     const original_lock = read("{glue}/Cargo.lock".as_str())
     write("{glue}/Cargo.lock".as_str(), "{original_lock}\n# changed lock\n".as_str())
-    const relocked = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    const relocked = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
     expect(mut failed, relocked.status == 0 && relocked.stderr.as_str().contains("the proc macro read_bonus"), "changed lock bytes expire approval")
     write("{glue}/Cargo.lock".as_str(), original_lock.as_str())
-    const app_manifest = "{app}/andlang.toml"
-    const original_manifest = read(app_manifest.as_str())
-    edit(app_manifest.as_str(), "path = \"rust/glue\"", "path = \"rust/glue\", features = [\"alternate\"]")
-    const feature_build = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    const rv_app_manifest = "{rv_app}/andlang.toml"
+    const original_manifest = read(rv_app_manifest.as_str())
+    edit(rv_app_manifest.as_str(), "path = \"rust/glue\"", "path = \"rust/glue\", features = [\"alternate\"]")
+    const feature_build = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
     expect(mut failed, feature_build.status == 0 && feature_build.stderr.as_str().contains("the proc macro read_bonus") && review_digest(feature_build) != review, "changing features expires approval and runs Cargo")
-    write(app_manifest.as_str(), original_manifest.as_str())
+    write(rv_app_manifest.as_str(), original_manifest.as_str())
     // Force a miss, then change the macro source while the build runs.
     const macro_file = "{glue}/read_bonus/src/lib.rs"
     const macro_source = read(macro_file.as_str())
     write(bonus.as_str(), "26\n")
     write("{work}/edit-during-build".as_str(), macro_file.as_str())
-    const racing = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
+    const racing = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
     expect(mut failed, racing.status == 2 && racing.stderr.as_str().contains("changed while Cargo was building"), "a mid-build macro source edit prevents publication")
     write(macro_file.as_str(), macro_source.as_str())
     write(bonus.as_str(), "25\n")
-    const omitted = review_digest(configured(c, app.as_str(), store.as_str(), "show", ""))
-    const refused = configured(c, app.as_str(), store.as_str(), omitted.as_str(), "")
+    const omitted = review_digest(configured(c, rv_app.as_str(), store.as_str(), "show", ""))
+    const refused = configured(c, rv_app.as_str(), store.as_str(), omitted.as_str(), "")
     expect(mut failed, refused.status != 0 && refused.stderr.as_str().contains("bonus.txt"), "dep-info catches an omitted macro input")
     edit("{glue}/src/lib.rs".as_str(), "read_bonus::bonus!()", "1 + read_bonus::bonus!()")
-    const expired = configured(c, app.as_str(), store.as_str(), review.as_str(), extra)
-    expect(mut failed, expired.status == 0 && expired.stderr.as_str().contains("the proc macro read_bonus") && run(c, app.as_str()) == "total: 29", "a source edit expires the review and restores the ordinary fallback")
+    const expired = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
+    expect(mut failed, expired.status == 0 && expired.stderr.as_str().contains("the proc macro read_bonus") && run(c, rv_app.as_str()) == "total: 29", "a source edit expires the review and restores the ordinary fallback")
 
     if failed == 0 {
         println("\nall expectations met")

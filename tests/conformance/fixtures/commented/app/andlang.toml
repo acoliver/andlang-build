@@ -1,0 +1,9 @@
+# The program, with a comment the tools must keep.
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2027"
+
+# Libraries this program uses.
+[dependencies]
+# keep this comment

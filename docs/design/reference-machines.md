@@ -51,11 +51,15 @@ seconds on Ubuntu and 48 seconds on macOS, and the Cargo suite took 3 and
 development Mac and the container are where the numbers in the design
 notes come from.
 
+## Windows x64
+
+The native job uses MinGW-w64 GCC and local storage under LOCALAPPDATA.
+It covers pure Andlang builds, warm reuse, invalidation, diagnostics and
+rebuilding the compiler. The POSIX fault suite, Cargo integration and
+performance measurements above still apply only to Linux and macOS.
+
 ## Unsupported, and published as such
 
-- **Windows.** andlang-build does not build or run there. The store
-  relies on hard links, `flock`, POSIX permissions and process groups,
-  and the compiler's runtime is POSIX only. No Windows job runs.
 - **Another target.** `build --target` is refused as an unknown option.
   The build is for the machine it runs on (`tests/variants` section 9).
 - **Generated headers.** Generated actions write Andlang packages only

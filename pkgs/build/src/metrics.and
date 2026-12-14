@@ -1,0 +1,711 @@
+// Complexity metrics over the compiler's own parse (docs/design/lint.md):
+// `andlang parse FILE` prints the syntax tree as written, one node per
+// line, indented two spaces per level, with byte ranges. This reads that
+// dump, so the metrics see exactly what the compiler parsed.
+
+import std.fs
+import sys.fs.{metadata, symlink_metadata, read_dir}
+import toml.{parse}
+import json.{Value, parse as parse_json}
+
+/// One node of the dump.
+pub struct Node {
+    pub kind: String
+    pub rest: String
+    pub parent: usize?
+    pub children: List[usize]
+}
+
+/// The tree in `dump`, root first; or the first syntax error, as
+/// (code, byte offset).
+pub fn read_dump(dump: str) -> Result[List[Node], (String, usize)] {
+    var nodes = List[Node].new()
+    var stack = List[usize].new()
+    for line in dump.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        var spaces: usize = 0
+        for b in line.bytes() {
+            if b != 0x20 {
+                break
+            }
+            spaces += 1
+        }
+        const depth = spaces / 2
+        const text = line[spaces..line.len()]
+        const (kind, rest) = match text.find(" ") {
+            Some(at) => (text[0..at].to_string(), text[at + 1..text.len()].to_string()),
+            None => (text.to_string(), String.new()),
+        }
+        if depth == 0 && kind.as_str() == "error" {
+            const parts = words(rest.as_str())
+            const at = if parts.len() >= 2 { number(parts[1].as_str()) } else { 0 }
+            return Err((parts[0].clone(), at))
+        }
+        while stack.len() > depth {
+            const _ = stack.pop()
+        }
+        const parent: usize? = if stack.is_empty() { None } else { Some(stack[stack.len() - 1]) }
+        const index = nodes.len()
+        nodes.push(Node { kind, rest, parent, children: List.new() })
+        if parent is Some(p) {
+            nodes[p].children.push(index)
+        }
+        stack.push(index)
+    }
+    Ok(nodes)
+}
+
+/// Whether `list` holds `s`.
+pub fn has(list: [String], s: str) -> bool {
+    for x in list {
+        if x.as_str() == s {
+            return true
+        }
+    }
+    false
+}
+
+fn words(s: str) -> List[String] {
+    var out = List[String].new()
+    for w in s.split(" ") {
+        if !w.is_empty() {
+            out.push(w.to_string())
+        }
+    }
+    out
+}
+
+fn number(s: str) -> usize {
+    var n: usize = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            break
+        }
+        n = n * 10 + (b - 0x30) as usize
+    }
+    n
+}
+
+/// `S:E` as (S, E).
+fn span(s: str) -> (usize, usize) {
+    match s.find(":") {
+        Some(at) => (number(s[0..at]), number(s[at + 1..s.len()])),
+        None => (0, 0),
+    }
+}
+
+/// The value of `key=` among the words of `rest`.
+fn field(rest: str, key: str) -> String? {
+    for w in words(rest) {
+        if w.as_str().starts_with(key) && w.as_str()[key.len()..w.len()].starts_with("=") {
+            return Some(w.as_str()[key.len() + 1..w.len()].to_string())
+        }
+    }
+    None
+}
+
+/// What was measured of one function.
+pub struct Measured {
+    pub name: String
+    pub line: usize
+    pub end_line: usize
+    pub cyclomatic: u64
+    pub cognitive: u64
+    pub nesting: u64
+    pub length: u64
+    pub params: u64
+}
+
+pub const METRICS: [str; 5] = ["cyclomatic", "cognitive", "nesting", "length", "params"]
+
+impl Measured {
+    pub fn value(self, metric: str) -> u64 {
+        match metric {
+            "cyclomatic" => self.cyclomatic,
+            "cognitive" => self.cognitive,
+            "nesting" => self.nesting,
+            "length" => self.length,
+            _ => self.params,
+        }
+    }
+}
+
+fn child_of(nodes: [Node], i: usize, kind: str) -> usize? {
+    for c in nodes[i].children {
+        if nodes[c].kind.as_str() == kind {
+            return Some(c)
+        }
+    }
+    None
+}
+
+fn logical_op(nodes: [Node], i: usize) -> String? {
+    if nodes[i].kind.as_str() != "binary" {
+        return None
+    }
+    const w = words(nodes[i].rest.as_str())
+    if w.len() >= 2 && (w[1].as_str() == "&&" || w[1].as_str() == "||") {
+        return Some(w[1].clone())
+    }
+    None
+}
+
+fn cyclomatic(nodes: [Node], i: usize) -> u64 {
+    var n: u64 = 0
+    const k = nodes[i].kind.as_str()
+    if k == "fn" {
+        return 0
+    }
+    if k == "if" || k == "while" || k == "for" || k == "guard" || k == "try" {
+        n += 1
+    }
+    if k == "match" {
+        var arms: u64 = 0
+        for c in nodes[i].children {
+            if nodes[c].kind.as_str() == "arm" {
+                arms += 1
+            }
+        }
+        if arms > 1 {
+            n += arms - 1
+        }
+    }
+    if logical_op(nodes, i) is Some(_) {
+        n += 1
+    }
+    for c in nodes[i].children {
+        n += cyclomatic(nodes, c)
+    }
+    n
+}
+
+struct Cognitive {
+    total: u64
+    deepest: u64
+}
+
+fn reach(mut c: Cognitive, level: u64) {
+    if level > c.deepest {
+        c.deepest = level
+    }
+}
+
+fn cog_children(nodes: [Node], i: usize, nesting: u64, mut c: Cognitive) {
+    for ch in nodes[i].children {
+        cog(nodes, ch, nesting, mut c)
+    }
+}
+
+fn cog_if(nodes: [Node], i: usize, nesting: u64, chained: bool, mut c: Cognitive) {
+    c.total += if chained { 1 } else { 1 + nesting }
+    reach(mut c, nesting + 1)
+    var k: usize = 0
+    for ch in nodes[i].children {
+        if k == 0 {
+            cog(nodes, ch, nesting, mut c)
+        } else if k == 1 {
+            cog(nodes, ch, nesting + 1, mut c)
+        } else if nodes[ch].kind.as_str() == "if" {
+            cog_if(nodes, ch, nesting, true, mut c)
+        } else {
+            c.total += 1
+            cog_children(nodes, ch, nesting + 1, mut c)
+        }
+        k += 1
+    }
+}
+
+fn cog(nodes: [Node], i: usize, nesting: u64, mut c: Cognitive) {
+    const k = nodes[i].kind.as_str()
+    if k == "fn" {
+        return
+    }
+    if k == "if" {
+        cog_if(nodes, i, nesting, false, mut c)
+        return
+    }
+    if k == "match" || k == "for" || k == "while" || k == "loop" {
+        c.total += 1 + nesting
+        reach(mut c, nesting + 1)
+        cog_children(nodes, i, nesting + 1, mut c)
+        return
+    }
+    if k == "guard" {
+        c.total += 1
+    }
+    if (k == "break" || k == "continue") && field(nodes[i].rest.as_str(), "label") is Some(l) && l.as_str() != "-" {
+        c.total += 1
+    }
+    if logical_op(nodes, i) is Some(op) {
+        // One per run of like operators.
+        const same = match nodes[i].parent {
+            Some(p) => match logical_op(nodes, p) {
+                Some(pop) => pop == op,
+                None => false,
+            },
+            None => false,
+        }
+        if !same {
+            c.total += 1
+        }
+    }
+    cog_children(nodes, i, nesting, mut c)
+}
+
+/// The line of byte `offset` in `source`, from 1.
+fn line_of(source: str, offset: usize) -> usize {
+    var line: usize = 1
+    var k: usize = 0
+    for b in source.bytes() {
+        if k >= offset {
+            break
+        }
+        if b == 0x0a {
+            line += 1
+        }
+        k += 1
+    }
+    line
+}
+
+/// The functions of one file: its `source` and the compiler's `dump`.
+pub fn measure_file(source: str, nodes: [Node]) -> List[Measured] {
+    var out = List[Measured].new()
+    var i: usize = 0
+    while i < nodes.len() {
+        if nodes[i].kind.as_str() == "fn" {
+            if measure_fn(source, nodes, i) is Some(m) {
+                out.push(take m)
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn measure_fn(source: str, nodes: [Node], i: usize) -> Measured? {
+    const body = child_of(nodes, i, "body")?
+    const block = child_of(nodes, body, "block")?
+    const rest = nodes[i].rest.as_str()
+    const at = rest.find("@")?
+    var name = rest[0..at].to_string()
+    // A method: the type its impl names.
+    if nodes[i].parent is Some(p) && nodes[p].kind.as_str() == "impl" {
+        if child_of(nodes, p, "self") is Some(s) && child_of(nodes, s, "tpath") is Some(t) {
+            const w = words(nodes[t].rest.as_str())
+            if w.len() >= 2 && w[1].as_str().find("@") is Some(a) {
+                name = "{w[1].as_str()[0..a]}.{name}"
+            }
+        }
+    }
+    const sig = match field(rest, "sig") {
+        Some(s) => span(s.as_str()),
+        None => return None,
+    }
+    const end = span(words(nodes[block].rest.as_str())[0].as_str()).1
+    var params: u64 = 0
+    for ch in nodes[i].children {
+        if nodes[ch].kind.as_str() == "param" {
+            params += 1
+        }
+    }
+    var c = Cognitive { total: 0, deepest: 0 }
+    cog(nodes, block, 0, mut c)
+    const line = line_of(source, sig.0)
+    const end_line = line_of(source, if end > 0 { end - 1 } else { 0 })
+    Some(Measured {
+        name, line, end_line,
+        cyclomatic: 1 + cyclomatic(nodes, block),
+        cognitive: c.total,
+        nesting: c.deepest,
+        length: (end_line - line + 1) as u64,
+        params,
+    })
+}
+
+/// An explained suppression.
+pub struct Allow {
+    pub function: String
+    pub metrics: List[String]
+    pub reason: String
+    /// The file that declared it.
+    pub from: String
+}
+
+/// Budgets and suppressions from andlang-lint.toml files.
+pub struct Budgets {
+    pub limits: List[(String, u64)]
+    pub allow: List[Allow]
+}
+
+/// Reads `dir/andlang-lint.toml`, if it exists, over `base`: its budgets
+/// replace the base's, metric by metric, and its suppressions are added.
+pub fn read_budgets(dir: str, mut base: Budgets) -> Result[(), String] {
+    const file = "{dir}/andlang-lint.toml"
+    if metadata(file.as_str()).is_err() {
+        return Ok(())
+    }
+    const text = match fs.read_to_string(file.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {file}: {e}"),
+    }
+    const v = match parse(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{file}: {e}"),
+    }
+    for t in v.as_object().unwrap() {
+        if t.key.as_str() == "lint" {
+            // Read by `andlang lint` (lint.and: read_levels).
+            continue
+        }
+        if t.key.as_str() != "metrics" {
+            return Err("{file}: unknown table `[{t.key}]`; andlang-lint.toml takes [metrics] and [lint]")
+        }
+        const members = match t.value.as_object() {
+            Some(m) => m,
+            None => return Err("{file}: `metrics` must be a table"),
+        }
+        for m in members {
+            const k = m.key.as_str()
+            if k == "allow" {
+                read_allow(m.value, file.as_str(), mut base)?
+            } else if METRICS[..].contains(k) {
+                const n = match m.value.as_i64() {
+                    Some(n) => if n > 0 { n as! u64 } else { return Err("{file}: `metrics.{k}` must be a positive number") },
+                    None => return Err("{file}: `metrics.{k}` must be a positive number"),
+                }
+                var replaced = false
+                var j: usize = 0
+                while j < base.limits.len() {
+                    if base.limits[j].0.as_str() == k {
+                        base.limits[j] = (k.to_string(), n)
+                        replaced = true
+                    }
+                    j += 1
+                }
+                if !replaced {
+                    base.limits.push((k.to_string(), n))
+                }
+            } else {
+                return Err("{file}: unknown key `metrics.{k}`; the budgets are cyclomatic, cognitive, nesting, length and params, and suppressions go in `allow`")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_allow(v: Value, file: str, mut base: Budgets) -> Result[(), String] {
+    const items = match v.as_array() {
+        Some(a) => a,
+        None => return Err("{file}: `metrics.allow` must be a list of {{ function, metrics, reason }} tables"),
+    }
+    for it in items {
+        const entry = match it.as_object() {
+            Some(e) => e,
+            None => return Err("{file}: each `metrics.allow` entry must be a {{ function, metrics, reason }} table"),
+        }
+        var a = Allow { function: String.new(), metrics: List.new(), reason: String.new(), from: file.to_string() }
+        for f in entry {
+            const k = f.key.as_str()
+            if k == "function" || k == "reason" {
+                const s = match f.value.as_str() {
+                    Some(s) => s.to_string(),
+                    None => return Err("{file}: `allow.{k}` must be a string"),
+                }
+                if k == "function" { a.function = s } else { a.reason = s }
+            } else if k == "metrics" {
+                const list = match f.value.as_array() {
+                    Some(l) => l,
+                    None => return Err("{file}: `allow.metrics` must be a list of metric names"),
+                }
+                for x in list {
+                    match x.as_str() {
+                        Some(s) => if METRICS[..].contains(s) { a.metrics.push(s.to_string()) } else { return Err("{file}: `{s}` is not a metric") },
+                        None => return Err("{file}: `allow.metrics` must be a list of metric names"),
+                    }
+                }
+            } else {
+                return Err("{file}: unknown key `allow.{k}`; an entry takes function, metrics and reason")
+            }
+        }
+        if a.function.is_empty() {
+            return Err("{file}: an `allow` entry needs the `function` it covers")
+        }
+        if a.reason.trim().is_empty() {
+            return Err("{file}: the `allow` entry for `{a.function}` needs a `reason`: a suppression must say why")
+        }
+        base.allow.push(take a)
+    }
+    Ok(())
+}
+
+/// Where a function stands against the budgets.
+pub struct Verdict {
+    /// (metric, value, budget) over budget and not allowed.
+    pub over: List[(String, u64, u64)]
+    /// (metric, reason) over budget and allowed.
+    pub allowed: List[(String, String)]
+}
+
+/// Judges `m` against `b`; `used` marks the suppressions that applied.
+pub fn judge(m: Measured, b: Budgets, mut used: List[bool]) -> Verdict {
+    var v = Verdict { over: List.new(), allowed: List.new() }
+    for l in b.limits {
+        const value = m.value(l.0.as_str())
+        if value <= l.1 {
+            continue
+        }
+        var reason: String? = None
+        var k: usize = 0
+        while k < b.allow.len() {
+            ref a = b.allow[k]
+            if a.function == m.name && (a.metrics.is_empty() || has(a.metrics[..], l.0.as_str())) {
+                used[k] = true
+                if reason is None {
+                    reason = Some(a.reason.clone())
+                }
+            }
+            k += 1
+        }
+        match reason {
+            Some(r) => v.allowed.push((l.0.clone(), r.clone())),
+            None => v.over.push((l.0.clone(), value, l.1)),
+        }
+    }
+    v
+}
+
+/// One function as a report entry.
+pub fn entry_json(file: str, m: Measured, v: Verdict) -> Value {
+    var e = Value.object()
+    e.set("file", Value.str(file))
+    e.set("name", Value.str(m.name.as_str()))
+    e.set("line", Value.Int(m.line as! i64))
+    e.set("end_line", Value.Int(m.end_line as! i64))
+    for metric in METRICS {
+        e.set(metric, Value.Int(m.value(metric) as! i64))
+    }
+    var over = Value.array()
+    for o in v.over {
+        over.push(Value.str(o.0.as_str()))
+    }
+    e.set("over", take over)
+    var allowed = Value.array()
+    for a in v.allowed {
+        allowed.push(Value.str(a.0.as_str()))
+    }
+    e.set("allowed", take allowed)
+    e
+}
+
+/// The functions of a report (`--json` output) by `package file name`,
+/// with their metrics.
+pub fn report_functions(report: Value) -> Result[List[(String, List[u64])], String] {
+    var out = List[(String, List[u64])].new()
+    const bad = "not a metrics report (version 1)"
+    if report.get("version") is Some(ver) && ver.as_i64() == Some(1) {} else {
+        return Err(bad.to_string())
+    }
+    const pv = match report.get("packages") {
+        Some(p) => p,
+        None => return Err(bad.to_string()),
+    }
+    for p in pv.as_array().unwrap_or([][..]) {
+        const pname = match p.get("name") {
+            Some(n) => n.as_str().unwrap_or("").to_string(),
+            None => return Err(bad.to_string()),
+        }
+        const fv = match p.get("functions") {
+            Some(f) => f,
+            None => return Err(bad.to_string()),
+        }
+        for f in fv.as_array().unwrap_or([][..]) {
+            const file = match f.get("file") {
+                Some(x) => x.as_str().unwrap_or("").to_string(),
+                None => return Err(bad.to_string()),
+            }
+            const name = match f.get("name") {
+                Some(x) => x.as_str().unwrap_or("").to_string(),
+                None => return Err(bad.to_string()),
+            }
+            var values = List[u64].new()
+            for metric in METRICS {
+                match f.get(metric) {
+                    Some(x) => values.push(x.as_i64().unwrap_or(0) as! u64),
+                    None => return Err(bad.to_string()),
+                }
+            }
+            out.push(("{pname} {file} {name}", values))
+        }
+    }
+    Ok(out)
+}
+
+/// What changed from `before` to `after`, one line each.
+pub fn changes(before: [(String, List[u64])], after: [(String, List[u64])]) -> List[String] {
+    var out = List[String].new()
+    for a in after {
+        var found = false
+        for b in before {
+            if b.0 == a.0 {
+                found = true
+                var parts = List[String].new()
+                var k: usize = 0
+                while k < METRICS.len() {
+                    if a.1[k] != b.1[k] {
+                        parts.push("{METRICS[k]} {b.1[k]} -> {a.1[k]}")
+                    }
+                    k += 1
+                }
+                if !parts.is_empty() {
+                    const sep = ", "
+                    out.push("  ~ {a.0}: {parts.join(sep)}")
+                }
+            }
+        }
+        if !found {
+            out.push("  + {a.0} (new)")
+        }
+    }
+    for b in before {
+        var found = false
+        for a in after {
+            if a.0 == b.0 {
+                found = true
+            }
+        }
+        if !found {
+            out.push("  - {b.0} (removed)")
+        }
+    }
+    out
+}
+
+/// The `.and` files under `dir/src`, as paths from `dir`, sorted.
+pub fn sources_under(dir: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    walk(dir, "src", mut out)?
+    out.sort()
+    Ok(out)
+}
+
+fn walk(dir: str, rel: str, mut out: List[String]) -> Result[(), String] {
+    var names = match read_dir("{dir}/{rel}".as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for n in names {
+        const r = "{rel}/{n}"
+        const m = match symlink_metadata("{dir}/{r}".as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            walk(dir, r.as_str(), mut out)?
+        } else if r.as_str().ends_with(".and") {
+            out.push(take r)
+        }
+    }
+    Ok(())
+}
+
+/// What measuring one file gave, as kept in the store.
+pub enum Kept {
+    Measured(List[Measured]),
+    /// The file does not parse: the parser's error code, and the line.
+    Unparsed(String, usize),
+}
+
+/// The measurements of one file, as kept in the store.
+pub fn kept_measured_text(ms: [Measured]) -> String {
+    var list = Value.array()
+    for m in ms {
+        var e = Value.object()
+        e.set("name", Value.str(m.name.as_str()))
+        var nums = Value.array()
+        for n in [m.line as u64, m.end_line as u64, m.cyclomatic, m.cognitive, m.nesting, m.length, m.params] {
+            nums.push(Value.Int(n as! i64))
+        }
+        e.set("values", take nums)
+        list.push(take e)
+    }
+    var v = Value.object()
+    v.set("functions", take list)
+    v.to_json()
+}
+
+/// A file that does not parse, as kept in the store.
+pub fn kept_unparsed_text(code: str, line: usize) -> String {
+    var v = Value.object()
+    var e = Value.object()
+    e.set("code", Value.str(code))
+    e.set("line", Value.Int(line as! i64))
+    v.set("unparsed", take e)
+    v.to_json()
+}
+
+/// What `kept_measured_text` or `kept_unparsed_text` wrote.
+pub fn kept_from(text: str) -> Result[Kept, String] {
+    const v = match parse_json(text) {
+        Ok(v) => v,
+        Err(_) => return Err("a kept measurement is not JSON".to_string()),
+    }
+    if v.get("unparsed") is Some(u) {
+        const code = match u.get("code") {
+            Some(c) => match c.as_str() {
+                Some(t) => t.to_string(),
+                None => return Err("a kept measurement has no error code".to_string()),
+            },
+            None => return Err("a kept measurement has no error code".to_string()),
+        }
+        const line = match u.get("line") {
+            Some(l) => match l.as_i64() {
+                Some(i) if i > 0 => i as! usize,
+                _ => return Err("a kept measurement has no line".to_string()),
+            },
+            None => return Err("a kept measurement has no line".to_string()),
+        }
+        return Ok(Kept.Unparsed(code, line))
+    }
+    const items_v = match v.get("functions") {
+        Some(f) => f,
+        None => return Err("a kept measurement has no functions".to_string()),
+    }
+    const items = match items_v.as_array() {
+        Some(a) => a,
+        None => return Err("a kept measurement has no functions".to_string()),
+    }
+    var out = List[Measured].new()
+    for e in items {
+        const name = match e.get("name") {
+            Some(n) => match n.as_str() {
+                Some(t) => t.to_string(),
+                None => return Err("a kept measurement has a function without a name".to_string()),
+            },
+            None => return Err("a kept measurement has a function without a name".to_string()),
+        }
+        var n = List[u64].new()
+        match e.get("values") {
+            Some(vs) => match vs.as_array() {
+                Some(l) => {
+                    for x in l {
+                        match x.as_i64() {
+                            Some(i) if i >= 0 => n.push(i as! u64),
+                            _ => return Err("a kept measurement has a value that is not a number".to_string()),
+                        }
+                    }
+                },
+                None => return Err("a kept measurement has no values".to_string()),
+            },
+            None => return Err("a kept measurement has no values".to_string()),
+        }
+        if n.len() != 7 {
+            return Err("a kept measurement has {n.len()} values, not 7")
+        }
+        out.push(Measured { name, line: n[0] as! usize, end_line: n[1] as! usize, cyclomatic: n[2], cognitive: n[3], nesting: n[4], length: n[5], params: n[6] })
+    }
+    Ok(Kept.Measured(out))
+}

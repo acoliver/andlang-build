@@ -1033,10 +1033,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     match lookup_and_pin(st, key.as_str(), pins)? {
-        .Hit(m) => {
-            if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
-            return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked)
-        },
+        .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
     }
@@ -1052,10 +1049,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         key = key_of_text(key_inputs.as_str())
         damaged = None
         match lookup_and_pin(st, key.as_str(), pins)? {
-            .Hit(m) => {
-                if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
-                return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked)
-            },
+            .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
         }
@@ -1065,8 +1059,6 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         Err(e) => return Err(store_error(e)),
     }
     if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
-        // Another builder may have held this lock through a full Rust build.
-        if inputs.reviewed { validate_inputs(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, inputs)? }
         return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     match check_self_contained(mut st, pr) {
@@ -1105,7 +1097,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         .Own(_) => Jobs.Own(slots.len()),
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
@@ -1882,7 +1874,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         .Own(_) => Jobs.Own(slots.len()),
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
-    const _ = remove_dir_all(work.as_str())
+    st.discard(work.as_str())
     const (outputs, used, every_build) = made?
     const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?

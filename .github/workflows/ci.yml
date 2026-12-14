@@ -25,13 +25,17 @@ jobs:
       # Only the system C compiler, git and shell tools: no Rust, Cargo or
       # Python, as #18 requires for a pure build.
       - run: env PATH=/usr/bin:/bin scripts/test.sh
+      - run: env PATH=/usr/bin:/bin scripts/self-host.sh
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
       - run: env PATH=/usr/bin:/bin scripts/variants.sh
       - run: env PATH=/usr/bin:/bin scripts/incremental.sh
+      - run: env PATH=/usr/bin:/bin scripts/graphs.sh
+      - run: env PATH=/usr/bin:/bin scripts/scenarios.sh 2
       - run: env PATH=/usr/bin:/bin scripts/faults.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
+      - run: env PATH=/usr/bin:/bin scripts/conformance.sh
 
   # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
   # above, this one needs Rust, which the runner images provide, and
@@ -51,6 +55,27 @@ jobs:
       - run: cargo -vV && rustc -vV
       - run: scripts/cargo.sh
 
+  # andlang lint (acoliver/andlang#23): the parser is generated with Node.js
+  # and ast-grep runs it, so this job installs both, then runs the CLI
+  # tests with lint installed.
+  lint:
+    name: lint (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install -g @ast-grep/cli@0.40.5 && ast-grep --version
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
+      - run: env ANDLANG_INSTALL_LINT=1 scripts/cli.sh
+
   andlang-main:
     name: andlang main (${{ matrix.os }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -66,13 +91,17 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/machine.sh
       - run: git -C third_party/andlang fetch --depth 1 origin main && git -C third_party/andlang checkout FETCH_HEAD
       - run: env PATH=/usr/bin:/bin scripts/test.sh
+      - run: env PATH=/usr/bin:/bin scripts/self-host.sh
       - run: env PATH=/usr/bin:/bin scripts/first-result.sh
       - run: env PATH=/usr/bin:/bin scripts/variants.sh
       - run: env PATH=/usr/bin:/bin scripts/incremental.sh
+      - run: env PATH=/usr/bin:/bin scripts/graphs.sh
+      - run: env PATH=/usr/bin:/bin scripts/scenarios.sh 2
       - run: env PATH=/usr/bin:/bin scripts/faults.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
+      - run: env PATH=/usr/bin:/bin scripts/conformance.sh
       # With Rust on PATH, unlike the steps above: andlang main accepts
       # provider dependencies since acoliver/andlang#34.
       - run: scripts/cargo.sh

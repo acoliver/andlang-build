@@ -18,18 +18,19 @@
 import std.env
 import std.fs
 import std.process
-import sys.proc.{Command, environment}
-import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file}
+import sys.proc.{Command, Exit, environment}
+import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file}
 import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
-import store.{Store, Output}
+import store.{Store, Output, Manifest}
 import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
-import build.toolchain.{detect}
+import build.toolchain.{detect, tool_digest}
+import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
@@ -37,21 +38,28 @@ import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
-import sys.os.{set_env}
-import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path}
+import sys.os.{set_env, load_average, Error}
+import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
+import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
+import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
+import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
+import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize}
-import build.tests.{run_tests}
+import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
+import build.tests.{run_some_tests}
+import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
+import build.doctests.{DocTest, doc_tests_in, program_of, at_source}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
-import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, packages_json}
+import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -111,6 +119,33 @@ struct Options {
     list: bool
     /// `uninstall NAME...`.
     names: List[String]
+    /// `package --no-verify`.
+    no_verify: bool
+    /// `package --no-license`, `package verify --no-license`.
+    no_license: bool
+    /// `lint --sarif`, `--fix`, `--changed`, `--test`, `--update-snapshots`.
+    lint_flags: List[String]
+    /// `package --for cargo`.
+    export_for: String?
+    /// `build --example NAME`, `run --example NAME`.
+    example: String?
+    /// `build --examples`.
+    examples: bool
+    /// `test --test NAME`: that integration test only.
+    test_name: String?
+    /// Paths to rename in what the compiler and tests print, for a
+    /// package andlang-build wrote around an example or test file.
+    shown: List[(String, String)]
+    /// `test --doc`: the doc tests only.
+    doc: bool
+    /// For a doc test's program: the file its block is in, and for each
+    /// program line the file line and the characters removed before it.
+    doc_file: String
+    doc_map: List[(usize, usize)]
+    /// `bench --bench NAME`: that benchmark only.
+    bench_name: String?
+    /// `bench --runs N`: timed runs of each benchmark.
+    runs: u64?
 }
 
 /// `o` acting on the package in `dir`.
@@ -128,7 +163,10 @@ fn with_package(o: Options, dir: str) -> Options {
         }, no_run: o.no_run, against: match o.against {
             Some(a) => Some(a.clone()),
             None => None,
-        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(),
+        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
+            Some(f) => Some(f.clone()),
+            None => None,
+        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: o.runs,
     }
 }
 
@@ -138,7 +176,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
-        root: None, force: false, debug: false, list: false, names: List.new(),
+        root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
+        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: None,
     }
     var have_package = false
     var k: usize = 1
@@ -147,6 +186,34 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         k += 1
         if a == "--release" {
             o.release = true
+        } else if a == "--example" || (a == "--test" && o.command.as_str() == "test") {
+            // `lint --test` runs the rule tests and takes no value.
+            if k >= args.len() {
+                return Err("`{a}` needs a name")
+            }
+            if a == "--example" {
+                o.example = Some(args[k].clone())
+            } else {
+                o.test_name = Some(args[k].clone())
+            }
+            k += 1
+        } else if a == "--examples" {
+            o.examples = true
+        } else if a == "--doc" && o.command.as_str() == "test" {
+            o.doc = true
+        } else if (a == "--bench" || a == "--runs") && o.command.as_str() == "bench" {
+            if k >= args.len() {
+                return Err("`{a}` needs a value")
+            }
+            if a == "--bench" {
+                o.bench_name = Some(args[k].clone())
+            } else {
+                o.runs = match parse_u64(args[k].as_str()) {
+                    Ok(n) => Some(n),
+                    Err(_) => return Err("`--runs` needs a number of runs, not `{args[k]}`"),
+                }
+            }
+            k += 1
         } else if a.starts_with("--contracts=") {
             const mode = a[12..a.len()]
             o.contracts = Some(match mode {
@@ -192,6 +259,21 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.debug = true
         } else if a == "--list" {
             o.list = true
+        } else if a == "--no-verify" {
+            o.no_verify = true
+        } else if a == "--no-license" {
+            o.no_license = true
+        } else if a == "--sarif" || a == "--fix" || a == "--changed" || a == "--test" || a == "--update-snapshots" {
+            o.lint_flags.push(a.to_string())
+        } else if a == "--for" {
+            if k >= args.len() {
+                return Err("`--for` needs what to package for: cargo".to_string())
+            }
+            if args[k].as_str() != "cargo" {
+                return Err("`--for {args[k]}`: the only form is `--for cargo`")
+            }
+            o.export_for = Some(args[k].clone())
+            k += 1
         } else if a == "--root" {
             if k >= args.len() {
                 return Err("`--root` needs a directory".to_string())
@@ -260,6 +342,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.target = Some(a.to_string())
         } else if o.command.as_str() == "uninstall" {
             o.names.push(a.to_string())
+        } else if o.command.as_str() == "package" && o.sub.is_empty() && !have_package && (a == "inspect" || a == "verify") {
+            o.sub = a.to_string()
         } else if o.command.as_str() == "cache" && o.sub.is_empty() {
             o.sub = a.to_string()
         } else if !have_package {
@@ -550,6 +634,13 @@ fn failed(f: Failure) -> i32 {
 struct Ran {
     steps: List[Step]
     view: Made
+    /// Bytes copied to make the views, where a link was not possible.
+    view_bytes: u64
+}
+
+/// The bytes `m` copied.
+fn copied_bytes(m: Made) -> u64 {
+    if m is .Copied(n) { n } else { 0 }
 }
 
 /// Fails if a function the program calls through `extern "C"` is defined
@@ -676,6 +767,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
     }
     eprintln("view       {made}  {exe}")
+    var view_bytes = copied_bytes(made)
     const bundle = "{exe}.dSYM"
     if dsym && env.target_os().as_str() != "macos" {
         return Err(Failure { message: "--dsym is for macOS; elsewhere the linker puts the debug information in the program".to_string(), status: 2 })
@@ -696,7 +788,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const views = [(d.outputs[0].digest.clone(), "{bundle}/{DSYM_INFO}"), (d.outputs[1].digest.clone(), "{bundle}/Contents/Resources/DWARF/{name}")]
         for v in views {
             match materialize(pinned(pins, v.0.as_str()).as_str(), v.1.as_str()) {
-                Ok(_) => {},
+                Ok(m) => { view_bytes += copied_bytes(m) },
                 Err(e) => return Err(Failure { message: "cannot write {v.1}: {e}", status: 2 }),
             }
         }
@@ -707,7 +799,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const _ = remove_dir_all(bundle.as_str())
     }
     steps.push(take l)
-    Ok(Ran { steps, view: made })
+    Ok(Ran { steps, view: made, view_bytes })
 }
 
 /// Builds the package; the path of its program, or the exit status.
@@ -769,7 +861,8 @@ fn build(o: Options) -> Result[String, i32] {
     // A test program is a different program: it gets its own directory,
     // so building one never replaces the other's view or trace.
     const dir = if p.test { "{root}/target/andl/{p.name()}-test" } else { "{root}/target/andl/{p.name()}" }
-    const exe = "{dir}/{g.packages[0].name}"
+    const ext = if env.target_os().as_str() == "windows" { ".exe" } else { "" }
+    const exe = "{dir}/{g.packages[0].name}{ext}"
     // This build's pins of the blobs it uses; see build.actions.pin.
     const pins = st.scratch_path(".pins")
     match fs.create_dir_all(pins.as_str()) {
@@ -814,7 +907,11 @@ fn build(o: Options) -> Result[String, i32] {
             if fs.create_dir_all(dir.as_str()) is Ok(()) {
                 const _ = fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str())
             }
-            return Err(failed(f))
+            var message = shown_text(f.message.as_str(), o.shown[..])
+            if !o.doc_file.is_empty() {
+                message = at_source(message.as_str(), o.doc_file.as_str(), o.doc_map[..])
+            }
+            return Err(failed(Failure { message, status: f.status }))
         },
     }
     var step_values = Value.array()
@@ -841,6 +938,14 @@ fn build(o: Options) -> Result[String, i32] {
     trace.set("tools_detail_ns", take parts)
     trace.set("steps", take step_values)
     trace.set("view", Value.str("{done.view}".as_str()))
+    // What the build wrote: files tools left in their work directories,
+    // copies into the store and its records, and views that had to be
+    // copied. Cargo's target directory is not counted.
+    var written = Value.object()
+    written.set("scratch", Value.Int(st.scratch_bytes() as! i64))
+    written.set("store", Value.Int(st.stored_bytes() as! i64))
+    written.set("views", Value.Int(done.view_bytes as! i64))
+    trace.set("bytes_written", take written)
     // The previous successful trace of this variant is kept for
     // `explain`; a failed build's trace replaces only build.json.
     const last = "{dir}/build.json"
@@ -954,25 +1059,528 @@ fn run(o: Options) -> i32 {
 /// tests, as `andlang test FILE [-- FILTER]` does: same output, same
 /// status.
 fn test(o: Options) -> i32 {
+    test_program(o, true).0
+}
+
+/// `test` on one test program: its status, and how many tests the filter
+/// selected. With `must_match` false, a filter that selects none in it is
+/// not an error, since other test programs run too.
+fn test_program(o: Options, must_match: bool) -> (i32, usize) {
     const exe = match build(o) {
         Ok(e) => e,
-        Err(status) => return status,
+        Err(status) => return (status, 0),
     }
     // Built and linked into the worktree; say where, as `cargo test
     // --no-run` does, so it can be run or debugged by hand.
     if o.no_run {
         println("{exe}")
-        return 0
+        return (0, 0)
     }
     const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
     const scratch = parent_dir(exe.as_str())
-    match run_tests(exe.as_str(), filter, scratch.as_str()) {
-        Ok(status) => status,
+    match run_some_tests(exe.as_str(), filter, scratch.as_str(), must_match, o.shown[..]) {
+        Ok(r) => r,
         Err(msg) => {
             eprintln("andlang-build: {msg}")
-            2
+            (2, 0)
         },
     }
+}
+
+/// `text` with each `(from, to)` of `shown` renamed.
+fn shown_text(text: str, shown: [(String, String)]) -> String {
+    var out = text.to_string()
+    for m in shown {
+        out = replaced(out.as_str(), m.0.as_str(), m.1.as_str())
+    }
+    out
+}
+
+/// Options that build `sub/name.and` of the package at `dir` as a program
+/// of its own (docs/design/targets.md).
+fn target_options(o: Options, dir: str, is_library: bool, sub: str, name: str) -> Result[Options, i32] {
+    const g = match load(dir) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return Err(2)
+        },
+    }
+    const made = match target_package(dir, g, sub, name, is_library) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return Err(2)
+        },
+    }
+    var po = with_package(o, made.as_str())
+    if is_directory(dir, sub, name) {
+        var files = List[String].new()
+        match files_of("{dir}/{sub}/{name}".as_str(), "", mut files) {
+            Ok(()) => {},
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for f in files {
+            po.shown.push(("src/{f}:", "{sub}/{name}/{f}:"))
+        }
+    } else {
+        po.shown.push(("src/main.and:".to_string(), "{sub}/{name}.and:"))
+    }
+    Ok(po)
+}
+
+/// The `(member, name)` pairs of the selected members' files in `sub`,
+/// or the one named `want`.
+fn targets_of(ws: Workspace, selected: [usize], sub: str, want: String?) -> Result[List[(usize, String)], i32] {
+    var out = List[(usize, String)].new()
+    for k in selected {
+        const names = match targets_in(ws.members[k].dir.as_str(), sub) {
+            Ok(n) => n,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for n in names {
+            const wanted = match want {
+                Some(w) => w.as_str() == n.as_str(),
+                None => true,
+            }
+            if wanted {
+                out.push((k, n.clone()))
+            }
+        }
+    }
+    if want is Some(w) {
+        const what = if sub == "examples" { "example" } else if sub == "benches" { "benchmark" } else { "integration test" }
+        if out.is_empty() {
+            eprintln("andlang-build: the selected packages have no {what} `{w}` ({sub}/{w}.and)")
+            return Err(2)
+        }
+        if out.len() > 1 {
+            var list = String.new()
+            for t in out {
+                if !list.is_empty() {
+                    list.push_str(", ")
+                }
+                list.push_str(ws.members[t.0].name.as_str())
+            }
+            eprintln("andlang-build: the {what} `{w}` is in several packages; choose one with -p: {list}")
+            return Err(2)
+        }
+    }
+    Ok(out)
+}
+
+/// A package's directory name for the doc test `name`, `FILE:LINE`:
+/// lowercase letters, digits and `_`, starting with a letter.
+fn doc_package_name(name: str) -> String {
+    var out = "doc_".to_string()
+    for c in name.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push(((c as u32) + 32) as! u8 as char)
+        } else {
+            out.push('_')
+        }
+    }
+    out
+}
+
+/// The doc tests of the selected library members, by member.
+fn doc_tests_of(ws: Workspace, selected: [usize]) -> Result[List[(usize, DocTest)], i32] {
+    var out = List[(usize, DocTest)].new()
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose parser finds the doc comments")
+            return Err(2)
+        },
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dump = "{tmp}/andlang-doctests-{process.id()}.dump"
+    for k in selected {
+        ref mb = ws.members[k]
+        if !(mb.kind is .Lib) {
+            continue
+        }
+        const files = match sources_under(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        for f in files {
+            const path = "{mb.dir}/{f}"
+            const source = match fs.read_to_string(path.as_str()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln("andlang-build: cannot read {path}: {e}")
+                    return Err(2)
+                },
+            }
+            if !source.as_str().contains("```") {
+                continue
+            }
+            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
+            if ran is Err(e) {
+                eprintln("andlang-build: cannot run {compiler}: {e}")
+                return Err(2)
+            }
+            const out_text = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
+            const _ = remove_file(dump.as_str())
+            match doc_tests_in(source.as_str(), out_text.as_str(), f.as_str()) {
+                Ok(list) => {
+                    for t in list {
+                        out.push((k, DocTest { name: t.name.clone(), mode: t.mode.clone(), lines: t.lines.clone(), from: t.from.clone() }))
+                    }
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {mb.dir}/{m}")
+                    return Err(2)
+                },
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Builds and runs the doc tests in `found` whose names contain the
+/// filter, reporting as the test harness does: the status, and how many
+/// the filter selected.
+fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, usize) {
+    const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
+    var chosen = List[usize].new()
+    var k: usize = 0
+    while k < found.len() {
+        if found[k].1.name.as_str().contains(filter) {
+            chosen.push(k)
+        }
+        k += 1
+    }
+    const plural = if chosen.len() == 1 { "" } else { "s" }
+    println("running {chosen.len()} doc test{plural}")
+    var passed: usize = 0
+    var ignored: usize = 0
+    var failures = List[(String, String)].new()
+    for i in chosen {
+        ref mb = ws.members[found[i].0]
+        ref t = found[i].1
+        if t.mode.as_str() == "ignore" {
+            println("test {t.name} ... ignored")
+            ignored += 1
+            continue
+        }
+        const (program, map) = program_of(t)
+        const colon = t.name.as_str().find(":").unwrap()
+        const file = t.name.as_str()[0..colon].to_string()
+        const g = match load(mb.dir.as_str()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return (2, 0)
+            },
+        }
+        const made = match program_package(mb.dir.as_str(), g, "doctests", doc_package_name(t.name.as_str()).as_str(), true, program.as_str()) {
+            Ok(d) => d,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return (2, 0)
+            },
+        }
+        var po = with_package(o, made.as_str())
+        po.command = "build".to_string()
+        po.doc_file = file.clone()
+        po.doc_map = map.clone()
+        const exe = match build(po) {
+            Ok(e) => e,
+            Err(_) => {
+                println("test {t.name} ... FAILED")
+                failures.push((t.name.clone(), "it does not compile; the error is above\n".to_string()))
+                continue
+            },
+        }
+        if t.mode.as_str() == "no_run" {
+            println("test {t.name} ... ok")
+            passed += 1
+            continue
+        }
+        const scratch = parent_dir(exe.as_str())
+        const out = "{scratch}/doctest.out"
+        const exit = match timed_run(exe.as_str(), [][..], out.as_str(), scratch.as_str()) {
+            Ok((e, _)) => e,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return (2, 0)
+            },
+        }
+        const said = printed(out.as_str())
+        const ok = if t.mode.as_str() == "should_panic" { exit.code == Some(101) } else { exit.success() }
+        if ok {
+            println("test {t.name} ... ok")
+            passed += 1
+        } else {
+            println("test {t.name} ... FAILED")
+            var why = at_source(said.as_str(), file.as_str(), map[..])
+            if t.mode.as_str() == "should_panic" && exit.success() {
+                why.push_str("note: the test was expected to panic, but it returned\n")
+            } else if t.mode.as_str() != "should_panic" {
+                why.push_str("note: it ended with {exit}\n")
+            }
+            failures.push((t.name.clone(), why))
+        }
+    }
+    for f in failures {
+        println("\n---- {f.0} ----")
+        print(f.1)
+    }
+    const verdict = if failures.is_empty() { "ok" } else { "FAILED" }
+    println("\ntest result: {verdict}. {passed} passed; {failures.len()} failed; {ignored} ignored; {found.len() - chosen.len()} filtered out")
+    (if failures.is_empty() { 0 } else { 1 }, chosen.len())
+}
+
+/// `ns` as milliseconds with two decimals.
+fn millis(ns: u64) -> String {
+    const h = ns / 10_000
+    "{h / 100}.{h % 100:02}ms"
+}
+
+/// A load average with two decimals, or `?` if the system does not say.
+fn load_text(l: Result[f64, Error]) -> String {
+    match l {
+        Ok(x) => {
+            const h = (x * 100.0) as! u64
+            "{h / 100}.{h % 100:02}"
+        },
+        Err(_) => "?".to_string(),
+    }
+}
+
+/// Runs `exe` with `args`, its output to `out.stdout` and `out.stderr`:
+/// the exit, and how long it took.
+fn timed_run(exe: str, args: [String], out: str, scratch: str) -> Result[(Exit, u64), String] {
+    const start = Instant.now()
+    const exit = status_of_new(Command.new(exe).args(args).stdin_from("/dev/null").stdout_to("{out}.stdout".as_str()).stderr_to("{out}.stderr".as_str()), exe, scratch)?
+    Ok((exit, start.elapsed_ns()))
+}
+
+/// What a run wrote to `out.stdout` and then `out.stderr`.
+fn printed(out: str) -> String {
+    const o = fs.read_to_string("{out}.stdout".as_str()).unwrap_or(String.new())
+    const e = fs.read_to_string("{out}.stderr".as_str()).unwrap_or(String.new())
+    "{o}{e}"
+}
+
+/// `bench`: each benchmark of the selected members, built in release
+/// mode, run once to warm up and then `--runs` times (docs/design/bench.md).
+fn bench_command(o: Options) -> i32 {
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    const runs: u64 = match o.runs {
+        Some(n) => n,
+        None => 10,
+    }
+    if runs == 0 {
+        eprintln("andlang-build: `--runs` must be at least 1")
+        return 2
+    }
+    const want: String? = match o.bench_name {
+        Some(b) => Some(b.clone()),
+        None => None,
+    }
+    const found = match targets_of(ws, selected[..], "benches", want) {
+        Ok(f) => f,
+        Err(s) => return s,
+    }
+    if found.is_empty() {
+        eprintln("andlang-build: the selected packages have no benchmarks (benches/NAME.and or benches/NAME/main.and)")
+        return 2
+    }
+    for t in found {
+        ref mb = ws.members[t.0]
+        eprintln("bench      {mb.name}: benches/{t.1}")
+        var po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "benches", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        // What a benchmark measures is the release build.
+        po.command = "build".to_string()
+        po.release = true
+        po.contracts = None
+        const exe = match build(po) {
+            Ok(e) => e,
+            Err(s) => return s,
+        }
+        const scratch = parent_dir(exe.as_str())
+        const out = "{scratch}/bench.out"
+        const (warm, _) = match timed_run(exe.as_str(), o.run_args[..], out.as_str(), scratch.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        print(shown_text(printed(out.as_str()).as_str(), po.shown[..]))
+        if !warm.success() {
+            eprintln("andlang-build: benches/{t.1} ended with {warm}")
+            return 1
+        }
+        const before = load_average()
+        var times = List[u64].new()
+        var k: u64 = 0
+        while k < runs {
+            const (exit, ns) = match timed_run(exe.as_str(), o.run_args[..], out.as_str(), scratch.as_str()) {
+                Ok(r) => r,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            if !exit.success() {
+                print(shown_text(printed(out.as_str()).as_str(), po.shown[..]))
+                eprintln("andlang-build: benches/{t.1} ended with {exit} on timed run {k + 1}")
+                return 1
+            }
+            times.push(ns)
+            k += 1
+        }
+        const after = load_average()
+        times.sort()
+        const median = times[times.len() / 2]
+        const plural = if runs == 1 { "" } else { "s" }
+        println("{t.1}  {runs} run{plural}  min {millis(times[0])}  median {millis(median)}  max {millis(times[times.len() - 1])}  load {load_text(before)} -> {load_text(after)}")
+    }
+    0
+}
+
+/// `build --example NAME` and `build --examples`.
+fn build_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+    const want: String? = match o.example {
+        Some(e) => Some(e.clone()),
+        None => None,
+    }
+    const found = match targets_of(ws, selected, "examples", want) {
+        Ok(f) => f,
+        Err(s) => return s,
+    }
+    if found.is_empty() {
+        eprintln("andlang-build: the selected packages have no examples (examples/NAME.and)")
+        return 2
+    }
+    for t in found {
+        ref mb = ws.members[t.0]
+        eprintln("example    {mb.name}: examples/{t.1}.and")
+        const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        match build(po) {
+            Ok(_) => {},
+            Err(s) => return s,
+        }
+    }
+    0
+}
+
+/// `test`: each selected member's own tests, then its integration tests
+/// in name order, then a build of each of its examples. It stops at the
+/// first test program that fails, as Cargo does. `--test NAME` runs that
+/// integration test only.
+fn test_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+    const want: String? = match o.test_name {
+        Some(t) => Some(t.clone()),
+        None => None,
+    }
+    const tests = match targets_of(ws, selected, "tests", want) {
+        Ok(t) => t,
+        Err(s) => return s,
+    }
+    const docs = if o.test_name is Some(_) || o.no_run { List[(usize, DocTest)].new() } else {
+        match doc_tests_of(ws, selected) {
+            Ok(d) => d,
+            Err(s) => return s,
+        }
+    }
+    const examples = if o.test_name is Some(_) || o.doc { List[(usize, String)].new() } else {
+        match targets_of(ws, selected, "examples", None) {
+            Ok(e) => e,
+            Err(s) => return s,
+        }
+    }
+    const own = if o.test_name is Some(_) || o.doc { 0 } else { selected.len() }
+    const integration = if o.doc { 0 } else { tests.len() }
+    const programs = own + integration + if docs.is_empty() { 0 } else { 1 }
+    const filter = if o.run_args.is_empty() { "" } else { o.run_args[0].as_str() }
+    var matched: usize = 0
+    if own > 0 {
+        for k in selected {
+            ref mb = ws.members[k]
+            if selected.len() > 1 {
+                eprintln("== {mb.name}")
+            } else if programs > 1 {
+                eprintln("tests      {mb.name}: its own")
+            }
+            const (status, n) = test_program(with_package(o, mb.dir.as_str()), programs == 1)
+            matched += n
+            if status != 0 {
+                return status
+            }
+        }
+    }
+    for t in tests {
+        if o.doc {
+            break
+        }
+        ref mb = ws.members[t.0]
+        eprintln("tests      {mb.name}: tests/{t.1}.and")
+        const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "tests", t.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        const (status, n) = test_program(po, programs == 1)
+        matched += n
+        if status != 0 {
+            return status
+        }
+    }
+    if !docs.is_empty() || o.doc {
+        eprintln("tests      doc tests")
+        const (status, n) = run_doc_tests(o, ws, docs[..])
+        matched += n
+        if status != 0 {
+            return status
+        }
+    }
+    if !filter.is_empty() && matched == 0 && !o.no_run {
+        eprintln("error: no test matches `{filter}`")
+        return 1
+    }
+    for e in examples {
+        ref mb = ws.members[e.0]
+        eprintln("example    {mb.name}: examples/{e.1}.and")
+        var po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", e.1.as_str()) {
+            Ok(p) => p,
+            Err(s) => return s,
+        }
+        // Built as the program it is: under `test`, `build` would make a
+        // test program, whose harness takes the place of `main`.
+        po.command = "build".to_string()
+        match build(po) {
+            Ok(_) => {},
+            Err(s) => return s,
+        }
+    }
+    0
 }
 
 fn parent_dir(p: str) -> String {
@@ -1157,6 +1765,12 @@ fn each(o: Options) -> i32 {
         Err(s) => return s,
     }
     const building = o.command.as_str() == "build"
+    if building && (o.example is Some(_) || o.examples) {
+        return build_examples(o, ws, selected[..])
+    }
+    if o.command.as_str() == "test" {
+        return test_members(o, ws, selected[..])
+    }
     var programs = List[usize].new()
     for k in selected {
         ref mb = ws.members[k]
@@ -1203,6 +1817,17 @@ fn one(o: Options) -> i32 {
         match update_lock(ws, o) {
             Ok(()) => {},
             Err(s) => return s,
+        }
+    }
+    if o.command.as_str() == "run" && o.example is Some(name) {
+        const found = match targets_of(ws, selected[..], "examples", Some(name.clone())) {
+            Ok(f) => f,
+            Err(s) => return s,
+        }
+        ref mb = ws.members[found[0].0]
+        return match target_options(o, mb.dir.as_str(), mb.kind is .Lib, "examples", name.as_str()) {
+            Ok(po) => run(po),
+            Err(s) => s,
         }
     }
     var programs = List[usize].new()
@@ -1590,6 +2215,22 @@ fn why_command(o: Options) -> i32 {
     }
     const lines = why(g, roots[..], name.as_str())
     if lines.is_empty() {
+        // A misspelled name is an error, not an answer. A workspace member
+        // outside the selection is a real package nothing selected uses.
+        if !is_known(g, name.as_str()) {
+            const (ws, _) = match selection(o) {
+                Ok(s) => s,
+                Err(s) => return s,
+            }
+            for m in ws.members {
+                if m.name == name {
+                    eprintln("andlang-build: no selected package depends on `{name}`, a workspace member that is not selected; `--workspace` selects every member")
+                    return 1
+                }
+            }
+            eprintln("andlang-build: there is no package or Rust dependency named `{name}` in the selected packages' graph")
+            return 2
+        }
         eprintln("andlang-build: no selected package depends on `{name}`")
         return 1
     }
@@ -2022,6 +2663,14 @@ fn uninstall_command(o: Options) -> i32 {
         Ok(r) => r,
         Err(s) => return s,
     }
+    // Where nothing was ever installed there is nothing to remove, and the
+    // root is not created to say so.
+    if !has_installed(root.as_str()) {
+        for name in o.names {
+            eprintln("andlang-build: {not_installed(root.as_str(), name.as_str())}")
+        }
+        return 2
+    }
     const held = match lock_root(root.as_str()) {
         Ok(l) => l,
         Err(m) => {
@@ -2042,10 +2691,1963 @@ fn uninstall_command(o: Options) -> i32 {
     0
 }
 
+/// Type-checks the package an archive was extracted to, then removes it.
+fn check_extracted(o: Options, dir: str, tmp: str) -> i32 {
+    var po = with_package(o, dir)
+    po.command = "check".to_string()
+    const status = check(po)
+    const _ = remove_dir_all(tmp)
+    if status != 0 {
+        eprintln("andlang-build: the packaged sources do not check")
+    }
+    status
+}
+
+fn read_file(path: str) -> Result[List[u8], i32] {
+    match read_bytes(path) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            Err(2)
+        },
+    }
+}
+
+/// `package`, `package inspect FILE`, `package verify FILE`
+/// (docs/design/package.md).
+fn package_command(o: Options) -> i32 {
+    if o.export_for is Some(_) {
+        if !o.sub.is_empty() {
+            eprintln("andlang-build: `--for cargo` makes a crate; it does not apply to `package {o.sub}`")
+            return 2
+        }
+        return cargo_package_command(o)
+    }
+    if o.sub.as_str() == "inspect" || o.sub.as_str() == "verify" {
+        if !o.package_given {
+            eprintln("andlang-build: `package {o.sub}` needs an archive")
+            return 2
+        }
+        const bytes = match read_file(o.package.as_str()) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+        if o.sub.as_str() == "inspect" {
+            match read_archive(bytes[..]) {
+                Ok((_, entries)) => {
+                    for e in entries {
+                        println("{e.data.len()}  {sha256_hex(e.data[..])}  {e.path}")
+                    }
+                    println("archive  {bytes.len()} bytes, sha256 {sha256_hex(bytes[..])}")
+                    return 0
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {o.package}: {m}")
+                    return 2
+                },
+            }
+        }
+        return match verify_archive(bytes[..], o.no_license) {
+            Ok((dir, tmp)) => {
+                const status = check_extracted(o, dir.as_str(), tmp.as_str())
+                if status == 0 {
+                    eprintln("verified   {o.package}: safe to extract, normalized, reproducible, and it checks")
+                }
+                status
+            },
+            Err(m) => {
+                eprintln("andlang-build: {o.package}: {m}")
+                2
+            },
+        }
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    for k in selected {
+        ref mb = ws.members[k]
+        const p = match plan(mb.dir.as_str()) {
+            Ok(p) => p,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        if o.list {
+            println("andlang.toml (normalized)")
+            for f in p.files {
+                println("{f}")
+            }
+            for f in p.left_out {
+                println("left out: {f}")
+            }
+            continue
+        }
+        if !p.license && !o.no_license {
+            eprintln("andlang-build: {mb.name} has no license file (LICENSE*, LICENCE* or COPYING*) to put in the archive; --no-license packages it without one")
+            return 2
+        }
+        const bytes = match archive(p, mb.dir.as_str()) {
+            Ok(b) => b,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const out_dir = "{mb.dir}/target/andl/package"
+        const out = "{out_dir}/{p.name}-{p.version}.tar"
+        match fs.create_dir_all(out_dir.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: create {out_dir}: {e}")
+                return 2
+            },
+        }
+        const temp = "{out}.tmp"
+        const written = match write_bytes(temp.as_str(), bytes[..]) {
+            Ok(()) => rename_file(temp.as_str(), out.as_str()),
+            Err(e) => Err(e),
+        }
+        match written {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        eprintln("package    {mb.name}: {out} ({p.files.len() + 1} files, {bytes.len()} bytes, sha256 {sha256_hex(bytes[..])})")
+        if !o.no_verify {
+            match verify_archive(bytes[..], o.no_license) {
+                Ok((dir, tmp)) => {
+                    const status = check_extracted(o, dir.as_str(), tmp.as_str())
+                    if status != 0 {
+                        return status
+                    }
+                    eprintln("verified   {mb.name}: safe to extract, normalized, reproducible, and it checks")
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {out}: {m}")
+                    return 2
+                },
+            }
+        }
+    }
+    0
+}
+
+/// `package --for cargo` (docs/design/cargo-export.md).
+fn cargo_package_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler that reads the library's exports")
+            return 2
+        },
+    }
+    const rev = match compiler_revision(compiler.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    for k in selected {
+        ref mb = ws.members[k]
+        const (parts, rust) = match export_parts(mb.dir.as_str()) {
+            Ok(ps) => ps,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        ref p = parts[0].plan
+        if !p.license && !o.no_license {
+            eprintln("andlang-build: {mb.name} has no license file (LICENSE*, LICENCE* or COPYING*) to put in the crate; --no-license packages it without one")
+            return 2
+        }
+        const tmp = match fresh_dir() {
+            Ok(t) => t,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const (projected, skipped, structs) = match find_exports(compiler.as_str(), mb.dir.as_str(), p.files[..], "{tmp}/parse.out".as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                const _ = remove_dir_all(tmp.as_str())
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        if projected.is_empty() {
+            const _ = remove_dir_all(tmp.as_str())
+            eprintln("andlang-build: {mb.name} has no `@export` function the Rust façade can offer ({skipped.len()} not projected); the crate would offer nothing")
+            return 2
+        }
+        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..], structs[..]) {
+            Ok(f) => f,
+            Err(m) => {
+                const _ = remove_dir_all(tmp.as_str())
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const parent = "{mb.dir}/target/andl/package/cargo"
+        const out = "{parent}/{p.name}-{p.version}"
+        const staged = "{out}.stage"
+        const _ = remove_dir_all(staged.as_str())
+        for f in files {
+            const path = "{staged}/{f.0}"
+            const made = match fs.create_dir_all(parent_dir(path.as_str()).as_str()) {
+                Ok(()) => fs.write_file(path.as_str(), f.1.as_str()),
+                Err(e) => Err(e),
+            }
+            match made {
+                Ok(()) => {},
+                Err(e) => {
+                    const _ = remove_dir_all(tmp.as_str())
+                    eprintln("andlang-build: write {path}: {e}")
+                    return 2
+                },
+            }
+        }
+        const _ = remove_dir_all(out.as_str())
+        match rename_file(staged.as_str(), out.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                const _ = remove_dir_all(tmp.as_str())
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        eprintln("package    {mb.name}: {out} (crate {p.name} {p.version}, {projected.len()} functions projected, {skipped.len()} not)")
+        if !o.no_verify {
+            const status = verify_crate(out.as_str(), tmp.as_str(), files[..], p.name.as_str(), p.version.as_str())
+            if status != 0 {
+                const _ = remove_dir_all(tmp.as_str())
+                return status
+            }
+            eprintln("verified   {mb.name}: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents")
+        }
+        const _ = remove_dir_all(tmp.as_str())
+    }
+    0
+}
+
+/// Whether the normalized manifest `m` names a dependency.
+fn has_dependencies(m: str) -> bool {
+    var in_deps = false
+    for line in m.lines() {
+        const t = line.trim()
+        if t.starts_with("[") {
+            in_deps = t.contains("dependencies")
+        } else if in_deps && !t.is_empty() && !t.starts_with("#") {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs Cargo on a copy of the crate at `dir`, offline, with this program
+/// as its Andlang toolchain.
+fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, version: str) -> i32 {
+    if find_on_path("cargo") is None {
+        eprintln("andlang-build: verifying a crate runs cargo, and there is none on PATH; --no-verify skips it")
+        return 2
+    }
+    const exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln("andlang-build: cannot find this program's own path: {e}")
+            return 2
+        },
+    }
+    const work_copy = "{tmp}/crate"
+    for f in files {
+        const path = "{work_copy}/{f.0}"
+        const made = match fs.create_dir_all(parent_dir(path.as_str()).as_str()) {
+            Ok(()) => fs.write_file(path.as_str(), f.1.as_str()),
+            Err(e) => Err(e),
+        }
+        if made is Err(e) {
+            eprintln("andlang-build: write {path}: {e}")
+            return 2
+        }
+    }
+    const target = "{tmp}/cargo-target"
+    const list = Command.new("cargo").arg("package").arg("--list").arg("--offline").arg("--allow-dirty").current_dir(work_copy.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", target.as_str())
+    const (e1, listed, err1) = match captured(take list, tmp, "list") {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: cannot run cargo: {m}")
+            return 2
+        },
+    }
+    if !e1.success() {
+        eprintln("andlang-build: cargo package --list failed: {err1.as_str().trim()}")
+        return 1
+    }
+    var extra = List[String].new()
+    for line in listed.as_str().lines() {
+        var known = line == "Cargo.toml.orig" || line == "Cargo.lock"
+        for f in files {
+            if f.0.as_str() == line {
+                known = true
+            }
+        }
+        if !known {
+            extra.push(line.to_string())
+        }
+    }
+    var missing = List[String].new()
+    for f in files {
+        var seen = false
+        for line in listed.as_str().lines() {
+            if line == f.0.as_str() {
+                seen = true
+            }
+        }
+        if !seen {
+            missing.push(f.0.clone())
+        }
+    }
+    const sep = ", "
+    if !extra.is_empty() || !missing.is_empty() {
+        eprintln("andlang-build: cargo package would publish other files than were generated: extra [{extra.join(sep)}], missing [{missing.join(sep)}]")
+        return 1
+    }
+    const pack = Command.new("cargo").arg("package").arg("--offline").arg("--allow-dirty").current_dir(work_copy.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", target.as_str())
+    match captured(take pack, tmp, "package") {
+        Ok((e, _, err)) => {
+            if !e.success() {
+                eprintln("andlang-build: the packaged crate does not build: {err.as_str().trim()}")
+                return 1
+            }
+        },
+        Err(m) => {
+            eprintln("andlang-build: cannot run cargo: {m}")
+            return 2
+        },
+    }
+    const unpacked = "{target}/package/{name}-{version}"
+    const test = Command.new("cargo").arg("test").arg("--offline").current_dir(unpacked.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", "{tmp}/test-target".as_str())
+    match captured(take test, tmp, "test") {
+        Ok((e, _, err)) => {
+            if !e.success() {
+                eprintln("andlang-build: the packaged crate's tests fail: {err.as_str().trim()}")
+                return 1
+            }
+        },
+        Err(m) => {
+            eprintln("andlang-build: cannot run cargo: {m}")
+            return 2
+        },
+    }
+    const doc_target = "{tmp}/doc-target"
+    const doc = Command.new("cargo").arg("doc").arg("--no-deps").arg("--offline").current_dir(unpacked.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", doc_target.as_str())
+    match captured(take doc, tmp, "doc") {
+        Ok((e, _, err)) => {
+            if !e.success() || !fs.exists("{doc_target}/doc/{name}/index.html".as_str()).unwrap_or(false) {
+                eprintln("andlang-build: cargo doc fails on the packaged crate: {err.as_str().trim()}")
+                return 1
+            }
+        },
+        Err(m) => {
+            eprintln("andlang-build: cannot run cargo: {m}")
+            return 2
+        },
+    }
+    0
+}
+
+/// The files under `dir`, relative to it, sorted.
+fn files_below(dir: str, prefix: str, mut out: List[String]) {
+    var names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(_) => return,
+    }
+    names.sort()
+    for n in names {
+        const path = "{dir}/{n}"
+        const rel = if prefix.is_empty() { n.clone() } else { "{prefix}/{n}" }
+        match symlink_metadata(path.as_str()) {
+            Ok(m) => if m.is_dir() { files_below(path.as_str(), rel.as_str(), mut out) } else { out.push(take rel) },
+            Err(_) => {},
+        }
+    }
+}
+
+/// The Andlang packages a crate made from the library in `dir` carries:
+/// the library at `andlang`, its `src/lib.and` placed as `src/main.and`,
+/// which the compiler's `build --lib` takes as a package's root, and each
+/// package it depends on, directly or not, at `andlang-deps/NAME`, with
+/// the paths between them rewritten.
+/// Also returns the crates from crates.io their code calls, which become
+/// the generated crate's dependencies.
+fn export_parts(dir: str) -> Result[(List[Part], List[RustDep]), String] {
+    const g = load(dir)?
+    ref root = g.packages[0]
+    var root_sources = List[String].new()
+    for f in root.files {
+        root_sources.push(f.path.clone())
+    }
+    if !has(root_sources[..], "lib.and") {
+        return Err("{root.name} is not a library (it has no src/lib.and); `package --for cargo` exports a library to Rust")
+    }
+    if has(root_sources[..], "main.and") {
+        return Err("{root.name} has both src/lib.and and src/main.and; `package --for cargo` exports a library, whose root is src/lib.and")
+    }
+    // Two packages of one name would land in one directory.
+    var i: usize = 1
+    while i < g.packages.len() {
+        var j: usize = i + 1
+        while j < g.packages.len() {
+            if g.packages[i].name == g.packages[j].name {
+                return Err("two packages named {g.packages[i].name} ({g.packages[i].dir} and {g.packages[j].dir}) would share a directory in the crate")
+            }
+            j += 1
+        }
+        if g.packages[i].name == root.name {
+            return Err("the dependency {g.packages[i].dir} has the library's own name, {root.name}")
+        }
+        i += 1
+    }
+    var parts = List[Part].new()
+    var k: usize = 0
+    while k < g.packages.len() {
+        ref pk = g.packages[k]
+        var paths = List[(String, String)].new()
+        for d in pk.deps {
+            const to = if k == 0 { "../andlang-deps/{g.packages[d.package].name}" } else { "../{g.packages[d.package].name}" }
+            paths.push((d.alias.clone(), to))
+        }
+        const pl = plan_with(pk.dir.as_str(), paths[..], true)?
+        const at = if k == 0 { "andlang".to_string() } else { "andlang-deps/{pk.name}" }
+        parts.push(Part { at, plan: pl, dir: pk.dir.clone() })
+        k += 1
+    }
+    // One dependency per crate: Cargo takes one entry per package name, and
+    // the requirements must agree for both callers to get what they asked.
+    var rust = List[RustDep].new()
+    for pk in g.packages {
+        for pv in pk.providers {
+            if !pv.is_registry() {
+                continue
+            }
+            var found = false
+            for d in rust {
+                if d.package == pv.package {
+                    found = true
+                    if d.version != pv.version {
+                        return Err("the crate {pv.package} is asked for as {d.version} and as {pv.version}; a generated crate takes one requirement per crate, so make them the same")
+                    }
+                }
+            }
+            if found {
+                var merged = List[RustDep].new()
+                for d in rust {
+                    if d.package == pv.package {
+                        var features = d.features.clone()
+                        for f in pv.features {
+                            if !has(features[..], f.as_str()) {
+                                features.push(f.clone())
+                            }
+                        }
+                        features.sort()
+                        merged.push(RustDep { package: d.package.clone(), version: d.version.clone(), features })
+                    } else {
+                        merged.push(RustDep { package: d.package.clone(), version: d.version.clone(), features: d.features.clone() })
+                    }
+                }
+                rust = merged
+            } else {
+                rust.push(RustDep { package: pv.package.clone(), version: pv.version.clone(), features: pv.features.clone() })
+            }
+        }
+    }
+    rust.sort_by(by_package)
+    Ok((parts, rust))
+}
+
+fn by_package(a: RustDep, b: RustDep) -> Ordering {
+    a.package.as_str().cmp(b.package.as_str())
+}
+
+/// The library's archive at `archive`, from the store under `key` if it
+/// is there, else built from `source` by `compiler` and stored. Says
+/// "hit", "waited" (another build made it meanwhile) or "built".
+fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bool, shared: bool, archive: str, package: str, out: str) -> Result[String, (String, i32)] {
+    if place_stored(st, key, archive)? {
+        return Ok("hit".to_string())
+    }
+    const lock = match st.lock(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    if place_stored(st, key, archive)? {
+        return Ok("waited".to_string())
+    }
+    const built = st.scratch_path(if shared { ".so" } else { ".a" })
+    var build = Command.new(compiler).arg("build").arg(if shared { "--lib=shared" } else { "--lib" }).arg("--error-format=short")
+    if release {
+        build = build.arg("--release")
+    }
+    build = build.arg(source).arg("-o").arg(built.as_str())
+    match captured(take build, out, "andlang-build-lib") {
+        Ok((e, o1, e1)) => {
+            if !e.success() {
+                const _ = remove_file(built.as_str())
+                return Err(("building the Andlang library {package} failed ({e}):\n{o1}{e1}", 1))
+            }
+        },
+        Err(m) => return Err(("cannot run the compiler {compiler}: {m}", 2)),
+    }
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const (digest, size) = match st.put_file(built.as_str(), false) {
+        Ok(r) => r,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const _ = remove_file(built.as_str())
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "archive".to_string(), digest: digest.clone(), size })
+    match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
+        Ok(()) => {},
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match materialize(st.blob_path(digest.as_str()).as_str(), archive) {
+        Ok(_) => Ok("built".to_string()),
+        Err(m) => Err(("build store: {m}", 2)),
+    }
+}
+
+/// Places the stored archive for `key` at `archive` if there is one,
+/// under the GC guard so it cannot be evicted meanwhile.
+fn place_stored(st: Store, key: str, archive: str) -> Result[bool, (String, i32)] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const found = match st.lookup(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match found {
+        .Hit(m) => {
+            if m.outputs.len() != 1 {
+                return Ok(false)
+            }
+            match materialize(st.blob_path(m.outputs[0].digest.as_str()).as_str(), archive) {
+                Ok(_) => {},
+                Err(e) => return Err(("build store: {e}", 2)),
+            }
+            const _ = st.refresh(key)
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// `cargo-shim`: run by a generated crate's build.rs, with Cargo's
+/// variables, to build the Andlang library and tell Cargo how to link it.
+/// Writes the crate `files` into `dir`, touching only the files whose
+/// bytes change, and removes Andlang sources it no longer carries. An
+/// unchanged file keeps its bytes and modification time, so Cargo sees
+/// nothing new.
+fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
+    var changed: usize = 0
+    var wanted = List[String].new()
+    for f in files {
+        wanted.push(f.0.clone())
+        const p = "{dir}/{f.0}"
+        if fs.read_to_string(p.as_str()) is Ok(old) && old == f.1 {
+            continue
+        }
+        match fs.create_dir_all(parent_dir(p.as_str()).as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("create {parent_dir(p.as_str())}: {e}"),
+        }
+        const tmp = "{p}.tmp{process.id()}"
+        match write_atomic_str(p.as_str(), tmp.as_str(), f.1.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+        changed += 1
+    }
+    for sub in ["andlang", "andlang-deps"] {
+        var present = List[String].new()
+        files_below("{dir}/{sub}".as_str(), sub, mut present)
+        for f in present {
+            if !has(wanted[..], f.as_str()) {
+                match remove_file("{dir}/{f}".as_str()) {
+                    Ok(()) => {
+                        changed += 1
+                    },
+                    Err(e) => return Err("{e}"),
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The managed provider of the crate at `crate_dir`: its library built as
+/// a shared library by the shared store, linked into `providers` under a
+/// name unique to its bytes. Returns how it was got, its digest and path.
+fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str, library: str, package: str, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
+    var sources = List[String].new()
+    files_below("{crate_dir}/andlang".as_str(), "andlang", mut sources)
+    files_below("{crate_dir}/andlang-deps".as_str(), "andlang-deps", mut sources)
+    var key_in = Value.object()
+    key_in.set("action", Value.str("managed-provider 1"))
+    key_in.set("library", Value.str(library))
+    key_in.set("os", Value.str(env.target_os().as_str()))
+    key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
+    key_in.set("cc", Value.str(tc.cc_identity.as_str()))
+    var cc_env = Value.array()
+    for kv in tc.cc_env {
+        cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
+    }
+    key_in.set("cc_env", take cc_env)
+    key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
+    var inputs = Value.array()
+    for f in sources {
+        match read_bytes("{crate_dir}/{f}".as_str()) {
+            Ok(b) => inputs.push(Value.str("{f} {sha256_hex(b[..])}".as_str())),
+            Err(e) => return Err("{e}"),
+        }
+    }
+    key_in.set("sources", take inputs)
+    const key = archive_key(key_in.to_json().as_str())
+    const incoming = "{providers}/.incoming-{process.id()}"
+    const _ = remove_file(incoming.as_str())
+    const outcome = match shim_archive(mut st, key.as_str(), compiler, "{crate_dir}/andlang".as_str(), release, true, incoming.as_str(), package, work) {
+        Ok(o) => o,
+        Err((m, _)) => return Err(m),
+    }
+    const digest = match read_bytes(incoming.as_str()) {
+        Ok(b) => sha256_hex(b[..]),
+        Err(e) => return Err("{e}"),
+    }
+    const final_path = "{providers}/{provider_name(library, digest.as_str(), env.target_os().as_str())}"
+    if symlink_metadata(final_path.as_str()).is_ok() {
+        const _ = remove_file(incoming.as_str())
+    } else {
+        match rename_file(incoming.as_str(), final_path.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok((outcome, digest, final_path))
+}
+
+/// Removes provider files beyond the current ones and the seven newest.
+fn prune_providers(providers: str, keep: [String]) {
+    var names = match read_dir(providers) {
+        Ok(n) => n,
+        Err(_) => return,
+    }
+    var dated = List[(i64, String)].new()
+    for n in names {
+        const p = "{providers}/{n}"
+        if has(keep, p.as_str()) || n.as_str().starts_with(".") {
+            continue
+        }
+        if symlink_metadata(p.as_str()) is Ok(m) {
+            dated.push((m.modified_ns, p))
+        }
+    }
+    dated.sort_by(newest_first)
+    var k: usize = 7
+    while k < dated.len() {
+        const _ = remove_file(dated[k].1.as_str())
+        k += 1
+    }
+}
+
+fn newest_first(a: (i64, String), b: (i64, String)) -> Ordering {
+    b.0.cmp(a.0)
+}
+
+/// `andlang cargo run|test`: the managed edit loop
+/// (docs/design/cargo-andlang.md).
+fn cargo_command(args: [String]) -> i32 {
+    const ca = match parse_cargo_args(args) {
+        Ok(a) => a,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const program = match current_dir() {
+        Ok(d) => match canonical(d.as_str()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        },
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const config_text = match fs.read_to_string("{program}/{CONFIG}".as_str()) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln("andlang-build: there is no {CONFIG} in {program}; it names the Andlang libraries this Rust program uses in managed mode, as `libraries = [\"../mylib\"]`")
+            return 2
+        },
+    }
+    const libraries = match read_config(config_text.as_str()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler that builds the libraries")
+            return 2
+        },
+    }
+    const rev = match compiler_revision(compiler.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const managed = "{program}/target/andl/managed"
+    const providers = "{managed}/providers"
+    const runs = "{managed}/runs"
+    const work = "{managed}/work"
+    for d in [providers.as_str(), runs.as_str(), work.as_str()] {
+        match fs.create_dir_all(d) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: create {d}: {e}")
+                return 2
+            },
+        }
+    }
+    const no_flag: String? = None
+    const store_root = match default_root(no_flag) {
+        Ok(c) => c.root.clone(),
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var st = match Store.open(store_root.as_str()) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: build store: {m}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    // 1 and 2: each crate brought up to date, and its provider built.
+    var selected = List[Selected].new()
+    var crates = List[String].new()
+    var skip = List[String].new()
+    var keep = List[String].new()
+    for lib in libraries {
+        const dir = match canonical(absolute(lib.as_str(), program.as_str()).as_str()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln("andlang-build: {CONFIG}: the library {lib}: {e}")
+                return 2
+            },
+        }
+        skip.push(dir.clone())
+        const (parts, rust) = match export_parts(dir.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        ref p = parts[0].plan
+        const (projected, skipped, structs) = match find_exports(compiler.as_str(), dir.as_str(), p.files[..], "{work}/parse.out".as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        if projected.is_empty() {
+            eprintln("andlang-build: {p.name} has no `@export` function the Rust façade can offer; there is nothing to manage")
+            return 2
+        }
+        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..], structs[..]) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var iface_text = String.new()
+        for f in files {
+            if f.0.as_str() == "andlang-interface.json" {
+                iface_text = f.1.clone()
+            }
+        }
+        const crate_dir = "{dir}/target/andl/package/cargo/{p.name}-{p.version}"
+        const changed = match sync_crate(crate_dir.as_str(), files[..]) {
+            Ok(n) => n,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        crates.push(crate_dir.clone())
+        const library = "andlang_{p.name}"
+        const (outcome, digest, file) = match managed_provider(mut st, tc, compiler.as_str(), crate_dir.as_str(), library.as_str(), p.name.as_str(), ca.release, providers.as_str(), work.as_str()) {
+            Ok(r) => r,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 1
+            },
+        }
+        const short = digest[0..16]
+        eprintln("provider   {p.name}: {outcome} {short} ({changed} crate files changed)")
+        keep.push(file.clone())
+        selected.push(Selected { name: p.name.clone(), interface: interface_id(iface_text.as_str()), digest, path: file })
+    }
+    // 3: Cargo, only if something it reads changed.
+    const tests = ca.sub.as_str() == "test"
+    const profile = if ca.release { "release" } else { "debug" }
+    var which = if tests { "test-{profile}" } else {
+        match ca.bin {
+            Some(b) => "run-{profile}-{b}",
+            None => "run-{profile}",
+        }
+    }
+    // A different selection builds different executables, so it keeps a
+    // record of its own.
+    for name in ca.packages {
+        which.push_str("-p-{name}".as_str())
+    }
+    if ca.lib {
+        which.push_str("-lib")
+    }
+    const state_path = "{managed}/state-{which}.txt"
+    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str())
+    // The local packages, as `cargo metadata` last named them for any
+    // kind of run.
+    const roots_path = "{managed}/roots.txt"
+    const cargo = match env.get("CARGO") {
+        Some(c) if !c.is_empty() => c,
+        _ => "cargo".to_string(),
+    }
+    var roots = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str()).roots
+    if roots.is_empty() {
+        // The first run: ask Cargo which packages are local before taking
+        // the digest, so the one recorded after the build is usable.
+        roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
+            Some(r) => r,
+            None => List.new(),
+        }
+        if roots.is_empty() {
+            roots.push(program.clone())
+        }
+    }
+    var vars = List[(String, String)].new()
+    for kv in environment() {
+        match kv.as_str().find("=") {
+            Some(at) => {
+                const name = kv.as_str()[0..at]
+                if cargo_var(name) {
+                    vars.push((name.to_string(), kv.as_str()[at + 1..kv.len()].to_string()))
+                }
+            },
+            None => {},
+        }
+    }
+    vars.sort_by(by_name)
+    const inputs = match cargo_inputs(program.as_str(), roots[..], crates[..], skip[..], vars[..]) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var all_there = !before.built.is_empty()
+    for b in before.built {
+        if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
+            all_there = false
+        }
+    }
+    var built = copy_built(before.built[..])
+    if ca.force || before.inputs != inputs || !all_there {
+        const messages = "{work}/cargo-messages.json"
+        var cmd = Command.new(cargo.as_str())
+        cmd = if tests { cmd.arg("test").arg("--no-run") } else { cmd.arg("build") }
+        cmd = cmd.arg("--message-format=json-render-diagnostics")
+        if ca.release {
+            cmd = cmd.arg("--release")
+        }
+        if ca.bin is Some(b) {
+            cmd = cmd.arg("--bin").arg(b.as_str())
+        }
+        for name in ca.packages {
+            cmd = cmd.arg("-p").arg(name.as_str())
+        }
+        if ca.lib {
+            cmd = cmd.arg("--lib")
+        }
+        const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
+        match ran {
+            Ok(e) => if !e.success() {
+                eprintln("andlang-build: cargo failed ({e}); nothing was published or launched")
+                return 1
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {cargo}: {e}")
+                return 2
+            },
+        }
+        built = executables(fs.read_to_string(messages.as_str()).unwrap_or(String.new()).as_str(), tests)
+        var k: usize = 0
+        while k < built.len() {
+            built[k].stamp = stamp(built[k].path.as_str())
+            k += 1
+        }
+        const new_roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
+            Some(r) => r,
+            None => roots.clone(),
+        }
+        // Taken before Cargo ran, so an edit made meanwhile is seen next
+        // time; unusable if the packages it covered were not all of them.
+        const recorded = if new_roots == roots { inputs.clone() } else { String.new() }
+        const roots_text = state_text(State { inputs: String.new(), roots: new_roots.clone(), built: List.new() })
+        if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp".as_str(), roots_text.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        const text = state_text(State { inputs: recorded, roots: List.new(), built: copy_built(built[..]) })
+        if write_atomic_str(state_path.as_str(), "{state_path}.tmp".as_str(), text.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        eprintln("cargo      ran: {built.len()} executables")
+    } else {
+        eprintln("cargo      skipped: nothing Cargo reads has changed")
+    }
+    // The executables to start.
+    var chosen = List[Built].new()
+    if tests {
+        chosen = copy_built(built[..])
+    } else if built.len() == 1 {
+        chosen = copy_built(built[..])
+    } else {
+        eprintln("andlang-build: Cargo built {built.len()} binaries; name one with `--bin`")
+        return 2
+    }
+    // 4: publish, after everything succeeded.
+    const launch = launch_text(selected[..])
+    const current = "{managed}/current.launch"
+    if write_atomic_str(current.as_str(), "{current}.tmp{process.id()}".as_str(), launch.as_str()) is Err(e) {
+        eprintln("andlang-build: {e}")
+        return 2
+    }
+    prune_providers(providers.as_str(), keep[..])
+    // 5: each program gets a manifest of its own.
+    var status = 0
+    for b in chosen {
+        const mine = "{runs}/{process.id()}-{wall_ns()}.launch"
+        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), launch.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        eprintln("launch     {b.path}")
+        const ran = Command.new(b.path.as_str()).args(ca.args[..]).current_dir(program.as_str()).env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).status()
+        const _ = remove_file(mine.as_str())
+        match ran {
+            Ok(e) => {
+                if !e.success() {
+                    status = match e.code {
+                        Some(c) => c,
+                        None => 1,
+                    }
+                }
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {b.path}: {e}")
+                return 2
+            },
+        }
+        if status != 0 {
+            return status
+        }
+    }
+    status
+}
+
+/// The directories of the program's local packages, from `cargo
+/// metadata`, or None if Cargo could not say.
+fn cargo_roots(cargo: str, program: str, work: str) -> List[String]? {
+    const meta_out = "{work}/cargo-metadata.json"
+    const meta = Command.new(cargo).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
+    if !(meta is Ok(e) && e.success()) {
+        return None
+    }
+    match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
+        Ok(r) => Some(r),
+        Err(_) => None,
+    }
+}
+
+fn by_name(a: (String, String), b: (String, String)) -> Ordering {
+    a.0.as_str().cmp(b.0.as_str())
+}
+
+fn cargo_shim() -> i32 {
+    var vars = List[String].new()
+    for name in ["CARGO_MANIFEST_DIR", "OUT_DIR", "TARGET", "HOST"] {
+        match env.get(name) {
+            Some(v) => vars.push(take v),
+            None => {
+                eprintln("andlang-build: cargo-shim is run by a crate's build script, and {name} is not set")
+                return 2
+            },
+        }
+    }
+    const manifest = vars[0].clone()
+    const out = vars[1].clone()
+    if vars[2] != vars[3] {
+        eprintln("andlang-build: this crate's Andlang library builds for the host ({vars[3]}) only, and Cargo asked for {vars[2]}")
+        return 1
+    }
+    const iface = match read_interface("{manifest}/andlang-interface.json".as_str()) {
+        Ok(i) => i,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    println("cargo:rustc-check-cfg=cfg(andlang_managed)")
+    println("cargo:rerun-if-env-changed=ANDLANG_MANAGED")
+    // Managed mode (docs/design/cargo-andlang.md): `andlang cargo` builds
+    // the library as a provider chosen at launch, so nothing here depends
+    // on its sources, and no digest of them reaches Rust.
+    if env.get("ANDLANG_MANAGED") is Some(m) && m.as_str() == "1" {
+        const ident = "/// Empty in managed mode: the library is chosen when the program starts,\n/// and checked against `ANDLANG_INTERFACE` then.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"\";\n"
+        if fs.write_file("{out}/andlang_identity.rs".as_str(), ident) is Err(e) {
+            eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
+            return 2
+        }
+        println("cargo:rerun-if-changed={manifest}/andlang-interface.json")
+        println("cargo:rustc-cfg=andlang_managed")
+        return 0
+    }
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set; run cargo-shim through the `andlang` command, which sets it")
+            return 2
+        },
+    }
+    const rev = match compiler_revision(compiler.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    if rev != iface.compiler {
+        eprintln("andlang-build: the crate {iface.package} was made for the Andlang compiler {iface.compiler}, and the installed toolchain has {rev}. Install the toolchain with that compiler, or make the crate again with `andlang package --for cargo` from this one")
+        return 1
+    }
+    // The compiler and the C tools it runs get the same environment in
+    // every consumer, and the archive's key records it.
+    if env.get("LD_LIBRARY_PATH") is Some(v) {
+        if set_env("LD_LIBRARY_PATH", without_target_dirs(v.as_str(), out.as_str()).as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+    }
+    const archive = "{out}/lib{iface.library}.a"
+    var sources = List[String].new()
+    // The library, and the Andlang packages it depends on.
+    files_below("{manifest}/andlang".as_str(), "andlang", mut sources)
+    files_below("{manifest}/andlang-deps".as_str(), "andlang-deps", mut sources)
+    const release = env.get("PROFILE") is Some(pr) && pr.as_str() == "release"
+    // The archive is an action of the shared store (#20): every crate,
+    // consumer and target directory that builds this library with this
+    // toolchain shares one build.
+    const flag: String? = None
+    const root = match default_root(flag) {
+        Ok(c) => c.root.clone(),
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var st = match Store.open(root.as_str()) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: build store: {m}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    var key_in = Value.object()
+    key_in.set("action", Value.str("cargo-shim-archive 2"))
+    key_in.set("library", Value.str(iface.library.as_str()))
+    key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
+    key_in.set("cc", Value.str(tc.cc_identity.as_str()))
+    var cc_env = Value.array()
+    for kv in tc.cc_env {
+        cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
+    }
+    key_in.set("cc_env", take cc_env)
+    key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
+    var inputs = Value.array()
+    for f in sources {
+        const d = match read_bytes("{manifest}/{f}".as_str()) {
+            Ok(b) => sha256_hex(b[..]),
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
+        inputs.push(Value.str("{f} {d}".as_str()))
+    }
+    key_in.set("sources", take inputs)
+    const key = archive_key(key_in.to_json().as_str())
+    const outcome = match shim_archive(mut st, key.as_str(), compiler.as_str(), "{manifest}/andlang".as_str(), release, false, archive.as_str(), iface.package.as_str(), out.as_str()) {
+        Ok(o) => o,
+        Err((m, status)) => {
+            eprintln("andlang-build: {m}")
+            return status
+        },
+    }
+    const note = "{outcome} {key}\n"
+    if fs.write_file("{out}/andlang-build.txt".as_str(), note.as_str()) is Err(e) {
+        eprintln("andlang-build: write {out}/andlang-build.txt: {e}")
+        return 2
+    }
+    const ident = match identity_rs(archive.as_str()) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    if fs.write_file("{out}/andlang_identity.rs".as_str(), ident.as_str()) is Err(e) {
+        eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
+        return 2
+    }
+    for f in sources {
+        println("cargo:rerun-if-changed={manifest}/{f}")
+    }
+    println("cargo:rerun-if-changed={manifest}/andlang-interface.json")
+    for v in ["ANDLANG_COMPILER", "ANDLANG_STD_DIR", "ANDLANG_RUNTIME_DIR", "CC"] {
+        println("cargo:rerun-if-env-changed={v}")
+    }
+    println("cargo:rustc-link-search=native={out}")
+    println("cargo:rustc-link-lib=static={iface.library}")
+    0
+}
+
+/// `fmt [--check]` on every source of the selected packages, by the
+/// compiler's own formatter.
+fn fmt_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose formatter to run")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    var files = List[String].new()
+    for k in selected {
+        ref mb = ws.members[k]
+        match sources_under(mb.dir.as_str()) {
+            Ok(list) => {
+                for f in list {
+                    files.push("{mb.dir}/{f}")
+                }
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    var cmd = Command.new(compiler.as_str()).arg("fmt")
+    if o.twice {
+        cmd = cmd.arg("--check")
+    }
+    match cmd.args(files[..]).status() {
+        Ok(e) => e.code.unwrap_or(1),
+        Err(e) => {
+            eprintln("andlang-build: cannot run {compiler}: {e}")
+            2
+        },
+    }
+}
+
+/// `metrics` (docs/design/lint.md): each function's complexity, from the
+/// compiler's parse, against the budgets in andlang-lint.toml.
+fn metrics_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose parser to use")
+            return 2
+        },
+    }
+    var before: List[(String, List[u64])]? = None
+    if o.against is Some(path) {
+        const text = match fs.read_to_string(path.as_str()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln("andlang-build: cannot read {path}: {e}")
+                return 2
+            },
+        }
+        const parsed = match parse(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln("andlang-build: {path}: {e}")
+                return 2
+            },
+        }
+        before = match report_functions(parsed) {
+            Ok(f) => Some(f),
+            Err(m) => {
+                eprintln("andlang-build: {path}: {m}")
+                return 2
+            },
+        }
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dump = "{tmp}/andlang-metrics-{process.id()}.dump"
+    // Each file's measurements are kept in the store, keyed by what they
+    // depend on: this program, the compiler whose parser reads the file,
+    // and the file's bytes. Budgets are applied afterwards.
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const self_id = match self_identity(mut st) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const compiler_id = match tool_digest(mut st, compiler.as_str()) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: the compiler {compiler}: {m}")
+            return 2
+        },
+    }
+    var kept_count = 0
+    var parsed_count = 0
+    var report = Value.object()
+    report.set("version", Value.Int(1))
+    var packages = Value.array()
+    var text = String.new()
+    var over_count = 0
+    var unparsed = 0
+    for k in selected {
+        ref mb = ws.members[k]
+        var b = Budgets { limits: List.new(), allow: List.new() }
+        if ws.root is Some(r) && r != mb.dir {
+            match read_budgets(r.as_str(), mut b) {
+                Ok(()) => {},
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+        }
+        match read_budgets(mb.dir.as_str(), mut b) {
+            Ok(()) => {},
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var used = List[bool].new()
+        for _ in b.allow {
+            used.push(false)
+        }
+        const files = match sources_under(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var names = List[String].new()
+        var functions = Value.array()
+        var lines = List[String].new()
+        for f in files {
+            const path = "{mb.dir}/{f}"
+            const fd = match file_digest(path.as_str()) {
+                Ok(d) => d,
+                Err(m) => {
+                    eprintln("andlang-build: {path}: {m}")
+                    return 2
+                },
+            }
+            var kv = Value.object()
+            kv.set("action", Value.str("metrics"))
+            kv.set("schema", Value.Int(1))
+            kv.set("andlang-build", Value.str(self_id.as_str()))
+            kv.set("compiler", Value.str(compiler_id.as_str()))
+            kv.set("file", Value.str(fd.as_str()))
+            const key = key_of(kv)
+            const recalled = match recall(st, key.as_str()) {
+                Ok(r) => r,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            const kept_text = match recalled {
+                Some(t) => {
+                    kept_count += 1
+                    t.clone()
+                },
+                None => {
+                    parsed_count += 1
+                    const t = match measure_path(compiler.as_str(), path.as_str(), dump.as_str()) {
+                        Ok(t) => t,
+                        Err(m) => {
+                            eprintln("andlang-build: {m}")
+                            return 2
+                        },
+                    }
+                    // Kept only if the file did not change while it was
+                    // read, so the result is the one for its key.
+                    if file_digest(path.as_str()) is Ok(again) && again == fd {
+                        if remember(mut st, key.as_str(), t.as_str()) is Err(m) {
+                            eprintln("andlang-build: {m}")
+                            return 2
+                        }
+                    }
+                    t
+                },
+            }
+            const measured = match kept_from(kept_text.as_str()) {
+                Ok(Kept.Measured(ms)) => ms,
+                Ok(Kept.Unparsed(code, line)) => {
+                    eprintln("andlang-build: {path}:{line}: does not parse (error {code}), so it cannot be measured; `andlang check` says why")
+                    unparsed += 1
+                    continue
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {path}: {m}")
+                    return 2
+                },
+            }
+            for m in measured {
+                const v = judge(m, b, mut used)
+                var row = "  {f}:{m.line} {m.name}  cyclomatic {m.cyclomatic}  cognitive {m.cognitive}  nesting {m.nesting}  length {m.length}  params {m.params}"
+                for x in v.over {
+                    row.push_str("  over: {x.0} {x.1} > {x.2}")
+                    over_count += 1
+                }
+                for a in v.allowed {
+                    row.push_str("  allowed: {a.0} ({a.1})")
+                }
+                lines.push(take row)
+                names.push(m.name.clone())
+                functions.push(entry_json(f.as_str(), m, v))
+            }
+        }
+        text.push_str("{mb.name}: {names.len()} functions in {files.len()} files\n")
+        for l in lines {
+            text.push_str("{l}\n")
+        }
+        var j: usize = 0
+        while j < b.allow.len() {
+            if !used[j] && !has(names[..], b.allow[j].function.as_str()) {
+                eprintln("note       {b.allow[j].from}: the `allow` entry for `{b.allow[j].function}` matches no function; remove it")
+            }
+            j += 1
+        }
+        var pv = Value.object()
+        pv.set("name", Value.str(mb.name.as_str()))
+        pv.set("dir", Value.str(mb.dir.as_str()))
+        pv.set("functions", take functions)
+        packages.push(take pv)
+    }
+    const _ = remove_file(dump.as_str())
+    report.set("packages", take packages)
+    if o.json {
+        println("{report.to_json()}")
+    } else {
+        print(text)
+    }
+    if before is Some(old) {
+        const now = report_functions(report).unwrap()
+        const diff = changes(old[..], now[..])
+        if !o.json {
+            const since = match o.against {
+                Some(a) => a.clone(),
+                None => String.new(),
+            }
+            println("changes since {since}: {diff.len()}")
+            for d in diff {
+                println(d)
+            }
+        }
+    }
+    eprintln("metrics    {kept_count + parsed_count} files: {kept_count} from the store, {parsed_count} parsed")
+    if unparsed > 0 {
+        return 1
+    }
+    if over_count > 0 {
+        eprintln("metrics    {over_count} over budget")
+        return 1
+    }
+    0
+}
+
+/// The digest of this program, which reads the parser's output and the
+/// linter's, so that a result kept by another version is not reused.
+fn self_identity(mut st: Store) -> Result[String, String] {
+    const exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => return Err("cannot find this program's own path: {e}"),
+    }
+    tool_digest(mut st, exe.as_str())
+}
+
+/// Measures the file at `path` with `compiler parse`, as the text kept in
+/// the store: its functions, or where it does not parse.
+fn measure_path(compiler: str, path: str, dump: str) -> Result[String, String] {
+    const ran = Command.new(compiler).arg("parse").arg(path).stdout_to(dump).stderr_to("/dev/null").status()
+    if ran is Err(e) {
+        return Err("cannot run {compiler}: {e}")
+    }
+    const source = fs.read_to_string(path).unwrap_or(String.new())
+    const out = fs.read_to_string(dump).unwrap_or(String.new())
+    match read_dump(out.as_str()) {
+        Ok(nodes) => Ok(kept_measured_text(measure_file(source.as_str(), nodes[..])[..])),
+        Err((code, at)) => {
+            var line: usize = 1
+            var i: usize = 0
+            for ch in source.as_str().bytes() {
+                if i >= at {
+                    break
+                }
+                if ch == 0x0a {
+                    line += 1
+                }
+                i += 1
+            }
+            Ok(kept_unparsed_text(code.as_str(), line))
+        },
+    }
+}
+
+fn lint_flag(o: Options, flag: str) -> bool {
+    for f in o.lint_flags {
+        if f.as_str() == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `cmd` with its output in files under `work`: (exit, stdout,
+/// stderr). A failure to start is an Err.
+fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, String), String] {
+    const out = "{work}/{name}.out"
+    const err = "{work}/{name}.err"
+    match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
+        Ok(e) => Ok((e, fs.read_to_string(out.as_str()).unwrap_or(String.new()), fs.read_to_string(err.as_str()).unwrap_or(String.new()))),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// The paths under `src/`, from `dir`, that git says differ from HEAD or
+/// are new and not ignored.
+fn changed_sources(dir: str, work: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    for (name, args) in [("diff", ["diff", "--name-only", "--relative", "HEAD", "--"]), ("new", ["ls-files", "--others", "--exclude-standard", "--", "."])] {
+        const (e, text, err) = captured(Command.new("git").arg("-C").arg(dir).args(strings(args[..])[..]), work, name)?
+        if !e.success() {
+            return Err("--changed asks git what changed in {dir}, and it said: {err.as_str().trim()}")
+        }
+        for line in text.as_str().lines() {
+            if line.starts_with("src/") && line.ends_with(".and") && !has(out[..], line) {
+                out.push(line.to_string())
+            }
+        }
+    }
+    out.sort()
+    Ok(out)
+}
+
+fn strings(items: [str]) -> List[String] {
+    var out = List[String].new()
+    for i in items {
+        out.push(i.to_string())
+    }
+    out
+}
+
+/// `lint` (docs/design/lint.md): stock ast-grep with the installed Andlang
+/// parser and rules, and the repository's own rules.
+fn lint_command(o: Options) -> i32 {
+    const exe = match current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln("andlang-build: cannot find this program's own path: {e}")
+            return 2
+        },
+    }
+    const lint_dir = "{parent_dir(exe.as_str())}/lint"
+    const parser = "{lint_dir}/parser.so"
+    if !fs.exists(parser.as_str()).unwrap_or(false) {
+        eprintln("andlang-build: andlang lint is not installed: {lint_dir} has no parser. scripts/install-lint.sh PREFIX adds it, and needs Node.js; nothing else in the toolchain does")
+        return 2
+    }
+    const sg = match find_on_path("ast-grep") {
+        Some(p) => p,
+        None => {
+            eprintln("andlang-build: andlang lint runs ast-grep {MIN_VERSION.0}.{MIN_VERSION.1} or later, and there is none on PATH. Install it with `npm install -g @ast-grep/cli`, `brew install ast-grep` or `cargo install ast-grep`; nothing else needs it")
+            return 2
+        },
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const work = "{tmp}/andlang-lint-{process.id()}-{wall_ns()}"
+    match fs.create_dir_all(work.as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: create {work}: {e}")
+            return 2
+        },
+    }
+    const status = lint_in(o, sg.as_str(), lint_dir.as_str(), parser.as_str(), work.as_str())
+    const _ = remove_dir_all(work.as_str())
+    status
+}
+
+fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
+    const version = match captured(Command.new(sg).arg("--version"), work, "version") {
+        Ok((_, out, _)) => out,
+        Err(e) => {
+            eprintln("andlang-build: cannot run {sg}: {e}")
+            return 2
+        },
+    }
+    match version_of(version.as_str()) {
+        Some(v) if v.0 > MIN_VERSION.0 || (v.0 == MIN_VERSION.0 && v.1 >= MIN_VERSION.1) => {},
+        _ => {
+            eprintln("andlang-build: {sg} says it is `{version.as_str().trim()}`; andlang lint needs ast-grep {MIN_VERSION.0}.{MIN_VERSION.1} or later")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    // The shipped rules, then the repository's: the root's and each
+    // selected member's lint-rules and lint-tests directories.
+    var places = List[String].new()
+    if ws.root is Some(r) {
+        places.push(r.clone())
+    }
+    for k in selected {
+        if !has(places[..], ws.members[k].dir.as_str()) {
+            places.push(ws.members[k].dir.clone())
+        }
+    }
+    var rule_dirs = List[String].new()
+    rule_dirs.push("{lint_dir}/rules")
+    var test_dirs = List[String].new()
+    if !lint_flag(o, "--update-snapshots") {
+        test_dirs.push("{lint_dir}/rule-tests")
+    }
+    var ids = match rule_ids("{lint_dir}/rules".as_str()) {
+        Ok(i) => i,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    for p in places {
+        const rd = "{p}/lint-rules"
+        if fs.exists(rd.as_str()).unwrap_or(false) {
+            const found = match rule_ids(rd.as_str()) {
+                Ok(i) => i,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            for f in found {
+                if f.0.as_str().starts_with("andlang.") {
+                    eprintln("andlang-build: {f.1}: rule ids starting with `andlang.` belong to the rules the toolchain ships; name this one for your project")
+                    return 2
+                }
+                for i in ids {
+                    if i.0 == f.0 {
+                        eprintln("andlang-build: {f.1}: the rule id `{f.0}` is also used by {i.1}")
+                        return 2
+                    }
+                }
+                ids.push((f.0.clone(), f.1.clone()))
+            }
+            rule_dirs.push(take rd)
+        }
+        const td = "{p}/lint-tests"
+        if fs.exists(td.as_str()).unwrap_or(false) {
+            test_dirs.push(take td)
+        }
+    }
+    // The levels each selected member's findings take: the root's
+    // andlang-lint.toml, then the member's own, which wins.
+    var member_levels = List[List[Level]].new()
+    for k in selected {
+        var lv = List[Level].new()
+        if ws.root is Some(r) {
+            if read_levels(r.as_str(), ids[..], mut lv) is Err(m) {
+                eprintln("andlang-build: {m}")
+                return 2
+            }
+        }
+        const own = ws.members[k].dir.as_str()
+        const is_root = match ws.root {
+            Some(r) => r.as_str() == own,
+            None => false,
+        }
+        if !is_root {
+            if read_levels(own, ids[..], mut lv) is Err(m) {
+                eprintln("andlang-build: {m}")
+                return 2
+            }
+        }
+        member_levels.push(take lv)
+    }
+    const cfg = "{work}/sgconfig.yml"
+    match fs.write_file(cfg.as_str(), config(parser, rule_dirs[..], test_dirs[..]).as_str()) {
+        Ok(()) => {},
+        Err(e) => {
+            eprintln("andlang-build: cannot write {cfg}: {e}")
+            return 2
+        },
+    }
+    if lint_flag(o, "--test") || lint_flag(o, "--update-snapshots") {
+        var cmd = Command.new(sg).arg("test").arg("-c").arg(cfg.as_str())
+        if lint_flag(o, "--update-snapshots") {
+            if test_dirs.is_empty() {
+                eprintln("andlang-build: there is no lint-tests directory to update")
+                return 2
+            }
+            cmd = cmd.arg("--update-all")
+        }
+        return match cmd.status() {
+            // ast-grep test exits 4 when a test fails.
+            Ok(e) => match e.code {
+                Some(0) => 0,
+                Some(_) => 1,
+                None => {
+                    eprintln("andlang-build: ast-grep test stopped abnormally ({e})")
+                    2
+                },
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run {sg}: {e}")
+                2
+            },
+        }
+    }
+    // The files: every source of the selected packages, or the changed ones.
+    var files = List[String].new()
+    for k in selected {
+        ref mb = ws.members[k]
+        const rel = if lint_flag(o, "--changed") { changed_sources(mb.dir.as_str(), work) } else { sources_under(mb.dir.as_str()) }
+        match rel {
+            Ok(list) => {
+                for f in list {
+                    files.push("{mb.dir}/{f}")
+                }
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+    }
+    var found = List[Finding].new()
+    var digests = List[String].new()
+    var kept_count = 0
+    var scanned_count = 0
+    if !files.is_empty() {
+        for f in files {
+            match file_digest(f.as_str()) {
+                Ok(d) => digests.push(take d),
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+        }
+        // Each file's findings are kept in the store, keyed by this
+        // program, ast-grep, the parser, every rule, and the file's path
+        // and bytes; levels are applied afterwards. The path is in the key
+        // because a rule may choose files by path.
+        var st = match open_store(o) {
+            Ok(s) => s,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        var ids = Value.object()
+        ids.set("action", Value.str("lint"))
+        ids.set("schema", Value.Int(1))
+        match self_identity(mut st) {
+            Ok(d) => ids.set("andlang-build", Value.str(d.as_str())),
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        match tool_digest(mut st, sg) {
+            Ok(d) => ids.set("ast-grep", Value.str(d.as_str())),
+            Err(m) => {
+                eprintln("andlang-build: {sg}: {m}")
+                return 2
+            },
+        }
+        ids.set("ast-grep-version", Value.str(version.as_str().trim()))
+        match tool_digest(mut st, parser) {
+            Ok(d) => ids.set("parser", Value.str(d.as_str())),
+            Err(m) => {
+                eprintln("andlang-build: {parser}: {m}")
+                return 2
+            },
+        }
+        match tree_digest(rule_dirs[..]) {
+            Ok(d) => ids.set("rules", Value.str(d.as_str())),
+            Err(m) => {
+                eprintln("andlang-build: the rules: {m}")
+                return 2
+            },
+        }
+        const base_key = ids.to_json()
+        var raw = List[Finding].new()
+        var misses = List[usize].new()
+        var keys = List[String].new()
+        var k: usize = 0
+        while k < files.len() {
+            const key = key_of_text("{base_key}\n{files[k]}\n{digests[k]}".as_str())
+            match recall(st, key.as_str()) {
+                Ok(Some(t)) => {
+                    match kept_findings_from(t.as_str(), files[k].as_str()) {
+                        Ok(list) => {
+                            for f in list {
+                                raw.push(copy_finding(f))
+                            }
+                        },
+                        Err(m) => {
+                            eprintln("andlang-build: {files[k]}: {m}")
+                            return 2
+                        },
+                    }
+                    kept_count += 1
+                },
+                Ok(None) => misses.push(k),
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            keys.push(take key)
+            k += 1
+        }
+        if !misses.is_empty() {
+            var to_scan = List[String].new()
+            for i in misses {
+                to_scan.push(files[i].clone())
+            }
+            const (e, out, err) = match captured(Command.new(sg).arg("scan").arg("-c").arg(cfg.as_str()).arg("--json=compact").args(to_scan[..]), work, "scan") {
+                Ok(r) => r,
+                Err(m) => {
+                    eprintln("andlang-build: cannot run {sg}: {m}")
+                    return 2
+                },
+            }
+            const parsed = match e.code {
+                Some(0) | Some(1) => parse(out.as_str()),
+                _ => {
+                    eprintln("andlang-build: ast-grep stopped abnormally ({e}), so nothing was checked: {err.as_str().trim()}")
+                    return 2
+                },
+            }
+            const scanned = match parsed {
+                Ok(v) => match findings_of(v) {
+                    Ok(f) => f,
+                    Err(m) => {
+                        eprintln("andlang-build: {m}; {err.as_str().trim()}")
+                        return 2
+                    },
+                },
+                Err(_) => {
+                    eprintln("andlang-build: ast-grep printed something other than its JSON report ({e}): {err.as_str().trim()}")
+                    return 2
+                },
+            }
+            for f in scanned {
+                if !has(to_scan[..], f.file.as_str()) {
+                    eprintln("andlang-build: ast-grep reported a finding in {f.file}, which it was not given")
+                    return 2
+                }
+                raw.push(copy_finding(f))
+            }
+            for i in misses {
+                // Kept only if the file did not change while it was
+                // scanned, so the findings are the ones for its key.
+                if file_digest(files[i].as_str()) is Ok(again) && again == digests[i] {
+                    if remember(mut st, keys[i].as_str(), kept_findings_text(scanned[..], files[i].as_str()).as_str()) is Err(m) {
+                        eprintln("andlang-build: {m}")
+                        return 2
+                    }
+                }
+            }
+            scanned_count = misses.len()
+        }
+        // Each member's levels, on the findings in its files.
+        var j: usize = 0
+        while j < selected.len() {
+            const prefix = "{ws.members[selected[j]].dir}/"
+            with_levels(raw[..], prefix.as_str(), member_levels[j][..], mut found)
+            j += 1
+        }
+        found.sort_by(by_place_of)
+    }
+    const here = match current_dir() {
+        Ok(d) => match canonical(d.as_str()) {
+            Ok(c) => c,
+            Err(_) => d,
+        },
+        Err(_) => String.new(),
+    }
+    const base = match ws.root {
+        Some(r) => r.clone(),
+        None => ws.members[selected[0]].dir.clone(),
+    }
+    if o.json {
+        println("{findings_json(found[..]).to_json()}")
+    } else if lint_flag(o, "--sarif") {
+        println("{sarif(found[..], base.as_str()).to_json()}")
+    } else {
+        for f in found {
+            const shown = if !here.is_empty() && f.file.as_str().starts_with("{here}/".as_str()) { f.file.as_str()[here.len() + 1..f.file.len()].to_string() } else { f.file.clone() }
+            println("{shown}:{f.line}:{f.column}: {f.severity}[{f.rule}]: {f.message}")
+            if !f.note.is_empty() {
+                println("    {f.note}")
+            }
+        }
+    }
+    if lint_flag(o, "--fix") {
+        var applied: u64 = 0
+        var refused = 0
+        var k: usize = 0
+        while k < files.len() {
+            match apply_fixes(files[k].as_str(), digests[k].as_str(), found[..]) {
+                Ok(r) => {
+                    applied += r.applied
+                    if r.refused is Some(why) {
+                        eprintln("andlang-build: {why}")
+                        refused += 1
+                    }
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            k += 1
+        }
+        eprintln("lint       {applied} fixes applied")
+        return if refused > 0 { 1 } else { 0 }
+    }
+    var failing = 0
+    for f in found {
+        if fails(f.severity.as_str()) {
+            failing += 1
+        }
+    }
+    if !o.json && !lint_flag(o, "--sarif") {
+        eprintln("lint       {files.len()} files: {kept_count} from the store, {scanned_count} scanned")
+        eprintln("lint       {found.len()} findings in {files.len()} files")
+    }
+    if failing > 0 { 1 } else { 0 }
+}
+
+/// The tool protocols this program speaks (docs/design/dispatcher.md).
+const PROTOCOLS: [str; 1] = ["1"]
+
 fn main() {
+    // Started by a dispatcher from another installation: its request may
+    // not mean what this program would take it to mean.
+    if env.get("ANDLANG_PROTOCOL") is Some(p) {
+        if !PROTOCOLS[..].contains(p.as_str()) {
+            eprintln("andlang-build: the `andlang` that started this speaks tool protocol `{p}`, and this andlang-build speaks 1. They come from different installations: install the toolchain again so they match")
+            process.exit(2)
+        }
+    }
     const args = env.args()
     if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
         process.exit(take_one(args[2..args.len()]))
+    }
+    // `andlang cargo run|test` takes its own arguments, and passes what
+    // follows `--` to the program.
+    if args.len() >= 2 && args[1].as_str() == "cargo" {
+        process.exit(cargo_command(args[2..args.len()]))
     }
     const o = match parse_options(args[..]) {
         Ok(o) => o,
@@ -2065,8 +4667,21 @@ fn main() {
         }
     }
     const installing = o.command.as_str() == "install"
-    if (o.force || o.debug || o.list) && !installing {
-        eprintln("andlang-build: `--force`, `--debug` and `--list` apply to install")
+    const packaging = o.command.as_str() == "package"
+    if (o.force || o.debug) && !installing {
+        eprintln("andlang-build: `--force` and `--debug` apply to install")
+        process.exit(2)
+    }
+    if o.list && !installing && !packaging {
+        eprintln("andlang-build: `--list` applies to install and package")
+        process.exit(2)
+    }
+    if !o.lint_flags.is_empty() && o.command.as_str() != "lint" {
+        eprintln("andlang-build: `{o.lint_flags[0]}` applies to lint")
+        process.exit(2)
+    }
+    if (o.no_verify || o.no_license) && !packaging {
+        eprintln("andlang-build: `--no-verify` and `--no-license` apply to package")
         process.exit(2)
     }
     if o.root is Some(_) && !installing && o.command.as_str() != "uninstall" {
@@ -2101,6 +4716,12 @@ fn main() {
         "generate" => generate_command(o),
         "install" => install_command(o),
         "uninstall" => uninstall_command(o),
+        "package" => package_command(o),
+        "metrics" => metrics_command(o),
+        "bench" => bench_command(o),
+        "lint" => lint_command(o),
+        "cargo-shim" => cargo_shim(),
+        "fmt" => fmt_command(o),
         _ => {
             eprintln("andlang-build: unknown command `{o.command}`\n\n{USAGE}")
             2

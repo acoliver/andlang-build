@@ -1,0 +1,6 @@
+import calc.{twice, half}
+
+@test
+fn round_trip() {
+    assert_eq(half(twice(5)), 5)
+}

@@ -1,10 +1,15 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
+import build.managed.{cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, executables, local_roots, state_text, read_state, State, Built}
 import build.cargo.{package_of}
 import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
+import build.cargo_export.{CStruct, TypeRef, settle_structs, Param, pair_slices, crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
+import build.metrics.{read_dump}
+import build.lint.{version_of, config, findings_of, fails}
+import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
 import std.env
 import std.fs
 import std.process
@@ -253,4 +258,370 @@ fn out_is_substituted_wherever_it_appears() {
     assert_eq(substitute("--dir={{out}}/src", "../out"), "--dir=../out/src")
     assert_eq(substitute("plain", "../out"), "plain")
     assert_eq(substitute("{{out}}:{{out}}", "o"), "o:o")
+}
+
+fn normalized(text: str) -> String {
+    match normalize_manifest(text, "m") {
+        Ok((m, _, _)) => m,
+        Err(e) => e,
+    }
+}
+
+@test
+fn a_manifest_is_rewritten_from_its_meaning() {
+    const tidy = "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nedition = \"2027\"\nkind = [\"lib\"]\n\n[dependencies]\na = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\nz = {{ provider = \"cargo\", package = \"serde\", version = \"1\", features = [\"derive\"] }}\n"
+    const messy = "# comment\n[dependencies]\nz = {{ features = [\"derive\"], version = \"1\", package = \"serde\", provider = \"cargo\" }}\na = {{ version = \"2\", provider = \"cargo\", package = \"memchr\" }}\n\n[workspace]\nmembers = [\"x\"]\n\n[package]\nkind = [\"lib\"]\nedition = \"2027\"  # e\nversion = \"0.2.0\"\nname = \"demo\"\n"
+    assert_eq(normalized(messy), tidy)
+    // Normalizing again changes nothing.
+    assert_eq(normalized(tidy), tidy)
+}
+
+@test
+fn what_cannot_be_packaged_is_refused_by_name() {
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[dependencies]\nu = {{ path = \"../u\" }}\n"), "m: dependency `u` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[dependencies]\nr = {{ provider = \"cargo\", path = \"rust\" }}\n"), "m: dependency `r` is a path dependency, which would point outside the archive; only Cargo dependencies on a published crate can be packaged so far")
+    assert_eq(normalized("[package]\nname = \"d\"\nedition = \"2027\"\n"), "m: `package.version` is required to make an archive")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\n[c]\nheaders = []\n"), "m: the table `[c]` cannot be packaged; a package archive takes [package] and [dependencies]")
+    assert_eq(normalized("[package]\nname = \"d\"\nversion = \"1\"\nedition = \"2027\"\nlicense = \"MIT\"\n"), "m: unknown key `package.license`")
+}
+
+@test
+fn entry_paths_are_checked() {
+    for good in ["d-1/src/main.and", "d-1/LICENSE", "d-1/src/a b.and"] {
+        assert(safe_path(good))
+    }
+    for bad in ["", "/etc/passwd", "d-1/../x", "d-1//x", "d-1/./x", "d-1/x/", "d-1/a\\b", "d-1/\u{e9}.and", "d-1/\u{1}"] {
+        assert(!safe_path(bad))
+    }
+}
+
+/// An archive of `entries`, each (path, type, data), with the header's
+/// type byte and checksum set as given.
+fn hand_made(entries: [(str, u8, str)]) -> List[u8] {
+    var out = List[u8].new()
+    for e in entries {
+        var h = header(e.0, e.2.len() as u64).unwrap()
+        h[156] = e.1
+        // Recompute the checksum for the new type.
+        var k = 148
+        while k < 156 {
+            h[k] = 0x20
+            k += 1
+        }
+        var sum: u64 = 0
+        for b in h {
+            sum += b as u64
+        }
+        var digits = 6
+        var v = sum
+        while digits > 0 {
+            h[148 + digits - 1] = (0x30 + (v % 8) as! u8) as u8
+            v = v / 8
+            digits -= 1
+        }
+        h[154] = 0
+        for b in h {
+            out.push(b)
+        }
+        for b in e.2.bytes() {
+            out.push(b)
+        }
+        while out.len() % 512 != 0 {
+            out.push(0)
+        }
+    }
+    var i = 0
+    while i < 1024 {
+        out.push(0)
+        i += 1
+    }
+    out
+}
+
+fn refusal(b: [u8]) -> String {
+    match read_archive(b) {
+        Ok(_) => "accepted".to_string(),
+        Err(e) => e,
+    }
+}
+
+@test
+fn archives_that_could_escape_or_were_not_made_here_are_refused() {
+    assert_eq(refusal(hand_made([("d-1/a.and", 0x30, "x")][..])[..]), "accepted")
+    assert_eq(refusal(hand_made([("d-1/../../evil", 0x30, "x")][..])[..]), "entry `d-1/../../evil` could be written outside the directory it is extracted into, or is not printable ASCII")
+    assert_eq(refusal(hand_made([("/etc/evil", 0x30, "x")][..])[..]), "entry `/etc/evil` could be written outside the directory it is extracted into, or is not printable ASCII")
+    assert_eq(refusal(hand_made([("d-1/link", 0x32, "")][..])[..]), "entry `d-1/link` is not a regular file (type `2`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/hard", 0x31, "")][..])[..]), "entry `d-1/hard` is not a regular file (type `1`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/dev", 0x33, "")][..])[..]), "entry `d-1/dev` is not a regular file (type `3`); an archive holds regular files only")
+    assert_eq(refusal(hand_made([("d-1/a", 0x30, "x"), ("e-1/b", 0x30, "y")][..])[..]), "entry `e-1/b` is not inside `d-1/`, where the others are")
+    assert_eq(refusal(hand_made([("d-1/a", 0x30, "x"), ("d-1/a", 0x30, "y")][..])[..]), "entry `d-1/a` appears twice")
+    assert_eq(refusal(hand_made([("toplevel", 0x30, "x")][..])[..]), "entry `toplevel` is not inside the archive's directory")
+    // A flipped byte in a header, a cut, and data after the end.
+    var bad_sum = hand_made([("d-1/a", 0x30, "x")][..])
+    bad_sum[10] = 0x41
+    assert_eq(refusal(bad_sum[..]), "entry `d-1/a`: the header checksum does not match")
+    const whole = hand_made([("d-1/a", 0x30, "hello")][..])
+    assert_eq(refusal(whole[0..515]), "entry `d-1/a` is cut short: the archive ends inside it")
+    var trailing = hand_made([("d-1/a", 0x30, "x")][..])
+    trailing.push(7)
+    assert(refusal(trailing[..]).starts_with("there is data after the end of the archive"))
+    var not_ustar = hand_made([("d-1/a", 0x30, "x")][..])
+    not_ustar[257] = 0x58
+    assert(refusal(not_ustar[..]).contains("checksum") || refusal(not_ustar[..]).contains("not a POSIX ustar header"))
+}
+
+@test
+fn a_long_path_is_split_into_prefix_and_name() {
+    var long = "d-1/src".to_string()
+    var i = 0
+    while i < 12 {
+        long.push_str("/directory{i}")
+        i += 1
+    }
+    long.push_str("/file.and")
+    assert(long.len() > 100)
+    const b = hand_made([(long.as_str(), 0x30, "x")][..])
+    match read_archive(b[..]) {
+        Ok((top, entries)) => {
+            assert_eq(top.as_str(), "d-1")
+            assert(entries[0].path == long)
+        },
+        Err(e) => panic(e.as_str()),
+    }
+}
+
+@test
+fn ast_grep_versions_are_read() {
+    assert(version_of("ast-grep 0.40.5\n") == Some((0, 40)))
+    assert(version_of("ast-grep 1.2.3") == Some((1, 2)))
+    assert(version_of("ast-grep") == None)
+    assert(version_of("") == None)
+}
+
+@test
+fn the_configuration_names_only_the_installed_parser() {
+    var rules = List[String].new()
+    rules.push("/p/lib/andlang/lint/rules".to_string())
+    rules.push("/w/lint-rules".to_string())
+    var tests = List[String].new()
+    tests.push("/w/lint-tests".to_string())
+    assert_eq(config("/p/lib/andlang/lint/parser.so", rules[..], tests[..]), "customLanguages:\n  andlang:\n    libraryPath: \"/p/lib/andlang/lint/parser.so\"\n    extensions: [and]\n    expandoChar: _\nruleDirs:\n  - \"/p/lib/andlang/lint/rules\"\n  - \"/w/lint-rules\"\ntestConfigs:\n  - testDir: \"/w/lint-tests\"\n")
+}
+
+@test
+fn findings_are_read_from_ast_grep_json_and_ordered() {
+    const text = "[{{\"text\":\"b == true\",\"range\":{{\"byteOffset\":{{\"start\":40,\"end\":49}},\"start\":{{\"line\":2,\"column\":4}},\"end\":{{\"line\":2,\"column\":13}}}},\"file\":\"a.and\",\"replacement\":\"b\",\"replacementOffsets\":{{\"start\":40,\"end\":49}},\"ruleId\":\"r.one\",\"severity\":\"warning\",\"note\":null,\"message\":\"m\"}},{{\"text\":\"x\",\"range\":{{\"byteOffset\":{{\"start\":3,\"end\":4}},\"start\":{{\"line\":0,\"column\":3}},\"end\":{{\"line\":0,\"column\":4}}}},\"file\":\"a.and\",\"ruleId\":\"r.two\",\"severity\":\"hint\",\"message\":\"n\"}}]"
+    const found = findings_of(parse(text).unwrap()).unwrap()
+    assert_eq(found.len(), 2)
+    assert(found[0].rule.as_str() == "r.two" && found[0].line == 1 && found[0].column == 4 && found[0].fix is None)
+    assert(found[1].rule.as_str() == "r.one" && found[1].line == 3 && found[1].column == 5 && found[1].byte_start == 40 && found[1].fix_end == 49)
+    assert(fails("warning") && fails("error") && !fails("hint") && !fails("info"))
+    assert(findings_of(parse("{{}}").unwrap()).is_err())
+}
+
+@test
+fn rust_keywords_become_raw_identifiers() {
+    assert_eq(rust_ident("add"), "add")
+    assert_eq(rust_ident("box"), "r#box")
+    assert_eq(rust_ident("type"), "r#type")
+    assert_eq(rust_ident("self"), "self_")
+}
+
+@test
+fn exports_are_read_from_the_parse() {
+    // `andlang parse` of: /// Doubles.\n@export("d") pub extern "C" fn d(x: i64) -> i64 ..., and fn p(q: *u8).
+    const source = "/// Doubles.\n@export(\"twice\")\npub extern \"C\" fn d(x: i64) -> i64 {{ x }}\n"
+    const dump = "source_file 0:60\n  item pub 13:60 lang=-\n    fn d@40:41 vis=pub sig=27:57 test=- inline=- safety_doc_only=- link=- export=twice@13:29 c_abi\n      param borrow x@42:43\n        tpath 45:48 i64@45:48\n      ret\n        tpath 53:56 i64@53:56\n  item pub 61:90 lang=-\n    fn p@70:71 vis=pub sig=61:80 test=- inline=- safety_doc_only=- link=- export=pee@61:70 c_abi\n      param borrow q@72:73\n        tptr 75:78\n          tpath 76:78 u8@76:78\n"
+    const nodes = read_dump(dump).unwrap()
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    exports_of(source, nodes[..], [][..], mut projected, mut skipped)
+    assert_eq(projected.len(), 2)
+    assert(projected[0].c_name.as_str() == "twice")
+    assert(projected[0].name.as_str() == "d")
+    assert(projected[0].params[0].ty.as_str() == "i64")
+    assert(projected[0].ret.as_str() == "i64")
+    assert_eq(projected[0].docs.len(), 1)
+    assert(projected[0].docs[0].as_str() == "Doubles.")
+    assert(!projected[0].is_unsafe)
+    // A raw pointer is projected too, as an unsafe fn.
+    assert(projected[1].c_name.as_str() == "pee")
+    assert(projected[1].params[0].ty.as_str() == "*const u8")
+    assert(projected[1].is_unsafe)
+    assert_eq(skipped.len(), 0)
+}
+
+@test
+fn cargo_target_directories_leave_the_library_path() {
+    const out_old = "/w/app/target/debug/build/calc-0123/out"
+    const out_new = "/w/app/target/debug/build/calc/0123/out"
+    const path = "/w/app/target/debug/deps:/w/app/target/debug:/usr/local/lib:/opt/rust/lib"
+    assert(without_target_dirs(path, out_old).as_str() == "/usr/local/lib:/opt/rust/lib")
+    assert(without_target_dirs(path, out_new).as_str() == "/usr/local/lib:/opt/rust/lib")
+    assert(without_target_dirs("/w/app/targets/x", out_old).as_str() == "/w/app/targets/x")
+    assert(without_target_dirs(path, "/elsewhere/out").as_str() == path)
+}
+
+@test
+fn carried_path_dependencies_are_rewritten() {
+    const text = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nh = {{ path = \"/home/me/helper\" }}\n"
+    var paths = List[(String, String)].new()
+    paths.push(("h".to_string(), "../andlang-deps/helper".to_string()))
+    match normalize_manifest_with(text, "m", paths[..], true) {
+        Ok(r) => assert(r.0.as_str().contains("[dependencies]\nh = {{ path = \"../andlang-deps/helper\" }}\n") && !r.0.as_str().contains("/home/me")),
+        Err(e) => panic(e.as_str()),
+    }
+    // Not carried: still refused, as for an archive.
+    match normalize_manifest_with(text, "m", [][..], true) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.as_str().contains("is a path dependency")),
+    }
+    const rust = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nm = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n"
+    // A crate from crates.io travels; a local Cargo package cannot.
+    match normalize_manifest_with(rust, "m", [][..], true) {
+        Ok(r) => assert(r.0.as_str().contains("m = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}")),
+        Err(e) => panic(e.as_str()),
+    }
+    const local = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ng = {{ provider = \"cargo\", path = \"rust/glue\" }}\n"
+    match normalize_manifest_with(local, "m", [][..], true) {
+        Ok(_) => assert(false),
+        Err(e) => assert(e.as_str().contains("dependency `g` is a local Cargo package")),
+    }
+    assert(crate_name("libz-sys").as_str() == "libz_sys")
+    assert(crate_name("memchr").as_str() == "memchr")
+}
+
+fn param(name: str, ty: str) -> Param {
+    Param { name: name.to_string(), ty: ty.to_string(), role: String.new() }
+}
+
+@test
+fn only_a_named_length_makes_a_slice() {
+    var ps = List[Param].new()
+    ps.push(param("data", "*const u8"))
+    ps.push(param("len", "usize"))
+    ps.push(param("out", "*mut i32"))
+    ps.push(param("out_count", "usize"))
+    ps.push(param("p", "*const u8"))
+    ps.push(param("i", "usize"))
+    ps.push(param("q", "*mut *const u8"))
+    ps.push(param("count", "usize"))
+    pair_slices(mut ps)
+    var roles = List[String].new()
+    for prm in ps {
+        roles.push(if prm.role.is_empty() { "-".to_string() } else { prm.role.clone() })
+    }
+    const sep = " "
+    // An index beside a pointer, and a pointer to a pointer, stay raw.
+    assert(roles.join(sep).as_str() == "slice len slice_mut len - - - -")
+}
+
+fn struct_holding(name: str, field: str, ty: str) -> CStruct {
+    var names = List[String].new()
+    var direct = List[String].new()
+    if !ty.is_empty() {
+        names.push(ty.to_string())
+        direct.push(ty.to_string())
+    }
+    var fields = List[(String, TypeRef)].new()
+    fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false }))
+    CStruct { name: name.to_string(), fields, docs: List.new(), reason: String.new() }
+}
+
+@test
+fn structs_that_cannot_be_mirrored_spread_to_those_holding_them() {
+    var ss = List[CStruct].new()
+    ss.push(struct_holding("Twice", "a", ""))
+    ss.push(struct_holding("Twice", "b", ""))
+    ss.push(struct_holding("Outer", "inner", "Twice"))
+    ss.push(struct_holding("Fine", "x", ""))
+    ss.push(struct_holding("Elsewhere", "y", "Unknown"))
+    settle_structs(mut ss)
+    assert(ss[0].reason.as_str() == "its name is defined more than once in the library")
+    assert(ss[2].reason.as_str() == "its field `inner` names `Twice`, which the façade cannot mirror")
+    assert(ss[3].reason.is_empty())
+    assert(ss[4].reason.as_str() == "its field `y` names `Unknown`, which the façade cannot mirror")
+}
+
+fn strings(xs: [str]) -> List[String] {
+    var out = List[String].new()
+    for x in xs {
+        out.push(x.to_string())
+    }
+    out
+}
+
+@test
+fn andlang_cargo_reads_its_arguments_strictly() {
+    const a = parse_cargo_args(strings(["run", "--bin", "app", "--cargo", "--", "wait", "--cargo"][..])[..]).unwrap()
+    assert(a.sub.as_str() == "run" && a.force && a.bin is Some(b) && b.as_str() == "app" && a.args.len() == 2 && a.args[1].as_str() == "--cargo")
+    assert(parse_cargo_args(strings(["build"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["test", "--bin", "x"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--release"][..])[..]).unwrap().release)
+    assert(!a.release)
+    assert(parse_cargo_args(strings(["run", "stray"][..])[..]).is_err())
+    // Packages in a workspace, sorted and once each, and library tests.
+    const t = parse_cargo_args(strings(["test", "-p", "b", "--package", "a", "-p", "b", "--lib", "--", "refresh::"][..])[..]).unwrap()
+    assert(t.packages.len() == 2 && t.packages[0].as_str() == "a" && t.packages[1].as_str() == "b" && t.lib && t.args.len() == 1)
+    assert(parse_cargo_args(strings(["test", "-p"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["test", "-p", "--lib"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--lib"][..])[..]).is_err())
+    assert(a.packages.is_empty() && !a.lib)
+}
+
+@test
+fn the_managed_config_names_libraries_only() {
+    const libs = read_config("libraries = [\"../geom\", \"../calc\"]\n").unwrap()
+    assert(libs.len() == 2 && libs[1].as_str() == "../calc")
+    assert(read_config("libraries = []\n").is_err())
+    assert(read_config("libraries = [\"a\"]\nlibrary = [\"b\"]\n").is_err())
+    assert(read_config("libraries = [1]\n").is_err())
+    assert(read_config("").is_err())
+}
+
+@test
+fn a_launch_manifest_round_trips_and_refuses_what_it_does_not_know() {
+    var libs = List[Selected].new()
+    libs.push(Selected { name: "geom".to_string(), interface: "aa".to_string(), digest: "bb".to_string(), path: "/x/a b/andlang_geom-bb.dylib".to_string() })
+    const text = launch_text(libs[..])
+    assert(text.as_str() == "andlang-launch 1\nlibrary geom aa bb /x/a b/andlang_geom-bb.dylib\n")
+    const back = read_launch(text.as_str()).unwrap()
+    assert(back.len() == 1 && back[0].path.as_str() == "/x/a b/andlang_geom-bb.dylib" && back[0].digest.as_str() == "bb")
+    assert(read_launch("andlang-launch 2\n").is_err())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa\n").is_err())
+    assert(read_launch("").is_err())
+}
+
+@test
+fn provider_files_are_named_by_their_bytes() {
+    assert(provider_name("andlang_geom", "0123456789abcdef0123", "macos").as_str() == "andlang_geom-0123456789abcdef.dylib")
+    assert(provider_name("andlang_geom", "0123456789abcdef0123", "linux").as_str() == "andlang_geom-0123456789abcdef.so")
+}
+
+@test
+fn cargo_messages_give_the_programs_it_built() {
+    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const bins = executables(lines, false)
+    const tests = executables(lines, true)
+    assert(bins.len() == 1 && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
+    assert(tests.len() == 1 && tests[0].path.as_str() == "/t/debug/deps/app-1")
+    const roots = local_roots("{{\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
+    assert(roots.len() == 2 && roots[0].as_str() == "/w/app" && roots[1].as_str() == "/w/geom")
+}
+
+@test
+fn the_driver_state_round_trips_with_stamps_and_spaces() {
+    var built = List[Built].new()
+    built.push(Built { name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), stamp: "1-2-3".to_string() })
+    var roots = List[String].new()
+    roots.push("/w/my app".to_string())
+    const back = read_state(state_text(State { inputs: "abc".to_string(), roots, built }).as_str())
+    assert(back.inputs.as_str() == "abc" && back.roots.len() == 1 && back.built.len() == 1)
+    assert(back.built[0].path.as_str() == "/w/my app/target/debug/app" && back.built[0].stamp.as_str() == "1-2-3")
+}
+
+@test
+fn rustup_bookkeeping_does_not_count_as_a_cargo_input() {
+    assert(cargo_var("PATH") && cargo_var("CARGO") && cargo_var("RUSTFLAGS") && cargo_var("RUSTUP_TOOLCHAIN") && cargo_var("CARGO_HOME"))
+    assert(!cargo_var("RUST_RECURSION_COUNT") && !cargo_var("RUSTUP_TOOLCHAIN_SOURCE") && !cargo_var("HOME") && !cargo_var("ANDLANG_CACHE_DIR"))
 }

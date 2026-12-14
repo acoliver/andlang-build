@@ -5,7 +5,7 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, hard_link, remove_file, rename_file, set_permissions, write_atomic_str, touch}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, write_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
@@ -20,6 +20,12 @@ pub struct Store {
     pkg dir: String
     /// Distinguishes this process's staging files from each other.
     seq: u64
+    /// Bytes this process wrote into the store: blobs copied in, and
+    /// result records. Counted whether or not the blob was already there,
+    /// since the copy is made before that is known.
+    stored: u64
+    /// Bytes tools left in the work directories `discard` removed.
+    scratch: u64
 }
 
 /// Keeps garbage collection out while held; see `Store.guard`.
@@ -122,6 +128,29 @@ pkg fn is_digest(s: str) -> bool {
     true
 }
 
+/// The bytes of the regular files under `p` that have one link, not
+/// following symbolic links. A file with more is an input linked in from
+/// the store, which cost no writing.
+fn file_bytes(p: str) -> u64 {
+    const m = match symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    }
+    if !m.is_dir() {
+        return if m.is_file() && m.nlink == 1 { m.len } else { 0 }
+    }
+    var total: u64 = 0
+    match read_dir(p) {
+        Ok(names) => {
+            for name in names {
+                total += file_bytes("{p}/{name}".as_str())
+            }
+        },
+        Err(_) => {},
+    }
+    total
+}
+
 fn mkdirs(d: str) -> Result[(), Error] {
     match fs.create_dir_all(d) {
         Ok(()) => Ok(()),
@@ -156,10 +185,24 @@ impl Store {
                 Err(e) => return Err("{e}"),
             }
         }
-        Ok(Store { dir, seq: 0 })
+        Ok(Store { dir, seq: 0, stored: 0, scratch: 0 })
     }
 
     pub fn root(self) -> str { self.dir.as_str() }
+
+    /// Bytes this process copied into the store and wrote as records.
+    pub fn stored_bytes(self) -> u64 { self.stored }
+
+    /// Bytes found in work directories when `discard` removed them.
+    pub fn scratch_bytes(self) -> u64 { self.scratch }
+
+    /// Removes the work directory `dir`, counting the bytes of the files
+    /// left in it, other than inputs linked in from the store. Bytes a
+    /// tool wrote and removed itself, or wrote outside it, are not seen.
+    pub fn discard(mut self, dir: str) {
+        self.scratch += file_bytes(dir)
+        const _ = remove_dir_all(dir)
+    }
 
     /// Where the blob with id `digest` lives (a digest, or a digest plus
     /// `.x` for an executable). It is read-only; link or clone it, never
@@ -204,6 +247,7 @@ impl Store {
             const _ = remove_file(tmp.as_str())
         }
         written?
+        self.stored += data.len() as u64
         self.install(tmp.as_str(), digest.as_str(), 0o444)?
         Ok(digest)
     }
@@ -222,6 +266,7 @@ impl Store {
             const _ = remove_file(tmp.as_str())
         }
         const (digest, size) = copied?
+        self.stored += size
         const id = if executable { "{digest}.x" } else { digest }
         self.install(tmp.as_str(), id.as_str(), if executable { 0o555 } else { 0o444 })?
         Ok((id, size))
@@ -270,7 +315,9 @@ impl Store {
         mkdirs(d.as_str())?
         const text = manifest_json(manifest).to_json()
         const tmp = self.temp_path()
-        write_atomic_str(self.action_path(key).as_str(), tmp.as_str(), text.as_str())
+        write_atomic_str(self.action_path(key).as_str(), tmp.as_str(), text.as_str())?
+        self.stored += text.len() as u64
+        Ok(())
     }
 
     /// The stored result of action `key`, checked against the blobs it

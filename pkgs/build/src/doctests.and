@@ -1,0 +1,328 @@
+// Doc tests (docs/design/doctests.md): the code blocks in a library's doc
+// comments, each turned into a program whose errors and panics are
+// reported at the block's own lines.
+
+/// One code block in a doc comment.
+pub struct DocTest {
+    /// `FILE:LINE`, the file relative to the package and the line of the
+    /// opening fence.
+    pub name: String
+    /// "run", "no_run", "should_panic" or "ignore".
+    pub mode: String
+    /// The code, hidden lines included and their `# ` removed.
+    pub lines: List[String]
+    /// For each line: its line in the file, from 1, and how many
+    /// characters before it were removed (the comment marker and the
+    /// hidden-line mark).
+    pub from: List[(usize, usize)]
+}
+
+/// `s` as a number, if it is only decimal digits.
+fn number(s: str) -> usize? {
+    if s.is_empty() {
+        return None
+    }
+    var n: usize = 0
+    for c in s.bytes() {
+        if c < 0x30 || c > 0x39 {
+            return None
+        }
+        n = n * 10 + (c - 0x30) as usize
+    }
+    Some(n)
+}
+
+/// The byte ranges of the literals in `dump`, `andlang parse` output: no
+/// comment starts inside one.
+fn literal_ranges(dump: str) -> Result[List[(usize, usize)], String] {
+    var out = List[(usize, usize)].new()
+    for line in dump.lines() {
+        const t = line.trim()
+        if t.starts_with("error ") {
+            return Err("it does not parse ({t}); `andlang check` says why")
+        }
+        if !(t.starts_with("str ") || t.starts_with("char ")) {
+            continue
+        }
+        const rest = match t.find(" ") {
+            Some(at) => t[at + 1..t.len()],
+            None => continue,
+        }
+        const range = match rest.find(" ") {
+            Some(at) => rest[0..at],
+            None => rest,
+        }
+        match range.find(":") {
+            Some(at) => {
+                const a = number(range[0..at])
+                const b = number(range[at + 1..range.len()])
+                if a is Some(x) && b is Some(y) {
+                    out.push((x, y))
+                } else {
+                    return Err("the parser's output has a literal range `{range}` that is not two numbers")
+                }
+            },
+            None => return Err("the parser's output has a literal range `{range}` without `:`"),
+        }
+    }
+    Ok(out)
+}
+
+/// The doc comment lines of `source`: for each, its line number from 1,
+/// the column its text starts at (after the marker and one space), and
+/// the text.
+fn doc_lines(source: str, literals: [(usize, usize)]) -> List[(usize, usize, String)] {
+    var out = List[(usize, usize, String)].new()
+    const len = source.len()
+    var i: usize = 0
+    var line: usize = 1
+    var line_start: usize = 0
+    var depth: usize = 0
+    while i < len {
+        var skipped = false
+        for r in literals {
+            if i == r.0 && depth == 0 {
+                // Count the line breaks a multi-line literal spans.
+                var j = r.0
+                while j < r.1 && j < len {
+                    if source.byte_at(j) == 0x0a {
+                        line += 1
+                        line_start = j + 1
+                    }
+                    j += 1
+                }
+                i = r.1
+                skipped = true
+            }
+        }
+        if skipped {
+            continue
+        }
+        const c = source.byte_at(i)
+        if c == 0x0a {
+            line += 1
+            i += 1
+            line_start = i
+            continue
+        }
+        const next = if i + 1 < len { source.byte_at(i + 1) } else { 0 }
+        if c == 0x2f && next == 0x2a {
+            depth += 1
+            i += 2
+            continue
+        }
+        if depth > 0 {
+            if c == 0x2a && next == 0x2f {
+                depth -= 1
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if c == 0x2f && next == 0x2f {
+            // A line comment: a doc comment if it is `///` (not `////`)
+            // or `//!` and only spaces come before it on its line.
+            var end = i
+            while end < len && source.byte_at(end) != 0x0a {
+                end += 1
+            }
+            const third = if i + 2 < len { source.byte_at(i + 2) } else { 0 }
+            const fourth = if i + 3 < len { source.byte_at(i + 3) } else { 0 }
+            const marker = (third == 0x2f && fourth != 0x2f) || third == 0x21
+            var leading = true
+            var k = line_start
+            while k < i {
+                if source.byte_at(k) != 0x20 && source.byte_at(k) != 0x09 {
+                    leading = false
+                }
+                k += 1
+            }
+            if marker && leading {
+                var start = i + 3
+                if start < end && source.byte_at(start) == 0x20 {
+                    start += 1
+                }
+                out.push((line, start - line_start, source[start..end].to_string()))
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// What a fence's info string makes of its block: a mode, or None if it
+/// is not Andlang.
+fn mode_of(info: str) -> String? {
+    var mode = "run".to_string()
+    var word = String.new()
+    var words = List[String].new()
+    for ch in info.chars() {
+        if ch == ',' || ch == ' ' || ch == '\t' {
+            if !word.is_empty() {
+                words.push(word.clone())
+                word = String.new()
+            }
+        } else {
+            word.push(ch)
+        }
+    }
+    if !word.is_empty() {
+        words.push(word.clone())
+    }
+    for w in words {
+        if w.as_str() == "andlang" {
+            continue
+        } else if w.as_str() == "no_run" || w.as_str() == "should_panic" || w.as_str() == "ignore" {
+            mode = w.clone()
+        } else {
+            return None
+        }
+    }
+    Some(mode)
+}
+
+/// The doc tests of the file `rel` (relative to its package), whose text
+/// is `source` and whose `andlang parse` output is `dump`.
+pub fn doc_tests_in(source: str, dump: str, rel: str) -> Result[List[DocTest], String] {
+    const literals = match literal_ranges(dump) {
+        Ok(l) => l,
+        Err(m) => return Err("{rel}: {m}"),
+    }
+    const docs = doc_lines(source, literals[..])
+    var out = List[DocTest].new()
+    var k: usize = 0
+    while k < docs.len() {
+        const text = docs[k].2.as_str()
+        if !text.trim().starts_with("```") {
+            k += 1
+            continue
+        }
+        const fence_line = docs[k].0
+        const info = text.trim()[3..text.trim().len()].trim()
+        const mode = mode_of(info)
+        // The block runs to the closing fence, within one comment: the
+        // next doc line must be the next line of the file.
+        var lines = List[String].new()
+        var from = List[(usize, usize)].new()
+        var j = k + 1
+        var closed = false
+        while j < docs.len() && docs[j].0 == docs[j - 1].0 + 1 {
+            const t = docs[j].2.as_str()
+            if t.trim().starts_with("```") {
+                closed = true
+                break
+            }
+            var code = t
+            var cut = docs[j].1
+            if t == "#" {
+                code = ""
+                cut += 1
+            } else if t.starts_with("# ") {
+                code = t[2..t.len()]
+                cut += 2
+            }
+            lines.push(code.to_string())
+            from.push((docs[j].0, cut))
+            j += 1
+        }
+        if !closed {
+            return Err("{rel}:{fence_line}: a code block in a doc comment has no closing ```")
+        }
+        if mode is Some(m) {
+            out.push(DocTest { name: "{rel}:{fence_line}", mode: m.clone(), lines, from })
+        }
+        k = j + 1
+    }
+    Ok(out)
+}
+
+/// The program for `t`, and for each of its lines the file line and the
+/// characters removed before it, or (0, 0) for a line added around the
+/// block.
+pub fn program_of(t: DocTest) -> (String, List[(usize, usize)]) {
+    var has_main = false
+    for l in t.lines {
+        if l.as_str().trim().starts_with("fn main(") {
+            has_main = true
+        }
+    }
+    var text = String.new()
+    var map = List[(usize, usize)].new()
+    if has_main {
+        var k: usize = 0
+        while k < t.lines.len() {
+            text.push_str("{t.lines[k]}\n")
+            map.push(t.from[k])
+            k += 1
+        }
+        return (text, map)
+    }
+    var k: usize = 0
+    while k < t.lines.len() {
+        if t.lines[k].as_str().trim().starts_with("import ") {
+            text.push_str("{t.lines[k]}\n")
+            map.push(t.from[k])
+        }
+        k += 1
+    }
+    text.push_str("fn main() {{\n")
+    map.push((0, 0))
+    k = 0
+    while k < t.lines.len() {
+        if !t.lines[k].as_str().trim().starts_with("import ") {
+            text.push_str("{t.lines[k]}\n")
+            map.push(t.from[k])
+        }
+        k += 1
+    }
+    text.push_str("}}\n")
+    map.push((0, 0))
+    (text, map)
+}
+
+/// `text` with each `src/main.and:LINE:COLUMN` of the written program
+/// renamed to the place in `file` it came from, by `map`.
+pub fn at_source(text: str, file: str, map: [(usize, usize)]) -> String {
+    const key = "src/main.and:"
+    var out = String.new()
+    var rest = text
+    loop {
+        const at = match rest.find(key) {
+            Some(a) => a,
+            None => {
+                out.push_str(rest)
+                return out
+            },
+        }
+        out.push_str(rest[0..at])
+        rest = rest[at + key.len()..rest.len()]
+        // LINE:COLUMN
+        var n: usize = 0
+        while n < rest.len() && rest.byte_at(n) >= 0x30 && rest.byte_at(n) <= 0x39 {
+            n += 1
+        }
+        var m = n
+        if m < rest.len() && rest.byte_at(m) == 0x3a {
+            m += 1
+            while m < rest.len() && rest.byte_at(m) >= 0x30 && rest.byte_at(m) <= 0x39 {
+                m += 1
+            }
+        }
+        const line = number(rest[0..n])
+        const column = if m > n + 1 { number(rest[n + 1..m]) } else { None }
+        match (line, column) {
+            (Some(l), Some(c)) if l >= 1 && l <= map.len() && map[l - 1].0 > 0 => {
+                out.push_str("{file}:{map[l - 1].0}:{c + map[l - 1].1}")
+                rest = rest[m..rest.len()]
+            },
+            (Some(l), None) if l >= 1 && l <= map.len() && map[l - 1].0 > 0 => {
+                out.push_str("{file}:{map[l - 1].0}")
+                rest = rest[n..rest.len()]
+            },
+            _ => out.push_str("{file} (a line andlang-build added around the doc test):"),
+        }
+    }
+}

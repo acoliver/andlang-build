@@ -1,0 +1,104 @@
+// Results of the analyses that read one source file at a time, lint
+// findings and function measurements, kept in the shared store as
+// actions with one text output (docs/design/lint.md, "Kept results").
+// The caller builds the key from everything the result depends on; levels
+// and budgets are applied afterwards, so they are never part of it.
+import std.fs
+import sys.fs.{read_dir, symlink_metadata}
+import sys.time.{wall_ns}
+import sha256.{digest_str, hex}
+import json.{Value}
+import store.{Store, Lookup, Manifest, Output}
+import self.lint.{file_digest}
+
+/// The action key for an analysis whose inputs `v` lists.
+pub fn key_of(v: Value) -> String {
+    hex(digest_str(v.to_json().as_str())[..])
+}
+
+/// The action key for an analysis whose inputs `text` lists.
+pub fn key_of_text(text: str) -> String {
+    hex(digest_str(text)[..])
+}
+
+/// The text kept for `key`, if the store has it. A damaged result counts
+/// as absent: the caller computes it again and the next `remember`
+/// replaces it.
+pub fn recall(st: Store, key: str) -> Result[String?, String] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err("build store: {e}"),
+    }
+    const found = match st.lookup(key) {
+        Ok(l) => l,
+        Err(e) => return Err("build store: {e}"),
+    }
+    if found is .Hit(m) {
+        for o in m.outputs {
+            if o.name.as_str() == "result" {
+                return match fs.read_to_string(st.blob_path(o.digest.as_str()).as_str()) {
+                    Ok(t) => Ok(Some(t)),
+                    Err(e) => Err("build store: {e}"),
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Keeps `text` as the result of `key`.
+pub fn remember(mut st: Store, key: str, text: str) -> Result[(), String] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err("build store: {e}"),
+    }
+    var bytes = List[u8].new()
+    for b in text.bytes() {
+        bytes.push(b)
+    }
+    const blob = match st.put_bytes(bytes[..]) {
+        Ok(d) => d,
+        Err(e) => return Err("build store: {e}"),
+    }
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "result".to_string(), digest: blob, size: bytes.len() as u64 })
+    match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("build store: {e}"),
+    }
+}
+
+/// One digest of every file under each of `dirs`, by relative path and
+/// contents, so that any change to a rule, added, removed or edited,
+/// changes it.
+pub fn tree_digest(dirs: [String]) -> Result[String, String] {
+    var listing = String.new()
+    for d in dirs {
+        listing.push_str("dir {d}\n")
+        list_tree(d.as_str(), "", mut listing)?
+    }
+    Ok(hex(digest_str(listing.as_str())[..]))
+}
+
+fn list_tree(root: str, rel: str, mut listing: String) -> Result[(), String] {
+    const here = if rel.is_empty() { root.to_string() } else { "{root}/{rel}" }
+    var names = match read_dir(here.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for name in names {
+        const sub = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        const path = "{root}/{sub}"
+        const m = match symlink_metadata(path.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if m.is_dir() {
+            list_tree(root, sub.as_str(), mut listing)?
+        } else {
+            listing.push_str("file {sub} {file_digest(path.as_str())?}\n")
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,97 @@
+// Scored examples for `andlang metrics` (docs/design/lint.md). The scores
+// above each function were worked out by hand from the rules there;
+// tests/cli section 19 checks the tool against them. "c" is cyclomatic,
+// "g" cognitive, "n" nesting, "l" length in lines, "p" parameters.
+
+// c 1, g 0, n 0, l 3, p 0
+fn straight() {
+    println("one")
+}
+
+// c 2 (if), g 1 (if), n 1, l 6, p 1
+fn one_if(a: i32) -> i32 {
+    if a > 0 {
+        return 1
+    }
+    0
+}
+
+// c 3 (if, else if), g 3 (if, else if, else: no nesting bonus), n 1, l 9, p 1
+fn chain(a: i32) -> i32 {
+    if a == 1 {
+        1
+    } else if a == 2 {
+        2
+    } else {
+        3
+    }
+}
+
+// c 4 (for, while, if), g 6 (for 1, while 1+1, if 1+2), n 3, l 12, p 1
+fn nested(n: i32) -> i32 {
+    var total = 0
+    for i in [1, 2, 3] {
+        while total < n {
+            if i == 2 {
+                total += i
+            }
+            total += 1
+        }
+    }
+    total
+}
+
+// c 6 (if, four operators), g 4 (if; `a && b && c` one run;
+// `a && b || c` two runs), n 1, l 6, p 3
+fn logic(a: bool, b: bool, c: bool) -> bool {
+    if a && b && c {
+        return true
+    }
+    a && b || c
+}
+
+// c 4 (two arms after the first, one guard), g 2 (match, guard), n 1, l 7, p 1
+fn classify(o: i32?) -> i32 {
+    match o {
+        Some(v) if v > 3 => v,
+        Some(_) => 0,
+        None => -1,
+    }
+}
+
+// c 3 (two `?`), g 0 (error propagation is not counted), n 0, l 5, p 1
+fn twice(s: str) -> Result[i32, String] {
+    const a = number(s)?
+    const b = number(s)?
+    Ok(a + b)
+}
+
+// c 2 (if), g 2 (if, else), n 1, l 3, p 1
+fn number(s: str) -> Result[i32, String] {
+    if s.is_empty() { Err("empty".to_string()) } else { Ok(1) }
+}
+
+// c 2 (if), g 4 (loop 1, if 1+1, break to a label 1), n 2, l 9, p 0
+fn labeled() {
+    var k = 0
+    outer: loop {
+        k += 1
+        if k > 3 {
+            break outer
+        }
+    }
+}
+
+struct Counter {
+    n: i32
+}
+
+impl Counter {
+    // Named Counter.get; `self` is not a parameter. c 1, g 0, n 0, l 3, p 1
+    fn get(self, extra: i32) -> i32 {
+        self.n + extra
+    }
+}
+
+// c 1, g 0, n 0, l 1, p 0
+fn main() {}

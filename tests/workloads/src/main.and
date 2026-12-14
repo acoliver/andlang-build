@@ -1,0 +1,564 @@
+// The real-workload layer of acoliver/andlang#24: a mid-stack replacement
+// in real-disunity (docs/design/workloads.md). The cascade refresh policy
+// of the render-shadow crate is replaced by an Andlang library, through
+// the crate `andlang package --for cargo` exports, with the renderer and
+// every other crate left in Rust. Three arms get the same edits:
+//
+// - rust: the original policy, edited in place, built by Cargo;
+// - andlang-static: the exported crate, linked statically; an edit to the
+//   policy exports the crate again and runs Cargo;
+// - andlang-managed: the same crate through `andlang cargo test`.
+//
+// A provider edit changes one line of the policy; a caller edit changes a
+// private function of the renderer crate. Each step runs the policy's
+// seven refresh tests and a probe test that must see the edit, so a step
+// that did not really rebuild fails. Every rustc compile is logged
+// through RUSTC_WRAPPER. The edits are interleaved across arms, so load
+// that drifts falls on every arm alike. Exits 1 if a step fails.
+//
+//   workloads KIT SOURCE WORK STEPS
+//
+// KIT is tests/workloads, SOURCE a checkout of real-disunity at PIN, WORK
+// a directory that does not exist yet. `andlang` and `cargo` are found on
+// PATH, and crates must already be in Cargo's cache: everything runs
+// offline.
+import std.env
+import std.fs
+import std.process
+import sys.fs.{symlink_metadata, set_permissions, read_dir, rename_file}
+import sys.proc.{Command, Exit}
+import sys.time.{Instant}
+import sys.os.{load_average, Error}
+
+/// The real-disunity commit the policy was written against.
+const PIN: str = "57e96002a6a917d5122fedc7f1c031149d0b47fb"
+const ARMS: [str; 4] = ["rust", "rust-shared", "andlang-static", "andlang-managed"]
+const PROBE: str = "987654321"
+/// The packages each step tests: the probe, the policy's crate and the
+/// renderer above it, so the renderer is built in every step.
+const PACKAGES: [str; 3] = ["observer", "worldrunner-render-shadow", "worldrunner-render-scene"]
+
+struct Ctx {
+    kit: String
+    work: String
+    /// RUSTC_WRAPPER, which logs each compile.
+    wrapper: String
+}
+
+struct Step {
+    arm: String
+    kind: String
+    n: u64
+    wall_ns: u64
+    /// Crates rustc compiled, from the wrapper's log.
+    compiled: List[String]
+    /// Whether `andlang cargo` started Cargo; always for the other arms.
+    cargo_started: bool
+    probe: String
+    /// CPU of every process the step started, and the peak RSS of the
+    /// largest one, from wait4.
+    cpu_ns: u64
+    max_rss: u64
+    /// How often Cargo said it was waiting for a lock: its package cache
+    /// is shared with any other Cargo on the machine.
+    lock_waits: usize
+    passed: u64
+    failed: u64
+    load: String
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap_or(String.new())
+}
+
+fn write(file: str, text: str) {
+    fs.write_file(file, text).unwrap()
+}
+
+/// How many times `what` occurs in `text`.
+fn count(text: str, what: str) -> usize {
+    var n: usize = 0
+    var rest = text
+    loop {
+        match rest.find(what) {
+            Some(at) => {
+                n += 1
+                rest = rest[at + what.len()..rest.len()]
+            },
+            None => return n,
+        }
+    }
+}
+
+/// `text` with `from`, which must occur exactly once, replaced by `to`.
+fn swap(text: str, from: str, to: str, file: str) -> String {
+    if count(text, from) != 1 {
+        eprintln("workloads: `{from}` occurs {count(text, from)} times in {file}, not once")
+        process.exit(1)
+    }
+    const at = text.find(from).unwrap()
+    "{text[0..at]}{to}{text[at + from.len()..text.len()]}"
+}
+
+fn edit_file(file: str, from: str, to: str) {
+    const text = read(file)
+    write(file, swap(text.as_str(), from, to, file).as_str())
+}
+
+fn number(s: str) -> u64? {
+    if s.is_empty() {
+        return None
+    }
+    var n: u64 = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        n = n * 10 + (b - 0x30) as u64
+    }
+    Some(n)
+}
+
+fn load_text(l: Result[f64, Error]) -> String {
+    match l {
+        Ok(x) => {
+            const h = (x * 100.0) as! u64
+            "{h / 100}.{h % 100:02}"
+        },
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+fn ms(ns: u64) -> String {
+    const h = ns / 10_000
+    "{h / 100}.{h % 100:02}"
+}
+
+/// Runs `args` in `dir` for `arm`, its output to `log`; exits 1 if it
+/// fails. Each arm has an Andlang store of its own, so its disk use can be
+/// told apart, and the rust-shared arm's test programs find the provider
+/// in `native/`, as tools/one_crate does.
+fn run(c: Ctx, arm: str, args: [String], dir: str, log: str, compiles: str) -> Exit {
+    var cmd = Command.new(args[0].as_str())
+    var k: usize = 1
+    while k < args.len() {
+        cmd = cmd.arg(args[k].as_str())
+        k += 1
+    }
+    const store = "{c.work}/{arm}-store"
+    const native = "{c.work}/{arm}/native"
+    cmd = cmd.current_dir(dir).env("RUSTC_WRAPPER", c.wrapper.as_str()).env("ANDL_RUSTC_LOG", compiles)
+        .env("CARGO_NET_OFFLINE", "true").env("CARGO_TERM_COLOR", "never").env("ANDLANG_CACHE_DIR", store.as_str())
+    if arm == "rust-shared" {
+        cmd = cmd.env("DYLD_LIBRARY_PATH", native.as_str()).env("LD_LIBRARY_PATH", native.as_str())
+    }
+    const e = cmd.stdin_from("/dev/null").stdout_to(log).stderr_to("{log}.err".as_str()).status().unwrap()
+    if !e.success() {
+        const errs = "{log}.err"
+        eprintln("workloads: {args[0]} {args[1]} in {dir} ended with {e}:\n{read(log)}{read(errs.as_str())}")
+        process.exit(1)
+    }
+    e
+}
+
+fn strs(xs: [str]) -> List[String] {
+    var out = List[String].new()
+    for x in xs {
+        out.push(x.to_string())
+    }
+    out
+}
+
+/// The test command of `arm`.
+fn test_args(arm: str) -> List[String] {
+    var a = if arm == "andlang-managed" { strs(["andlang", "cargo", "test"][..]) } else { strs(["cargo", "test"][..]) }
+    for p in PACKAGES {
+        a.push("-p".to_string())
+        a.push(p.to_string())
+    }
+    a.push("--lib".to_string())
+    // render-scene's tests whose names hold `refresh::` drive a real GPU
+    // and refuse to run without one, so they are skipped: the renderer
+    // and its test binary are still built against the policy.
+    for x in ["--", "refresh::", "revision_probe", "--skip", "gpu_", "--nocapture"] {
+        a.push(x.to_string())
+    }
+    a
+}
+
+/// The file and the two forms of the line each arm's provider edit
+/// toggles.
+fn provider_edit(arm: str) -> (String, String, String) {
+    if arm == "rust" {
+        ("crates/render-shadow/src/refresh.rs".to_string(), "{PROBE} {{ return Some(R::Capture); }}", "{PROBE} {{ return Some(R::Invalidated); }}")
+    } else if arm == "rust-shared" {
+        ("native/src/lib.rs".to_string(), "{PROBE} {{ return 1; }}", "{PROBE} {{ return 2; }}")
+    } else {
+        ("native/policy/src/lib.and".to_string(), "{PROBE} {{ return 1 }}", "{PROBE} {{ return 2 }}")
+    }
+}
+
+const CALLER_FILE: str = "crates/render-scene/src/lib.rs"
+/// The two forms of the caller edit's line.
+fn caller_line(v: u32) -> String {
+    "fn one_crate_probe() -> u32 {{ {v} }}"
+}
+
+/// A copy of the workspace at `root`, prepared for `arm`.
+fn setup(c: Ctx, source: str, arm: str, root: str) {
+    const _ = run(c, arm, strs(["git", "clone", "-q", source, root][..])[..], c.work.as_str(), "{c.work}/clone.log".as_str(), "/dev/null")
+    const _ = run(c, arm, strs(["git", "-c", "advice.detachedHead=false", "checkout", "-q", PIN][..])[..], root, "{c.work}/clone.log".as_str(), "/dev/null")
+    // The probe: a crate whose test prints the policy's answer.
+    fs.create_dir_all("{root}/crates/observer/src".as_str()).unwrap()
+    write("{root}/crates/observer/Cargo.toml".as_str(), "[package]\nname = \"observer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nworldrunner-render-shadow = {{ path = \"../render-shadow\" }}\nglam.workspace = true\n")
+    const observer = "{c.kit}/rust/observer.rs"
+    write("{root}/crates/observer/src/lib.rs".as_str(), read(observer.as_str()).as_str())
+    const scene = "{root}/{CALLER_FILE}"
+    const scene_text = read(scene.as_str())
+    const probe_fn = caller_line(0)
+    write(scene.as_str(), "{scene_text}\n#[allow(dead_code)]\n{probe_fn}\n".as_str())
+    const refresh = "{root}/crates/render-shadow/src/refresh.rs"
+    const text = read(refresh.as_str())
+    if arm == "rust" {
+        const anchor = "        if input.capture {{\n"
+        const first = "        if input.capture && input.frame == {PROBE} {{ return Some(R::Capture); }}\n{anchor}"
+        write(refresh.as_str(), swap(text.as_str(), anchor, first.as_str(), refresh.as_str()).as_str())
+        return
+    }
+    // The policy's methods call the exported crate.
+    const start = text.find("impl CascadeRefreshPolicy {{").unwrap()
+    const end = text.find("#[cfg(test)]").unwrap()
+    const adapter_file = "{c.kit}/rust/adapter.rs"
+    const adapter = read(adapter_file.as_str())
+    write(refresh.as_str(), "{text[0..start]}{adapter}\n{text[end..text.len()]}".as_str())
+    const manifest = "{root}/crates/render-shadow/Cargo.toml"
+    if arm == "rust-shared" {
+        // tools/one_crate's control: the same C interface from a Rust
+        // cdylib, which a separate `cargo build` replaces in `native/`,
+        // reached through the kit's policy-sys crate.
+        edit_file(manifest.as_str(), "[dependencies]\n", "[dependencies]\npolicy-sys = {{ path = \"../policy-sys\" }}\n")
+        fs.create_dir_all("{root}/crates/policy-sys/src".as_str()).unwrap()
+        write("{root}/crates/policy-sys/Cargo.toml".as_str(), "[package]\nname = \"policy-sys\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlinks = \"policy\"\nbuild = \"build.rs\"\n")
+        const sys_rs = "{c.kit}/rust/sys.rs"
+        const build_rs = "{c.kit}/rust/build_shared.rs"
+        const provider_rs = "{c.kit}/rust/provider.rs"
+        write("{root}/crates/policy-sys/src/lib.rs".as_str(), read(sys_rs.as_str()).as_str())
+        write("{root}/crates/policy-sys/build.rs".as_str(), read(build_rs.as_str()).as_str())
+        fs.create_dir_all("{root}/native/src".as_str()).unwrap()
+        write("{root}/native/Cargo.toml".as_str(), "[package]\nname = \"policy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[workspace]\n")
+        write("{root}/native/src/lib.rs".as_str(), read(provider_rs.as_str()).as_str())
+        return
+    }
+    edit_file(manifest.as_str(), "[dependencies]\n", "[dependencies]\npolicy-sys = {{ package = \"policy\", path = \"../../native/policy/target/andl/package/cargo/policy-0.1.0\" }}\n")
+    fs.create_dir_all("{root}/native/policy/src".as_str()).unwrap()
+    for f in ["andlang.toml", "LICENSE", "src/lib.and"] {
+        write("{root}/native/policy/{f}".as_str(), read("{c.kit}/policy/{f}".as_str()).as_str())
+    }
+    if arm == "andlang-managed" {
+        write("{root}/andlang-managed.toml".as_str(), "libraries = [\"native/policy\"]\n")
+    }
+}
+
+/// The crates the wrapper logged, in order.
+fn compiled(log: str) -> List[String] {
+    var out = List[String].new()
+    for line in read(log).as_str().lines() {
+        if !line.is_empty() {
+            out.push(line.to_string())
+        }
+    }
+    out
+}
+
+/// The number after `key` in `text`'s lines that start with `prefix`,
+/// summed: the passed and failed counts of every test binary.
+fn summed(text: str, key: str) -> u64 {
+    var total: u64 = 0
+    for line in text.lines() {
+        if !line.starts_with("test result: ") {
+            continue
+        }
+        match line.find(key) {
+            Some(at) => {
+                var b = at
+                while b > 0 && line.byte_at(b - 1) == b' ' {
+                    b -= 1
+                }
+                var a = b
+                while a > 0 && line.byte_at(a - 1) >= b'0' && line.byte_at(a - 1) <= b'9' {
+                    a -= 1
+                }
+                total += number(line[a..b]).unwrap_or(0)
+            },
+            None => {},
+        }
+    }
+    total
+}
+
+fn probe_of(text: str) -> String {
+    match text.find("PROBE=") {
+        Some(at) => {
+            var end = at + 6
+            while end < text.len() && text.byte_at(end) != b'\n' && text.byte_at(end) != b' ' {
+                end += 1
+            }
+            text[at + 6..end].to_string()
+        },
+        None => String.new(),
+    }
+}
+
+/// One edit and its tests. kind: cold (no edit), provider or caller.
+fn step(c: Ctx, arm: str, kind: str, n: u64) -> Step {
+    const root = "{c.work}/{arm}"
+    const log = "{c.work}/{arm}-{kind}-{n}.log"
+    const compiles = "{log}.rustc"
+    write(compiles.as_str(), "")
+    const start = Instant.now()
+    var cpu: u64 = 0
+    var rss: u64 = 0
+    if kind == "provider" {
+        const (file, a, b) = provider_edit(arm)
+        const path = "{root}/{file}"
+        if n % 2 == 0 { edit_file(path.as_str(), a.as_str(), b.as_str()) } else { edit_file(path.as_str(), b.as_str(), a.as_str()) }
+    } else if kind == "caller" {
+        const path = "{root}/{CALLER_FILE}"
+        const (a, b) = (caller_line(0), caller_line(1))
+        if n % 2 == 0 { edit_file(path.as_str(), a.as_str(), b.as_str()) } else { edit_file(path.as_str(), b.as_str(), a.as_str()) }
+    }
+    // The static crate is exported again whenever the policy may have
+    // changed; `andlang cargo` regenerates it itself.
+    if arm == "andlang-static" && kind != "caller" || arm == "andlang-managed" && kind == "cold" {
+        const e = run(c, arm, strs(["andlang", "package", "--for", "cargo", "--no-verify"][..])[..], "{root}/native/policy".as_str(), "{log}.package".as_str(), compiles.as_str())
+        cpu += e.user_ns + e.system_ns
+        if e.max_rss_bytes > rss {
+            rss = e.max_rss_bytes
+        }
+    }
+    // The control's provider is built by its own Cargo, in its own target
+    // directory, and put in place under a temporary name first.
+    if arm == "rust-shared" && kind != "caller" {
+        const e = run(c, arm, strs(["cargo", "build", "--target-dir", "target"][..])[..], "{root}/native".as_str(), "{log}.provider".as_str(), compiles.as_str())
+        cpu += e.user_ns + e.system_ns
+        if e.max_rss_bytes > rss {
+            rss = e.max_rss_bytes
+        }
+        const lib = if env.target_os().as_str() == "macos" { "libpolicy.dylib" } else { "libpolicy.so" }
+        const built = "{root}/native/target/debug/{lib}"
+        const tmp = "{root}/native/{lib}.tmp"
+        const _ = run(c, arm, strs(["cp", built.as_str(), tmp.as_str()][..])[..], root.as_str(), "{log}.copy".as_str(), compiles.as_str())
+        rename_file(tmp.as_str(), "{root}/native/{lib}".as_str()).unwrap()
+    }
+    const t = run(c, arm, test_args(arm)[..], root.as_str(), log.as_str(), compiles.as_str())
+    cpu += t.user_ns + t.system_ns
+    if t.max_rss_bytes > rss {
+        rss = t.max_rss_bytes
+    }
+    const wall = start.elapsed_ns()
+    const errs = "{log}.err"
+    const provider_errs = "{log}.provider.err"
+    const out = "{read(log.as_str())}{read(errs.as_str())}"
+    const waits = count(out.as_str(), "Blocking waiting for file lock") + count(read(provider_errs.as_str()).as_str(), "Blocking waiting for file lock")
+    const started = arm != "andlang-managed" || out.as_str().contains("cargo      ran")
+    Step { arm: arm.to_string(), kind: kind.to_string(), n, wall_ns: wall, compiled: compiled(compiles.as_str()), cargo_started: started, probe: probe_of(out.as_str()), cpu_ns: cpu, max_rss: rss, lock_waits: waits, passed: summed(out.as_str(), " passed"), failed: summed(out.as_str(), " failed"), load: load_text(load_average()) }
+}
+
+/// Fails the run if `s` did not pass its tests or its probe did not see
+/// `expected`.
+fn check(s: Step, expected: str, passed: u64) {
+    if s.failed != 0 || s.passed != passed || s.probe.as_str() != expected {
+        eprintln("workloads: {s.arm} {s.kind} {s.n}: {s.passed} passed and {s.failed} failed (expected {passed}), probe `{s.probe}` (expected {expected})")
+        process.exit(1)
+    }
+}
+
+fn joined(xs: [String]) -> String {
+    var out = String.new()
+    for x in xs {
+        if !out.is_empty() {
+            out.push_str(", ")
+        }
+        out.push_str(x.as_str())
+    }
+    if out.is_empty() { "none".to_string() } else { out }
+}
+
+fn line(s: Step) {
+    const started = if s.cargo_started { "yes" } else { "no" }
+    println("{s.arm}\t{s.kind}\t{s.n}\t{ms(s.wall_ns)}\t{ms(s.cpu_ns)}\t{mb(s.max_rss)}\t{s.compiled.len()}\t{started}\t{s.probe}\t{s.passed}\t{s.lock_waits}\t{s.load}\t{joined(s.compiled[..])}")
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 5 {
+        eprintln("usage: workloads KIT SOURCE WORK STEPS")
+        process.exit(2)
+    }
+    const steps = match number(args[4].as_str()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            eprintln("workloads: STEPS must be a number above 0")
+            process.exit(2)
+        },
+    }
+    const work = args[3].clone()
+    if symlink_metadata(work.as_str()).is_ok() {
+        eprintln("workloads: {work} exists; give a directory that does not")
+        process.exit(2)
+    }
+    fs.create_dir_all(work.as_str()).unwrap()
+    const wrapper = "{work}/rustc-wrapper"
+    // Logs the name of each crate rustc compiles, then runs it. `___` is
+    // Cargo asking rustc what it supports, not a compile.
+    write(wrapper.as_str(), "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n    if [ \"$prev\" = --crate-name ]; then [ \"$a\" = ___ ] || echo \"$a\" >> \"$ANDL_RUSTC_LOG\"; break; fi\n    prev=$a\ndone\nexec \"$@\"\n")
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    const c = Ctx { kit: args[1].clone(), work: work.clone(), wrapper }
+    for arm in ARMS {
+        setup(c, args[2].as_str(), arm, "{work}/{arm}".as_str())
+    }
+    println("arm\tkind\tstep\twall_ms\tcpu_ms\tpeak_rss_mb\trustc_compiles\tcargo_started\tprobe\tpassed\tlock_waits\tload\tcompiled")
+    var all = List[Step].new()
+    // Every arm's cold build first. The number of tests the rust arm ran
+    // is the number every step of every arm must pass.
+    var passed: u64 = 0
+    for arm in ARMS {
+        const s = step(c, arm, "cold", 0)
+        if passed == 0 {
+            // The probe and at least one of the policy's own tests.
+            if s.passed < 2 {
+                eprintln("workloads: the first build passed {s.passed} tests; the filter matched too few")
+                process.exit(1)
+            }
+            passed = s.passed
+        }
+        check(s, "Capture", passed)
+        line(s)
+        all.push(take s)
+    }
+    var disk = List[String].new()
+    for arm in ARMS {
+        disk.push(disk_line(c, arm, "after the cold build"))
+    }
+    // A provider edit makes the probe see Invalidated, the next Capture
+    // again; caller edits leave it where the provider edits left it.
+    for kind in ["provider", "caller"] {
+        var n: u64 = 0
+        while n < steps {
+            for arm in ARMS {
+                const s = step(c, arm, kind, n)
+                const last = if kind == "provider" { n } else { steps - 1 }
+                check(s, if last % 2 == 1 { "Capture" } else { "Invalidated" }, passed)
+                line(s)
+                all.push(take s)
+            }
+            n += 1
+        }
+    }
+    for arm in ARMS {
+        disk.push(disk_line(c, arm, "after the last edit"))
+    }
+    summary(all[..], steps)
+    println("")
+    println("Disk, MB allocated, each file once however many links it has. The provider is `native/`: its sources and any build of its own.")
+    println("")
+    println("| Arm | When | target/ | Provider | Andlang store | Total |")
+    println("|---|---|---:|---:|---:|---:|")
+    for d in disk {
+        println("{d}")
+    }
+}
+
+/// Allocated bytes under `p`, each file once however many links it has.
+fn walk(p: str, mut seen: Set[String], mut total: u64) {
+    const m = match symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return,
+    }
+    if m.is_dir() {
+        for name in read_dir(p).unwrap() {
+            walk("{p}/{name}".as_str(), mut seen, mut total)
+        }
+    } else {
+        if seen.insert("{m.dev}:{m.ino}") {
+            total += m.blocks * 512
+        }
+    }
+}
+
+fn allocated(p: str) -> u64 {
+    var seen = Set[String].new()
+    var total: u64 = 0
+    walk(p, mut seen, mut total)
+    total
+}
+
+/// Megabytes with two decimals, for the disk table, where the provider
+/// and the store are tens of kilobytes.
+fn mb2(bytes: u64) -> String {
+    const t = bytes * 100 / (1024 * 1024)
+    "{t / 100}.{t % 100:02}"
+}
+
+fn mb(bytes: u64) -> String {
+    const t = bytes * 10 / (1024 * 1024)
+    "{t / 10}.{t % 10}"
+}
+
+/// One line of the disk table for `arm`: Cargo's target directory, the
+/// provider's sources and builds, and the Andlang store.
+fn disk_line(c: Ctx, arm: str, when: str) -> String {
+    const root = "{c.work}/{arm}"
+    const target = allocated("{root}/target".as_str())
+    const native = allocated("{root}/native".as_str())
+    const store = allocated("{c.work}/{arm}-store".as_str())
+    "| {arm} | {when} | {mb2(target)} | {mb2(native)} | {mb2(store)} | {mb2(target + native + store)} |"
+}
+
+fn median(xs: [u64]) -> u64 {
+    var v = List[u64].new()
+    for x in xs {
+        v.push(x)
+    }
+    v.sort()
+    v[v.len() / 2]
+}
+
+/// A Markdown table of each arm's edits: median, range and what ran.
+fn summary(all: [Step], steps: u64) {
+    const evidence = if steps >= 5 { "representative" } else { "smoke" }
+    println("")
+    println("Evidence: {evidence} ({steps} edits of each kind per arm). Each step passed the same tests as the rust arm's cold build.")
+    println("")
+    println("| Arm | Edit | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB, most | rustc compiles, median | Cargo started |")
+    println("|---|---|---:|---:|---:|---:|---:|---:|")
+    for kind in ["cold", "provider", "caller"] {
+        for arm in ARMS {
+            var wall = List[u64].new()
+            var compiles = List[u64].new()
+            var cpu = List[u64].new()
+            var rss: u64 = 0
+            var started: u64 = 0
+            for s in all {
+                if s.arm.as_str() == arm && s.kind.as_str() == kind {
+                    wall.push(s.wall_ns)
+                    compiles.push(s.compiled.len() as u64)
+                    cpu.push(s.cpu_ns)
+                    if s.max_rss > rss {
+                        rss = s.max_rss
+                    }
+                    if s.cargo_started {
+                        started += 1
+                    }
+                }
+            }
+            var lo = wall[0]
+            var hi = wall[0]
+            for w in wall {
+                if w < lo { lo = w }
+                if w > hi { hi = w }
+            }
+            println("| {arm} | {kind} | {ms(median(wall[..]))} | {ms(lo)} to {ms(hi)} | {ms(median(cpu[..]))} | {mb(rss)} | {median(compiles[..])} | {started} of {wall.len()} |")
+        }
+    }
+}

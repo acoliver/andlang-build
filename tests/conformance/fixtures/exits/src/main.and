@@ -1,0 +1,12 @@
+import std.env
+import std.process
+
+fn main() {
+    const args = env.args()
+    var k: usize = 1
+    while k < args.len() {
+        println("arg {args[k]}")
+        k += 1
+    }
+    process.exit(3)
+}

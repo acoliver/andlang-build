@@ -26,9 +26,9 @@ from the toolchain side until the compiler finds std itself.
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
 | `andlang build`, `run`, `test` or `check` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
-| `andlang metadata`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate` | `andlang-build`, the same command |
+| `andlang metadata`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate`, `install`, `uninstall` | `andlang-build`, the same command |
 | `andlang cache ...` | `andlang-build cache ...` |
-| `andlang --version`, `andlang version` | the dispatcher: its version, the compiler's path and revision, the build tool's path |
+| `andlang --version`, `andlang version` | the dispatcher: its version and tool protocol, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
 
 Every route ends in `execve`, so the process id, arguments, environment,
@@ -43,6 +43,40 @@ Tools are looked up only in `PREFIX/lib/andlang`. Never in `PATH`, never in
 the working directory, so a checkout cannot put a program behind a
 command. A built-in command cannot be shadowed by an installed tool of the
 same name, and a name with `/` or a leading `.` is never a tool.
+
+## The tool protocol, version 1
+
+The dispatcher and the tools it starts (`andlang-build` and any
+`andlang-NAME`) agree on a protocol, numbered so that a dispatcher and a
+tool from different installations find out rather than misread each
+other. Version 1 is what the dispatcher has always done, written down:
+
+| Part | Version 1 |
+|---|---|
+| Request | The arguments after `andlang`, unchanged, for `andlang-build`; the arguments after `NAME` for `andlang-NAME`. The working directory and environment of the caller |
+| Added environment | `ANDLANG_PROTOCOL=1`, replacing any value the caller had; `ANDLANG_COMPILER`, the installed compiler, unless the caller names one; `ANDLANG_STD_DIR` and `ANDLANG_RUNTIME_DIR`, the installed copies, unless the caller names others |
+| Response | The tool's own exit status: 0 success; 1 the work failed (a test, a compile error); 2 a usage or setup error; 101 a panic; a signal as the shell reports it. Standard output carries results (program output, `metadata` JSON, test reports), standard error carries progress and diagnostics |
+| Cancellation | The tool is the process the caller started, so its signals reach it directly |
+| Diagnostics | The compiler's `--error-format=short`, the only format it has |
+
+The formats a tool writes carry their own versions: `metadata` JSON
+(`version` 1), `build.json` (`schema` 2), the store (`v1`), action keys
+(`schema`), and the install record (`version` 1).
+
+A tool that does not speak the dispatcher's protocol exits 2, naming both
+versions:
+
+```
+andlang-build: the `andlang` that started this speaks tool protocol `2`,
+and this andlang-build speaks 1. They come from different installations:
+install the toolchain again so they match
+```
+
+Run directly, with `ANDLANG_PROTOCOL` unset, a tool works as before. A
+missing tool is named: "this installation is incomplete:
+`PREFIX/lib/andlang/andlang-build` is missing. Install the toolchain
+again". Tools from elsewhere (`andlang-NAME`) receive the variable and
+may check it the same way.
 
 ## Tests
 
@@ -74,14 +108,23 @@ same name, and a name with `/` or a leading `.` is never a tool.
    the compiler reports the unknown command. A command containing `/` is
    not looked up.
 
-The cost of the extra `exec` was about 1 to 2 ms per call on an M4 Max
-(200 runs each of `lex` on an empty file, at a load average of 27 to 39).
-Indicative only.
+4. **The protocol** (section 17). `--version` names it. A stand-in build
+   tool sees `ANDLANG_PROTOCOL=1` even when the caller set 7, the
+   installed compiler and the arguments. Compiler-only invocations
+   start no build tool. A missing build tool is named. The real
+   `andlang-build` refuses protocol 7 when run directly, and works
+   through the dispatcher in the same environment.
+
+Startup, sizes and the libraries each program loads are measured by
+`scripts/measure.sh`. The results are in
+[2026-12-12-startup.md](../results/2026-12-12-startup.md). The dispatcher
+adds about 1.8 ms to a compiler call on a loaded M4 Max and 0.14 ms in a
+Linux container.
+
+On Windows x64 the dispatcher uses CreateProcess, waits for the child and
+forwards its status. The compiler and driver have the same installed
+locations with an .exe suffix.
 
 ## Not yet
 
 - The rest of #19's table beyond [workspaces](workspaces.md).
-- A versioned request and response protocol between the dispatcher and the
-  tools. Today the protocol is the command line and exit status.
-- Windows (`CreateProcess` has no `exec`; the dispatcher will have to wait
-  for the child and forward its status).

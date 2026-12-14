@@ -1,0 +1,67 @@
+name: Windows toolchain
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CC: gcc -Wl,--stack,33554432
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Build the seed and Andlang compiler
+        working-directory: third_party/andlang
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gcc -std=c11 -O1 -w -fno-strict-aliasing -fwrapv -ffp-contract=off '-Wa,-mbig-obj' '-Wl,--stack,33554432' bootstrap/windows.c -o seed.exe
+          ./seed.exe build --release --error-format=short compiler -o stage2.exe
+      - name: Compile the Andlang dispatcher and build driver
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          New-Item -ItemType Directory -Force -Path 'installed tools/bin'
+          New-Item -ItemType Directory -Force -Path 'installed tools/lib/andlang'
+          ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang -o 'installed tools/bin/andlang.exe'
+          ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang-build -o 'installed tools/lib/andlang/andlang-build.exe'
+          Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
+          Copy-Item -Recurse third_party/andlang/stage0/std,third_party/andlang/stage0/runtime 'installed tools/lib/andlang/'
+          git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
+      - name: Build a package twice, then rebuild the compiler
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          & $tool --version
+          Copy-Item -Recurse cmd/andlang 'tiny app'
+          Set-Content 'tiny app/andlang.toml' "[package]`nname = `"hello`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Copy-Item third_party/andlang/tests/run/hello.and 'tiny app/src/main.and' -Force
+          Push-Location 'tiny app'
+          & $tool build --release
+          & $tool build --release --locked 2> warm.log
+          Get-Content warm.log
+          if (!(Select-String '^link +hit' warm.log)) { throw 'missing link cache hit' }
+          if ((& $tool run --release) -ne 'Hello, world!') { throw 'bad output' }
+          Set-Content src/main.and 'fn main() { println("changed") }'
+          if ((& $tool run --release) -ne 'changed') { throw 'stale output' }
+          Copy-Item ../third_party/andlang/tests/compile_fail/bad_escape.and src/main.and -Force
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $tool build
+          if ($LASTEXITCODE -ne 1) { throw 'bad exit status' }
+          $PSNativeCommandUseErrorActionPreference = $true
+          Pop-Location
+          Set-Location third_party/andlang/compiler
+          & $tool build --release
+          Set-Location ..
+          ./stage2.exe emit-c compiler -o ref.c
+          ./compiler/target/andl/release/andlang.exe emit-c compiler -o rebuilt.c
+          if ((Get-FileHash ref.c).Hash -ne (Get-FileHash rebuilt.c).Hash) { throw 'compiler mismatch' }

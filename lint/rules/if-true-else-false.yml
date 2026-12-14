@@ -1,0 +1,10 @@
+id: andlang.if-true-else-false
+language: andlang
+severity: warning
+message: "`if c { true } else { false }` is `c`"
+note: The condition already has the value the branches spell out.
+rule:
+  pattern:
+    context: 'fn __() { if $C { true } else { false } }'
+    selector: if_expression
+fix: $C

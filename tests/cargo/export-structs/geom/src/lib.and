@@ -1,0 +1,75 @@
+// @repr(C) structs and function pointers in exports, projected to Rust by
+// tests/cargo section 15g.
+
+/// A rectangle.
+@repr(C)
+pub struct Rect {
+    pub w: f64
+    pub h: f64
+    pub tag: u8
+}
+
+/// A rectangle and a byte it points at.
+@repr(C)
+pub struct Pair {
+    pub r: Rect
+    pub p: *u8
+}
+
+/// Not mirrored: Rust could not build one.
+@repr(C)
+pub struct Sealed {
+    pub open: i32
+    hidden: i32
+}
+
+/// The area of `r`.
+@export("geom_area")
+pub extern "C" fn area(r: Rect) -> f64 {
+    r.w * r.h
+}
+
+/// A `w` by `h` rectangle, tagged 7.
+@export("geom_make")
+pub extern "C" fn make(w: f64, h: f64) -> Rect {
+    Rect { w, h, tag: 7 }
+}
+
+/// Widens `r` by `by`.
+@export("geom_grow")
+pub extern "C" fn grow(r: *mut Rect, by: f64) {
+    unsafe {
+        (*r).w = (*r).w + by
+    }
+}
+
+/// The total area of `rects`.
+@export("geom_total")
+pub extern "C" fn total(rects: *Rect, count: usize) -> f64 {
+    var sum = 0.0
+    var i: usize = 0
+    while i < count {
+        const r = unsafe { rects.add(i) }
+        sum = sum + unsafe { (*r).w * (*r).h }
+        i += 1
+    }
+    sum
+}
+
+/// `f` applied to `x`.
+@export("geom_apply")
+pub extern "C" fn apply(f: extern "C" fn(i32) -> i32, x: i32) -> i32 {
+    f(x)
+}
+
+/// The byte `pair.p` points at, plus the rectangle's tag.
+@export("geom_peek")
+pub extern "C" fn peek(pair: Pair) -> u8 {
+    unsafe { *pair.p } + pair.r.tag
+}
+
+/// Not projected: `Sealed` has a private field.
+@export("geom_open")
+pub extern "C" fn open(s: Sealed) -> i32 {
+    s.open
+}
