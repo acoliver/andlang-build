@@ -15,7 +15,8 @@ pub struct Param {
     /// The C type as Rust writes it: a scalar, or `*const T` / `*mut T`.
     pub ty: String
     /// "slice" or "slice_mut" for a pointer the façade takes as a slice,
-    /// "len" for the length after it, or empty.
+    /// "len" for the length after it, "char" for a `char` passed as its
+    /// `u32`, or empty.
     pub role: String
 }
 
@@ -26,6 +27,9 @@ pub struct Export {
     pub params: List[Param]
     /// The result type, or empty for none.
     pub ret: String
+    /// Whether the result is a `char`: `ret` is then `u32`, its C type,
+    /// and the façade returns a Rust `char`.
+    pub ret_char: bool
     pub docs: List[String]
     /// Whether the façade function is `unsafe`: a raw pointer in its
     /// signature that is not part of a slice.
@@ -186,6 +190,41 @@ fn type_of(nodes: [Node], i: usize) -> TypeRef? {
         }
     }
     None
+}
+
+/// Whether the parameter or result node `i` has the type `char` itself,
+/// not behind a pointer. Andlang passes it as its `u32` code (spec 12),
+/// and Rust's `char` has no C type, so the façade converts.
+fn is_char(nodes: [Node], i: usize) -> bool {
+    for c in nodes[i].children {
+        const k = nodes[c].kind.as_str()
+        if k == "tpath" && nodes[c].children.is_empty() {
+            const w = words(nodes[c].rest.as_str())
+            return w.len() >= 2 && before_at(w[1].as_str()) == "char"
+        }
+        if k == "tptr" || k == "tfn" {
+            return false
+        }
+    }
+    false
+}
+
+/// Whether the type under node `i` names `char` anywhere: behind a
+/// pointer, or in a function pointer's signature.
+fn mentions_char(nodes: [Node], i: usize) -> bool {
+    for c in nodes[i].children {
+        const k = nodes[c].kind.as_str()
+        if k == "tpath" {
+            const w = words(nodes[c].rest.as_str())
+            if w.len() >= 2 && before_at(w[1].as_str()) == "char" {
+                return true
+            }
+        }
+        if mentions_char(nodes, c) {
+            return true
+        }
+    }
+    false
 }
 
 /// The scalar or struct a one-level pointer type points to, and whether
@@ -386,10 +425,21 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
         var params = List[Param].new()
         var types = List[TypeRef].new()
         var ret: TypeRef? = None
+        var ret_char = false
         var reason = String.new()
         for c in nodes[i].children {
             const k = nodes[c].kind.as_str()
-            if k == "param" || k == "ret" {
+            if (k == "param" || k == "ret") && is_char(nodes, c) {
+                const code = TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false }
+                if k == "ret" {
+                    ret = Some(code)
+                    ret_char = true
+                } else {
+                    const pw = words(nodes[c].rest.as_str())
+                    params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: "u32".to_string(), role: "char".to_string() })
+                    types.push(take code)
+                }
+            } else if k == "param" || k == "ret" {
                 const what = if k == "ret" { "its result" } else { "a parameter" }
                 match type_of(nodes, c) {
                     Some(t) => {
@@ -407,8 +457,11 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
                         }
                     },
                     None => {
+                        if reason.is_empty() && mentions_char(nodes, c) {
+                            reason = "{what} has a `char` behind a pointer or in a function type; a `char` is projected only when passed by value"
+                        }
                         if reason.is_empty() {
-                            reason = "{what} is not a scalar, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far"
+                            reason = "{what} is not a scalar, a `char`, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far"
                         }
                     },
                 }
@@ -443,7 +496,7 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
             Some(rt) => rt.rust.clone(),
             None => String.new(),
         }
-        projected.push(Export { c_name, name, params, ret: ret_rust, docs: docs_above(source, item_start(nodes, i)), is_unsafe })
+        projected.push(Export { c_name, name, params, ret: ret_rust, ret_char, docs: docs_above(source, item_start(nodes, i)), is_unsafe })
         i += 1
     }
 }
@@ -613,11 +666,11 @@ fn rust_signature(e: Export) -> String {
         if r == "len" {
             continue
         }
-        const ty = if r == "slice" { "&[{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "slice_mut" { "&mut [{pointee(p.ty.as_str()).unwrap().0}]" } else { p.ty.clone() }
+        const ty = if r == "slice" { "&[{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "slice_mut" { "&mut [{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "char" { "char".to_string() } else { p.ty.clone() }
         ps.push("{rust_ident(p.name.as_str())}: {ty}")
     }
     const sep = ", "
-    const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
+    const ret = if e.ret.is_empty() { String.new() } else if e.ret_char { " -> char".to_string() } else { " -> {e.ret}" }
     const head = if e.is_unsafe { "unsafe fn" } else { "fn" }
     "{head} {rust_ident(e.name.as_str())}({ps.join(sep)}){ret}"
 }
@@ -635,6 +688,8 @@ fn call_args(e: Export) -> List[String] {
             args.push("{id}.as_mut_ptr()")
         } else if r == "len" {
             args.push("{last}.len()")
+        } else if r == "char" {
+            args.push("{id} as u32")
         } else {
             args.push(id.clone())
         }
@@ -775,7 +830,11 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             rs.push_str("/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `{e.name}` as they\n/// are, and must be valid for what it does with them.\n")
         }
         const why = if e.is_unsafe { "the caller upholds the pointer contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer" }
-        rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
+        if e.ret_char {
+            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    let code = unsafe {{ sys::{e.c_name}({args.join(sep)}) }};\n    char::from_u32(code).expect(\"an Andlang `char` is a Unicode scalar value\")\n}}\n")
+        } else {
+            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
+        }
     }
     rs.push_str("\n#[cfg(all(test, not(andlang_managed)))]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
     var k: usize = 0
@@ -795,7 +854,7 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     iface.set("compiler", Value.str(rev))
     iface.set("protocol", Value.Int(1))
     iface.set("library", Value.str(lib.as_str()))
-    iface.set("abi", Value.str("C; scalars, @repr(C) structs and extern C function pointers by value, raw pointers to them, and pointer-and-length pairs as slices"))
+    iface.set("abi", Value.str("C; scalars, char as its u32 code, @repr(C) structs and extern C function pointers by value, raw pointers to them, and pointer-and-length pairs as slices"))
     var carried = Value.array()
     var k_part: usize = 1
     while k_part < parts.len() {
@@ -825,6 +884,9 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         }
         v.set("params", take ps)
         v.set("returns", Value.str(e.ret.as_str()))
+        if e.ret_char {
+            v.set("returns_role", Value.str("char"))
+        }
         v.set("unsafe", Value.Bool(e.is_unsafe))
         ex.push(take v)
     }

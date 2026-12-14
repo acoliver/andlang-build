@@ -55,6 +55,30 @@ pub fn add(a: i32, b: i32) -> i32 {
 }
 ```
 
+A `char` passed by value, as a parameter or the result, is projected as
+Rust's `char`. Andlang passes a `char` to C as its `u32` code (spec 12),
+and Rust's `char` has no C type, so the C declarations use `u32` and the
+façade converts. Rust's `char` is always a Unicode scalar value, and so is
+Andlang's (spec 3), so `c as u32` loses nothing. On the way back,
+`char::from_u32` checks it and panics if it is not one, which would be a
+compiler bug:
+
+```rust
+/// `c` in upper case, if it is an ASCII letter.
+pub fn upper(c: char) -> char {
+    // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.
+    let code = unsafe { sys::calc_upper(c as u32) };
+    char::from_u32(code).expect("an Andlang `char` is a Unicode scalar value")
+}
+```
+
+The interface records such a parameter as `"type": "u32", "role":
+"char"`, and such a result as `"returns": "u32", "returns_role":
+"char"`. A `char` behind a pointer, in a struct, or in a function
+pointer's signature is not projected: memory Rust can write through a
+`*mut char` may hold a value that is not a scalar value, and checking it
+would mean copying.
+
 Raw pointers to scalars, at any depth (`*u8`, `*mut i32`, `*mut *u8`),
 are projected too, in one of two forms:
 
@@ -108,7 +132,7 @@ struct's fields.
 - **Rust keywords.** A parameter or function named with a Rust keyword is
   written as a raw identifier (`r#box`).
 - **Exports that are not projected.** Any other export, such as one taking
-  a `char`, is left out of the façade. It is listed
+  a pointer to a `char`, is left out of the façade. It is listed
   in `README.md` and the interface file with the reason. Its symbol is
   still in the archive.
 - **Panics.** A panic in the library ends the process, as for any Andlang
@@ -206,19 +230,21 @@ key does not change. The interface lists the crates under
 ## Tests
 
 `tests/cargo` section 15 (+13) uses `tests/cargo/export-fixture`, a library
-with three scalar exports, one taking a `char`, a Rust keyword as a
-parameter name, and doc comments. It checks:
+with three scalar exports, one taking and returning a `char`, one taking
+a pointer to a `char`, a Rust keyword as a parameter name, and doc
+comments. It checks:
 
 - the crate is made, and verified;
 - it holds exactly the expected files;
-- the façade has doc comments and a raw identifier, and leaves the pointer
-  export out;
+- the façade has doc comments and a raw identifier, takes and returns a
+  `char` as Rust's own type over its `u32` code, and leaves the export
+  with a `char` behind a pointer out;
 - the README and interface report the export left out, and why;
 - no file names a path on this machine;
 - the same bytes on a second run;
 - a consumer crate outside the repository, with its own empty
   `CARGO_HOME` and incremental compilation on, calls the exports with
-  plain `cargo run`;
+  plain `cargo run`, including `upper('q')` and `upper('é')`;
 - an edit to the Andlang source reaches the consumer's next `cargo run`;
 - a consumer-only edit leaves the library `Fresh`;
 - a missing toolchain, and a compiler of another revision, are named;
@@ -316,7 +342,8 @@ it. Two negative controls fail these checks:
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
 - `@repr(C)` enums, which the compiler does not build yet (E0200 in
-  stage 0); `char`; unions; generic and tuple structs; features and macros.
+  stage 0); a `char` behind a pointer or in a struct; unions; generic and
+  tuple structs; features and macros.
 
 `cargo-andlang` and the managed edit loop, once listed here, are built
 (`cargo-andlang.md`).

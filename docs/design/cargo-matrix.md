@@ -89,7 +89,7 @@ every command the records run must be cited by a row that names it.
 | `cargo metadata` | `andlang metadata` | done | cli 4; conformance | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
-| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
+| A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `char` by value, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
 | Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test` with `-p NAME` and `--lib`, `cargo andlang run`/`test` | done | cargo 16, cli 16; workloads | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. macOS and Linux (`cargo-andlang.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
@@ -120,8 +120,9 @@ The rows above that are not done, by what they wait on:
   reader and andlang-build's would each have to accept.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** `cargo doc`; `char`, unions, generic and tuple
-  structs in the Cargo export (`cargo-export.md`, #22); and Windows
+- **On this repository:** `cargo doc`; a `char` behind a pointer or in a
+  struct, unions, and generic and tuple structs in the Cargo export
+  (`cargo-export.md`, #22); and Windows
   support for Cargo providers, the Cargo export and managed mode.
 - **By design, for now:** one target, the host. Features belong to Cargo
   providers, since §9.5 restricts native features.
