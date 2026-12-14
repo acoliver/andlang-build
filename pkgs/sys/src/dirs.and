@@ -86,10 +86,16 @@ pub fn current_dir() -> Result[String, Error] {
     }
 }
 
+/// Whether `path` is absolute: it starts with `/`, or, on Windows, with a
+/// drive letter and a colon.
+pub fn is_absolute(path: str) -> bool {
+    path.starts_with("/") || (env.target_os().as_str() == "windows" && path.len() > 2 && path.byte_at(1) == 58)
+}
+
 /// `path` made absolute against `base`. Purely textual: `.` and `..` are
 /// kept, and symbolic links are not resolved.
 pub fn absolute(path: str, base: str) -> String {
-    if path.starts_with("/") || (env.target_os().as_str() == "windows" && path.len() > 2 && path.byte_at(1) == 58) {
+    if is_absolute(path) {
         return slashes(path)
     }
     if base.ends_with("/") { "{base}{path}" } else { "{base}/{path}" }

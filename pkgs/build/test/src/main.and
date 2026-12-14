@@ -1,7 +1,7 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
 import build.managed.{cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, executables, local_roots, state_text, read_state, State, Built}
-import build.cargo.{package_of}
+import build.cargo.{package_of, dep_info_files}
 import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
@@ -642,5 +642,20 @@ fn the_visibility_of_tuple_fields_is_read_from_the_source() {
     // rather than guess.
     assert_eq(tuple_field_prefix(src, ptr_at, "tptr"), "/* note */ pub")
     assert_eq(tuple_field_prefix(src, u8_at, "tpath"), "pkg")
+}
+
+@test
+fn dep_info_unescapes_only_spaces() {
+    const unix = "/w/target/debug/libglue.a: /w/my\\ app/src/lib.rs /w/b.rs\n"
+    const files = dep_info_files(unix)
+    assert_eq(files.len(), 2)
+    assert_eq(files[0].as_str(), "/w/my app/src/lib.rs")
+    assert_eq(files[1].as_str(), "/w/b.rs")
+    // On Windows a backslash is the separator, and only a space is escaped.
+    const win = "C:\\t\\libglue.a: D:\\a\\cargo\\ app\\src\\lib.rs D:\\x\\\n"
+    const wfiles = dep_info_files(win)
+    assert_eq(wfiles.len(), 2)
+    assert_eq(wfiles[0].as_str(), "D:\\a\\cargo app\\src\\lib.rs")
+    assert_eq(wfiles[1].as_str(), "D:\\x\\")
 }
 

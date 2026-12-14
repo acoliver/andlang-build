@@ -61,7 +61,7 @@ import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
 import self.toolchain.{keyed_environment, find_on_path}
-import sys.dirs.{canonical}
+import sys.dirs.{canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
@@ -446,7 +446,7 @@ fn inputs_of(dir: str, label: str, features: [String], release: bool, report: bo
         if path.is_empty() {
             continue
         }
-        if path.starts_with("/") {
+        if is_absolute(path) {
             return Err("ANDLANG_CARGO_INPUTS expects package-relative files: {path}")
         }
         const file = "{dir}/{path}"
@@ -839,17 +839,26 @@ pub fn package_of(id: str) -> (String, String, String) {
 
 /// The files a dep-info file lists after its target: `target: a b\ c`,
 /// where `\ ` is a space in a name.
-fn dep_info_files(text: str) -> List[String] {
+/// The files a Cargo dep-info file lists after each target.
+pub fn dep_info_files(text: str) -> List[String] {
     var out = List[String].new()
     for line in text.split("\n") {
         const colon = match line.find(": ") {
             Some(i) => i,
             None => continue,
         }
+        // Cargo escapes only a space, as `\ `, on every platform. Any other
+        // backslash is part of the name: on Windows, the separator.
         var word = String.new()
         var escaped = false
         for c in line[colon + 2..line.len()].chars() {
             if escaped {
+                if c != ' ' {
+                    word.push('\\')
+                }
+                if c == '\\' {
+                    continue
+                }
                 word.push(c)
                 escaped = false
             } else if c == '\\' {
@@ -861,6 +870,9 @@ fn dep_info_files(text: str) -> List[String] {
             } else {
                 word.push(c)
             }
+        }
+        if escaped {
+            word.push('\\')
         }
         if !word.is_empty() {
             out.push(take word)
@@ -877,7 +889,7 @@ fn untracked_file(dep_info: str, dir: str, recheck: Inputs?, generated: str) -> 
     }
     const inside = "{dir}/"
     for f in dep_info_files(text.as_str()) {
-        if !f.as_str().starts_with("/") {
+        if !is_absolute(f.as_str()) {
             return Err("Cargo's dep-info {dep_info} lists the relative path {f}; a `build.dep-info-basedir` setting is not supported")
         }
         const real = match canonical(f.as_str()) {
