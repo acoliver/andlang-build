@@ -86,10 +86,21 @@ pub const CRATES: str = "crates"
 /// tools and their homes are, which toolchain rustup selects, how to reach
 /// a registry, and where temporary files go. None of these change what a
 /// locked build produces, except the toolchain, which is in the key.
+@cfg(not(target_os = "windows"))
 const PASSED: [str; 14] = [
     "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR",
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR",
+]
+/// Windows also needs SystemRoot to resolve names and load system
+/// libraries, USERPROFILE for Cargo's and rustup's homes, and TEMP and TMP
+/// for temporary files. Variable names are not case-sensitive there, so
+/// one spelling of each proxy variable is enough.
+@cfg(target_os = "windows")
+const PASSED: [str; 18] = [
+    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR",
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "SystemRoot", "SystemDrive", "windir", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP",
 ]
 
 fn with_env(take cmd: Command) -> Command {
