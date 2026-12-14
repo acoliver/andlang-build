@@ -118,6 +118,15 @@ are projected too, in one of two forms:
   the façade cannot write, or shares its name with another struct of the
   library. The reason is reported, and it spreads to the structs that
   hold it.
+- **Tuple structs.** A `@repr(C)` tuple struct such as
+  `pub struct Weighted(pub i32, pub f64)` is mirrored as the Rust tuple
+  struct `pub struct Weighted(pub i32, pub f64);`, and the interface lists
+  its fields as `0`, `1` and so on, with `"tuple": true`. The compiler's
+  parse dump does not record whether a tuple field is `pub`, so the export
+  reads the text before each field's type in the source. A field written
+  without `pub`, or with `pkg`, makes the struct private, as for named
+  fields. Anything else there, such as a comment, is reported instead of
+  guessed at.
 - **Function pointers.** `extern "C" fn(i32) -> i32` is written as the same
   Rust type, so a Rust program passes its own `extern "C" fn`.
 - **When a function is unsafe.** A raw pointer anywhere in a value it
@@ -282,18 +291,25 @@ calls all four and gets the right answers, and the crate builds without
 warnings.
 
 Section 15g uses `tests/cargo/export-structs/geom`, with structs `Rect`,
-`Pair` (a `Rect` and a `*u8`) and `Sealed` (a private field):
+`Pair` (a `Rect` and a `*u8`) and `Sealed` (a private field), and the
+tuple structs `Weighted(pub i32, pub f64)` and `Half(pub i32, f64)`:
 
-- six exports are projected and Cargo verifies the crate;
+- seven exports are projected, two are not, and Cargo verifies the crate;
 - `Rect` and `Pair` are mirrored field for field with `#[repr(C)]`, and
   `Sealed` is not;
 - `area(Rect)`, `make() -> Rect`, `total(&[Rect])` and
   `apply(extern "C" fn(i32) -> i32, i32)` are safe;
 - `grow(*mut Rect)` and `peek(Pair)` are `unsafe`;
 - `open(Sealed)` is reported as not projected, naming the private field;
+- `Weighted` is mirrored as a Rust tuple struct and `shift(Weighted, i32)
+  -> Weighted` is safe, while `half(Half)` is reported, naming field `1`;
 - a Rust program builds a `Rect`, passes structs both ways, passes a
   slice of them and a Rust function, and gets `tag 7 w 3 area 9 total 10
-  apply 42 peek 12` with no warnings.
+  apply 42 peek 12 shift 42 0.5` with no warnings.
+
+With the tuple-field visibility check disabled, `Half` was mirrored with
+its private field made `pub` and eight exports were projected, which the
+section's checks fail.
 
 Section 15b checks how the crate reaches its users:
 
@@ -342,8 +358,8 @@ it. Two negative controls fail these checks:
 - crates.io itself: its index cannot be reached offline, so the dry run
   uses the test registry.
 - `@repr(C)` enums, which the compiler does not build yet (E0200 in
-  stage 0); a `char` behind a pointer or in a struct; unions; generic and
-  tuple structs; features and macros.
+  stage 0); a `char` behind a pointer or in a struct; unions; generic
+  structs; features and macros.
 
 `cargo-andlang` and the managed edit loop, once listed here, are built
 (`cargo-andlang.md`).

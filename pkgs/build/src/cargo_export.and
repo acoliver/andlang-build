@@ -98,6 +98,8 @@ pub struct TypeRef {
 /// A `@repr(C)` struct of the library, which the façade may mirror.
 pub struct CStruct {
     pub name: String
+    /// A tuple struct, whose fields are named `0`, `1` and so on.
+    pub tuple: bool
     pub fields: List[(String, TypeRef)]
     pub docs: List[String]
     /// Why the façade cannot mirror it, or empty.
@@ -270,6 +272,28 @@ fn item_start(nodes: [Node], i: usize) -> usize {
 }
 
 /// The structs of one source file, from its `source` and parse.
+/// What is written before the tuple field whose type node is `node` and
+/// starts at byte `at` of `source`: the text after the `(` or `,` that
+/// precedes it, without the `extern "C"` of a function pointer, whose
+/// span starts at `fn`. The parse dump records no visibility for tuple
+/// fields, so this is read from the source, and anything but `pub` or
+/// nothing is not guessed at.
+pub fn tuple_field_prefix(source: str, at: usize, kind: str) -> String {
+    var k = at
+    while k > 0 {
+        const b = source.byte_at(k - 1)
+        if b == b'(' || b == b',' {
+            break
+        }
+        k -= 1
+    }
+    var text = source[k..at].trim()
+    if kind == "tfn" && text.ends_with("extern \"C\"") {
+        text = text[0..text.len() - 10].trim()
+    }
+    text.to_string()
+}
+
 pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
     var i: usize = 0
     while i < nodes.len() {
@@ -280,14 +304,35 @@ pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
         const w = words(nodes[i].rest.as_str())
         const name = before_at(w[0].as_str())
         var reason = String.new()
+        const tuple = has_word(w[..], "tuple")
         if !has_word(w[..], "repr_c") {
             reason = "it is not @repr(C)".to_string()
-        } else if !has_word(w[..], "named") {
-            reason = "it does not have named fields".to_string()
+        } else if !has_word(w[..], "named") && !tuple {
+            reason = "it has neither named fields nor tuple fields".to_string()
         }
         var fields = List[(String, TypeRef)].new()
+        var index: usize = 0
         for c in nodes[i].children {
-            if nodes[c].kind.as_str() != "field" {
+            const ck = nodes[c].kind.as_str()
+            if tuple && (ck == "tpath" || ck == "tptr" || ck == "tfn") {
+                const fname = "{index}"
+                index += 1
+                const span = words(nodes[c].rest.as_str())[0].clone()
+                const prefix = tuple_field_prefix(source, number(span.as_str()), ck)
+                if reason.is_empty() && (prefix.is_empty() || prefix.as_str() == "pkg") {
+                    reason = "its field `{fname}` is private"
+                } else if reason.is_empty() && prefix.as_str() != "pub" {
+                    reason = "the visibility of its field `{fname}` is written as `{prefix}`, which the façade does not read"
+                }
+                match type_at(nodes, c) {
+                    Some(t) => fields.push((fname, t)),
+                    None => if reason.is_empty() {
+                        reason = "its field `{fname}` has a type the façade cannot write"
+                    },
+                }
+                continue
+            }
+            if ck != "field" {
                 continue
             }
             const fw = words(nodes[c].rest.as_str())
@@ -302,7 +347,7 @@ pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
                 },
             }
         }
-        out.push(CStruct { name, fields, docs: docs_above(source, item_start(nodes, i)), reason })
+        out.push(CStruct { name, tuple, fields, docs: docs_above(source, item_start(nodes, i)), reason })
         i += 1
     }
 }
@@ -545,7 +590,7 @@ fn used_structs(structs: [CStruct], projected: [Export]) -> List[CStruct] {
             for f in s.fields {
                 fields.push((f.0.clone(), copy_type(f.1)))
             }
-            out.push(CStruct { name: s.name.clone(), fields, docs: s.docs.clone(), reason: String.new() })
+            out.push(CStruct { name: s.name.clone(), tuple: s.tuple, fields, docs: s.docs.clone(), reason: String.new() })
         }
     }
     out
@@ -786,11 +831,20 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         for d in st.docs {
             rs.push_str(if d.is_empty() { "///\n".to_string() } else { "/// {d}\n" }.as_str())
         }
-        rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())} {{\n")
-        for f in st.fields {
-            rs.push_str("    pub {rust_ident(f.0.as_str())}: {f.1.rust},\n")
+        if st.tuple {
+            var ts = List[String].new()
+            for f in st.fields {
+                ts.push("pub {f.1.rust}")
+            }
+            const sep = ", "
+            rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())}({ts.join(sep)});\n\n")
+        } else {
+            rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())} {{\n")
+            for f in st.fields {
+                rs.push_str("    pub {rust_ident(f.0.as_str())}: {f.1.rust},\n")
+            }
+            rs.push_str("}}\n\n")
         }
-        rs.push_str("}}\n\n")
     }
     // The static mode links the archive; the managed mode calls through a
     // table loaded at launch (docs/design/cargo-andlang.md).
@@ -925,6 +979,9 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             fv.push(take one)
         }
         v.set("fields", take fv)
+        if st.tuple {
+            v.set("tuple", Value.Bool(true))
+        }
         st_v.push(take v)
     }
     iface.set("structs", take st_v)

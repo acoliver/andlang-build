@@ -122,7 +122,7 @@ The rows above that are not done, by what they wait on:
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
 - **On this repository:** `cargo doc`; a `char` behind a pointer or in a
-  struct, unions, and generic and tuple structs in the Cargo export
+  struct, unions, and generic structs in the Cargo export
   (`cargo-export.md`, #22); and Windows
   support for Cargo providers, the Cargo export and managed mode.
 - **By design, for now:** one target, the host. Features belong to Cargo

@@ -23,6 +23,14 @@ pub struct Sealed {
     hidden: i32
 }
 
+/// A position on a line, and its weight.
+@repr(C)
+pub struct Weighted(pub i32, pub f64)
+
+/// Not mirrored: its second field is private.
+@repr(C)
+pub struct Half(pub i32, f64)
+
 /// The area of `r`.
 @export("geom_area")
 pub extern "C" fn area(r: Rect) -> f64 {
@@ -72,4 +80,16 @@ pub extern "C" fn peek(pair: Pair) -> u8 {
 @export("geom_open")
 pub extern "C" fn open(s: Sealed) -> i32 {
     s.open
+}
+
+/// `w` moved by `by`, its weight doubled.
+@export("geom_shift")
+pub extern "C" fn shift(w: Weighted, by: i32) -> Weighted {
+    Weighted(w.0 + by, w.1 * 2.0)
+}
+
+/// Not projected: `Half` has a private field.
+@export("geom_half")
+pub extern "C" fn half(h: Half) -> i32 {
+    h.0
 }

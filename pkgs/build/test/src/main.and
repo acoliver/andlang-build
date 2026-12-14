@@ -6,7 +6,7 @@ import build.launch.{names_refusal}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
-import build.cargo_export.{CStruct, TypeRef, settle_structs, Param, pair_slices, crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
+import build.cargo_export.{CStruct, TypeRef, settle_structs, Param, pair_slices, tuple_field_prefix, crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
@@ -525,7 +525,7 @@ fn struct_holding(name: str, field: str, ty: str) -> CStruct {
     }
     var fields = List[(String, TypeRef)].new()
     fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false }))
-    CStruct { name: name.to_string(), fields, docs: List.new(), reason: String.new() }
+    CStruct { name: name.to_string(), tuple: false, fields, docs: List.new(), reason: String.new() }
 }
 
 @test
@@ -625,3 +625,22 @@ fn rustup_bookkeeping_does_not_count_as_a_cargo_input() {
     assert(cargo_var("PATH") && cargo_var("CARGO") && cargo_var("RUSTFLAGS") && cargo_var("RUSTUP_TOOLCHAIN") && cargo_var("CARGO_HOME"))
     assert(!cargo_var("RUST_RECURSION_COUNT") && !cargo_var("RUSTUP_TOOLCHAIN_SOURCE") && !cargo_var("HOME") && !cargo_var("ANDLANG_CACHE_DIR"))
 }
+
+@test
+fn the_visibility_of_tuple_fields_is_read_from_the_source() {
+    const src = "pub struct P(pub i32, f64, pub extern \"C\" fn(i32) -> i32, /* note */ pub *u8, pkg u8)"
+    // Each field's type starts where the dump says: i32, f64, fn, *u8, u8.
+    const i32_at = src.find("i32").unwrap()
+    const f64_at = src.find("f64").unwrap()
+    const fn_at = src.find("fn(").unwrap()
+    const ptr_at = src.find("*u8").unwrap()
+    const u8_at = src.find("pkg u8").unwrap() + 4
+    assert_eq(tuple_field_prefix(src, i32_at, "tpath"), "pub")
+    assert_eq(tuple_field_prefix(src, f64_at, "tpath"), "")
+    assert_eq(tuple_field_prefix(src, fn_at, "tfn"), "pub")
+    // A comment before the field is not `pub`; the export refuses it
+    // rather than guess.
+    assert_eq(tuple_field_prefix(src, ptr_at, "tptr"), "/* note */ pub")
+    assert_eq(tuple_field_prefix(src, u8_at, "tpath"), "pkg")
+}
+
