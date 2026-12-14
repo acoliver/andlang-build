@@ -112,3 +112,5 @@ jobs:
           if ($status -ne 2) { throw "MSVC rustc: expected status 2, got $status" }
           if (!(Select-String 'MinGW-w64 gcc, which cannot link' msvc.log)) { throw 'the MSVC refusal does not say why' }
           Pop-Location
+          # The refused build's status would otherwise end the step.
+          exit 0
