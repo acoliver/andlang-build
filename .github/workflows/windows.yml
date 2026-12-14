@@ -65,3 +65,21 @@ jobs:
           ./stage2.exe emit-c compiler -o ref.c
           ./compiler/target/andl/release/andlang.exe emit-c compiler -o rebuilt.c
           if ((Get-FileHash ref.c).Hash -ne (Get-FileHash rebuilt.c).Hash) { throw 'compiler mismatch' }
+      - name: A Cargo provider, with the GNU Rust toolchain
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          rustc -vV
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          Copy-Item -Recurse tests/cargo/fixture/app 'cargo app'
+          Push-Location 'cargo app'
+          & $tool build 2> cold.log
+          Get-Content cold.log
+          $out = & $tool run
+          if ($out -ne 'commas: 3') { throw "bad output: $out" }
+          & $tool build 2> warm.log
+          Get-Content warm.log
+          if (!(Select-String '^cargo +hit' warm.log)) { throw 'missing cargo hit' }
+          Pop-Location
