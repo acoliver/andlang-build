@@ -75,8 +75,12 @@ jobs:
           $tool = "$pwd/installed tools/bin/andlang.exe"
           Copy-Item -Recurse tests/cargo/fixture/app 'cargo app'
           Push-Location 'cargo app'
+          $PSNativeCommandUseErrorActionPreference = $false
           & $tool build 2> cold.log
+          $status = $LASTEXITCODE
           Get-Content cold.log
+          if ($status -ne 0) { throw "build failed with status $status" }
+          $PSNativeCommandUseErrorActionPreference = $true
           $out = & $tool run
           if ($out -ne 'commas: 3') { throw "bad output: $out" }
           & $tool build 2> warm.log
