@@ -114,3 +114,29 @@ jobs:
           Pop-Location
           # The refused build's status would otherwise end the step.
           exit 0
+      - name: An Andlang library exported as a Cargo crate
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable-x86_64-pc-windows-gnu
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          Copy-Item -Recurse tests/cargo/export-fixture 'export lib'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $tool package --for cargo 'export lib' 2> package.log
+          $status = $LASTEXITCODE
+          Get-Content package.log
+          if ($status -ne 0) { throw "package failed with status $status" }
+          $crate = (Resolve-Path 'export lib/target/andl/package/cargo/calc-0.3.0').Path -replace '\\', '/'
+          New-Item -ItemType Directory -Force -Path 'export use/src'
+          Set-Content 'export use/Cargo.toml' "[package]`nname = `"consumer`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ncalc = { path = `"$crate`" }"
+          Set-Content 'export use/src/main.rs' 'fn main() { println!("add {} upper {} capitals {}", calc::add(2, 3), calc::upper(''q''), calc::capitals(&[''A'' as u32, ''b'' as u32])); }'
+          $env:ANDLANG = $tool
+          Push-Location 'export use'
+          cargo run -q 2> run.log | Tee-Object -Variable out
+          $status = $LASTEXITCODE
+          Get-Content run.log
+          if ($status -ne 0) { throw "cargo run failed with status $status" }
+          if ("$out" -ne 'add 5 upper Q capitals 1') { throw "bad output: $out" }
+          Pop-Location
+          exit 0
+
