@@ -87,6 +87,22 @@ that only Windows has, both from replacing files by rename (`store.md`):
 memos written by several builds at once, and results opened just as they
 were published.
 
+Three more steps run sections of `tests/cargo`, which is a POSIX program,
+on Windows:
+
+| Step | `tests/cargo` sections | Checks | Found on Windows |
+|---|---|---|---|
+| What a Rust package reads that the key cannot cover | 8, 8b without the upward link, 9 | 11 | a library holding `CARGO_MANIFEST_DIR` was shared, because Cargo spells the directory with backslashes (`cargo.md`) |
+| The dependency ledger, and a keyed C environment | 11f, `CPATH`, `rustup default` | 9 | Cargo's and rustup's homes were looked for under `HOME`, which Windows does not set (`cargo.md`) |
+| Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected | 7b, 10, 13 | 10 | nothing |
+
+Section 10 needs a `cargo` that edits a source while Cargo runs. On
+Windows it is a small C program, built in the step, which passes its own
+command line on to the real `cargo` so arguments with spaces arrive
+unchanged. Not run on Windows yet: 11b to 11e, two Rust packages and
+registry crates together, which need `tests/cargo`'s `rustc` wrapper, and
+17 and 18, the proc macro.
+
 ## Unsupported, and published as such
 
 - **Another target.** `build --target` is refused as an unknown option.
