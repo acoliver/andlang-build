@@ -209,7 +209,7 @@ jobs:
           Get-ChildItem target/andl/managed/providers | Select-Object Name, Length
           Pop-Location
           exit 0
-      - name: A relocated installation, and a second checkout sharing the store
+      - name: A relocated installation, a second checkout sharing the store, and arguments and status
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -235,6 +235,35 @@ jobs:
           }
           $out = & $tool run --release
           if ("$out" -ne 'Hello, world!') { throw "the second checkout printed: $out" }
+          Pop-Location
+          # Arguments keep their boundaries through the dispatcher, the
+          # driver and the program, and the program's exit status comes back.
+          New-Item -ItemType Directory -Force -Path 'args app/src' | Out-Null
+          Set-Content 'args app/andlang.toml' "[package]`nname = `"args`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content 'args app/src/main.and' @'
+          import std.env
+          import std.process
+
+          fn main() {
+              const args = env.args()
+              if args.len() > 1 && args[1].as_str() == "fail" {
+                  process.exit(7)
+              }
+              var i: usize = 1
+              while i < args.len() {
+                  println("[{args[i]}]")
+                  i += 1
+              }
+          }
+          '@
+          Push-Location 'args app'
+          $got = & $tool run -- 'a b' 'c"d' '' 'x\y' 'tail\' 2> ../args.log
+          $status = $LASTEXITCODE
+          Get-Content ../args.log
+          $want = @('[a b]', '[c"d]', '[]', '[x\y]', '[tail\]')
+          if ($status -ne 0 -or (Compare-Object $want $got -SyncWindow 0)) { throw "arguments came back as: $($got -join ' | ') (status $status)" }
+          & $tool run -- fail 2> ../fail.log
+          if ($LASTEXITCODE -ne 7) { Get-Content ../fail.log; throw "the program's exit status 7 came back as $LASTEXITCODE" }
           Pop-Location
           exit 0
 
