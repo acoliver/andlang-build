@@ -2982,7 +2982,7 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
     }
     const target = "{tmp}/cargo-target"
     const list = Command.new("cargo").arg("package").arg("--list").arg("--offline").arg("--allow-dirty").current_dir(work_copy.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", target.as_str())
-    const (e1, listed, err1) = match captured(take list, tmp, "list") {
+    const (e1, listed_raw, err1) = match captured(take list, tmp, "list") {
         Ok(r) => r,
         Err(m) => {
             eprintln("andlang-build: cannot run cargo: {m}")
@@ -2992,6 +2992,12 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
     if !e1.success() {
         eprintln("andlang-build: cargo package --list failed: {err1.as_str().trim()}")
         return 1
+    }
+    // Cargo lists paths with the platform's separator; the generated
+    // files are named with `/`.
+    var listed = String.new()
+    for ch in listed_raw.as_str().chars() {
+        listed.push(if ch == '\\' && env.target_os().as_str() == "windows" { '/' } else { ch })
     }
     var extra = List[String].new()
     for line in listed.as_str().lines() {
