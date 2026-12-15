@@ -1800,6 +1800,30 @@ fn main() {
     const z6 = run(c, c.andlang.as_str(), strs(["bench", "--runs", "many"][..])[..], shapes.as_str(), null, xenv[..])
     expect(mut failed, z3.status == "exit status 1" && z3.out.as_str().contains("about to fail\npanic: assertion failed") && z3.out.as_str().contains("at benches/fails.and:3:5") && z3.err.as_str().contains("benches/fails ended with exit status 101") && z4.status == "exit status 2" && z4.err.as_str().contains("no benchmark `nope`") && z5.status == "exit status 2" && z5.err.as_str().contains("`--runs` must be at least 1") && z6.status == "exit status 2" && z6.err.as_str().contains("`--runs` needs a number of runs, not `many`"), "a benchmark that fails stops bench with its output, at its own file; a missing name and a bad --runs are errors")
 
+    println("24. A failing C compiler")
+    // Its own exit code means nothing in this tool's protocol: the build
+    // exits 2, and says which tool failed and how, before its messages.
+    const failing_cc = "{s}/failing-cc"
+    const aborting_cc = "{s}/aborting-cc"
+    // The C compiler gets only the environment the build keys, so each
+    // way of failing is its own script.
+    for script in [(failing_cc.clone(), "exit 4"), (aborting_cc.clone(), "kill -ABRT $$")] {
+        const path = script.0.clone()
+        const end = script.1
+        write(path.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n    if [ \"$a\" = -c ]; then\n        echo \"cc: cannot create a temporary file\" >&2\n        {end}\n    fi\ndone\nexec cc \"$@\"\n".as_str())
+        set_permissions(path.as_str(), 0o755).unwrap()
+    }
+    var cc_env = List[(String, String)].new()
+    cc_env.push(("CC".to_string(), failing_cc.clone()))
+    cc_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/failing-cc-store"))
+    const f1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, cc_env[..])
+    expect(mut failed, f1.status == "exit status 2" && f1.err.as_str().contains("the C compiler on ") && f1.err.as_str().contains(" failed (exit status 4):\ncc: cannot create a temporary file\n"), "a C compiler exiting 4 makes the build exit 2, naming it, its status and its message")
+    var abort_env = List[(String, String)].new()
+    abort_env.push(("CC".to_string(), aborting_cc.clone()))
+    abort_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/failing-cc-store"))
+    const f2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, abort_env[..])
+    expect(mut failed, f2.status == "exit status 2" && f2.err.as_str().contains(" failed (signal 6):\ncc: cannot create a temporary file\n"), "a C compiler killed by SIGABRT: the build exits 2 and says signal 6")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

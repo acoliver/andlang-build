@@ -283,21 +283,35 @@ pkg fn work_dir(mut st: Store) -> Result[String, Failure] {
     }
 }
 
+/// The failure of the Andlang compiler, which exited with `exit`, its
+/// diagnostics in `errors`. Its own statuses are kept (build-v0.md): 1 for
+/// diagnostics, 2 for a usage or setup error, 3 for a form not yet ported.
+/// Anything else, a crash or a panic, is a tool failure.
+fn compiler_failure(exit: Exit, errors: str) -> Failure {
+    if exit.code is Some(c) && c >= 1 && c <= 3 {
+        const text = match fs.read_to_string(errors) {
+            Ok(t) => t,
+            Err(_) => String.new(),
+        }
+        if !text.is_empty() {
+            return Failure { message: text, status: c }
+        }
+    }
+    tool_failure(exit, errors, "the compiler")
+}
+
 /// The failure of a tool that exited with `exit`, its diagnostics in
-/// `errors`. Those are written into the store's staging area, so on a full
-/// disk they can be lost; a failure with no diagnostics says how much space
-/// is left there.
+/// `errors`: status 2, naming the tool and how it ended, since its own exit
+/// code means nothing in this tool's protocol (dispatcher.md). Its messages
+/// are written into the store's staging area, so on a full disk they can
+/// be lost; a failure with no messages says how much space is left there.
 fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
     const text = match fs.read_to_string(errors) {
         Ok(t) => t,
         Err(_) => String.new(),
     }
-    const status = match exit.code {
-        Some(c) => c,
-        None => 2,
-    }
     if !text.is_empty() {
-        return Failure { message: text, status }
+        return Failure { message: "{what} failed ({exit}):\n{text}", status: 2 }
     }
     var message = "{what} failed: {exit}, with no messages"
     // The directory holding `errors`, which exists even if `errors` does not.
@@ -308,7 +322,7 @@ fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
     if available_space(dir) is Ok(free) && free < LOW_SPACE {
         message.push_str("; the build store's filesystem has {free} bytes free (No space left on device), so its messages may have been lost")
     }
-    Failure { message, status }
+    Failure { message, status: 2 }
 }
 
 /// Below this many free bytes, a silent tool failure is reported as
@@ -384,7 +398,7 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
         Err(e) => return Err(fail("cannot run the compiler: {e}")),
     }
     if !exit.success() {
-        return Err(tool_failure(exit, errors.as_str(), "the compiler"))
+        return Err(compiler_failure(exit, errors.as_str()))
     }
     // The key was made from the sources as they were hashed before the
     // compiler ran. If one changed since, the compiler may have read the
@@ -483,7 +497,7 @@ fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work:
             Ok(()) => {},
             Err(e) => return Err(fail("build store: write {errors}: {e}")),
         }
-        return Err(tool_failure(exit, errors.as_str(), "the compiler"))
+        return Err(compiler_failure(exit, errors.as_str()))
     }
     // As for emit-c: a source that changed while the compiler ran may have
     // been read in either state, so its result is not stored under this key.

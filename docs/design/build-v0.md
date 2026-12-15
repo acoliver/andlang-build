@@ -118,7 +118,15 @@ in any directory, at any time and in any store; both end-to-end checks
 assert this.
 
 A compile error is printed with the compiler's exit status and nothing is
-stored.
+stored. The compiler's own statuses are kept: 1 for diagnostics, 2 for a
+usage or setup error, 3 for a form not yet ported. Any other failure, of
+the compiler or of the C compiler, the linker or a declared tool, exits 2.
+The message starts with the tool and how it ended, such as `the C
+compiler on unit-0000.c failed (signal 6):`, followed by what it printed.
+A tool's own exit code meant nothing to the dispatcher's protocol
+(`dispatcher.md`): a C compiler that aborted on Windows made `andlang
+build` exit with 0xC0000409 and name nothing. `tests/cli` section 24
+checks an exit 4 and a SIGABRT.
 
 `emit-c` reads the sources from the checkout, not from the store, so they
 can change after the build hashed them. When the compiler exits, the build
