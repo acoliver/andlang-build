@@ -321,30 +321,55 @@ jobs:
           Remove-Item Env:RUSTUP_TOOLCHAIN
           Pop-Location
           exit 0
-      - name: Probe, a second user
+      - name: A second user of the machine, with a store of its own
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
+          # Another local account. Its process gets its own profile and
+          # environment, so the build below uses its own LOCALAPPDATA.
           $pw = 'Andl-' + [guid]::NewGuid().ToString('N').Substring(0, 16) + '!'
           net user andlother $pw /add /y | Out-Null
-          Write-Output "net user status $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "could not create the second user ($LASTEXITCODE)" }
           $cred = New-Object System.Management.Automation.PSCredential('andlother', (ConvertTo-SecureString $pw -AsPlainText -Force))
-          $out = 'C:\Users\Public\andl-probe'
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          icacls $out /grant 'andlother:(OI)(CI)M' | Out-Null
+          # The installation and a package where both users can read them.
+          $pub = 'C:\Users\Public\andl-two'
+          New-Item -ItemType Directory -Force -Path $pub | Out-Null
+          Copy-Item -Recurse 'moved tools dir' "$pub\tools"
+          Copy-Item -Recurse 'args app' "$pub\app"
+          Remove-Item -Recurse -Force "$pub\app\target" -ErrorAction SilentlyContinue
+          icacls $pub /grant 'andlother:(OI)(CI)M' | Out-Null
           $mine = "$env:LOCALAPPDATA\andlang"
-          Set-Content "$out\probe.ps1" @"
-          whoami | Out-File $out\whoami.txt
-          `$env:LOCALAPPDATA | Out-File $out\localappdata.txt
-          try { Set-Content '$mine\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message } | Out-File $out\write.txt
-          try { Get-ChildItem '$mine' -ErrorAction Stop | Out-Null; 'listed' } catch { 'refused: ' + `$_.Exception.Message } | Out-File $out\list.txt
+          if (!(Test-Path "$mine\v1")) { throw "the first user has no store at $mine" }
+          Set-Content "$pub\as-other.ps1" @"
+          `$env:PATH = '$env:PATH'
+          `$env:CC = '$env:CC'
+          `$tool = '$pub\tools\bin\andlang.exe'
+          Set-Location '$pub\app'
+          whoami | Out-File '$pub\whoami.txt'
+          `$env:LOCALAPPDATA | Out-File '$pub\localappdata.txt'
+          `$r = try { Set-Content '$mine\v1\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message }
+          `$r | Out-File '$pub\write.txt'
+          & `$tool run -- 'from the other user' 2> '$pub\own.err' | Out-File '$pub\own.out'
+          `$LASTEXITCODE | Out-File '$pub\own.status'
+          `$env:ANDLANG_CACHE_DIR = '$mine'
+          & `$tool build 2> '$pub\theirs.err'
+          `$LASTEXITCODE | Out-File '$pub\theirs.status'
           "@
-          foreach ($shell in @('pwsh', 'powershell')) {
-            try {
-              $p = Start-Process $shell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$out\probe.ps1" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $out -RedirectStandardOutput "$env:RUNNER_TEMP\$shell.out" -RedirectStandardError "$env:RUNNER_TEMP\$shell.err"
-              Write-Output "$shell as andlother: exit $($p.ExitCode)"
-            } catch { Write-Output "$shell Start-Process failed: $($_.Exception.Message)" }
-            Get-Content "$env:RUNNER_TEMP\$shell.out", "$env:RUNNER_TEMP\$shell.err" -ErrorAction SilentlyContinue | Select-Object -First 15
+          $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$pub\as-other.ps1" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $pub -RedirectStandardError "$env:RUNNER_TEMP\other.err"
+          Get-Content "$env:RUNNER_TEMP\other.err" -ErrorAction SilentlyContinue
+          foreach ($f in @('whoami.txt', 'localappdata.txt', 'write.txt', 'own.out', 'own.err', 'own.status', 'theirs.err', 'theirs.status')) {
+            Write-Output "== $f"; Get-Content "$pub\$f" -ErrorAction SilentlyContinue
           }
-          Get-ChildItem $out | ForEach-Object { Write-Output "== $($_.Name)"; Get-Content $_.FullName }
+          $local = (Get-Content "$pub\localappdata.txt").Trim()
+          if ((Get-Content "$pub\whoami.txt") -notmatch 'andlother') { throw 'the script did not run as the second user' }
+          if ($local -eq $env:LOCALAPPDATA) { throw 'the second user has the same LOCALAPPDATA' }
+          # 1. It cannot write into the first user's store.
+          if ((Get-Content "$pub\write.txt") -notmatch '^refused') { throw 'the second user could write into the first user''s store' }
+          if (Test-Path "$mine\v1\intruder.txt") { throw 'a file from the second user is in the first user''s store' }
+          # 2. It builds and runs with a store of its own.
+          if ((Get-Content "$pub\own.status").Trim() -ne '0' -or (Get-Content "$pub\own.out") -ne '[from the other user]') { throw 'the second user could not build and run with its own store' }
+          if (!(Select-String -SimpleMatch 'emit-c     built' "$pub\own.err")) { throw 'the second user''s build took results from somewhere other than its own empty store' }
+          # 3. Pointing it at the first user's store is refused.
+          if ((Get-Content "$pub\theirs.status").Trim() -ne '2' -or !(Select-String -SimpleMatch 'use a private cache below' "$pub\theirs.err")) { throw 'the second user was allowed the first user''s store' }
+          Write-Output "the second user's store is in $local, and the first user's was neither written nor used"
           exit 0
