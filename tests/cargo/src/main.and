@@ -1550,10 +1550,30 @@ fn main() {
     }
     const q2 = ran(c, gitc.as_str(), "cargo", ["run", "-q"][..], genv[..])
     expect(mut failed, g6.ok && g7.ok && g8.ok && q2.ok && q2.out == "add 5\n", "a program depending on the crate through Git builds it and calls it ({q2.out.as_str().trim()})")
-    // The docs, as docs.rs would build them.
+    // The docs, with the toolchain installed.
     const q3 = ran(c, gitc.as_str(), "cargo", ["doc", "-q"][..], genv[..])
     const doc_add = "{gitc}/target/doc/calc/fn.add.html"
     expect(mut failed, q3.ok && fs.exists(doc_add.as_str()).unwrap() && read(doc_add.as_str()).as_str().contains("Wraps on overflow"), "cargo doc renders the Andlang doc comments on the Rust functions")
+    // docs.rs itself has no Andlang toolchain: DOCS_RS set, and ANDLANG
+    // naming nothing. Without DOCS_RS the same command must fail, naming
+    // the toolchain, or this check would pass for the wrong reason.
+    var denv = List[(String, String)].new()
+    for v in genv {
+        if v.0.as_str() != "ANDLANG" {
+            denv.push((v.0.clone(), v.1.clone()))
+        }
+    }
+    denv.push(("ANDLANG".to_string(), "{xd}/no-such-andlang".to_string()))
+    denv.push(("CARGO_TARGET_DIR".to_string(), "{xd}/docs-rs-target".to_string()))
+    const q4 = ran(c, gitc.as_str(), "cargo", ["doc", "-q", "-p", "calc"][..], denv[..])
+    var dsrs = List[(String, String)].new()
+    for v in denv {
+        dsrs.push((v.0.clone(), v.1.clone()))
+    }
+    dsrs.push(("DOCS_RS".to_string(), "1".to_string()))
+    const q5 = ran(c, gitc.as_str(), "cargo", ["doc", "-q", "-p", "calc"][..], dsrs[..])
+    const doc_add2 = "{xd}/docs-rs-target/doc/calc/fn.add.html"
+    expect(mut failed, !q4.ok && q4.err.as_str().contains("could not be run") && q5.ok && fs.exists(doc_add2.as_str()).unwrap() && read(doc_add2.as_str()).as_str().contains("Wraps on overflow") && !q5.err.as_str().contains("warning"), "with no Andlang toolchain, cargo doc fails naming it, and with DOCS_RS set, as on docs.rs, it documents the crate without one and without warnings")
 
     println("16. The managed edit loop: andlang cargo run and test")
     const md = "{work}/managed"

@@ -215,6 +215,53 @@ Unless `--no-verify`, `package --for cargo` then runs Cargo on a copy, offline:
 
 Cargo missing is an error, exit 2, unless `--no-verify`.
 
+## Toolchain provisioning and hosted docs
+
+For acoliver/andlang#22: "Start with a documented installed compatible
+Andlang toolchain ... No implicit network bootstrap. Evaluate
+self-contained provisioning and hosted docs separately."
+
+**The toolchain is installed, never fetched.** The build script runs
+`$ANDLANG`, or `andlang` from `PATH`. If it is missing, the build stops
+and says to install it or set `ANDLANG`. If its compiler is another
+revision, `cargo-shim` names both revisions (section 15). Nothing is
+downloaded.
+
+**Hosted docs.** docs.rs documents a crate with no Andlang toolchain and
+no network, and sets `DOCS_RS`. The documentation needs only the façade's
+Rust items. So with `DOCS_RS` set, `build.rs` builds and links nothing:
+it writes an empty `ANDLANG_LIBRARY_DIGEST`, declares the
+`andlang_managed` cfg, and returns. A program built that way would fail
+to link, with undefined `calc_*` symbols; only docs.rs sets the variable.
+Section 15b checks both sides: `cargo doc` with `ANDLANG` naming nothing
+fails and names the toolchain, and with `DOCS_RS=1` it documents the
+crate, with no warnings.
+
+**Self-contained provisioning** would ship the compiler's C output in
+the crate, so `build.rs` needs only a C compiler. Measured on
+`tests/cargo/export-fixture`, with the pinned compiler:
+
+- `andlang emit-c --lib` writes one file of 101,902 bytes, 24,040
+  gzipped. The runtime is included, so it compiles with no other file.
+  The crate today is 7,110 bytes.
+- The C emitted on macOS also compiles on Linux. Its OS-specific runtime
+  parts are behind `#if` guards.
+- But `@cfg` in the Andlang source is resolved when the C is emitted. A
+  library with `@cfg(target_os = "linux")` and `"macos"` versions of a
+  function, emitted on macOS, holds only the macOS one. Any library that
+  uses `sys` is in that case, since `sys` has dozens of `@cfg` items.
+
+So a self-contained crate would need one C file per target, chosen by
+`build.rs` from `CARGO_CFG_TARGET_OS` and `CARGO_CFG_TARGET_ARCH`. It
+would need to refuse any other target, and verification would have to
+emit and check every file. That is workable for a short list of targets,
+but it puts generated code in the published crate, and nothing about the
+Andlang sources could be rebuilt from it. It is not built. It would be
+an option to `package --for cargo`, after the toolchain is published as
+binaries (#48), if requiring an installed toolchain turns out to keep
+Rust users away. If the compiler kept `@cfg` as `#if` guards in emitted
+C, one file would do.
+
 ## Rust crates the Andlang code calls
 
 An Andlang package names a crate from crates.io with `provider = "cargo"`,
