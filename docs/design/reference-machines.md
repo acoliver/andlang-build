@@ -54,11 +54,26 @@ notes come from.
 ## Windows x64
 
 The native job uses MinGW-w64 GCC and local storage under LOCALAPPDATA.
-It covers pure Andlang builds, warm reuse, invalidation, diagnostics and
-rebuilding the compiler, and a Cargo provider built with Rust's GNU
-toolchain (`cargo.md`). The POSIX fault suite, the rest of the Cargo
-integration and the performance measurements above still apply only to
-Linux and macOS.
+It installs the tools in a directory whose name has a space, then
+checks:
+
+- pure Andlang builds, warm reuse, invalidation, a failing build's
+  status, and rebuilding the compiler with the installed tools;
+- a Cargo provider, the Cargo export and the managed edit loop, with
+  Rust's GNU toolchain (`cargo.md`, `cargo-export.md`,
+  `cargo-andlang.md`);
+- the installation moved to another directory, where `andlang --version`
+  names the tools at their new place;
+- a second checkout of the first package, built through the moved
+  installation, which takes `emit-c`, `cc-compile` and `link` from the
+  per-user store;
+- `andlang run -- 'a b' 'c"d' '' 'x\y' 'tail\'` reaching the program as
+  those five arguments, and a program's exit status 7 coming back as 7.
+
+The POSIX fault suite, the rest of the Cargo integration and the
+performance measurements above still apply only to Linux and macOS.
+Isolation between two users is by the store's place under each user's
+LOCALAPPDATA (`store.md`); two users on one runner are not tested.
 
 ## Unsupported, and published as such
 
