@@ -374,6 +374,36 @@ it. Two negative controls fail these checks:
 - **Sources left out of the store key:** the build after an Andlang edit
   takes the old archive, so the edit check and the sharing check fail.
 
+## On Windows
+
+`andlang package --for cargo` works on Windows x64 with Rust's GNU
+toolchain, as Cargo providers do (`cargo.md`). The generated crate's
+build script runs the installed `andlang`, which builds the archive with
+MinGW-w64 gcc, and rustc for `x86_64-pc-windows-gnu` links it.
+
+Two things in andlang-build had assumed POSIX:
+
+- **Finding `cargo`.** Verification looked on `PATH` with a second
+  lookup that split on `:` and wanted an execute bit, and it said there
+  was no `cargo`. There is one lookup now, which splits on `;` and adds
+  `.exe` on Windows and wants an execute bit elsewhere. `lint` uses it
+  for ast-grep too.
+- **The file list.** `cargo package --list` prints `andlang\src\main.and`
+  on Windows. Verification compares it with the generated files' names,
+  so it reads `\` there as `/`.
+
+The `windows` workflow exports `tests/cargo/export-fixture`:
+
+- the crate is verified;
+- a Rust program outside the repository gets `add 5 upper Q capitals 1`
+  through plain `cargo run`;
+- after an edit to the Andlang source and making the crate again, the
+  next `cargo run` gets `add 105`.
+
+Managed mode is not supported on Windows yet. Its loader uses `dlopen`,
+and Windows would need `LoadLibrary` and a unique DLL name per build
+(`cargo-andlang.md`).
+
 ## Not yet
 
 - Local Cargo packages, which would have to be published or folded into
