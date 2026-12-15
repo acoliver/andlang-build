@@ -267,4 +267,24 @@ jobs:
           if ($LASTEXITCODE -ne 7) { Get-Content ../fail.log; throw "the program's exit status 7 came back as $LASTEXITCODE" }
           Pop-Location
           exit 0
+      - name: A store outside the user's local application data is refused
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          Push-Location 'second checkout'
+          # A directory any user of the machine could reach.
+          $env:ANDLANG_CACHE_DIR = 'C:/Users/Public/andlang-shared-store'
+          & $tool build 2> ../outside.log
+          $status = $LASTEXITCODE
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          Get-Content ../outside.log
+          if ($status -ne 2) { throw "a store in C:/Users/Public was accepted (status $status)" }
+          if (!(Select-String -SimpleMatch 'use a private cache below' ../outside.log)) { throw 'the refusal does not say where a store may go' }
+          if (Test-Path 'C:/Users/Public/andlang-shared-store/v1/actions') { throw 'results were stored before the refusal' }
+          Pop-Location
+          # Who may change the default store, for the record: the rules
+          # LOCALAPPDATA gives it, which the driver relies on.
+          (Get-Acl "$env:LOCALAPPDATA/andlang").Access | Format-Table IdentityReference, FileSystemRights, AccessControlType -AutoSize
+          exit 0
 
