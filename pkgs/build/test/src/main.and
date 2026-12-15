@@ -596,6 +596,7 @@ fn a_launch_manifest_round_trips_and_refuses_what_it_does_not_know() {
 fn provider_files_are_named_by_their_bytes() {
     assert(provider_name("andlang_geom", "0123456789abcdef0123", "macos").as_str() == "andlang_geom-0123456789abcdef.dylib")
     assert(provider_name("andlang_geom", "0123456789abcdef0123", "linux").as_str() == "andlang_geom-0123456789abcdef.so")
+    assert(provider_name("andlang_geom", "0123456789abcdef0123", "windows").as_str() == "andlang_geom-0123456789abcdef.dll")
 }
 
 @test

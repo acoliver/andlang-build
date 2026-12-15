@@ -184,7 +184,7 @@ pub fn read_launch(text: str) -> Result[List[Selected], String] {
 /// The provider file's name: unique to its bytes, so it is never written
 /// twice or replaced in place.
 pub fn provider_name(library: str, digest: str, os: str) -> String {
-    const ext = if os == "macos" { "dylib" } else { "so" }
+    const ext = if os == "macos" { "dylib" } else if os == "windows" { "dll" } else { "so" }
     const head = digest[0..16]
     "{library}-{head}.{ext}"
 }

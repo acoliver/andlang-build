@@ -152,4 +152,31 @@ jobs:
           if ("$out" -ne 'add 105 upper Q capitals 1') { throw "the edit did not reach the program: $out" }
           Pop-Location
           exit 0
+      - name: The managed edit loop, andlang cargo run
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          rustup default stable-x86_64-pc-windows-gnu
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          New-Item -ItemType Directory -Force -Path 'managed/app/src'
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'managed/geom'
+          Set-Content 'managed/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'managed/app/andlang-managed.toml' 'libraries = ["../geom"]'
+          Set-Content 'managed/app/src/main.rs' 'fn main() { println!("area {}", geom::area(geom::make(2.0, 3.0))); }'
+          Push-Location 'managed/app'
+          function Run-Managed($label, $expected, $must) {
+            $out = & $tool cargo run 2> "$label.log"
+            $status = $LASTEXITCODE
+            Get-Content "$label.log"
+            if ($status -ne 0) { throw "$label failed with status $status" }
+            if ("$out" -ne $expected) { throw "$label printed: $out" }
+            foreach ($m in $must) { if (!(Select-String -SimpleMatch $m "$label.log")) { throw "$label: missing $m" } }
+          }
+          Run-Managed 'first' 'area 6' @('provider   geom: built', 'cargo      ran')
+          Run-Managed 'again' 'area 6' @('provider   geom: hit', 'cargo      skipped')
+          (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h$', '    r.w * r.h + 100.0' | Set-Content ../geom/src/lib.and
+          Run-Managed 'edited' 'area 106' @('provider   geom: built', 'cargo      skipped')
+          Get-ChildItem target/andl/managed/providers | Select-Object Name, Length
+          Pop-Location
+          exit 0
 
