@@ -270,13 +270,42 @@ fn files_up(dir: str, names: [str], include_dir: bool) -> List[String] {
     out
 }
 
+/// The user's home directory, as Cargo and rustup find it: `HOME`, or on
+/// Windows `USERPROFILE`, where `HOME` is not normally set.
+@cfg(target_os = "windows")
+fn user_home() -> String? {
+    match env.get("USERPROFILE") {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => None,
+    }
+}
+
+@cfg(not(target_os = "windows"))
+fn user_home() -> String? {
+    match env.get("HOME") {
+        Some(h) if !h.is_empty() => Some(h),
+        _ => None,
+    }
+}
+
 /// Cargo's home: `CARGO_HOME`, or `.cargo` in the user's home.
-fn cargo_home() -> String? {
+pub fn cargo_home() -> String? {
     if env.get("CARGO_HOME") is Some(h) && !h.is_empty() {
         return Some(h)
     }
-    match env.get("HOME") {
+    match user_home() {
         Some(h) => Some("{h}/.cargo"),
+        None => None,
+    }
+}
+
+/// rustup's home: `RUSTUP_HOME`, or `.rustup` in the user's home.
+fn rustup_home() -> String? {
+    if env.get("RUSTUP_HOME") is Some(h) && !h.is_empty() {
+        return Some(h)
+    }
+    match user_home() {
+        Some(h) => Some("{h}/.rustup"),
         None => None,
     }
 }
@@ -553,13 +582,15 @@ fn toolchain_memo_id(dir: str) -> Result[String, String] {
     h.update_str("{stat_id(cargo.as_str())}\n".as_str())
     const rustc = find_on_path("rustc").unwrap_or("rustc".to_string())
     h.update_str("{stat_id(rustc.as_str())}\n".as_str())
-    var rustup_home = env.get("RUSTUP_HOME").unwrap_or(String.new())
-    if rustup_home.is_empty() {
-        const home = env.get("HOME").unwrap_or(String.new())
-        rustup_home = "{home}/.rustup"
+    // rustup's settings name the default toolchain, which `rustup default`
+    // changes without changing any file above.
+    match rustup_home() {
+        Some(r) => {
+            const settings = "{r}/settings.toml"
+            h.update_str("{stat_id(settings.as_str())}\n".as_str())
+        },
+        None => h.update_str("no rustup home\n"),
     }
-    const settings = "{rustup_home}/settings.toml"
-    h.update_str("{stat_id(settings.as_str())}\n".as_str())
     for d in files_up(dir, ["rust-toolchain.toml", "rust-toolchain"][..], true) {
         h.update_str("{d}\n".as_str())
     }

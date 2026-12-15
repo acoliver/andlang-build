@@ -116,19 +116,29 @@ fn names(list: [String]) -> Value {
 
 /// The bytes Cargo's home holds for registry crate `name` `version`: its
 /// unpacked source and its downloaded `.crate`, in every registry index.
-fn cargo_home_bytes(home: str, name: str, version: str) -> u64 {
+/// A home with no registry directory has downloaded nothing; any other
+/// error is reported, not counted as no bytes.
+fn cargo_home_bytes(home: str, name: str, version: str) -> Result[u64, String] {
     var total: u64 = 0
     for (sub, suffix) in [("registry/src", ""), ("registry/cache", ".crate")] {
         const dir = "{home}/{sub}"
         const indexes = match read_dir(dir.as_str()) {
             Ok(n) => n,
-            Err(_) => continue,
+            Err(e) => {
+                if e.is_not_found() {
+                    continue
+                }
+                return Err("{e}")
+            },
         }
         for index in indexes {
-            total += allocated_under("{dir}/{index}/{name}-{version}{suffix}".as_str()).unwrap_or(0)
+            total += match allocated_under("{dir}/{index}/{name}-{version}{suffix}".as_str()) {
+                Ok(n) => n,
+                Err(e) => return Err("{e}"),
+            }
         }
     }
-    total
+    Ok(total)
 }
 
 /// The ledger of the build whose trace is `trace`, as JSON. `st` must be
@@ -288,7 +298,7 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
     }
     var home: u64 = 0
     for r in registry {
-        home += cargo_home_bytes(cargo_home, r.0.as_str(), r.1.as_str())
+        home += cargo_home_bytes(cargo_home, r.0.as_str(), r.1.as_str())?
     }
     var dv = Value.object()
     dv.set("store_bytes", Value.Int(store_bytes as! i64))

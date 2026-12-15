@@ -34,7 +34,7 @@ import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
-import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs}
+import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs, cargo_home}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
@@ -2281,10 +2281,12 @@ fn ledger_command(o: Options) -> i32 {
         eprintln("andlang-build: the last build used the store at {used}, not {st.root()}; name it with --cache-dir")
         return 2
     }
-    const user_home = env.get("HOME").unwrap_or(String.new())
-    const home = match env.get("CARGO_HOME") {
+    const home = match cargo_home() {
         Some(h) => h,
-        None => "{user_home}/.cargo",
+        None => {
+            eprintln("andlang-build: cannot find Cargo's home: set CARGO_HOME")
+            return 2
+        },
     }
     const v = match ledger(st, trace, home.as_str()) {
         Ok(v) => v,

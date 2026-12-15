@@ -601,7 +601,7 @@ jobs:
           $ledger = (& $tool ledger 2>&1 | Out-String)
           Write-Output $ledger
           Expect ($ledger -match 'compiled, local: glue 0\.1\.0' -and $ledger -match 'compiled, from a registry: memchr ') 'the ledger lists glue as local and memchr from a registry'
-          Expect ($ledger -match "in Cargo's home for these registry crates") "and counts what Cargo's home holds for them"
+          Expect ($ledger -match "(?m)^ +[1-9][0-9]* bytes in Cargo's home for these registry crates") "and counts what Cargo's home holds for them, more than 0 bytes"
           $json = (& $tool ledger --json 2>$null | Out-String) | ConvertFrom-Json
           Expect ($json.rust.crates.Count -ge 2 -and $json.link.program_bytes -gt 0 -and $null -eq $json.failed) "--json: $($json.rust.crates.Count) crates, a $($json.link.program_bytes)-byte program, no failure"
           # A failed build replaces the trace.
@@ -619,12 +619,24 @@ jobs:
           & $tool build 2> cpath.log
           $status = $LASTEXITCODE
           $why = (& $tool explain 2>&1 | Out-String)
+          Write-Output $why
           Get-Content cpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
           Expect ($status -eq 0 -and (Select-String '^cc-compile +built' cpath.log) -and $why -match 'env CPATH: added') 'CPATH set: the C units compile again, explained as env CPATH: added'
           Remove-Item Env:CPATH
           & $tool build 2> nocpath.log
           Get-Content nocpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
           Expect ($LASTEXITCODE -eq 0 -and (Select-String '^cc-compile +hit' nocpath.log) -and (Select-String '^link +hit' nocpath.log)) 'unset again: the C units and the link are hits'
+          # rustup default changes the toolchain without changing any file
+          # andlang-build hashes but rustup's settings. Switched to MSVC, the
+          # build must ask again and be refused, not reuse the GNU library.
+          rustup default stable-x86_64-pc-windows-msvc
+          & $tool build 2> msvc.log
+          $status = $LASTEXITCODE
+          rustup default stable-x86_64-pc-windows-gnu
+          Get-Content msvc.log | Select-String '^cargo |MinGW' | ForEach-Object { "   $($_.Line)" }
+          Expect ($status -eq 2 -and (Select-String 'MinGW-w64 gcc, which cannot link' msvc.log)) 'rustup default switched to MSVC: noticed, and refused with the reason'
+          & $tool build 2> gnu.log
+          Expect ($LASTEXITCODE -eq 0 -and (Select-String '^cargo +hit' gnu.log)) 'switched back to GNU: the stored library is used again'
           Pop-Location
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
