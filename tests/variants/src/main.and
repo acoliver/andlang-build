@@ -299,6 +299,20 @@ fn main() {
     write("{b}/lib/src/lib.and".as_str(), lib_source(41).as_str())
     const b3 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
     expect(mut failed, b3.all("hit"), "back on 0.1.0, the second repository is all hits ({b3.summary()})")
+    // A failed build between two successes: explain compares the second
+    // with the first, not with nothing.
+    const main_b = "{b}/src/main.and"
+    const main_text = read(main_b.as_str())
+    write(main_b.as_str(), "{main_text}fn broken( {{\n".as_str())
+    const b4 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    write(main_b.as_str(), main_text.as_str())
+    write("{b}/lib/src/lib.and".as_str(), lib_source(2).as_str())
+    const b5 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    const xb5 = explain(c, b.as_str(), [][..])
+    expect(mut failed, b4.status == 1 && b5.status == 0 && all_explained(xb5.as_str()) && xb5.as_str().contains("compared with the build before it") && xb5.as_str().contains("packages `lib` files lib.and: changed") && !xb5.as_str().contains("packages `lib` manifest: changed"), "after a failed build, the next is explained against the last success, b3, where only lib.and differs, not the 0.2.0 build before it:\n{xb5}")
+    write("{b}/lib/src/lib.and".as_str(), lib_source(41).as_str())
+    const b6 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, b6.all("hit"), "and reverted, all hits ({b6.summary()})")
 
     // Each variant below is built in the first repository, explained
     // against the build before it, and reverted, which must be a hit.

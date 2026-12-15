@@ -394,6 +394,21 @@ fn open_store(o: Options) -> Result[Store, String] {
     }
 }
 
+/// Before a build writes `dir/build.json`: the trace there, if it is of a
+/// build that succeeded, becomes `build.prev.json`, what `explain`
+/// compares with. A failed build's trace is not kept, so after a failure
+/// the next build is compared with the last success.
+fn keep_previous(dir: str) -> Result[(), String] {
+    const last = "{dir}/build.json"
+    if fs.read_to_string(last.as_str()) is Ok(text) && parse(text.as_str()) is Ok(old) && old.get("failed") is None {
+        match rename_file(last.as_str(), "{dir}/build.prev.json".as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("cannot keep the previous trace: {e}"),
+        }
+    }
+    Ok(())
+}
+
 fn seconds(ns: u64) -> String {
     const ms = ns / 1_000_000
     "{ms / 1000}.{(ms % 1000) / 100}{(ms % 100) / 10}{ms % 10}s"
@@ -905,6 +920,11 @@ fn build(o: Options) -> Result[String, i32] {
             trace.set("failed", take fv)
             trace.set("steps", Value.array())
             if fs.create_dir_all(dir.as_str()) is Ok(()) {
+                // The last success is kept for `explain` first; otherwise
+                // a build after this failure has nothing to compare with.
+                if keep_previous(dir.as_str()) is Err(m) {
+                    eprintln("andlang-build: {m}")
+                }
                 const _ = fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str())
             }
             var message = shown_text(f.message.as_str(), o.shown[..])
@@ -946,18 +966,11 @@ fn build(o: Options) -> Result[String, i32] {
     written.set("store", Value.Int(st.stored_bytes() as! i64))
     written.set("views", Value.Int(done.view_bytes as! i64))
     trace.set("bytes_written", take written)
-    // The previous successful trace of this variant is kept for
-    // `explain`; a failed build's trace replaces only build.json.
-    const last = "{dir}/build.json"
-    if fs.read_to_string(last.as_str()) is Ok(text) && parse(text.as_str()) is Ok(old) && old.get("failed") is None {
-        match rename_file(last.as_str(), "{dir}/build.prev.json".as_str()) {
-            Ok(()) => {},
-            Err(e) => {
-                eprintln("andlang-build: cannot keep the previous trace: {e}")
-                return Err(2)
-            },
-        }
+    if keep_previous(dir.as_str()) is Err(m) {
+        eprintln("andlang-build: {m}")
+        return Err(2)
     }
+    const last = "{dir}/build.json"
     match fs.write_file(last.as_str(), trace.to_json().as_str()) {
         Ok(()) => {},
         Err(e) => {
