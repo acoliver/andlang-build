@@ -157,7 +157,8 @@ On the first call into a managed library, the façade:
 3. reads the provider file and refuses it unless its SHA-256 is the one in
    the manifest. This happens before `dlopen`, so the library's
    initializers run only for the exact bytes the driver built;
-4. opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, resolves every export,
+4. opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, or on Windows with
+   `LoadLibraryW`, resolves every export with `dlsym` or `GetProcAddress`,
    and refuses the library if one is missing;
 5. keeps the table until the process exits. It never unloads or replaces
    it.
@@ -274,6 +275,45 @@ store 444 KiB. The cold builds took 195 s static and 131 s managed. Both
 build the same Rust program, and the host's load moved during them, so
 the difference says little.
 
+## On Windows
+
+Managed mode works on Windows x64 with Rust's GNU toolchain, as Cargo
+providers do (`cargo.md`). The provider is a DLL. Its name holds the
+first 16 hex digits of its digest, as on the other systems, so a new
+build never has to replace a DLL a running program has loaded, which
+Windows would refuse.
+
+Three changes made it work. Two of them affect every system:
+
+- **The loader** in the generated crate calls `LoadLibraryW` and
+  `GetProcAddress` under `cfg(windows)`. Before loading, it turns `/` in
+  the path into `\`.
+- **The local packages' directories** come from `cargo metadata`, which
+  writes `D:\...\Cargo.toml` on Windows. `local_roots` reads `\` there as
+  `/`, and refuses a manifest path with no directory. Before this, the
+  empty parent was listed as a directory and the run failed with `read
+  directory : Invalid argument`.
+- **`ANDLANG` for build scripts.** The crates' build scripts run
+  `$ANDLANG cargo-shim`, or `andlang` from `PATH`. The driver now sets
+  `ANDLANG` to its own path when Cargo runs, as verification already did,
+  unless the user has set it. Without that, a driver started by path,
+  with no `andlang` on `PATH`, failed on any system.
+
+The `windows` workflow runs the loop with the `geom` fixture:
+
+- the first `andlang cargo run` builds the provider and the program,
+  which prints `area 6`;
+- a second run has a provider hit, and Cargo is skipped;
+- an Andlang edit builds a new DLL, Cargo is skipped, and the program
+  prints `area 106`;
+- a program started before the next edit, and waiting, keeps the DLL it
+  loaded while the following one is published for `area 206`, and prints
+  `area 106` when it goes on.
+
+The step's own logs had to stay outside the Rust package. Managed mode
+hashes every file of a local package, so a log written into it made
+Cargo run again. That is the intended behavior.
+
 ## Limits of this version
 
 - Switching between `andlang cargo run` and `cargo andlang run` lets Cargo
@@ -284,8 +324,8 @@ the difference says little.
   and a change a program cannot use is diagnosed by rustc. Rebuilding only
   the programs that call the changed function would need Cargo to track a
   finer grain than a crate.
-- macOS and Linux. Windows would need unique DLL names, which the provider
-  names already are, and its own loader calls.
+- On Windows, Rust's GNU toolchain only. Pruning cannot remove a DLL a
+  running program has loaded, so such a file stays until a later run.
 - The Cargo digest covers the files of local packages. A build script that
   reads a file outside them is not seen; `--cargo` runs Cargo anyway. A
   toolchain updated in place under the same channel name is not seen either.

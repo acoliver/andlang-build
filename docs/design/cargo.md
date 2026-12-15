@@ -489,6 +489,5 @@ as a relative path.
   bound builds that share no parent.
 - **Cargo's registry and git caches** in Cargo's home are outside the
   store's accounting.
-- **On Windows**, the GNU Rust toolchain only (see "On Windows").
-  Managed mode is not supported there yet, and `tests/cargo` runs only on
-  Linux and macOS.
+- **On Windows**, the GNU Rust toolchain only (see "On Windows"), and
+  `tests/cargo` runs only on Linux and macOS.

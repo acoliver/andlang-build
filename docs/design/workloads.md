@@ -135,5 +135,6 @@ tests. It now takes `-p NAME`, repeated, and `--lib`
 
 - **GPUI and personal-agent,** until the exported crate projects the
   types their APIs use.
-- **Windows.** The exported crate and managed mode have not been tested
-  there yet.
+- **Windows.** The exported crate and managed mode are checked by the
+  `windows` workflow with small fixtures, but this workload is not run
+  there.

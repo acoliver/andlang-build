@@ -400,9 +400,7 @@ The `windows` workflow exports `tests/cargo/export-fixture`:
 - after an edit to the Andlang source and making the crate again, the
   next `cargo run` gets `add 105`.
 
-Managed mode is not supported on Windows yet. Its loader uses `dlopen`,
-and Windows would need `LoadLibrary` and a unique DLL name per build
-(`cargo-andlang.md`).
+Managed mode works there too (`cargo-andlang.md`, "On Windows").
 
 ## Not yet
 

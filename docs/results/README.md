@@ -32,7 +32,7 @@ container on the development Mac), Windows x64 (GitHub's
 |---|---|---|---|---|---|
 | Self-build: cold, warm, edits, interface edit | `scripts/scenarios.sh 5` | representative: [2026-12-13](2026-12-13-scenarios.md) | smoke: every CI run, 2 runs | representative: [2026-12-13](2026-12-13-scenarios.md) | not run |
 | Self-build: bytes written per scenario | `scripts/scenarios.sh 2` | smoke: [2026-12-13](2026-12-13-scenarios.md#bytes-written), 2 runs | smoke: every CI run | not run | not run |
-| Mid-stack replacement in real-disunity, four arms | `scripts/workloads.sh 5` | representative: [2026-12-14](2026-12-14-real-disunity.md) | smoke: `workloads` workflow | smoke: [2026-12-14](2026-12-14-real-disunity.md) | unsupported: managed mode is not supported on Windows yet |
+| Mid-stack replacement in real-disunity, four arms | `scripts/workloads.sh 5` | representative: [2026-12-14](2026-12-14-real-disunity.md) | smoke: `workloads` workflow | smoke: [2026-12-14](2026-12-14-real-disunity.md) | not run: the script is POSIX shell; the `windows` workflow checks managed mode with a small fixture |
 | Cargo provider reuse after review: cold, warm and Andlang edits, ordinary against reviewed | `tests/cargo/bench/run.sh` after `scripts/cargo.sh` | representative, at load 29 to 33: [2026-12-14](cargo-review.md#macos-14-december-2026) | representative: [2026-12-09](cargo-review.md) | not run | not run: the script is POSIX shell |
 | 20 concurrent worktrees | `scripts/worktrees.sh 20` | smoke: [2026-12-07](2026-12-07-worktrees.md), single runs; every CI run | smoke: every CI run; one recorded in [2026-12-07](2026-12-07-worktrees.md) | not run | not run |
 | Startup, installed sizes, loaded components | `scripts/measure.sh 100` | representative: [2026-12-12](2026-12-12-startup.md) | not run | representative: [2026-12-12](2026-12-12-startup.md) | not run |
@@ -49,7 +49,7 @@ x86_64 for every pull request, and status there is **checked**. On
 Windows x64, the `windows` workflow builds the compiler, the dispatcher
 and andlang-build, builds a package twice, builds and edits a program with
 a Cargo provider, exports a library as a crate that a Rust program uses
-and sees edits to, and rebuilds the compiler; none of the suites below run
+and sees edits to, runs the managed edit loop, and rebuilds the compiler; none of the suites below run
 there yet.
 
 | Suite | What it holds | Script |
