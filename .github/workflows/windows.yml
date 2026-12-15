@@ -856,16 +856,6 @@ jobs:
           Put $main ((Get-Content -Raw $main) -replace '"count"', '"total"')
           Build $rv 'r2'
           Expect ($status -eq 0 -and $said -match '(?m)^cargo +hit' -and $out -eq 'total: 18') 'reviewed, a private Andlang edit is a hit on the Rust library'
-          Write-Output '---- r1.log'; Get-Content "$rv/r1.log"
-          Write-Output '---- r2.log'; Get-Content "$rv/r2.log"
-          Push-Location $rv; Write-Output '---- explain'; & $tool explain 2>&1; Pop-Location
-          Write-Output '---- where the build directory appears in the library'
-          Get-ChildItem -Recurse -File "$env:ANDLANG_CACHE_DIR/v1/blobs" | Where-Object { $_.Length -gt 10MB } | ForEach-Object {
-            Write-Output "blob $($_.Name) $($_.Length)"
-            strings -a $_.FullName | Select-String 'andlang-two-macro' | ForEach-Object { $_.Line } | Sort-Object -Unique | Select-Object -First 12
-            $members = ar t $_.FullName | Select-Object -First 8
-            Write-Output "members: $($members -join ' ')"
-          }
           Put "$rv/rust/bonus.txt" "25`n"
           Build $rv 'r3'
           Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and $out -eq 'total: 28') 'a changed named input expands the macro again'
@@ -887,20 +877,5 @@ jobs:
           Build $rv 'r6'
           Expect ($status -eq 2 -and $said.Contains('changed while Cargo was building') -and !(Test-Path wrap/edit-during-build)) 'a macro source edited while Cargo runs: nothing is published'
           Remove-Item Env:ANDLANG_CARGO_INPUTS, Env:ANDLANG_CARGO_REVIEW, Env:ANDLANG_CACHE_DIR
-          # Probe: does rustc write the target directory into a static
-          # library, and does --remap-path-prefix take it out?
-          Copy-Item -Recurse tests/cargo/fixture/app/rust/glue probe-glue
-          Push-Location probe-glue
-          foreach ($how in @('plain', 'remapped')) {
-            $td = "C:/probe-$how/target"
-            if ($how -eq 'remapped') { $env:RUSTFLAGS = "--remap-path-prefix=C:/probe-$how=/andlang-build" } else { Remove-Item Env:RUSTFLAGS -ErrorAction Ignore }
-            cargo rustc --lib --locked --crate-type staticlib --target-dir $td 2>&1 | Select-Object -Last 1
-            $lib = Get-ChildItem -Recurse -File "C:/probe-$how/target/debug" -Filter '*.a' | Select-Object -First 1
-            $hits = strings -a $lib.FullName | Select-String "probe-$how" | Measure-Object
-            $mapped = strings -a $lib.FullName | Select-String '/andlang-build' | Select-Object -First 2 | ForEach-Object { $_.Line }
-            Write-Output "PROBE $how`: $($lib.Name) $($lib.Length) bytes, $($hits.Count) strings name C:/probe-$how; remapped: $mapped"
-          }
-          Remove-Item Env:RUSTFLAGS -ErrorAction Ignore
-          Pop-Location
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0

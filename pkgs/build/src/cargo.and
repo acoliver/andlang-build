@@ -1273,8 +1273,20 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     if !plan.features.is_empty() {
         cmd = cmd.arg("--features").arg(plan.features.join(",").as_str())
     }
-    if !plan.rustflags.is_empty() {
-        cmd = cmd.env("RUSTFLAGS", plan.rustflags.as_str())
+    // A reviewed build runs in a directory of its own, a new one each
+    // time. rustc writes the target directory into the library on Windows,
+    // as the path of each object it holds, so without this the library
+    // differs between builds and records a directory that no longer
+    // exists, and is never kept for reuse.
+    var rustflags = plan.rustflags.clone()
+    if reviewed {
+        if !rustflags.is_empty() {
+            rustflags.push_str(" ")
+        }
+        rustflags.push_str("--remap-path-prefix={build_root}=/andlang-build".as_str())
+    }
+    if !rustflags.is_empty() {
+        cmd = cmd.env("RUSTFLAGS", rustflags.as_str())
     }
     // For the root crate: say what a link needs, and, for one package,
     // record its directory as `.`, so the archive is the same from every
