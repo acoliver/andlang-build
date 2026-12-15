@@ -16,6 +16,7 @@ import std.process
 import std.path
 import sys.fs.{remove_dir_all}
 import build.toolchain.{publish_memo}
+import build.jobserver.{parse_flags, Auth}
 import store.{Store}
 
 fn main() {}
@@ -685,4 +686,30 @@ fn a_memo_is_created_never_replaced_unless_its_text_differs() {
     }
     assert_eq(left, 0)
     remove_dir_all(dir.as_str()).unwrap()
+}
+
+/// What `parse_flags` found, as text.
+fn auth_of(flags: str) -> String {
+    match parse_flags(flags) {
+        Ok(Some(a)) => {
+            const what = match a {
+                .Fds(r, w) => "fds {r},{w}",
+                .Fifo(p) => "fifo {p}",
+                .Semaphore(n) => "semaphore {n}",
+            }
+            "{what}; passed on as: {a.makeflags()}"
+        },
+        Ok(None) => "none".to_string(),
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn every_form_of_jobserver_is_read() {
+    assert_eq(auth_of("-j --jobserver-auth=3,4"), "fds 3,4; passed on as: -j --jobserver-auth=3,4 --jobserver-fds=3,4")
+    assert_eq(auth_of("-j --jobserver-auth=fifo:/tmp/js"), "fifo /tmp/js; passed on as: -j --jobserver-auth=fifo:/tmp/js")
+    // As Cargo sets CARGO_MAKEFLAGS for a build script on Windows.
+    assert_eq(auth_of("-j --jobserver-fds=__rust_jobserver_semaphore_959852292 --jobserver-auth=__rust_jobserver_semaphore_959852292"), "semaphore __rust_jobserver_semaphore_959852292; passed on as: -j --jobserver-fds=__rust_jobserver_semaphore_959852292 --jobserver-auth=__rust_jobserver_semaphore_959852292")
+    assert_eq(auth_of("-j4"), "none")
+    assert_eq(auth_of("--jobserver-auth=3,4,5"), "error: cannot read the jobserver `3,4,5` in MAKEFLAGS")
 }

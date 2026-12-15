@@ -10,7 +10,7 @@
 import std.fs
 import std.process
 import self.os
-import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL, EPERM}
+import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL, EPERM, ENOTSUP}
 
 @cfg(not(target_os = "windows"))
 extern "C" {
@@ -552,6 +552,8 @@ extern "C" {
     fn OpenProcess(access: u32, inherit: i32, pid: i32) -> usize
     fn TerminateProcess(h: usize, code: u32) -> i32
     fn GetProcessTimes(h: usize, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32
+    fn OpenSemaphoreA(access: u32, inherit: i32, name: *u8) -> usize
+    fn ReleaseSemaphore(h: usize, count: i32, previous: *mut i32) -> i32
 }
 
 @cfg(target_os = "windows")
@@ -697,6 +699,82 @@ impl Child {
         }
         Ok(())
     }
+}
+
+// A named semaphore another process made, as make and Cargo offer their
+// jobserver on Windows: each unit of its count is a token.
+
+/// SYNCHRONIZE, to wait on it, and SEMAPHORE_MODIFY_STATE, to release it.
+@cfg(target_os = "windows")
+const SEMAPHORE_ACCESS: u32 = 0x0010_0002
+
+@cfg(target_os = "windows")
+fn open_semaphore(name: str) -> Result[usize, Error] {
+    const c = cpath(name, "open semaphore")?
+    const h = unsafe { OpenSemaphoreA(SEMAPHORE_ACCESS, 0, c.as_ptr()) }
+    if h == 0 {
+        return Err(os.win_error("open semaphore {name}"))
+    }
+    Ok(h)
+}
+
+/// Whether the semaphore `name` exists and may be waited on and released.
+@cfg(target_os = "windows")
+pub fn semaphore_exists(name: str) -> bool {
+    match open_semaphore(name) {
+        Ok(h) => {
+            unsafe { CloseHandle(h) }
+            true
+        },
+        Err(_) => false,
+    }
+}
+
+/// Takes one unit of the semaphore `name`, waiting until one is free.
+@cfg(target_os = "windows")
+pub fn semaphore_wait(name: str) -> Result[(), Error] {
+    const h = open_semaphore(name)?
+    const r = unsafe { WaitForSingleObject(h, 0xffffffff) }
+    if r != 0 {
+        const e = os.win_error("wait for semaphore {name}")
+        unsafe { CloseHandle(h) }
+        return Err(e)
+    }
+    unsafe { CloseHandle(h) }
+    Ok(())
+}
+
+/// Gives one unit back to the semaphore `name`.
+@cfg(target_os = "windows")
+pub fn semaphore_release(name: str) -> Result[(), Error] {
+    const h = open_semaphore(name)?
+    var previous: i32 = 0
+    const ok = unsafe { ReleaseSemaphore(h, 1, std.ptr.addr_of_mut(mut previous)) }
+    if ok == 0 {
+        const e = os.win_error("release semaphore {name}")
+        unsafe { CloseHandle(h) }
+        return Err(e)
+    }
+    unsafe { CloseHandle(h) }
+    Ok(())
+}
+
+// Elsewhere a jobserver is a pipe; build.jobserver refuses a semaphore
+// name before it could reach these.
+@cfg(not(target_os = "windows"))
+pub fn semaphore_exists(name: str) -> bool {
+    const _ = name
+    false
+}
+
+@cfg(not(target_os = "windows"))
+pub fn semaphore_wait(name: str) -> Result[(), Error] {
+    Err(Error.new(ENOTSUP, "wait for semaphore {name}: Windows only"))
+}
+
+@cfg(not(target_os = "windows"))
+pub fn semaphore_release(name: str) -> Result[(), Error] {
+    Err(Error.new(ENOTSUP, "release semaphore {name}: Windows only"))
 }
 
 @cfg(target_os = "windows")

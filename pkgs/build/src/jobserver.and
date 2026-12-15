@@ -9,7 +9,9 @@
 // the job ends. MAKEFLAGS (or CARGO_MAKEFLAGS, which Cargo sets for build
 // scripts) names the pipe: `--jobserver-auth=R,W` or the older
 // `--jobserver-fds=R,W` with two inherited descriptors, or
-// `--jobserver-auth=fifo:PATH` (make 4.4).
+// `--jobserver-auth=fifo:PATH` (make 4.4). On Windows it is a named
+// semaphore instead, `--jobserver-auth=NAME`, and a token is a unit of its
+// count: Cargo names one `__rust_jobserver_semaphore_N`, in both spellings.
 //
 // Reading a token blocks, and the build's loop must not, since it also
 // watches its running tools. So a helper process, this program started as
@@ -29,7 +31,7 @@
 import std.env
 import std.fs
 import sys.fs.{File, read_byte, readable, write_byte, is_open, remove_file}
-import sys.proc.{Command, Child}
+import sys.proc.{Command, Child, semaphore_exists, semaphore_wait, semaphore_release}
 
 /// Where the parent's tokens are.
 pub enum Auth {
@@ -37,6 +39,8 @@ pub enum Auth {
     Fds(i32, i32),
     /// A named pipe.
     Fifo(String),
+    /// A named semaphore, on Windows.
+    Semaphore(String),
 }
 
 impl Auth {
@@ -46,6 +50,7 @@ impl Auth {
         match self {
             .Fds(r, w) => "-j --jobserver-auth={r},{w} --jobserver-fds={r},{w}",
             .Fifo(p) => "-j --jobserver-auth=fifo:{p}",
+            .Semaphore(n) => "-j --jobserver-fds={n} --jobserver-auth={n}",
         }
     }
 
@@ -60,6 +65,10 @@ impl Auth {
             .Fifo(p) => {
                 out.push("fifo".to_string())
                 out.push(p.clone())
+            },
+            .Semaphore(n) => {
+                out.push("sem".to_string())
+                out.push(n.clone())
             },
         }
         out
@@ -83,6 +92,10 @@ pub fn parse_flags(flags: str) -> Result[Auth?, String] {
         }
         if v.starts_with("fifo:") {
             found = Some(Auth.Fifo(v[5..v.len()].to_string()))
+            continue
+        }
+        if !v.contains(",") && !v.is_empty() {
+            found = Some(Auth.Semaphore(v.to_string()))
             continue
         }
         var parts = List[str].new()
@@ -148,6 +161,14 @@ pub fn from_env() -> Result[Found, String] {
         .Fifo(p) => {
             if !fs.exists(p.as_str()).unwrap_or(false) {
                 return Ok(Found.Unavailable("{source} names the jobserver {p}, which does not exist; running one tool at a time"))
+            }
+        },
+        .Semaphore(n) => {
+            if env.target_os().as_str() != "windows" {
+                return Err("cannot read the jobserver `{n}` in {source}: a name alone is a Windows semaphore")
+            }
+            if !semaphore_exists(n.as_str()) {
+                return Ok(Found.Unavailable("{source} names the jobserver semaphore {n}, which cannot be opened here; running one tool at a time"))
             }
         },
     }
@@ -273,6 +294,10 @@ impl Tokens {
                     Err(e) => Err("cannot return a jobserver token: {e}"),
                 }
             },
+            .Semaphore(n) => match semaphore_release(n.as_str()) {
+                Ok(()) => Ok(()),
+                Err(e) => Err("cannot return a jobserver token: {e}"),
+            },
         }
     }
 
@@ -326,13 +351,19 @@ fn wait_for_byte(fd: i32) -> Result[u8, String] {
 }
 
 /// The helper: reads one token and prints its value. Run by `Tokens` as
-/// `andlang-build __jobserver-take fd R` or `... fifo PATH`.
+/// `andlang-build __jobserver-take fd R`, `... fifo PATH` or `... sem NAME`.
 pub fn take_one(args: [String]) -> i32 {
     if args.len() != 2 {
-        eprintln("usage: andlang-build __jobserver-take fd R | fifo PATH")
+        eprintln("usage: andlang-build __jobserver-take fd R | fifo PATH | sem NAME")
         return 2
     }
-    const got = if args[0].as_str() == "fd" {
+    // A semaphore's units carry no value; `+` is GNU make's token.
+    const got = if args[0].as_str() == "sem" {
+        match semaphore_wait(args[1].as_str()) {
+            Ok(()) => Ok(0x2bu8),
+            Err(e) => Err("{e}"),
+        }
+    } else if args[0].as_str() == "fd" {
         match parse_fd(args[1].as_str()) {
             Some(fd) => wait_for_byte(fd),
             None => Err("not a descriptor: {args[1]}"),

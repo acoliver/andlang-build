@@ -879,3 +879,104 @@ jobs:
           Remove-Item Env:ANDLANG_CARGO_INPUTS, Env:ANDLANG_CARGO_REVIEW, Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
+      - name: A parent's jobserver, a named semaphore
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $failed = 0
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          # A program of 11 C units, each its own compile.
+          $js = "$pwd/js"
+          New-Item -ItemType Directory -Force "$js/app/src" | Out-Null
+          $imports = ''
+          $calls = ''
+          foreach ($k in 1..10) {
+            [IO.File]::WriteAllText("$js/app/src/m$k.and", "pub fn f(x: i32) -> i32 {`n    x + $k`n}`n")
+            $imports += "import self.m$k`n"
+            $calls += "    t += m$k.f($k)`n"
+          }
+          [IO.File]::WriteAllText("$js/app/andlang.toml", "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2027`"`n")
+          [IO.File]::WriteAllText("$js/app/src/main.and", "$imports`nfn main() {`n    var t = 0`n$calls    println(`"{t}`")`n}`n")
+          $env:ANDLANG_SPLIT_FUNCTIONS = '0'
+          $env:ANDLANG_JOBS = '16'
+          # The most C compiles the last build's trace shows running at once.
+          function AtOnce() {
+            $steps = (Get-Content -Raw "$js/app/target/andl/debug/build.json" | ConvertFrom-Json).steps | Where-Object { $_.kind -eq 'cc-compile' -and $_.outcome -eq 'built' }
+            $most = 0
+            foreach ($s in $steps) {
+              $n = ($steps | Where-Object { $_.begin_ns -le $s.begin_ns -and $_.end_ns -gt $s.begin_ns }).Count
+              if ($n -gt $most) { $most = $n }
+            }
+            "$most of $($steps.Count)"
+          }
+          # A build in a new store, killed after five minutes so a deadlock
+          # fails the step instead of hanging it.
+          function Build($label) {
+            $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-js-$label"
+            $p = Start-Process -FilePath $tool -ArgumentList 'build' -WorkingDirectory "$js/app" -NoNewWindow -PassThru -RedirectStandardError "$js/$label.err" -RedirectStandardOutput "$js/$label.out"
+            if (!$p.WaitForExit(300000)) { $p.Kill(); $script:status = 'timed out' } else { $script:status = $p.ExitCode }
+            $script:said = Get-Content -Raw "$js/$label.err"
+            Write-Output "== $label`: status $status"
+            Get-Content "$js/$label.err" | Select-String 'note|jobserver|error' | ForEach-Object { "   $($_.Line)" }
+          }
+          # Units of the semaphore free now, taken and given back.
+          function Free($sem) {
+            $n = 0
+            while ($sem.WaitOne(0)) { $n++ }
+            if ($n -gt 0) { [void]$sem.Release($n) }
+            $n
+          }
+          # Two tokens: the implicit job and two more, at most 3 at once.
+          $two = [System.Threading.Semaphore]::new(2, 8, 'andl_js_two')
+          $env:CARGO_MAKEFLAGS = '-j --jobserver-fds=andl_js_two --jobserver-auth=andl_js_two'
+          foreach ($round in 1, 2) {
+            Build "two-$round"
+            $seen = AtOnce
+            $left = Free $two
+            Expect ($status -eq 0 -and [int]$seen.Split(' ')[0] -ge 2 -and [int]$seen.Split(' ')[0] -le 3 -and $left -eq 2) "with two tokens, round $round`: built, $seen compiles at once (2 or 3 allowed), and $left tokens free after (2 expected)"
+          }
+          # No token: the implicit job only, one compile at a time, and no
+          # deadlock waiting for a token that never comes.
+          $zero = [System.Threading.Semaphore]::new(0, 8, 'andl_js_zero')
+          $env:CARGO_MAKEFLAGS = '-j --jobserver-auth=andl_js_zero'
+          Build 'zero'
+          $seen = AtOnce
+          $left = Free $zero
+          Expect ($status -eq 0 -and $seen.StartsWith('1 of') -and $left -eq 0) "with no token: built, $seen compiles at once, $left tokens free after"
+          # A semaphore that does not exist: one at a time, with a note.
+          $env:CARGO_MAKEFLAGS = '-j --jobserver-auth=andl_js_missing'
+          Build 'missing'
+          $seen = AtOnce
+          Expect ($status -eq 0 -and $said -match 'cannot be opened here; running one tool at a time' -and $seen.StartsWith('1 of')) "a semaphore that cannot be opened: built one at a time ($seen), with a note"
+          Remove-Item Env:CARGO_MAKEFLAGS, Env:ANDLANG_SPLIT_FUNCTIONS, Env:ANDLANG_JOBS, Env:ANDLANG_CACHE_DIR
+          # Under Cargo itself: a build script runs `andlang build` in a
+          # package with a Rust dependency.
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-js-cargo"
+          Copy-Item -Recurse tests/cargo/fixture/app "$js/cargo app"
+          New-Item -ItemType Directory -Force "$js/outer/src" | Out-Null
+          [IO.File]::WriteAllText("$js/outer/Cargo.toml", "[package]`nname = `"outer`"`nversion = `"0.1.0`"`nedition = `"2021`"`n")
+          [IO.File]::WriteAllText("$js/outer/src/lib.rs", "")
+          [IO.File]::WriteAllText("$js/outer/build.rs", @"
+          use std::process::Command;
+          fn main() {
+              let flags = std::env::var("CARGO_MAKEFLAGS").unwrap_or_default();
+              let out = Command::new(r"$tool").arg("build").current_dir(r"$js\cargo app").output().unwrap();
+              let text = format!("{}\n{:?}\n{}", flags, out.status.code(), String::from_utf8_lossy(&out.stderr));
+              std::fs::write(r"$js\outer.txt", text).unwrap();
+          }
+          "@)
+          Push-Location "$js/outer"
+          cargo build -j 2 2>&1 | Select-Object -Last 1
+          Pop-Location
+          $lines = Get-Content "$js/outer.txt"
+          $lines | Select-Object -First 3 | ForEach-Object { "   $_" }
+          Push-Location "$js/cargo app"
+          $out = & $tool run 2> $null
+          Pop-Location
+          Expect ($lines[0] -match '--jobserver-auth=__rust_jobserver_semaphore_' -and $lines[1] -eq 'Some(0)' -and "$out" -eq 'commas: 3') "andlang build in a Cargo build script, under Cargo's semaphore: built ($out)"
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
