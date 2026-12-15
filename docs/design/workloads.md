@@ -90,7 +90,17 @@ Each step records:
 - every crate rustc compiled, logged through `RUSTC_WRAPPER`;
 - for the managed arm, whether Cargo was started at all;
 - how often Cargo said it was waiting for a lock. Its package cache is
-  shared with any other Cargo on the machine.
+  shared with any other Cargo on the machine;
+- the bytes it wrote, as the files under the arm's `target/`, provider
+  directory and Andlang store whose modification time is at or after the
+  step's tools started (after the edit), each inode once, at its length.
+  This counts what is left on disk, not every write. A file written and
+  removed in the step, such as a scratch object, is not counted. A file
+  rewritten several times counts once. A hard link or clone of an older
+  file counts nothing, since it keeps the older file's time, which is
+  right: the store's views of unchanged results are links. Cargo's home
+  is not included. The workload runs offline, so nothing is downloaded
+  there after the cold build.
 
 After the cold builds and after the last edit, each arm's disk use is
 recorded: Cargo's `target/`, the provider directory, and the arm's own

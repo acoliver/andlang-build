@@ -27,7 +27,7 @@ import std.fs
 import std.process
 import sys.fs.{symlink_metadata, set_permissions, read_dir, rename_file}
 import sys.proc.{Command, Exit}
-import sys.time.{Instant}
+import sys.time.{Instant, wall_ns}
 import sys.os.{load_average, Error}
 
 /// The real-disunity commit the policy was written against.
@@ -59,6 +59,9 @@ struct Step {
     /// largest one, from wait4.
     cpu_ns: u64
     max_rss: u64
+    /// Bytes of the files the step wrote under the arm's Cargo target,
+    /// provider sources and builds, and Andlang store (`written`).
+    written: u64
     /// How often Cargo said it was waiting for a lock: its package cache
     /// is shared with any other Cargo on the machine.
     lock_waits: usize
@@ -316,6 +319,7 @@ fn step(c: Ctx, arm: str, kind: str, n: u64) -> Step {
     const compiles = "{log}.rustc"
     write(compiles.as_str(), "")
     const start = Instant.now()
+    var since: i64 = 0
     var cpu: u64 = 0
     var rss: u64 = 0
     if kind == "provider" {
@@ -327,6 +331,8 @@ fn step(c: Ctx, arm: str, kind: str, n: u64) -> Step {
         const (a, b) = (caller_line(0), caller_line(1))
         if n % 2 == 0 { edit_file(path.as_str(), a.as_str(), b.as_str()) } else { edit_file(path.as_str(), b.as_str(), a.as_str()) }
     }
+    // After the edit, so only what the tools wrote is counted.
+    since = wall_ns() as i64
     // The static crate is exported again whenever the policy may have
     // changed; `andlang cargo` regenerates it itself.
     if arm == "andlang-static" && kind != "caller" || arm == "andlang-managed" && kind == "cold" {
@@ -361,7 +367,7 @@ fn step(c: Ctx, arm: str, kind: str, n: u64) -> Step {
     const out = "{read(log.as_str())}{read(errs.as_str())}"
     const waits = count(out.as_str(), "Blocking waiting for file lock") + count(read(provider_errs.as_str()).as_str(), "Blocking waiting for file lock")
     const started = arm != "andlang-managed" || out.as_str().contains("cargo      ran")
-    Step { arm: arm.to_string(), kind: kind.to_string(), n, wall_ns: wall, compiled: compiled(compiles.as_str()), cargo_started: started, probe: probe_of(out.as_str()), cpu_ns: cpu, max_rss: rss, lock_waits: waits, passed: summed(out.as_str(), " passed"), failed: summed(out.as_str(), " failed"), load: load_text(load_average()) }
+    Step { arm: arm.to_string(), kind: kind.to_string(), n, wall_ns: wall, compiled: compiled(compiles.as_str()), cargo_started: started, probe: probe_of(out.as_str()), cpu_ns: cpu, max_rss: rss, written: written(c, arm, since), lock_waits: waits, passed: summed(out.as_str(), " passed"), failed: summed(out.as_str(), " failed"), load: load_text(load_average()) }
 }
 
 /// Fails the run if `s` did not pass its tests or its probe did not see
@@ -386,7 +392,7 @@ fn joined(xs: [String]) -> String {
 
 fn line(s: Step) {
     const started = if s.cargo_started { "yes" } else { "no" }
-    println("{s.arm}\t{s.kind}\t{s.n}\t{ms(s.wall_ns)}\t{ms(s.cpu_ns)}\t{mb(s.max_rss)}\t{s.compiled.len()}\t{started}\t{s.probe}\t{s.passed}\t{s.lock_waits}\t{s.load}\t{joined(s.compiled[..])}")
+    println("{s.arm}\t{s.kind}\t{s.n}\t{ms(s.wall_ns)}\t{ms(s.cpu_ns)}\t{mb(s.max_rss)}\t{mb2(s.written)}\t{s.compiled.len()}\t{started}\t{s.probe}\t{s.passed}\t{s.lock_waits}\t{s.load}\t{joined(s.compiled[..])}")
 }
 
 fn main() {
@@ -417,7 +423,7 @@ fn main() {
     for arm in ARMS {
         setup(c, args[2].as_str(), arm, "{work}/{arm}".as_str())
     }
-    println("arm\tkind\tstep\twall_ms\tcpu_ms\tpeak_rss_mb\trustc_compiles\tcargo_started\tprobe\tpassed\tlock_waits\tload\tcompiled")
+    println("arm\tkind\tstep\twall_ms\tcpu_ms\tpeak_rss_mb\twritten_mb\trustc_compiles\tcargo_started\tprobe\tpassed\tlock_waits\tload\tcompiled")
     var all = List[Step].new()
     // Every arm's cold build first. The number of tests the rust arm ran
     // is the number every step of every arm must pass.
@@ -486,6 +492,36 @@ fn walk(p: str, mut seen: Set[String], mut total: u64) {
     }
 }
 
+fn walk_written(p: str, since: i64, mut seen: Set[String], mut total: u64) {
+    const m = match symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return,
+    }
+    if m.is_dir() {
+        for name in read_dir(p).unwrap() {
+            walk_written("{p}/{name}".as_str(), since, mut seen, mut total)
+        }
+    } else if m.is_file() && m.modified_ns >= since && seen.insert("{m.dev}:{m.ino}") {
+        total += m.len
+    }
+}
+
+/// Bytes of the files under the arm's target, native and store
+/// directories that were modified at or after `since`: each such file
+/// once, at its length, however many names it has. A file the step
+/// wrote and then removed is not counted, a file rewritten counts once,
+/// and a hard link or clone of an older file counts nothing, since its
+/// time is the older file's.
+fn written(c: Ctx, arm: str, since: i64) -> u64 {
+    var seen = Set[String].new()
+    var total: u64 = 0
+    const root = "{c.work}/{arm}"
+    for d in ["{root}/target", "{root}/native", "{c.work}/{arm}-store"] {
+        walk_written(d.as_str(), since, mut seen, mut total)
+    }
+    total
+}
+
 fn allocated(p: str) -> u64 {
     var seen = Set[String].new()
     var total: u64 = 0
@@ -530,13 +566,14 @@ fn summary(all: [Step], steps: u64) {
     println("")
     println("Evidence: {evidence} ({steps} edits of each kind per arm). Each step passed the same tests as the rust arm's cold build.")
     println("")
-    println("| Arm | Edit | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB, most | rustc compiles, median | Cargo started |")
-    println("|---|---|---:|---:|---:|---:|---:|---:|")
+    println("| Arm | Edit | Wall ms, median | Wall ms, range | CPU ms, median | Peak RSS MB, most | Written MB, median | rustc compiles, median | Cargo started |")
+    println("|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for kind in ["cold", "provider", "caller"] {
         for arm in ARMS {
             var wall = List[u64].new()
             var compiles = List[u64].new()
             var cpu = List[u64].new()
+            var wrote = List[u64].new()
             var rss: u64 = 0
             var started: u64 = 0
             for s in all {
@@ -544,6 +581,7 @@ fn summary(all: [Step], steps: u64) {
                     wall.push(s.wall_ns)
                     compiles.push(s.compiled.len() as u64)
                     cpu.push(s.cpu_ns)
+                    wrote.push(s.written)
                     if s.max_rss > rss {
                         rss = s.max_rss
                     }
@@ -558,7 +596,7 @@ fn summary(all: [Step], steps: u64) {
                 if w < lo { lo = w }
                 if w > hi { hi = w }
             }
-            println("| {arm} | {kind} | {ms(median(wall[..]))} | {ms(lo)} to {ms(hi)} | {ms(median(cpu[..]))} | {mb(rss)} | {median(compiles[..])} | {started} of {wall.len()} |")
+            println("| {arm} | {kind} | {ms(median(wall[..]))} | {ms(lo)} to {ms(hi)} | {ms(median(cpu[..]))} | {mb(rss)} | {mb2(median(wrote[..]))} | {median(compiles[..])} | {started} of {wall.len()} |")
         }
     }
 }

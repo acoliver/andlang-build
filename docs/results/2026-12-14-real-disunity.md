@@ -156,10 +156,30 @@ What this run adds:
   to 10 times in wall time, which tracks the load; the CPU minimums do
   not.
 
-## Not measured here
+## Bytes written per step, smoke, 15 December 2026
 
-- **Bytes written per step.** Disk use is recorded after the cold builds
-  and after the last edit, and memory per step, but not the bytes Cargo
-  and rustc write in each step.
+Added after the runs above, at the smoke level: one edit of each kind
+per arm, on the same Mac (M4 Max, 16 cores), load average 10 to 19,
+andlang-build `fdafee2` with the change that adds the measurement,
+compiler `827bcbf6`, real-disunity `57e96002a`, rustc 1.99.1. Bytes
+written are defined in `workloads.md`: files left modified under the
+arm's `target/`, provider and store, each inode once.
+
+| Arm | Cold | Provider edit | Caller edit |
+|---|---:|---:|---:|
+| rust | 1763.03 MB | 649.06 MB | 612.43 MB |
+| rust-shared | 1765.33 MB | 1.22 MB | 612.59 MB |
+| andlang-static | 1764.39 MB | 650.39 MB | 612.64 MB |
+| andlang-managed | 1768.56 MB | 0.05 MB | 615.94 MB |
+
+A provider edit in managed mode writes 0.05 MB, where the provider
+library and its launch manifest go. In `rust` and `andlang-static` it
+writes about 650 MB. I did not break that down by file. A caller edit
+writes about 612 MB in every arm, so the boundary does not change it.
+These are one run each and say nothing
+about spread, but the four arms' cold totals agree within 6 MB, and each
+is just under the 1.80 GB the arm's directories hold afterwards.
+
+## Not measured here
 - **Linux and Windows** representative runs. CI runs the smoke level on
   macOS and Ubuntu.
