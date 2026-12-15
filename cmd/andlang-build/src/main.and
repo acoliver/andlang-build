@@ -3802,6 +3802,14 @@ fn cargo_shim() -> i32 {
             return 2
         }
     }
+    // The archive is made by the compiler's `build --lib` with gcc's
+    // tools, which MSVC's linker cannot use (cargo-export.md, "On
+    // Windows"). Without this the failure comes from link.exe, later, and
+    // does not say why.
+    if vars[2].as_str().ends_with("-windows-msvc") {
+        eprintln("andlang-build: Cargo is building for {vars[2]}, and this crate's Andlang library can be linked only into programs built for the GNU target on Windows. Use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then `rustup default stable-x86_64-pc-windows-gnu`, or set RUSTUP_TOOLCHAIN to it.")
+        return 1
+    }
     const archive = "{out}/lib{iface.library}.a"
     var sources = List[String].new()
     // The library, and the Andlang packages it depends on.
