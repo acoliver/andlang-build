@@ -423,7 +423,10 @@ jobs:
             for ($i = 0; $i -lt $n; $i++) {
               if ($procs[$i].ExitCode -ne 0) { $bad += "wt $i exited $($procs[$i].ExitCode)"; Get-Content "$($dirs[$i])/$label.log" }
             }
-            if ($bad) { throw "$label`: $($bad -join ', ')" }
+            if ($bad) {
+              for ($i = 0; $i -lt $n; $i++) { Write-Output "---- wt $i, exit $($procs[$i].ExitCode)"; Get-Content "$($dirs[$i])/$label.log" }
+              throw "$label`: $($bad -join ', ')"
+            }
           }
           function Outcomes($label) {
             $o = @{}
