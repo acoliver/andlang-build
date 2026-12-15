@@ -146,14 +146,31 @@ pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
         }
     }
     const d = digest_of(path)?
+    publish_memo(mut st, memo.as_str(), d.as_str())?
+    Ok(d)
+}
+
+/// Writes the memo at `memo`, a file under the store's `memo` directory
+/// whose text follows from its name, so every build that writes one
+/// writes the same text. Builds that need it at once race to publish it.
+/// POSIX replaces a file another process has open; Windows refuses with
+/// access denied (`MoveFileEx`). A failed publication is then fine when
+/// the memo already there holds the same text: another build published it
+/// first. Anything else is an error.
+pub fn publish_memo(mut st: Store, memo: str, text: str) -> Result[(), String] {
     match fs.create_dir_all("{st.root()}/memo".as_str()) {
         Ok(()) => {},
         Err(e) => return Err("create {st.root()}/memo: {e}"),
     }
     const tmp = st.scratch_path(".memo")
-    match write_atomic_str(memo.as_str(), tmp.as_str(), d.as_str()) {
-        Ok(()) => Ok(d),
-        Err(e) => Err("{e}"),
+    match write_atomic_str(memo, tmp.as_str(), text) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if fs.read_to_string(memo) is Ok(there) && there.as_str() == text {
+                return Ok(())
+            }
+            Err("{e}")
+        },
     }
 }
 
@@ -281,15 +298,8 @@ fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)
     const said = fs.read_to_string(scratch).unwrap_or(String.new())
     const _ = remove_file(scratch)
     const name = if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
-    match fs.create_dir_all("{st.root()}/memo".as_str()) {
-        Ok(()) => {},
-        Err(e) => return Err("create {st.root()}/memo: {e}"),
-    }
-    const tmp = st.scratch_path(".memo")
-    match write_atomic_str(memo.as_str(), tmp.as_str(), "ld:{name}".as_str()) {
-        Ok(()) => Ok(name),
-        Err(e) => Err("{e}"),
-    }
+    publish_memo(mut st, memo.as_str(), "ld:{name}".as_str())?
+    Ok(name)
 }
 
 /// The toolchain this process is configured with.

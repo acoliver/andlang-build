@@ -408,7 +408,13 @@ fn finish_atomic(path: str, temp: str, take f: File, take wrote: Result[(), Erro
     }
     written?
     closed?
-    rename_file(temp, path)
+    match rename_file(temp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            const _ = remove_file(temp)
+            Err(e)
+        },
+    }
 }
 
 @cfg(not(target_os = "windows"))

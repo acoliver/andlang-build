@@ -76,6 +76,7 @@ pub const EPERM: i32 = 1
 pub const ENOENT: i32 = 2
 pub const EINTR: i32 = 4
 pub const EIO: i32 = 5
+pub const EACCES: i32 = 13
 pub const EEXIST: i32 = 17
 pub const EXDEV: i32 = 18
 pub const EINVAL: i32 = 22
@@ -193,6 +194,9 @@ pub fn win_error(what: str) -> Error {
     const code = unsafe { GetLastError() }
     const mapped = match code {
         2 | 3 => ENOENT,
+        // Access denied, and a sharing violation: as the C runtime maps
+        // them.
+        5 | 32 => EACCES,
         17 => EXDEV,
         80 | 183 => EEXIST,
         112 => ENOSPC,

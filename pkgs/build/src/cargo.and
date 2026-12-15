@@ -60,7 +60,7 @@ import sha256.{Sha256, digest, digest_str, hex}
 import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
-import self.toolchain.{keyed_environment, find_on_path}
+import self.toolchain.{keyed_environment, find_on_path, publish_memo}
 import sys.dirs.{canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
@@ -641,15 +641,8 @@ fn probe(mut st: Store, dir: str, memo: str) -> Result[String, String] {
     var v = Value.object()
     v.set("identity", Value.str(identity.as_str()))
     v.set("checks", take checks)
-    match fs.create_dir_all("{st.root()}/memo".as_str()) {
-        Ok(()) => {},
-        Err(e) => return Err("create {st.root()}/memo: {e}"),
-    }
-    const tmp = st.scratch_path(".memo")
-    match write_atomic_str(memo, tmp.as_str(), v.to_json().as_str()) {
-        Ok(()) => Ok(identity),
-        Err(e) => Err("{e}"),
-    }
+    publish_memo(mut st, memo, v.to_json().as_str())?
+    Ok(identity)
 }
 
 /// The identity of the Rust toolchain that builds `dir`. With `ask` false
