@@ -120,6 +120,13 @@ data, which grant access to that user, SYSTEM and Administrators.
 The driver does not inspect or repair access control lists. Keep the
 store out of shared directories, even inside that tree.
 
+The `windows` workflow checks both halves. A store named in
+`C:/Users/Public` is refused before anything is stored, and the message
+names the user's `AppData/Local`. It also prints the default store's
+access rules. On GitHub's runner on 15 December 2026, those were
+`NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` and the runner's user,
+each with full control, and no one else.
+
 On Unix the driver makes these checks.
 
 | Checked | Refused when |

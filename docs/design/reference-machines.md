@@ -73,7 +73,9 @@ checks:
 The POSIX fault suite, the rest of the Cargo integration and the
 performance measurements above still apply only to Linux and macOS.
 Isolation between two users is by the store's place under each user's
-LOCALAPPDATA (`store.md`); two users on one runner are not tested.
+LOCALAPPDATA (`store.md`). The job checks that a store elsewhere is
+refused, and prints the default store's access rules. Two users on one
+runner are not tested.
 
 ## Unsupported, and published as such
 
