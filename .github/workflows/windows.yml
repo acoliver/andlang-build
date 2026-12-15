@@ -462,5 +462,40 @@ jobs:
           $again = Outcomes 'again'
           Write-Output "the same eight again: cargo $again"
           if ($again -ne "hit $n") { throw "a repeat should be all hits: $again" }
+          # 4. Each changes again while `cache gc` evicts, repeatedly, to a
+          #    cap below what the eight hold. On Windows an open or linked
+          #    file cannot always be removed; no build may fail for it.
+          $usage = & $tool cache gc --dry-run 2>&1 | Out-String
+          Write-Output "store before: $($usage.Trim())"
+          for ($i = 0; $i -lt $n; $i++) {
+            $lib = "$($dirs[$i])/rust/glue/src/lib.rs"
+            (Get-Content $lib) -replace "const BONUS: usize = $(10 * ($i + 1));", "const BONUS: usize = $(200 + $i);" | Set-Content $lib
+          }
+          $stop = "$env:RUNNER_TEMP/gc-stop"
+          $gcLog = "$env:RUNNER_TEMP/gc.log"
+          $gc = Start-Job -ScriptBlock {
+            param($tool, $stop, $gcLog, $store)
+            $env:ANDLANG_CACHE_DIR = $store
+            $runs = 0
+            while (!(Test-Path $stop)) {
+              & $tool cache gc --max-bytes 20000000 --grace-seconds 0 *>> $gcLog
+              "status $LASTEXITCODE" | Out-File -Append $gcLog
+              $runs++
+              Start-Sleep -Milliseconds 50
+            }
+            $runs
+          } -ArgumentList $tool, $stop, $gcLog, $env:ANDLANG_CACHE_DIR
+          Together 'pressed'
+          New-Item -ItemType File $stop | Out-Null
+          $runs = Receive-Job $gc -Wait
+          Write-Output "cache gc ran $runs times during the builds: $((Select-String '^status 0$' $gcLog).Count) succeeded, $((Select-String '^status [^0]' $gcLog).Count) failed"
+          Select-String 'evicted|removed|still|failed|error' $gcLog | Select-Object -First 6 | ForEach-Object { $_.Line }
+          for ($i = 0; $i -lt $n; $i++) {
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
+            $want = "commas: $(203 + $i)"
+            if ("$out" -ne $want) { throw "after builds under collection, wt $i printed $out, not $want" }
+          }
+          if ($runs -lt 1) { throw 'cache gc never ran during the builds' }
+          if (Select-String '^status [^0]' $gcLog) { throw 'cache gc failed during the builds' }
           Remove-Item Env:ANDLANG_CACHE_DIR
           exit 0
