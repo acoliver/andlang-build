@@ -641,3 +641,126 @@ jobs:
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
+      - name: Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-raced"
+          function Put($path, $text) { [IO.File]::WriteAllText($path, $text) }
+          $failed = 0
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          # A cargo.exe ahead of the real one on PATH. When the file
+          # edit-during-build beside it names a source, it appends a line to
+          # that source once, on `cargo rustc`, after andlang-build hashed it
+          # and before Cargo reads it. It passes its own command line on, so
+          # arguments with spaces arrive as they were sent.
+          New-Item -ItemType Directory -Force wrap | Out-Null
+          Put "$pwd/wrap/real.txt" (Get-Command cargo).Source
+          Set-Content wrap/wrap.c @'
+          #include <windows.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <wchar.h>
+          static void beside(wchar_t *buf, const wchar_t *name) {
+              GetModuleFileNameW(NULL, buf, 32768);
+              wcscpy(wcsrchr(buf, L'\\') + 1, name);
+          }
+          static int read_text(const wchar_t *path, char *out, int n) {
+              FILE *f = _wfopen(path, L"rb");
+              if (!f) return 0;
+              int k = (int)fread(out, 1, n - 1, f);
+              fclose(f);
+              while (k > 0 && (out[k - 1] == '\n' || out[k - 1] == '\r')) k--;
+              out[k] = 0;
+              return 1;
+          }
+          int main(int argc, char **argv) {
+              static wchar_t p[32768], cmd[65536], real_w[4096];
+              static char real[4096], target[4096];
+              beside(p, L"real.txt");
+              if (!read_text(p, real, sizeof real)) return 99;
+              beside(p, L"edit-during-build");
+              if (argc > 1 && !strcmp(argv[1], "rustc") && read_text(p, target, sizeof target)) {
+                  _wremove(p);
+                  FILE *f = fopen(target, "ab");
+                  fputs("// edited while Cargo ran\n", f);
+                  fclose(f);
+              }
+              wchar_t *rest = GetCommandLineW();
+              if (*rest == L'"') { rest++; while (*rest && *rest != L'"') rest++; if (*rest) rest++; }
+              else { while (*rest && *rest != L' ' && *rest != L'\t') rest++; }
+              MultiByteToWideChar(CP_UTF8, 0, real, -1, real_w, 4096);
+              wcscpy(cmd, L"\"");
+              wcscat(cmd, real_w);
+              wcscat(cmd, L"\"");
+              wcscat(cmd, rest);
+              STARTUPINFOW si;
+              memset(&si, 0, sizeof si);
+              si.cb = sizeof si;
+              si.dwFlags = STARTF_USESTDHANDLES;
+              si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+              si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+              si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+              PROCESS_INFORMATION pi;
+              if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 98;
+              WaitForSingleObject(pi.hProcess, INFINITE);
+              DWORD code = 1;
+              GetExitCodeProcess(pi.hProcess, &code);
+              return (int)code;
+          }
+          '@
+          gcc -O1 wrap/wrap.c -o wrap/cargo.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the cargo wrapper did not build' }
+          $env:PATH = "$pwd/wrap;$env:PATH"
+          Copy-Item -Recurse tests/cargo/fixture/app 'raced app'
+          Push-Location 'raced app'
+          $lib = "$pwd/rust/glue/src/lib.rs"
+          $plain = Get-Content -Raw $lib
+          function Build($label) {
+            & $tool build 2> "$label.log"
+            $script:status = $LASTEXITCODE
+            $script:said = Get-Content -Raw "$label.log"
+            Write-Output "== $label`: status $status"
+            Get-Content "$label.log" | Select-String '^cargo |warning|changed while|error' | ForEach-Object { "   $($_.Line)" }
+          }
+          Build 'first'
+          Expect ($status -eq 0 -and (& $tool run 2>$null) -eq 'commas: 3') 'the fixture builds through the wrapper: commas: 3'
+          # rustc's warnings are shown, and shown again from the store.
+          $warning = 'function `glue_never_called` is never used'
+          Put $lib ($plain + "`nfn glue_never_called() {}`n")
+          Build 'warned'
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and $said.Contains($warning)) "a build that runs Cargo shows rustc's warning"
+          Build 'warned-again'
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +hit' -and $said.Contains($warning)) 'reusing that library shows the same warning'
+          Put $lib $plain
+          Build 'unwarned'
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +hit' -and !$said.Contains($warning)) 'the library without the warning is reused, and does not show it'
+          # A Rust source edited while Cargo runs.
+          Put $lib ($plain -replace 'const BONUS: usize = 0;', 'const BONUS: usize = 7;')
+          Put "$pwd/../wrap/edit-during-build" $lib
+          Build 'raced'
+          Expect ($status -eq 2 -and $said -match 'rust[/\\]glue[/\\]src[/\\]lib\.rs changed while Cargo was building `glue`') 'an edit while Cargo runs: refused, naming the file'
+          Expect (!(Test-Path ../wrap/edit-during-build) -and (Get-Content -Raw $lib).Contains('// edited while Cargo ran')) 'and the edit was made during that build'
+          Build 'settled'
+          $out = & $tool run 2> $null
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 10') "the next build is of the file as it now is: $out"
+          Put $lib $plain
+          Build 'plain'
+          # Cargo's working files are counted, and collected over the limit.
+          $before = [long](((& $tool cache status 2>&1 | Out-String) -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
+          Expect ($before -gt 1MB) "cache status counts Cargo's target directory: $before bytes"
+          $collected = (& $tool cache gc --max-bytes 1 --grace-seconds 0 2>&1 | Out-String)
+          $gc_status = $LASTEXITCODE
+          Write-Output $collected
+          $after = [long](((& $tool cache status 2>&1 | Out-String) -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
+          Expect ($gc_status -eq 0 -and $collected -match 'bytes of scratch' -and $after -eq 0) "collection over the limit removes it: $after bytes left"
+          Build 'after-gc'
+          $out = & $tool run 2> $null
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 3') "the next build makes the library again: $out"
+          Pop-Location
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
