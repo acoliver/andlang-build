@@ -350,7 +350,7 @@ jobs:
           whoami | Out-File '$pub\whoami.txt'
           & `$tool build 2> '$pub\inherited.err'
           `$LASTEXITCODE | Out-File '$pub\inherited.status'
-          `$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
+          `$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
           `$env:LOCALAPPDATA | Out-File '$pub\localappdata.txt'
           `$r = try { Set-Content '$mine\v1\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message }
           `$r | Out-File '$pub\write.txt'
@@ -379,7 +379,11 @@ jobs:
           # 2. It builds and runs with a store of its own.
           if ((Get-Content "$pub\own.status").Trim() -ne '0' -or (Get-Content "$pub\own.out") -ne '[from the other user]') { throw 'the second user could not build and run with its own store' }
           if (!(Select-String -SimpleMatch 'emit-c     built' "$pub\own.err")) { throw 'the second user''s build took results from somewhere other than its own empty store' }
-          # 3. Pointing it at the first user's store is refused.
-          if ((Get-Content "$pub\theirs.status").Trim() -ne '2' -or !(Select-String -SimpleMatch 'use a private cache below' "$pub\theirs.err")) { throw 'the second user was allowed the first user''s store' }
+          # 3. Pointing it at the first user's store fails, and changes
+          #    nothing there. It fails creating the store's directory,
+          #    since this user cannot read it, before the location check.
+          if ((Get-Content "$pub\theirs.status").Trim() -ne '2') { throw 'the second user was allowed the first user''s store' }
+          $after = (Get-ChildItem -Recurse -File $mine | Measure-Object).Count
+          if ($after -ne $before) { throw "the first user's store went from $before to $after files" }
           Write-Output "the second user's store is in $local, and the first user's was neither written nor used"
           exit 0
