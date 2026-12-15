@@ -924,6 +924,45 @@ fn untracked_file(dep_info: str, dir: str, recheck: Inputs?, generated: str) -> 
     Ok(None)
 }
 
+/// How a tool may spell the directory `path`, which andlang-build holds
+/// with forward slashes. On Windows Cargo hands out paths with
+/// backslashes: `CARGO_MANIFEST_DIR` is `D:\a\app\rust\glue` where
+/// andlang-build has `D:/a/app/rust/glue`.
+@cfg(target_os = "windows")
+pub fn spellings(path: str) -> List[String] {
+    var forms = List[String].new()
+    forms.push(path.to_string())
+    var back = String.new()
+    for ch in path.chars() {
+        back.push(if ch == '/' { '\\' } else { ch })
+    }
+    if back.as_str() != path {
+        forms.push(take back)
+    }
+    forms
+}
+
+@cfg(not(target_os = "windows"))
+pub fn spellings(path: str) -> List[String] {
+    var forms = List[String].new()
+    forms.push(path.to_string())
+    forms
+}
+
+/// Whether any of `forms` occurs in `hay`.
+fn contains_any(hay: [u8], forms: [String]) -> bool {
+    for f in forms {
+        var needle = List[u8].new()
+        for b in f.as_str().bytes() {
+            needle.push(b)
+        }
+        if contains_bytes(hay, needle[..]) {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether `needle` occurs in `hay`.
 fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
     if needle.is_empty() {
@@ -1246,25 +1285,24 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
             Ok(b) => b,
             Err(e) => return Err(fail("cannot read Cargo's library: {e}")),
         }
-        var needle = List[u8].new()
-        for b in plan.needle.bytes() {
-            needle.push(b)
-        }
         if reviewed {
-            var scratch = List[u8].new()
-            for b in build_root.as_str().bytes() {
-                scratch.push(b)
-            }
-            if contains_bytes(built[..], scratch[..]) {
+            if contains_any(built[..], spellings(build_root.as_str())[..]) {
                 reasons.push("the library records its temporary build directory".to_string())
             }
             for lib in m.native_libs {
-                if lib.as_str().contains(build_root.as_str()) || lib.as_str().contains(dir) {
-                    return Err(usage("Cargo reported a checkout-specific or temporary link argument: {lib}"))
+                for form in spellings(build_root.as_str()) {
+                    if lib.as_str().contains(form.as_str()) {
+                        return Err(usage("Cargo reported a checkout-specific or temporary link argument: {lib}"))
+                    }
+                }
+                for form in spellings(dir) {
+                    if lib.as_str().contains(form.as_str()) {
+                        return Err(usage("Cargo reported a checkout-specific or temporary link argument: {lib}"))
+                    }
                 }
             }
         }
-        if contains_bytes(built[..], needle[..]) {
+        if contains_any(built[..], spellings(plan.needle.as_str())[..]) {
             reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
         }
     }
