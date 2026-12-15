@@ -3619,6 +3619,18 @@ fn cargo_command(args: [String]) -> i32 {
         if ca.lib {
             cmd = cmd.arg("--lib")
         }
+        // The crates' build scripts run `andlang cargo-shim`. Name this
+        // program, as verification does, unless ANDLANG is set already:
+        // `andlang` need not be on PATH when the driver was started by path.
+        if env.get("ANDLANG") is None {
+            match current_exe() {
+                Ok(exe) => { cmd = cmd.env("ANDLANG", exe.as_str()) },
+                Err(e) => {
+                    eprintln("andlang-build: cannot find this program's own path: {e}")
+                    return 2
+                },
+            }
+        }
         const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
         match ran {
             Ok(e) => if !e.success() {
