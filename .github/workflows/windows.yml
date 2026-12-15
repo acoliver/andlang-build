@@ -162,7 +162,20 @@ jobs:
           Copy-Item -Recurse tests/cargo/export-structs/geom 'managed/geom'
           Set-Content 'managed/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
           Set-Content 'managed/app/andlang-managed.toml' 'libraries = ["../geom"]'
-          Set-Content 'managed/app/src/main.rs' 'fn main() { println!("area {}", geom::area(geom::make(2.0, 3.0))); }'
+          # `app wait STARTED GO` writes STARTED, waits for GO, and only then
+          # calls the library, as in tests/cargo section 16.
+          Set-Content 'managed/app/src/main.rs' @'
+          fn main() {
+              let args: Vec<String> = std::env::args().collect();
+              if args.len() > 3 && args[1] == "wait" {
+                  std::fs::write(&args[2], "").unwrap();
+                  while !std::path::Path::new(&args[3]).exists() {
+                      std::thread::sleep(std::time::Duration::from_millis(20));
+                  }
+              }
+              println!("area {}", geom::area(geom::make(2.0, 3.0)));
+          }
+          '@
           # The logs go beside the app: managed mode hashes every file of a
           # local Rust package, so a log inside it would be a changed input.
           Push-Location 'managed/app'
@@ -178,6 +191,21 @@ jobs:
           Run-Managed 'again' 'area 6' @('provider   geom: hit', 'cargo      skipped')
           (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h$', '    r.w * r.h + 100.0' | Set-Content ../geom/src/lib.and
           Run-Managed 'edited' 'area 106' @('provider   geom: built', 'cargo      skipped')
+          # A program still running holds its DLL, which Windows will not let
+          # anyone replace or delete. Publishing the next one must neither
+          # fail nor change what the running program calls.
+          $started = "$pwd/../started"; $go = "$pwd/../go"
+          $held = Start-Process -FilePath $tool -ArgumentList 'cargo', 'run', '--', 'wait', $started, $go -NoNewWindow -PassThru -RedirectStandardOutput ../held.out -RedirectStandardError ../held.log
+          for ($i = 0; !(Test-Path $started) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
+          if (!(Test-Path $started)) { Get-Content ../held.log; throw 'the held program did not start' }
+          (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h \+ 100.0$', '    r.w * r.h + 200.0' | Set-Content ../geom/src/lib.and
+          Run-Managed 'while-held' 'area 206' @('provider   geom: built', 'cargo      skipped')
+          New-Item -ItemType File $go | Out-Null
+          $held.WaitForExit()
+          Get-Content ../held.log
+          $heldOut = Get-Content ../held.out
+          if ($held.ExitCode -ne 0) { throw "the held program exited with $($held.ExitCode)" }
+          if ("$heldOut" -ne 'area 106') { throw "the held program printed $heldOut; it should keep the library it started with" }
           Get-ChildItem target/andl/managed/providers | Select-Object Name, Length
           Pop-Location
           exit 0
