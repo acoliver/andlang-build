@@ -1043,12 +1043,15 @@ jobs:
           # zlib.crc32(b"a,b,,c") in Python.
           Expect ($status -eq 0 -and $out -eq 'commas: 3, crc 1000956953') "the program calls zlib from crates.io, built with glue as one library ($out)"
           $pins1 = if (Test-Path $pins) { Get-Content -Raw $pins } else { '' }
+          Push-Location $reg; & $tool run; Write-Output "DEBUG run exit $LASTEXITCODE"; Pop-Location
+          Write-Output 'DEBUG ---- andlang.cargo.lock'; Get-Content $pins | ForEach-Object { "DEBUG $_" }
           Expect ($said -match 'lock +wrote .*andlang\.cargo\.lock' -and $pins1.Contains("`nname = `"libz-sys`"`n") -and $pins1.Contains("`nname = `"memchr`"`n")) 'andlang.cargo.lock is written, pinning libz-sys and memchr'
           Expect ((Get-Content -Raw "$reg/andlang.lock").Contains('"zlib" = { package = "libz-sys", version = "1", features = ["static"] }')) 'andlang.lock records the registry dependency'
           Push-Location $reg; $tree = (& $tool tree 2>&1 | Out-String); Pop-Location
           Expect ($tree.Contains('zlib (crates.io libz-sys 1) [cargo]')) 'tree shows it'
           Build $reg 'r2' @()
           Expect ($status -eq 0 -and (Get-Content -Raw $pins) -eq $pins1 -and !$said.Contains('andlang.cargo.lock')) 'the next build keeps andlang.cargo.lock as it is'
+          Get-Content "$reg/r2.log" | ForEach-Object { "DEBUG r2 $_" }
           Put $pins ($pins1 + "`n[[package]]`nname = `"unused-crate`"`nversion = `"1.0.0`"`nsource = `"registry+https://github.com/rust-lang/crates.io-index`"`nchecksum = `"0000000000000000000000000000000000000000000000000000000000000000`"`n")
           Build $reg 'stale' @('--locked')
           Expect ($status -eq 2 -and $said.Contains('does not match what Cargo resolves for glue, zlib, and --locked forbids updating it')) 'an andlang.cargo.lock Cargo would change: --locked refuses'
