@@ -96,13 +96,13 @@ on Windows:
 | The dependency ledger, and a keyed C environment | 11f, `CPATH`, `rustup default` | 9 | Cargo's and rustup's homes were looked for under `HOME`, which Windows does not set (`cargo.md`) |
 | Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected | 7b, 10, 13 | 10 | nothing |
 | Two Rust packages in one program, and a reviewed proc macro | 11c without the store copies, 17, 18 | 16 | a reviewed result was never reused, because the library held its temporary build directory (`cargo.md`) |
+| A parent's jobserver, a named semaphore | 11e, and `tests/cli` 10 | 5 | every build under Cargo or `make -j` failed, because the semaphore form of the jobserver was not read (`store.md`) |
 
 Section 10 needs a `cargo` that edits a source while Cargo runs. On
 Windows it is a small C program, built in the step, which passes its own
 command line on to the real `cargo` so arguments with spaces arrive
-unchanged. Not run on Windows yet: 11b, 11d and 11e, which need
-`tests/cargo`'s `rustc` wrapper, and 14, the twenty checkouts, which the
-eight-checkout step stands in for.
+unchanged. Not run on Windows yet: 11b and 11d, and 14, the twenty
+checkouts, which the eight-checkout step stands in for.
 
 ## Unsupported, and published as such
 

@@ -284,7 +284,11 @@ tokens from the parent's jobserver (`pkgs/build/src/jobserver.and`), so
 its compiles count against the parent's N as well as the store's slots.
 It reads `CARGO_MAKEFLAGS`, then `MAKEFLAGS`, and understands
 `--jobserver-auth=R,W`, the older `--jobserver-fds=R,W`, and
-`--jobserver-auth=fifo:PATH`.
+`--jobserver-auth=fifo:PATH`. On Windows the jobserver is a named
+semaphore, `--jobserver-auth=NAME`, and a token is a unit of its count.
+Cargo names one `__rust_jobserver_semaphore_N` for a build script, in both
+spellings. Until this was read, every build under Cargo or `make -j` on
+Windows failed with status 2 (`cannot read the jobserver`).
 
 - **Tokens:** the first compile running needs no token. Each further one
   holds a token, and returns it, byte for byte, when the compile ends.
@@ -315,6 +319,16 @@ It reads `CARGO_MAKEFLAGS`, then `MAKEFLAGS`, and understands
 
 The `-j2` check fails, by timing out, without the loan. The named-pipe
 check fails with a buffered read, which took both tokens and reported one.
+
+The Windows job checks the semaphore, with a program of 11 C units and
+how many compiles the trace shows running at once:
+
+| Case | Result |
+|---|---|
+| A semaphore with two units, two builds in a row | 3 at once both times, and both units free after |
+| A semaphore with none | 1 at a time, no deadlock, none free after |
+| A semaphore that cannot be opened | 1 at a time, with a note |
+| `andlang build` in a Cargo build script | built, under Cargo's own semaphore |
 
 ### Memory
 
