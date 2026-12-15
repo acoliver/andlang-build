@@ -138,5 +138,18 @@ jobs:
           if ($status -ne 0) { throw "cargo run failed with status $status" }
           if ("$out" -ne 'add 5 upper Q capitals 1') { throw "bad output: $out" }
           Pop-Location
+          # An edit to the Andlang library reaches the Rust program.
+          (Get-Content 'export lib/src/lib.and') -replace '    a.wrapping_add\(b\)$', '    a.wrapping_add(b).wrapping_add(100)' | Set-Content 'export lib/src/lib.and'
+          & $tool package --for cargo --no-verify 'export lib' 2> repackage.log
+          $status = $LASTEXITCODE
+          Get-Content repackage.log
+          if ($status -ne 0) { throw "repackage failed with status $status" }
+          Push-Location 'export use'
+          cargo run -q 2> rerun.log | Tee-Object -Variable out
+          $status = $LASTEXITCODE
+          Get-Content rerun.log
+          if ($status -ne 0) { throw "cargo run failed with status $status" }
+          if ("$out" -ne 'add 105 upper Q capitals 1') { throw "the edit did not reach the program: $out" }
+          Pop-Location
           exit 0
 
