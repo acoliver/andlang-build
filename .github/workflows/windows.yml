@@ -859,7 +859,13 @@ jobs:
           Write-Output '---- r1.log'; Get-Content "$rv/r1.log"
           Write-Output '---- r2.log'; Get-Content "$rv/r2.log"
           Push-Location $rv; Write-Output '---- explain'; & $tool explain 2>&1; Pop-Location
-          Write-Output '---- memo and actions'; Get-ChildItem -Recurse "$env:ANDLANG_CACHE_DIR/v1/actions" | Select-Object -First 40 | ForEach-Object { $_.FullName.Substring($env:ANDLANG_CACHE_DIR.Length) }
+          Write-Output '---- where the build directory appears in the library'
+          Get-ChildItem -Recurse -File "$env:ANDLANG_CACHE_DIR/v1/blobs" | Where-Object { $_.Length -gt 10MB } | ForEach-Object {
+            Write-Output "blob $($_.Name) $($_.Length)"
+            strings -a $_.FullName | Select-String 'andlang-two-macro' | ForEach-Object { $_.Line } | Sort-Object -Unique | Select-Object -First 12
+            $members = ar t $_.FullName | Select-Object -First 8
+            Write-Output "members: $($members -join ' ')"
+          }
           Put "$rv/rust/bonus.txt" "25`n"
           Build $rv 'r3'
           Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and $out -eq 'total: 28') 'a changed named input expands the macro again'
