@@ -321,3 +321,27 @@ jobs:
           Remove-Item Env:RUSTUP_TOOLCHAIN
           Pop-Location
           exit 0
+      - name: Probe, a second user
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $pw = 'Andl-' + [guid]::NewGuid().ToString('N').Substring(0, 16) + '!'
+          net user andlother $pw /add | Out-Null
+          Write-Output "net user status $LASTEXITCODE"
+          $cred = New-Object System.Management.Automation.PSCredential('andlother', (ConvertTo-SecureString $pw -AsPlainText -Force))
+          $out = 'C:\Users\Public\andl-probe'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          icacls $out /grant 'andlother:(OI)(CI)M' | Out-Null
+          $mine = "$env:LOCALAPPDATA\andlang"
+          Set-Content "$out\probe.ps1" @"
+          whoami | Out-File $out\whoami.txt
+          `$env:LOCALAPPDATA | Out-File $out\localappdata.txt
+          try { Set-Content '$mine\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message } | Out-File $out\write.txt
+          try { Get-ChildItem '$mine' -ErrorAction Stop | Out-Null; 'listed' } catch { 'refused: ' + `$_.Exception.Message } | Out-File $out\list.txt
+          "@
+          try {
+            $p = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "$out\probe.ps1" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $out
+            Write-Output "Start-Process exit $($p.ExitCode)"
+          } catch { Write-Output "Start-Process failed: $($_.Exception.Message)" }
+          Get-ChildItem $out | ForEach-Object { Write-Output "== $($_.Name)"; Get-Content $_.FullName }
+          exit 0
