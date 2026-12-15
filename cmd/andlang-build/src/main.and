@@ -29,7 +29,7 @@ import store.{Store, Output, Manifest}
 import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
 import build.graph.{load}
-import build.toolchain.{detect, tool_digest}
+import build.toolchain.{detect, tool_digest, find_on_path}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
@@ -40,7 +40,7 @@ import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env, load_average, Error}
 import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
-import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, find_on_path, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
+import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}

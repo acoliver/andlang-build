@@ -48,7 +48,8 @@ pub const CC_KEYED: [str; 11] = [
     "SOURCE_DATE_EPOCH", "CCC_OVERRIDE_OPTIONS",
 ]
 
-/// The first file named `program` in the directories of PATH.
+/// The first file named `program` in the directories of PATH that can be
+/// run: on Windows, `program.exe`; elsewhere, a file with an execute bit.
 pub fn find_on_path(program: str) -> String? {
     const p = env.get("PATH")?
     const windows = env.target_os().as_str() == "windows"
@@ -57,7 +58,7 @@ pub fn find_on_path(program: str) -> String? {
             continue
         }
         const candidate = if windows && !program.ends_with(".exe") { "{d}/{program}.exe" } else { "{d}/{program}" }
-        if metadata(candidate.as_str()) is Ok(m) && m.is_file() {
+        if metadata(candidate.as_str()) is Ok(m) && m.is_file() && (windows || (m.permissions & 0o111) != 0) {
             return Some(candidate)
         }
     }

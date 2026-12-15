@@ -32,24 +32,6 @@ pub struct Finding {
     pub fix_end: u64
 }
 
-/// `name` on PATH, if there is an executable file of that name there.
-pub fn find_on_path(name: str) -> String? {
-    const path = match env.get("PATH") {
-        Some(p) => p,
-        None => return None,
-    }
-    for dir in path.as_str().split(":") {
-        if dir.is_empty() {
-            continue
-        }
-        const candidate = "{dir}/{name}"
-        if metadata(candidate.as_str()) is Ok(m) && m.is_file() && (m.permissions & 0o111) != 0 {
-            return Some(candidate)
-        }
-    }
-    None
-}
-
 fn number_at(s: str, from: usize) -> u64? {
     var at = from
     var n: u64 = 0
