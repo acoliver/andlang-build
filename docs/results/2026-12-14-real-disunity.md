@@ -182,7 +182,7 @@ is just under the 1.80 GB the arm's directories hold afterwards.
 
 The same smoke run on CI's Ubuntu runner, in this change's
 [workloads job](https://github.com/acoliver/andlang-build/actions/runs/49461981843),
-at load average 2.2 or less:
+on an AMD EPYC 7763 with 4 cores, at load average 2.2 or less:
 
 | Arm | Cold | Provider edit | Caller edit |
 |---|---:|---:|---:|
