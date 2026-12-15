@@ -127,6 +127,26 @@ access rules. On GitHub's runner on 15 December 2026, those were
 `NT AUTHORITY\SYSTEM`, `BUILTIN\Administrators` and the runner's user,
 each with full control, and no one else.
 
+A second step runs as another local account, made for the job:
+
+- its write into the first user's store is denied by Windows;
+- with its own `LOCALAPPDATA`, it builds and runs with a store of its own,
+  starting empty;
+- pointed at the first user's store, by `ANDLANG_CACHE_DIR` or by an
+  inherited `LOCALAPPDATA`, its build fails with status 2, and the first
+  user's store has the same files afterwards.
+
+The account's profile is not loaded in that session, so it has no
+AppData. The step gives it a directory with the access rules one has:
+inheritance off, full control for it, SYSTEM and Administrators.
+`Start-Process -Credential` also passes the starting process's
+environment along, `LOCALAPPDATA` and `TEMP` included, which is why the
+inherited case exists. In that case the failure reads `create
+C:\Users\runneradmin\AppData\Local/andlang: File exists (os error 17)`.
+The runtime's recursive `mkdir` reports EEXIST when it cannot read
+attributes of a directory that exists, rather than the access error.
+That is reported to the compiler.
+
 On Unix the driver makes these checks.
 
 | Checked | Refused when |
