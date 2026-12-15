@@ -358,6 +358,9 @@ jobs:
           & `$tool build 2> '$pub\inherited.err'
           `$LASTEXITCODE | Out-File '$pub\inherited.status'
           `$env:LOCALAPPDATA = '$theirlocal'
+          New-Item -ItemType Directory -Force -Path '$theirlocal\Temp' | Out-Null
+          `$env:TEMP = '$theirlocal\Temp'
+          `$env:TMP = '$theirlocal\Temp'
           `$env:LOCALAPPDATA | Out-File '$pub\localappdata.txt'
           `$r = try { Set-Content '$mine\v1\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message }
           `$r | Out-File '$pub\write.txt'
