@@ -78,6 +78,15 @@ refused, and prints the default store's access rules. A second local
 account builds with a store of its own, cannot write into the first
 user's, and fails without changing it when pointed at it (`store.md`).
 
+Eight checkouts with a Rust dependency then build at once against one
+store: the same sources (Cargo builds once, and the others wait), eight at
+once into each of ten new stores, eight different Rust edits, a repeat (all
+hits), and eight more edits while `cache gc` evicts to 20 MB in a loop.
+Every build must succeed and print its own result. This found two races
+that only Windows has, both from replacing files by rename (`store.md`):
+memos written by several builds at once, and results opened just as they
+were published.
+
 ## Unsupported, and published as such
 
 - **Another target.** `build --target` is refused as an unknown option.

@@ -54,11 +54,24 @@ A result is a JSON manifest:
 {"schema":1,"outputs":[{"name":"main.o","digest":"…","size":1234}],"stdout":"<digest>","created_ns":…}
 ```
 
-It is written to `actions/<aa>/<key>` with `write_atomic` only after every
-blob it names exists. A reader that finds a manifest therefore finds all of
-its blobs, unless eviction or the OS removed them since; the reader checks,
-and treats a missing blob as a miss (the cache directory can be purged by the
-OS on macOS).
+It is written to `actions/<aa>/<key>` only after every blob it names
+exists. A reader that finds a manifest therefore finds all of its blobs,
+unless eviction or the OS removed them since; the reader checks, and treats
+a missing blob as a miss (the cache directory can be purged by the OS on
+macOS).
+
+A manifest is written complete to staging and then hard-linked to its name
+(`create_atomic_str`), never renamed there. It used to be renamed. On
+Windows a file just renamed into place cannot be opened for a moment, while
+the rename still holds it: a build looking the result up then failed with
+access denied. A probe on the Windows runner opened 5000 files as soon as
+each was published. Renamed ones were refused 12169 times before opening;
+hard-linked ones never. A link also never replaces a file, so a manifest
+already there is one the build found damaged, under the producer lock, and
+it is removed first. Memos under `memo/` are published the same way: builds
+race to write the same one outside any lock, and one already there with
+the same text was written by another build. Renaming over one another build
+had open failed on Windows too.
 
 ## One producer per action
 
@@ -208,7 +221,11 @@ The disk-full suite now mounts its image with `-owners on`.
   evict down to once over the cap (so a store at its limit is not collected
   on every build), a free-space reserve for the filesystem, and a grace
   period.
-- **What goes.** Damaged results always. Then results by least recent use
+- **What goes.** Damaged results always: ones whose text is not a
+  result. A result collection cannot read is not known to be damaged, and
+  stops collection with an error rather than being removed. Removing one
+  as damaged, as collection did, could remove a good result another build
+  was reading. Then results by least recent use
   until enough bytes are freed, with each blob removed once no remaining
   result names it. A result whose every blob is also linked elsewhere is
   skipped, because evicting it frees nothing: a worktree's view links it,
