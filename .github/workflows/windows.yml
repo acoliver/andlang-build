@@ -582,3 +582,50 @@ jobs:
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
+      - name: The dependency ledger, and a keyed C environment
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-ledger"
+          Copy-Item -Recurse tests/cargo/fixture/app 'ledger app'
+          Push-Location 'ledger app'
+          function Put($path, $text) { [IO.File]::WriteAllText("$pwd/$path", $text) }
+          $failed = 0
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          & $tool build 2> first.log
+          Expect ($LASTEXITCODE -eq 0) 'the fixture builds'
+          # The ledger: what was compiled and where it came from.
+          $ledger = (& $tool ledger 2>&1 | Out-String)
+          Write-Output $ledger
+          Expect ($ledger -match 'compiled, local: glue 0\.1\.0' -and $ledger -match 'compiled, from a registry: memchr ') 'the ledger lists glue as local and memchr from a registry'
+          Expect ($ledger -match "in Cargo's home for these registry crates") "and counts what Cargo's home holds for them"
+          $json = (& $tool ledger --json 2>$null | Out-String) | ConvertFrom-Json
+          Expect ($json.rust.crates.Count -ge 2 -and $json.link.program_bytes -gt 0 -and $null -eq $json.failed) "--json: $($json.rust.crates.Count) crates, a $($json.link.program_bytes)-byte program, no failure"
+          # A failed build replaces the trace.
+          $main = Get-Content -Raw src/main.and
+          Put src/main.and ($main + "fn broken( {`n")
+          & $tool build 2> broken.log
+          $status = $LASTEXITCODE
+          $after = (& $tool ledger 2>&1 | Out-String)
+          Expect ($status -eq 1 -and $after -match 'the last build failed, with status 1: src[/\\]main\.and:') "after a failed build the ledger names the failure ($($after.Trim()))"
+          Put src/main.and $main
+          # CPATH changes what gcc compiles, so it is part of the key and
+          # explained; unset again, the earlier results are hits.
+          New-Item -ItemType Directory -Force headers | Out-Null
+          $env:CPATH = "$pwd/headers"
+          & $tool build 2> cpath.log
+          $status = $LASTEXITCODE
+          $why = (& $tool explain 2>&1 | Out-String)
+          Get-Content cpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
+          Expect ($status -eq 0 -and (Select-String '^cc-compile +built' cpath.log) -and $why -match 'env CPATH: added') 'CPATH set: the C units compile again, explained as env CPATH: added'
+          Remove-Item Env:CPATH
+          & $tool build 2> nocpath.log
+          Get-Content nocpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
+          Expect ($LASTEXITCODE -eq 0 -and (Select-String '^cc-compile +hit' nocpath.log) -and (Select-String '^link +hit' nocpath.log)) 'unset again: the C units and the link are hits'
+          Pop-Location
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
