@@ -180,6 +180,20 @@ These are one run each and say nothing
 about spread, but the four arms' cold totals agree within 6 MB, and each
 is just under the 1.80 GB the arm's directories hold afterwards.
 
+The same smoke run on CI's Ubuntu runner, in this change's
+[workloads job](https://github.com/acoliver/andlang-build/actions/runs/49461981843),
+at load average 2.2 or less:
+
+| Arm | Cold | Provider edit | Caller edit |
+|---|---:|---:|---:|
+| rust | 1919.20 MB | 787.48 MB | 608.09 MB |
+| rust-shared | 1931.42 MB | 8.25 MB | 607.82 MB |
+| andlang-static | 1923.84 MB | 792.09 MB | 608.02 MB |
+| andlang-managed | 1927.67 MB | 0.09 MB | 611.09 MB |
+
+The pattern is the macOS one. A provider edit writes under 0.1 MB in
+managed mode, and about 790 MB in `rust` and `andlang-static`.
+
 ## Not measured here
 - **Linux and Windows** representative runs. CI runs the smoke level on
   macOS and Ubuntu.
