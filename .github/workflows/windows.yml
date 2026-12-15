@@ -339,6 +339,13 @@ jobs:
           Copy-Item -Recurse 'args app' "$pub\app"
           Remove-Item -Recurse -Force "$pub\app\target" -ErrorAction SilentlyContinue
           icacls $pub /grant 'andlother:(OI)(CI)M' | Out-Null
+          # The account's profile is not loaded in this session, so it has
+          # no AppData. It gets a directory with the rules one has: no
+          # inheritance; full control for it, SYSTEM and Administrators.
+          $theirlocal = 'C:\andl-other-local'
+          New-Item -ItemType Directory -Force -Path $theirlocal | Out-Null
+          icacls $theirlocal /inheritance:r /grant:r 'andlother:(OI)(CI)F' 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
           $mine = "$env:LOCALAPPDATA\andlang"
           if (!(Test-Path "$mine\v1")) { throw "the first user has no store at $mine" }
           $before = (Get-ChildItem -Recurse -File $mine | Measure-Object).Count
@@ -350,7 +357,7 @@ jobs:
           whoami | Out-File '$pub\whoami.txt'
           & `$tool build 2> '$pub\inherited.err'
           `$LASTEXITCODE | Out-File '$pub\inherited.status'
-          `$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
+          `$env:LOCALAPPDATA = '$theirlocal'
           `$env:LOCALAPPDATA | Out-File '$pub\localappdata.txt'
           `$r = try { Set-Content '$mine\v1\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message }
           `$r | Out-File '$pub\write.txt'
@@ -365,7 +372,7 @@ jobs:
           foreach ($f in @('whoami.txt', 'inherited.err', 'inherited.status', 'localappdata.txt', 'write.txt', 'own.out', 'own.err', 'own.status', 'theirs.err', 'theirs.status')) {
             Write-Output "== $f"; Get-Content "$pub\$f" -ErrorAction SilentlyContinue
           }
-          $local = (Get-Content "$pub\localappdata.txt").Trim()
+          $local = "$(Get-Content "$pub\localappdata.txt")".Trim()
           if ((Get-Content "$pub\whoami.txt") -notmatch 'andlother') { throw 'the script did not run as the second user' }
           if ($local -eq $env:LOCALAPPDATA) { throw 'the second user has the same LOCALAPPDATA' }
           # 0. With the first user's LOCALAPPDATA inherited, it fails, and
