@@ -397,3 +397,70 @@ jobs:
           if ($after -ne $before) { throw "the first user's store went from $before to $after files" }
           Write-Output "the second user's store is in $local, and the first user's was neither written nor used"
           exit 0
+      - name: Eight checkouts with a Rust dependency, built at once against one store
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          # A store of its own, so nothing comes from the earlier steps.
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-many"
+          $n = 8
+          $dirs = @()
+          for ($i = 0; $i -lt $n; $i++) {
+            $d = "$pwd/many/wt $i"
+            Copy-Item -Recurse tests/cargo/fixture/app $d
+            $dirs += $d
+          }
+          function Together($label) {
+            $procs = @()
+            for ($i = 0; $i -lt $n; $i++) {
+              $p = Start-Process $tool -ArgumentList 'build' -WorkingDirectory $dirs[$i] -RedirectStandardError "$($dirs[$i])/$label.log" -RedirectStandardOutput "$($dirs[$i])/$label.out" -NoNewWindow -PassThru
+              $null = $p.Handle
+              $procs += $p
+            }
+            $procs | Wait-Process
+            $bad = @()
+            for ($i = 0; $i -lt $n; $i++) {
+              if ($procs[$i].ExitCode -ne 0) { $bad += "wt $i exited $($procs[$i].ExitCode)"; Get-Content "$($dirs[$i])/$label.log" }
+            }
+            if ($bad) { throw "$label`: $($bad -join ', ')" }
+          }
+          function Outcomes($label) {
+            $o = @{}
+            foreach ($d in $dirs) {
+              $line = Select-String '^cargo +(\w+)' "$d/$label.log" | Select-Object -First 1
+              $k = if ($line) { $line.Matches[0].Groups[1].Value } else { 'none' }
+              $o[$k] = 1 + [int]$o[$k]
+            }
+            ($o.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) $($_.Value)" }) -join ', '
+          }
+          # 1. The same sources, eight at once.
+          Together 'same'
+          $same = Outcomes 'same'
+          Write-Output "the same sources, eight at once: cargo $same"
+          for ($i = 0; $i -lt $n; $i++) {
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
+            if ("$out" -ne 'commas: 3') { throw "wt $i printed: $out" }
+          }
+          if ($same -notmatch '(^|, )built 1(,|$)') { throw "Cargo did not build the library exactly once: $same" }
+          # 2. Each changes the Rust library differently, eight at once.
+          for ($i = 0; $i -lt $n; $i++) {
+            $lib = "$($dirs[$i])/rust/glue/src/lib.rs"
+            (Get-Content $lib) -replace 'const BONUS: usize = 0;', "const BONUS: usize = $(10 * ($i + 1));" | Set-Content $lib
+          }
+          Together 'differ'
+          $differ = Outcomes 'differ'
+          Write-Output "eight different Rust edits, at once: cargo $differ"
+          for ($i = 0; $i -lt $n; $i++) {
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
+            $want = "commas: $(3 + 10 * ($i + 1))"
+            if ("$out" -ne $want) { throw "wt $i printed $out, not $want" }
+          }
+          if ($differ -ne "built $n") { throw "each different edit should build once: $differ" }
+          # 3. The same again: every checkout is answered by the store.
+          Together 'again'
+          $again = Outcomes 'again'
+          Write-Output "the same eight again: cargo $again"
+          if ($again -ne "hit $n") { throw "a repeat should be all hits: $again" }
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          exit 0
