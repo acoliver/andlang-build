@@ -322,3 +322,46 @@ jobs:
           if (Test-Path probe.exe) { ./probe.exe; Write-Output "probe status $LASTEXITCODE" }
           Pop-Location
           exit 0
+      - name: Probe, two Andlang libraries in one MSVC Rust program
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $compiler = "$pwd/moved tools dir/lib/andlang/compiler.exe"
+          $env:ANDLANG_STD_DIR = "$pwd/moved tools dir/lib/andlang/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/moved tools dir/lib/andlang/runtime"
+          Push-Location msvc-probe
+          & $compiler emit-c --lib --error-format=short ../tests/cargo/export-structs/geom/src/lib.and -o geom.c
+          Write-Output "emit-c geom status $LASTEXITCODE"
+          clang --target=x86_64-pc-windows-msvc -std=c11 -O1 -fno-strict-aliasing -fwrapv -ffp-contract=off -w -c geom.c -o geom.obj
+          llvm-nm --defined-only --extern-only geom.obj | Select-String 'geom_' | ForEach-Object { $_.Line }
+          llvm-lib /out:geom.lib geom.obj
+          Set-Content two.rs @'
+          #[repr(C)] #[derive(Clone, Copy)] struct Rect { w: f64, h: f64 }
+          #[link(name = "calc", kind = "static")]
+          extern "C" { fn calc_add(a: i32, b: i32) -> i32; }
+          #[link(name = "geom", kind = "static")]
+          extern "C" { fn geom_area(r: Rect) -> f64; }
+          fn main() {
+              unsafe { println!("add {} area {}", calc_add(2, 3), geom_area(Rect { w: 2.0, h: 3.0 })); }
+          }
+          '@
+          Write-Output '== both, as they are'
+          rustc +stable-x86_64-pc-windows-msvc two.rs -L . -o two.exe 2>&1 | Select-String 'LNK|error' | Select-Object -First 8 | ForEach-Object { $_.Line }
+          Write-Output "rustc status $LASTEXITCODE"
+          if (Test-Path two.exe) { ./two.exe; Remove-Item two.exe }
+          Write-Output '== each with only its exports global'
+          foreach ($l in @('calc', 'geom')) {
+            $keep = llvm-nm --defined-only --extern-only "$l.obj" | ForEach-Object { ($_ -split ' ')[-1] } | Where-Object { $_ -like "$($l)_*" }
+            Write-Output "$l keeps: $($keep -join ' ')"
+            $args = @($keep | ForEach-Object { "--keep-global-symbol=$_" })
+            llvm-objcopy @args "$l.obj" "$l.local.obj"
+            Write-Output "llvm-objcopy $l status $LASTEXITCODE"
+            Remove-Item "$l.lib"
+            llvm-lib "/out:$l.lib" "$l.local.obj"
+            Write-Output "$l global symbols now: $((llvm-nm --defined-only --extern-only "$l.lib" | Select-String ' [TDBR] ').Count)"
+          }
+          rustc +stable-x86_64-pc-windows-msvc two.rs -L . -o two.exe 2>&1 | Select-String 'LNK|error' | Select-Object -First 8 | ForEach-Object { $_.Line }
+          Write-Output "rustc status $LASTEXITCODE"
+          if (Test-Path two.exe) { ./two.exe; Write-Output "two status $LASTEXITCODE" }
+          Pop-Location
+          exit 0
