@@ -325,8 +325,9 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          # Another local account. Its process gets its own profile and
-          # environment, so the build below uses its own LOCALAPPDATA.
+          # Another local account. Start-Process -Credential passes this
+          # process's environment along, LOCALAPPDATA included, so the
+          # script first builds with that, then with its own.
           $pw = 'Andl-' + [guid]::NewGuid().ToString('N').Substring(0, 16) + '!'
           net user andlother $pw /add /y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "could not create the second user ($LASTEXITCODE)" }
@@ -340,12 +341,16 @@ jobs:
           icacls $pub /grant 'andlother:(OI)(CI)M' | Out-Null
           $mine = "$env:LOCALAPPDATA\andlang"
           if (!(Test-Path "$mine\v1")) { throw "the first user has no store at $mine" }
+          $before = (Get-ChildItem -Recurse -File $mine | Measure-Object).Count
           Set-Content "$pub\as-other.ps1" @"
           `$env:PATH = '$env:PATH'
           `$env:CC = '$env:CC'
           `$tool = '$pub\tools\bin\andlang.exe'
           Set-Location '$pub\app'
           whoami | Out-File '$pub\whoami.txt'
+          & `$tool build 2> '$pub\inherited.err'
+          `$LASTEXITCODE | Out-File '$pub\inherited.status'
+          `$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
           `$env:LOCALAPPDATA | Out-File '$pub\localappdata.txt'
           `$r = try { Set-Content '$mine\v1\intruder.txt' 'x' -ErrorAction Stop; 'wrote' } catch { 'refused: ' + `$_.Exception.Message }
           `$r | Out-File '$pub\write.txt'
@@ -357,12 +362,17 @@ jobs:
           "@
           $p = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$pub\as-other.ps1" -Credential $cred -LoadUserProfile -Wait -PassThru -WorkingDirectory $pub -RedirectStandardError "$env:RUNNER_TEMP\other.err"
           Get-Content "$env:RUNNER_TEMP\other.err" -ErrorAction SilentlyContinue
-          foreach ($f in @('whoami.txt', 'localappdata.txt', 'write.txt', 'own.out', 'own.err', 'own.status', 'theirs.err', 'theirs.status')) {
+          foreach ($f in @('whoami.txt', 'inherited.err', 'inherited.status', 'localappdata.txt', 'write.txt', 'own.out', 'own.err', 'own.status', 'theirs.err', 'theirs.status')) {
             Write-Output "== $f"; Get-Content "$pub\$f" -ErrorAction SilentlyContinue
           }
           $local = (Get-Content "$pub\localappdata.txt").Trim()
           if ((Get-Content "$pub\whoami.txt") -notmatch 'andlother') { throw 'the script did not run as the second user' }
           if ($local -eq $env:LOCALAPPDATA) { throw 'the second user has the same LOCALAPPDATA' }
+          # 0. With the first user's LOCALAPPDATA inherited, it fails, and
+          #    the first user's store is unchanged.
+          if ((Get-Content "$pub\inherited.status").Trim() -eq '0') { throw 'the second user built with the first user''s store' }
+          $after = (Get-ChildItem -Recurse -File $mine | Measure-Object).Count
+          if ($after -ne $before) { throw "the first user's store went from $before to $after files" }
           # 1. It cannot write into the first user's store.
           if ((Get-Content "$pub\write.txt") -notmatch '^refused') { throw 'the second user could write into the first user''s store' }
           if (Test-Path "$mine\v1\intruder.txt") { throw 'a file from the second user is in the first user''s store' }
