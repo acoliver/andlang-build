@@ -95,13 +95,14 @@ on Windows:
 | What a Rust package reads that the key cannot cover | 8, 8b without the upward link, 9 | 11 | a library holding `CARGO_MANIFEST_DIR` was shared, because Cargo spells the directory with backslashes (`cargo.md`) |
 | The dependency ledger, and a keyed C environment | 11f, `CPATH`, `rustup default` | 9 | Cargo's and rustup's homes were looked for under `HOME`, which Windows does not set (`cargo.md`) |
 | Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected | 7b, 10, 13 | 10 | nothing |
+| Two Rust packages in one program, and a reviewed proc macro | 11c without the store copies, 17, 18 | 16 | a reviewed result was never reused, because the library held its temporary build directory (`cargo.md`) |
 
 Section 10 needs a `cargo` that edits a source while Cargo runs. On
 Windows it is a small C program, built in the step, which passes its own
 command line on to the real `cargo` so arguments with spaces arrive
-unchanged. Not run on Windows yet: 11b to 11e, two Rust packages and
-registry crates together, which need `tests/cargo`'s `rustc` wrapper, and
-17 and 18, the proc macro.
+unchanged. Not run on Windows yet: 11b, 11d and 11e, which need
+`tests/cargo`'s `rustc` wrapper, and 14, the twenty checkouts, which the
+eight-checkout step stands in for.
 
 ## Unsupported, and published as such
 

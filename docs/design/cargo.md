@@ -175,7 +175,13 @@ Cargo's own fallback also relies on correct dependency declarations.
 On a reviewed miss the driver starts with an empty Cargo target. This
 costs a full Rust build but prevents an old generated file from surviving
 a declared input change that Cargo missed. The store retains the archive
-and link metadata, then discards the temporary target. Concurrent callers
+and link metadata, then discards the temporary target. The temporary
+directory is mapped to `/andlang-build` with `--remap-path-prefix`. On
+Windows rustc writes the target directory into a static library, as the
+path of each object it holds, so without the mapping every reviewed
+library named a directory that no longer existed and differed between
+builds. The scan for build directories then refused to keep it, and a
+reviewed proc macro was never reused on Windows. Concurrent callers
 share the existing per-key producer lock. A stored result, whether found
 at once or after waiting for that lock, is the one for the inputs as they
 were hashed, as for every other action; an edit made since is seen by the
