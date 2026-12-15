@@ -326,7 +326,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $pw = 'Andl-' + [guid]::NewGuid().ToString('N').Substring(0, 16) + '!'
-          net user andlother $pw /add | Out-Null
+          net user andlother $pw /add /y | Out-Null
           Write-Output "net user status $LASTEXITCODE"
           $cred = New-Object System.Management.Automation.PSCredential('andlother', (ConvertTo-SecureString $pw -AsPlainText -Force))
           $out = 'C:\Users\Public\andl-probe'
