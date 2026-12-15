@@ -3807,7 +3807,7 @@ fn cargo_shim() -> i32 {
     // Windows"). Without this the failure comes from link.exe, later, and
     // does not say why.
     if vars[2].as_str().ends_with("-windows-msvc") {
-        eprintln("andlang-build: Cargo is building for {vars[2]}, and this crate's Andlang library can be linked only into programs built for the GNU target on Windows. Use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then `rustup default stable-x86_64-pc-windows-gnu`, or set RUSTUP_TOOLCHAIN to it.")
+        eprintln("andlang-build: Cargo is building for {vars[2]}, and this crate's Andlang library can be linked only into programs built for the GNU target on Windows. Use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then `rustup default stable-x86_64-pc-windows-gnu`, or set RUSTUP_TOOLCHAIN to it. Or run it with `andlang cargo run`, whose managed mode loads the library at launch and works with either toolchain.")
         return 1
     }
     const archive = "{out}/lib{iface.library}.a"

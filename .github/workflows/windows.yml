@@ -308,7 +308,16 @@ jobs:
           $out = & $tool cargo run 2> ../msvc-managed.log
           $status = $LASTEXITCODE
           Get-Content ../msvc-managed.log
-          Write-Output "managed with MSVC printed: $out (status $status)"
+          # The DLL is built by MinGW gcc and loaded by an MSVC program:
+          # only C calls cross, so the two C runtimes never meet.
+          if ($status -ne 0 -or "$out" -ne 'area 206') { throw "managed mode with MSVC printed: $out (status $status)" }
+          if (!(Select-String -SimpleMatch 'cargo      ran' ../msvc-managed.log)) { throw 'Cargo did not run again for the other Rust toolchain' }
+          (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h \+ 200.0$', '    r.w * r.h + 300.0' | Set-Content ../geom/src/lib.and
+          $out = & $tool cargo run 2> ../msvc-edit.log
+          $status = $LASTEXITCODE
+          Get-Content ../msvc-edit.log
+          if ($status -ne 0 -or "$out" -ne 'area 306') { throw "after an edit, managed mode with MSVC printed: $out (status $status)" }
+          foreach ($m in @('provider   geom: built', 'cargo      skipped')) { if (!(Select-String -SimpleMatch $m ../msvc-edit.log)) { throw "after an edit with MSVC: missing $m" } }
           Remove-Item Env:RUSTUP_TOOLCHAIN
           Pop-Location
           exit 0
