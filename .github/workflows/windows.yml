@@ -287,4 +287,38 @@ jobs:
           # LOCALAPPDATA gives it, which the driver relies on.
           (Get-Acl "$env:LOCALAPPDATA/andlang").Access | Format-Table IdentityReference, FileSystemRights, AccessControlType -AutoSize
           exit 0
-
+      - name: Probe, an Andlang library in an MSVC Rust program
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $compiler = "$pwd/moved tools dir/lib/andlang/compiler.exe"
+          New-Item -ItemType Directory -Force -Path msvc-probe | Out-Null
+          Push-Location msvc-probe
+          rustup toolchain list
+          rustc +stable-x86_64-pc-windows-msvc -vV
+          Get-Command clang, llvm-lib, lld-link -ErrorAction SilentlyContinue | Format-Table Name, Source -AutoSize
+          clang --version
+          $env:ANDLANG_STD_DIR = "$pwd/../moved tools dir/lib/andlang/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/../moved tools dir/lib/andlang/runtime"
+          & $compiler emit-c --lib --error-format=short ../tests/cargo/export-fixture/src/lib.and -o calc.c
+          Write-Output "emit-c status $LASTEXITCODE, $((Get-Item calc.c -ErrorAction SilentlyContinue).Length) bytes"
+          clang --target=x86_64-pc-windows-msvc -std=c11 -O1 -fno-strict-aliasing -fwrapv -ffp-contract=off -w -c calc.c -o calc.obj
+          Write-Output "clang status $LASTEXITCODE"
+          llvm-lib /out:calc.lib calc.obj
+          Write-Output "llvm-lib status $LASTEXITCODE"
+          llvm-nm --defined-only calc.lib | Select-String ' T ' | Select-Object -First 12
+          Set-Content main.rs @'
+          #[link(name = "calc", kind = "static")]
+          extern "C" {
+              fn calc_add(a: i32, b: i32) -> i32;
+              fn calc_scale(x: f64, k: f64) -> f64;
+          }
+          fn main() {
+              unsafe { println!("add {} scale {}", calc_add(2, 3), calc_scale(1.5, 4.0)); }
+          }
+          '@
+          rustc +stable-x86_64-pc-windows-msvc main.rs -L . -o probe.exe 2>&1 | Select-Object -Last 40
+          Write-Output "rustc status $LASTEXITCODE"
+          if (Test-Path probe.exe) { ./probe.exe; Write-Output "probe status $LASTEXITCODE" }
+          Pop-Location
+          exit 0
