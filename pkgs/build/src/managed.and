@@ -2,6 +2,7 @@
 // arguments and configuration, the launch manifest, what Cargo says it
 // built, and the digest of what Cargo reads.
 
+import std.env
 import std.path
 import sys.fs.{symlink_metadata, read_dir, read_bytes}
 import json.{Value, parse as parse_json}
@@ -252,6 +253,19 @@ pub fn executables(lines: str, tests: bool) -> List[Built] {
     out
 }
 
+/// `p` with each backslash written as `/`, on Windows only, where Cargo
+/// writes paths with backslashes.
+fn forward_slashes(p: str) -> String {
+    if env.target_os().as_str() != "windows" {
+        return p.to_string()
+    }
+    var out = String.new()
+    for c in p.chars() {
+        out.push(if c == '\\' { '/' } else { c })
+    }
+    out
+}
+
 /// The directories of the local packages in `cargo metadata`'s output: the
 /// ones with no source, which Cargo reads from disk.
 pub fn local_roots(metadata: str) -> Result[List[String], String] {
@@ -271,8 +285,13 @@ pub fn local_roots(metadata: str) -> Result[List[String], String] {
                     if !local {
                         continue
                     }
-                    if p.get("manifest_path") is Some(m) && m.as_str() is Some(mp) && path.parent(mp) is Some(dir) {
-                        out.push(dir.to_string())
+                    // Cargo writes `D:\\...` on Windows; paths here use `/`.
+                    if p.get("manifest_path") is Some(m) && m.as_str() is Some(mp) {
+                        const forward = forward_slashes(mp)
+                        match path.parent(forward.as_str()) {
+                            Some(dir) if !dir.is_empty() => out.push(dir.to_string()),
+                            _ => return Err("`cargo metadata` names the manifest {mp}, which is in no directory".to_string()),
+                        }
                     }
                 }
             },
