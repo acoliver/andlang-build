@@ -202,6 +202,14 @@ the path scan remains necessary before sharing a result.
 | A proc macro anywhere in the graph | The same |
 | A library that contains its own package directory, as `env!("CARGO_MANIFEST_DIR")` puts it there | Another checkout would be handed this one's path |
 
+The scan looks for the directory as Cargo spells it. On Windows that is
+with backslashes (`D:\a\app\rust\glue`), where andlang-build holds
+`D:/a/app/rust/glue`. Looking only for the second, the scan missed every
+such library on Windows, and the result was stored and reused. The Windows
+job's step "What a Rust package reads that the key cannot cover" checks
+it, with a file read from outside the package, a source under its
+`target`, a workspace above it, and a build script.
+
 For one local provider, the driver compares tracked package files before and after Cargo runs,
 even on this fallback path. A difference stops the build before linking.
 This comparison cannot detect a change that is reverted between samples.
