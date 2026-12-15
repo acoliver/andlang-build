@@ -260,6 +260,7 @@ jobs:
           $got = & $tool run -- 'a b' 'c"d' '' 'x\y' 'tail\' 2> ../args.log
           $status = $LASTEXITCODE
           Get-Content ../args.log
+          Write-Output "arguments received: $($got -join ' | ')"
           $want = @('[a b]', '[c"d]', '[]', '[x\y]', '[tail\]')
           if ($status -ne 0 -or (Compare-Object $want $got -SyncWindow 0)) { throw "arguments came back as: $($got -join ' | ') (status $status)" }
           & $tool run -- fail 2> ../fail.log
