@@ -121,7 +121,10 @@ The rows above that are not done, by what they wait on:
   andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** `cargo doc`; and on Windows, Rust's MSVC
-  toolchain and running `tests/cargo`.
+- **On this repository:** `cargo doc`; on Windows, running
+  `tests/cargo`; and an exported crate statically linked into an MSVC
+  Rust program, which is refused, while managed mode works
+  (`cargo-export.md`). It needs the compiler to make MSVC archives
+  (acoliver/andlang#232).
 - **By design, for now:** one target, the host. Features belong to Cargo
   providers, since §9.5 restricts native features.

@@ -324,7 +324,8 @@ Cargo run again. That is the intended behavior.
   and a change a program cannot use is diagnosed by rustc. Rebuilding only
   the programs that call the changed function would need Cargo to track a
   finer grain than a crate.
-- On Windows, Rust's GNU toolchain only. Pruning cannot remove a DLL a
+- On Windows, Rust's GNU and MSVC toolchains both work in managed mode
+  (`cargo-export.md`, "Rust's MSVC toolchain"). Pruning cannot remove a DLL a
   running program has loaded, so such a file stays until a later run.
 - The Cargo digest covers the files of local packages. A build script that
   reads a file outside them is not seen; `--cargo` runs Cargo anyway. A

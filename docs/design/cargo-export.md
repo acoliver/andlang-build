@@ -449,6 +449,40 @@ The `windows` workflow exports `tests/cargo/export-fixture`:
 
 Managed mode works there too (`cargo-andlang.md`, "On Windows").
 
+### Rust's MSVC toolchain
+
+Rust on Windows defaults to the MSVC target, `x86_64-pc-windows-msvc`.
+
+- **Statically linked, refused.** The archive comes from the compiler's
+  `build --lib`, which uses gcc, `cc -r`, `objcopy` and `ar`, and MSVC's
+  `link.exe` cannot use it. When Cargo's `TARGET` is a `*-windows-msvc`
+  target, `cargo-shim` stops before building anything. It says to use
+  Rust's GNU toolchain, or `andlang cargo run`. Without this, the failure
+  came later from `link.exe`, with no word of the cause.
+- **Managed mode works.** The library is a DLL built by MinGW-w64 gcc and
+  loaded with `LoadLibraryW`. Only C calls cross between it and the
+  program, so the two C runtimes never meet. The `windows` workflow runs
+  the managed loop with `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc`.
+  Cargo runs again for the other toolchain, and after an Andlang edit
+  only the DLL is rebuilt and the program prints the new result.
+
+Probes on the runner (actions runs 49498636144 and 49499665371) show
+what static MSVC support would take:
+
+- `emit-c --lib`'s output, compiled with `clang
+  --target=x86_64-pc-windows-msvc` and archived with `llvm-lib`, links
+  into an MSVC Rust program and works. `cl.exe` cannot compile the
+  emitted C.
+- A second library in the same program fails with `LNK2005: and_rt_...
+  already defined`. The runtime's functions have external linkage, and
+  COFF has no visibility for `objcopy` to hide them by.
+  `llvm-objcopy --keep-global-symbol` is not supported for COFF.
+
+So it needs the compiler to give non-exported symbols internal linkage
+in `--lib` output, and to make a `.lib` for an MSVC-targeting C compiler.
+That is asked in acoliver/andlang#232. andlang-build would
+not copy the compiler's C flags and archive steps to do it alone.
+
 ## Not yet
 
 - Local Cargo packages, which would have to be published or folded into
