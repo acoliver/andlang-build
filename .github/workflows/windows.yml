@@ -980,3 +980,95 @@ jobs:
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
+      - name: A function defined twice in a Rust library, and crates from the registry
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-registry"
+          function Put($path, $text) { [IO.File]::WriteAllText($path, $text) }
+          $failed = 0
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          function Build($dir, $label, $extra) {
+            Push-Location $dir
+            & $tool build @extra 2> "$label.log"
+            $script:status = $LASTEXITCODE
+            $script:said = Get-Content -Raw "$label.log"
+            $script:out = if ($status -eq 0) { "$(& $tool run 2>$null)" } else { '' }
+            Pop-Location
+            Write-Output "== $label`: status $status, prints '$out'"
+            Get-Content "$dir/$label.log" | Select-String '^cargo |^lock |note:|defined by|locked|error' | ForEach-Object { "   $($_.Line)" }
+          }
+          # 11b: glue links a path crate `twin` that exports glue_count too.
+          $dup = "$pwd/dup app"
+          Copy-Item -Recurse tests/cargo/fixture/app $dup
+          New-Item -ItemType Directory -Force "$dup/rust/glue/twin/src" | Out-Null
+          Put "$dup/rust/glue/twin/Cargo.toml" "[package]`nname = `"twin`"`nversion = `"0.1.0`"`nedition = `"2021`"`n"
+          Put "$dup/rust/glue/twin/src/lib.rs" "#[no_mangle]`npub extern `"C`" fn glue_count(_data: *const u8, _len: usize, _needle: u8) -> usize { 999 }`n"
+          Put "$dup/rust/glue/Cargo.toml" ((Get-Content -Raw "$dup/rust/glue/Cargo.toml") + "twin = { path = `"twin`" }`n")
+          Put "$dup/rust/glue/src/lib.rs" ((Get-Content -Raw "$dup/rust/glue/src/lib.rs") + "`nextern crate twin;`n")
+          Push-Location "$dup/rust/glue"
+          cargo generate-lockfile --offline 2>&1 | Select-Object -Last 1
+          $relocked = $LASTEXITCODE
+          Pop-Location
+          Expect ($relocked -eq 0) 'the Cargo package with twin locks offline'
+          Build $dup 'twice' @()
+          Expect ($status -eq 2 -and $said.Contains('`glue_count`, which this program calls, is defined by 2 members of the Rust library of `glue`') -and $said.Contains('twin')) 'refused, naming the symbol and both members'
+          Expect (!(Test-Path "$dup/target/andl/debug/app.exe")) 'and no program was written'
+          # 11d: libz-sys from crates.io beside glue. zlib's uLong is 32
+          # bits on Windows, so crc32 is declared with u32 here.
+          $reg = "$pwd/reg/a"
+          New-Item -ItemType Directory -Force "$pwd/reg" | Out-Null
+          Copy-Item -Recurse tests/cargo/fixture/app $reg
+          Add-Content "$reg/andlang.toml" 'zlib = { provider = "cargo", package = "libz-sys", version = "1", features = ["static"] }'
+          Put "$reg/src/main.and" @'
+          extern "C" {
+              fn glue_count(data: *u8, len: usize, needle: u8) -> usize
+              fn crc32(crc: u32, buf: *u8, len: u32) -> u32
+          }
+
+          fn label() -> str { "commas" }
+
+          fn main() {
+              const text = "a,b,,c"
+              const n = unsafe { glue_count(text.as_ptr(), text.len(), 0x2c) }
+              const crc = unsafe { crc32(0, text.as_ptr(), text.len() as! u32) }
+              println("{label()}: {n}, crc {crc}")
+          }
+          '@
+          $pins = "$reg/andlang.cargo.lock"
+          Build $reg 'r1' @()
+          # zlib.crc32(b"a,b,,c") in Python.
+          Expect ($status -eq 0 -and $out -eq 'commas: 3, crc 1000956953') "the program calls zlib from crates.io, built with glue as one library ($out)"
+          $pins1 = if (Test-Path $pins) { Get-Content -Raw $pins } else { '' }
+          Expect ($said -match 'lock +wrote .*andlang\.cargo\.lock' -and $pins1.Contains("`nname = `"libz-sys`"`n") -and $pins1.Contains("`nname = `"memchr`"`n")) 'andlang.cargo.lock is written, pinning libz-sys and memchr'
+          Expect ((Get-Content -Raw "$reg/andlang.lock").Contains('"zlib" = { package = "libz-sys", version = "1", features = ["static"] }')) 'andlang.lock records the registry dependency'
+          Push-Location $reg; $tree = (& $tool tree 2>&1 | Out-String); Pop-Location
+          Expect ($tree.Contains('zlib (crates.io libz-sys 1) [cargo]')) 'tree shows it'
+          Build $reg 'r2' @()
+          Expect ($status -eq 0 -and (Get-Content -Raw $pins) -eq $pins1 -and !$said.Contains('andlang.cargo.lock')) 'the next build keeps andlang.cargo.lock as it is'
+          Put $pins ($pins1 + "`n[[package]]`nname = `"unused-crate`"`nversion = `"1.0.0`"`nsource = `"registry+https://github.com/rust-lang/crates.io-index`"`nchecksum = `"0000000000000000000000000000000000000000000000000000000000000000`"`n")
+          Build $reg 'stale' @('--locked')
+          Expect ($status -eq 2 -and $said.Contains('does not match what Cargo resolves for glue, zlib, and --locked forbids updating it')) 'an andlang.cargo.lock Cargo would change: --locked refuses'
+          Build $reg 'r3' @()
+          Expect ($status -eq 0 -and $said -match 'lock +updated .*andlang\.cargo\.lock' -and (Get-Content -Raw $pins) -eq $pins1) 'without --locked it is rewritten to what Cargo resolves'
+          Remove-Item $pins
+          Build $reg 'missing' @('--locked')
+          Expect ($status -eq 2 -and $said.Contains('andlang.cargo.lock does not exist, and --locked forbids writing it')) 'no andlang.cargo.lock: --locked refuses to write one'
+          # memchr named from the registry: no build script, so the library
+          # is stored and another checkout reuses it.
+          $regB = "$pwd/reg/b"
+          Copy-Item -Recurse tests/cargo/fixture/app $regB
+          Add-Content "$regB/andlang.toml" 'm = { provider = "cargo", package = "memchr", version = "2" }'
+          Build $regB 'm1' @()
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and $out -eq 'commas: 3' -and !$said.Contains('note: Cargo runs on every build')) 'memchr named from the registry: built, and kept for reuse'
+          $regC = "$pwd/reg/c"
+          Copy-Item -Recurse $regB $regC
+          Remove-Item -Recurse -Force "$regC/target"
+          Build $regC 'm2' @()
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +hit' -and $out -eq 'commas: 3') 'another checkout with the same andlang.cargo.lock: Cargo does not run'
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
