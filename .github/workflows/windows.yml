@@ -170,7 +170,7 @@ jobs:
             Get-Content "$label.log"
             if ($status -ne 0) { throw "$label failed with status $status" }
             if ("$out" -ne $expected) { throw "$label printed: $out" }
-            foreach ($m in $must) { if (!(Select-String -SimpleMatch $m "$label.log")) { throw "$label: missing $m" } }
+            foreach ($m in $must) { if (!(Select-String -SimpleMatch $m "$label.log")) { throw "${label}: missing $m" } }
           }
           Run-Managed 'first' 'area 6' @('provider   geom: built', 'cargo      ran')
           Run-Managed 'again' 'area 6' @('provider   geom: hit', 'cargo      skipped')
