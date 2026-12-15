@@ -443,14 +443,14 @@ jobs:
             if ("$out" -ne 'commas: 3') { throw "wt $i printed: $out" }
           }
           if ($same -notmatch '(^|, )built 1(,|$)') { throw "Cargo did not build the library exactly once: $same" }
-          # 1b. Eight at once into each of five new stores. Each new store
+          # 1b. Eight at once into each of ten new stores. Each new store
           #     has no memos yet, so the eight race to publish the same ones.
           $saved = $env:ANDLANG_CACHE_DIR
-          for ($round = 0; $round -lt 5; $round++) {
+          for ($round = 0; $round -lt 10; $round++) {
             $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-race-$round"
             Together "race$round"
           }
-          Write-Output 'eight at once into five new stores: every build succeeded'
+          Write-Output 'eight at once into ten new stores: every build succeeded'
           $env:ANDLANG_CACHE_DIR = $saved
           # 2. Each changes the Rust library differently, eight at once.
           for ($i = 0; $i -lt $n; $i++) {

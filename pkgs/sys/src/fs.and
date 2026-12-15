@@ -389,6 +389,27 @@ pub fn write_atomic(path: str, temp: str, data: [u8]) -> Result[(), Error] {
     finish_atomic(path, temp, take f, take written)
 }
 
+/// Creates `path` holding `text`, so that readers see no file or the
+/// complete one, and never replaces a file already there: EEXIST then.
+/// `temp` must not exist and must be on the same filesystem; it is removed
+/// either way. Unlike a rename, nothing another process has open is
+/// replaced, which Windows refuses.
+pub fn create_atomic_str(path: str, temp: str, text: str) -> Result[(), Error] {
+    var f = File.create_new(temp)?
+    const written = f.write_str(text)
+    var file = f
+    const synced = match take written {
+        Ok(()) => file.sync_all(),
+        Err(e) => Err(e),
+    }
+    const closed = file.close()
+    const linked = if synced is Ok(_) && closed is Ok(_) { hard_link(temp, path) } else { Ok(()) }
+    const _ = remove_file(temp)
+    synced?
+    closed?
+    linked
+}
+
 /// `write_atomic` for text.
 pub fn write_atomic_str(path: str, temp: str, text: str) -> Result[(), Error] {
     var f = File.create_new(temp)?

@@ -15,6 +15,8 @@ import std.fs
 import std.process
 import std.path
 import sys.fs.{remove_dir_all}
+import build.toolchain.{publish_memo}
+import store.{Store}
 
 fn main() {}
 
@@ -660,3 +662,27 @@ fn dep_info_unescapes_only_spaces() {
     assert_eq(wfiles[1].as_str(), "D:\\x\\")
 }
 
+
+@test
+fn a_memo_is_created_never_replaced_unless_its_text_differs() {
+    const dir = scratch_dir("memo")
+    var st = Store.open("{dir}/store".as_str()).unwrap()
+    const memo = "{st.root()}/memo/m1"
+    publish_memo(mut st, memo.as_str(), "first").unwrap()
+    assert_eq(fs.read_to_string(memo.as_str()).unwrap(), "first")
+    // Another build publishing the same text: nothing to do, no error.
+    publish_memo(mut st, memo.as_str(), "first").unwrap()
+    assert_eq(fs.read_to_string(memo.as_str()).unwrap(), "first")
+    // A stale or damaged memo is replaced.
+    publish_memo(mut st, memo.as_str(), "second").unwrap()
+    assert_eq(fs.read_to_string(memo.as_str()).unwrap(), "second")
+    // No temporary files are left behind.
+    var left = 0
+    for name in fs.read_dir("{st.root()}/tmp".as_str()).unwrap() {
+        if name.as_str().ends_with(".memo") {
+            left += 1
+        }
+    }
+    assert_eq(left, 0)
+    remove_dir_all(dir.as_str()).unwrap()
+}

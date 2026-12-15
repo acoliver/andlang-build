@@ -7,3 +7,4 @@ edition = "2027"
 build = { path = ".." }
 json = { path = "../../json" }
 sys = { path = "../../sys" }
+store = { path = "../../store" }
