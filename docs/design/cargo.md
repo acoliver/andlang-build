@@ -356,6 +356,11 @@ from a registry. Commit it, as with `andlang.lock`.
   and the pinned entries, so a build that reuses a stored library is of the
   crates in the file. Without the file there is no key until Cargo has
   resolved.
+- **Line ends:** a lock read from a checkout may have CRLF line ends, as
+  git's `core.autocrlf` gives on Windows. Carriage returns are dropped
+  before the entries are read. Before, such a lock was read as one header
+  with no entries, and the second build of a program with a registry crate
+  seeded Cargo with `memchr` twice, which it refused.
 
 The local packages' own `Cargo.lock` pins must still all be kept, as
 above; a registry package may add crates but not move theirs.

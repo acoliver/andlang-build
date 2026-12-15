@@ -97,12 +97,19 @@ on Windows:
 | Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected | 7b, 10, 13 | 10 | nothing |
 | Two Rust packages in one program, and a reviewed proc macro | 11c without the store copies, 17, 18 | 16 | a reviewed result was never reused, because the library held its temporary build directory (`cargo.md`) |
 | A parent's jobserver, a named semaphore | 11e, and `tests/cli` 10 | 5 | every build under Cargo or `make -j` failed, because the semaphore form of the jobserver was not read (`store.md`) |
+| A function defined twice in a Rust library, and crates from the registry | 11b, 11d | 13 | the second build of a program with a registry crate failed, because a CRLF `Cargo.lock` was read as having no entries (`cargo.md`) |
 
 Section 10 needs a `cargo` that edits a source while Cargo runs. On
 Windows it is a small C program, built in the step, which passes its own
 command line on to the real `cargo` so arguments with spaces arrive
-unchanged. Not run on Windows yet: 11b and 11d, and 14, the twenty
-checkouts, which the eight-checkout step stands in for.
+unchanged. Sections of `tests/cargo` with no Windows step yet:
+
+- 11, misuse reported, and 12, a program with no Rust dependency;
+- 15b to 15g, the export variants, and 16b, several managed libraries;
+- 14, the twenty checkouts, which the eight-checkout step stands in for;
+- 8b's link to the directory above, which needs privileges to create;
+- the parts of 11c that count copies in the store;
+- 11g, which is macOS only.
 
 ## Unsupported, and published as such
 
