@@ -511,3 +511,72 @@ jobs:
           if (Select-String '^status [^0]' $gcLog) { throw 'cache gc failed during the builds' }
           Remove-Item Env:ANDLANG_CACHE_DIR
           exit 0
+      - name: What a Rust package reads that the key cannot cover
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-untracked"
+          Copy-Item -Recurse tests/cargo/fixture/app 'untracked app'
+          Push-Location 'untracked app'
+          $lib = 'rust/glue/src/lib.rs'
+          $plain = Get-Content -Raw $lib
+          function Build($label) {
+            & $tool build 2> "$label.log"
+            $script:status = $LASTEXITCODE
+            $script:said = Get-Content -Raw "$label.log"
+            Write-Output "== $label`: status $status"
+            Get-Content "$label.log" | Select-String 'cargo |refus|track|note|workspace|error' | ForEach-Object { "   $($_.Line)" }
+          }
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          $failed = 0
+          Build 'first'
+          Expect ($status -eq 0) 'the fixture builds'
+          # A file outside the package, read with include_str!.
+          Set-Content rust/outside.txt "outside"
+          ($plain -replace 'const BONUS: usize = 0;', 'const BONUS: usize = include_str!("../../outside.txt").len() - 8;') | Set-Content -NoNewline $lib
+          Build 'outside'
+          Expect ($status -eq 2 -and $said -match 'rust[/\\]outside\.txt, which andlang-build does not track') 'a file outside the package: refused, naming it'
+          Build 'outside-again'
+          Expect ($status -eq 2) 'and refused again: nothing was stored'
+          Set-Content -NoNewline $lib $plain
+          # A source file under the package's own target directory.
+          New-Item -ItemType Directory -Force rust/glue/target | Out-Null
+          Set-Content rust/glue/target/extra.rs 'pub const EXTRA: usize = 0;'
+          Set-Content -NoNewline $lib ($plain + "`ninclude!(`"../target/extra.rs`");`n")
+          Build 'in-target'
+          Expect ($status -eq 2 -and $said -match 'rust[/\\]glue[/\\]target[/\\]extra\.rs, which andlang-build does not track') "a source file under the package's target: refused, naming it"
+          Set-Content -NoNewline $lib $plain
+          Remove-Item -Recurse -Force rust/glue/target
+          # A Cargo workspace appearing above the package.
+          Set-Content rust/Cargo.toml "[workspace]`nmembers = [`"glue`"]"
+          Build 'workspace'
+          Expect ($status -eq 2 -and $said -match 'belongs to the Cargo workspace at') 'a workspace manifest added above the package: refused with the reason'
+          Remove-Item rust/Cargo.toml
+          # A library that records its package's directory cannot be shared.
+          Set-Content -NoNewline $lib ($plain + "`n#[no_mangle]`npub extern `"C`" fn glue_where() -> usize {`n    std::hint::black_box(env!(`"CARGO_MANIFEST_DIR`")).len()`n}`n")
+          Build 'located'
+          Expect ($status -eq 0 -and $said -match "the library records the package's own directory") 'a library holding CARGO_MANIFEST_DIR: built, with a note'
+          Build 'located-again'
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built') 'and the next build asks Cargo again'
+          Set-Content -NoNewline $lib $plain
+          # A build script reading a file outside the package.
+          Set-Content rust/value.txt '20'
+          Copy-Item ../tests/cargo/fixture/extras/build.rs rust/glue/build.rs
+          Copy-Item ../tests/cargo/fixture/extras/lib.rs $lib
+          Build 'script'
+          $out = & $tool run 2> $null
+          Expect ($status -eq 0 -and $said -match 'Cargo runs on every build of `glue`' -and "$out" -eq 'commas: 23') "a build script: built with a note that Cargo runs every time, and the generated value is used ($out)"
+          Set-Content rust/value.txt '30'
+          Build 'script-edit'
+          $out = & $tool run 2> $null
+          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 33') "after the outside file changes, Cargo runs and the program shows it ($out)"
+          Build 'script-same'
+          $out = & $tool run 2> $null
+          Expect ($status -eq 0 -and $said -match '(?m)^link +hit' -and "$out" -eq 'commas: 33') "with nothing changed, Cargo is asked and the link is reused ($out)"
+          Pop-Location
+          Remove-Item Env:ANDLANG_CACHE_DIR
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
