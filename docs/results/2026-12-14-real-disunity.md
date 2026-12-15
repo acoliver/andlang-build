@@ -194,6 +194,36 @@ on an AMD EPYC 7763 with 4 cores, at load average 2.2 or less:
 The pattern is the macOS one. A provider edit writes under 0.1 MB in
 managed mode, and about 790 MB in `rust` and `andlang-static`.
 
+## Bytes written per step, representative, 15 December 2026
+
+Five edits of each kind per arm, on the reference Mac (M4 Max, 16 cores,
+128 GiB), load average 4.9 to 51.6 over the run. Pins: compiler
+`827bcbf6`, real-disunity `57e96002a`, rustc 1.99.1. The log names
+andlang-build `f97c11d`, the commit checked out when the script printed
+its pins. It differs from `b53fdfa`, which added this measure, only in
+`.github/workflows/windows.yml`, so the tools and the harness are the
+same.
+
+| Arm | Cold | Provider edits, 5 | Caller edits, 5 |
+|---|---:|---|---|
+| rust | 1763.03 MB | 649.06 MB each | 612.43 MB each |
+| rust-shared | 1765.33 MB | 1.22 MB each | 612.59 MB each |
+| andlang-static | 1764.39 MB | 650.39 MB, then 650.37 MB four times | 612.64 MB each |
+| andlang-managed | 1768.56 MB | 0.05 MB, then 0.01 MB four times | 615.94 MB each |
+
+Bytes written are the same from edit to edit, unlike wall time. Over the
+same steps, the managed arm's provider edits ranged from 0.30 s to 26 s
+of wall time, and the caller edits in `andlang-static` from 84 s to
+883 s. So for comparing the arms on a loaded machine, bytes written and
+rustc compiles are steadier measures than wall time. The cold builds
+wrote the same as in the smoke run, to the hundredth of a megabyte.
+
+The other figures from this run (wall, CPU, peak RSS, compiles) agree in
+direction with the 14 December run above. The CPU medians for provider
+edits were 108.3 s for `rust`, 0.30 s for `rust-shared`, 99.4 s for
+`andlang-static` and 0.34 s for `andlang-managed`. Their wall times are
+less useful at this load.
+
 ## Not measured here
 - **Linux and Windows** representative runs. CI runs the smoke level on
   macOS and Ubuntu.
