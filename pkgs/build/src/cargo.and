@@ -1564,8 +1564,17 @@ fn place_copy(m: Member, to: str) -> Result[(), String] {
 }
 
 /// The `[[package]]` entries of a Cargo.lock, each as its text, and the
-/// lines before them.
-fn lock_entries(text: str) -> (String, List[String]) {
+/// lines before them. A checkout on Windows usually has CRLF line ends
+/// (git's core.autocrlf), which Cargo accepts; they are dropped first, or
+/// no blank line would separate the entries.
+pub fn lock_entries(crlf: str) -> (String, List[String]) {
+    var lf = String.new()
+    for ch in crlf.chars() {
+        if ch != '\r' {
+            lf.push(ch)
+        }
+    }
+    const text = lf.as_str()
     var header = String.new()
     var entries = List[String].new()
     for block in text.split("\n\n") {
