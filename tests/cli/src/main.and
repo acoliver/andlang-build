@@ -1319,6 +1319,16 @@ fn main() {
     expect(mut failed, direct.status == "exit status 2" && direct.err.as_str().contains("speaks tool protocol `7`, and this andlang-build speaks 1"), "andlang-build refuses a protocol it does not speak, naming both")
     const through = run(c, c.andlang.as_str(), strs(["tree"][..])[..], ex.as_str(), null, claimed[..])
     expect(mut failed, through.status == "exit status 0", "through the dispatcher, the same environment works")
+    // fmt in a package keeps the compiler's own statuses; a compiler that
+    // crashes is a tool failure, status 2, named.
+    const crashing = "{s}/crashing-compiler"
+    write(crashing.as_str(), "#!/bin/sh\nif [ \"$1\" = fmt ]; then kill -SEGV $$; fi\nexec \"{prefix}/lib/andlang/compiler\" \"$@\"\n".as_str())
+    set_permissions(crashing.as_str(), 0o755).unwrap()
+    var crash_env = List[(String, String)].new()
+    crash_env.push(("ANDLANG_PROTOCOL".to_string(), "1".to_string()))
+    crash_env.push(("ANDLANG_COMPILER".to_string(), crashing.clone()))
+    const fc = run(c, tool17.as_str(), strs(["fmt", "--check"][..])[..], ex.as_str(), null, crash_env[..])
+    expect(mut failed, fc.status == "exit status 2" && fc.err.as_str().contains("the compiler's fmt failed (signal 11)"), "fmt in a package: a compiler killed by SIGSEGV is a tool failure, status 2, saying so ({fc.status})")
 
     println("18. package")
     const pks = "{s}/packaging"

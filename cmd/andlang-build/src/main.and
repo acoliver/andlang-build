@@ -1034,6 +1034,19 @@ fn env_u64(name: str, default: u64) -> u64 {
     }
 }
 
+/// The status of a program this tool ran for the user, as a shell gives
+/// it: its own exit code, or 128 plus the signal that ended it
+/// (dispatcher.md).
+fn program_status(e: Exit) -> i32 {
+    match e.code {
+        Some(c) => c,
+        None => match e.signal {
+            Some(s) => 128 + s,
+            None => 2,
+        },
+    }
+}
+
 fn run(o: Options) -> i32 {
     const exe = match build(o) {
         Ok(e) => e,
@@ -1041,13 +1054,7 @@ fn run(o: Options) -> i32 {
     }
     const scratch = parent_dir(exe.as_str())
     match status_of_new(Command.new(exe.as_str()).args(o.run_args[..]), exe.as_str(), scratch.as_str()) {
-        Ok(e) => match e.code {
-            Some(c) => c,
-            None => match e.signal {
-                Some(s) => 128 + s,
-                None => 2,
-            },
-        },
+        Ok(e) => program_status(e),
         Err(e) => {
             eprintln("andlang-build: {e}")
             2
@@ -3701,10 +3708,7 @@ fn cargo_command(args: [String]) -> i32 {
         match ran {
             Ok(e) => {
                 if !e.success() {
-                    status = match e.code {
-                        Some(c) => c,
-                        None => 1,
-                    }
+                    status = program_status(e)
                 }
             },
             Err(e) => {
@@ -3934,7 +3938,13 @@ fn fmt_command(o: Options) -> i32 {
         cmd = cmd.arg("--check")
     }
     match cmd.args(files[..]).status() {
-        Ok(e) => e.code.unwrap_or(1),
+        Ok(e) => match e.code {
+            Some(c) if c >= 0 && c <= 3 => c,
+            _ => {
+                eprintln("andlang-build: the compiler's fmt failed ({e})")
+                2
+            },
+        },
         Err(e) => {
             eprintln("andlang-build: cannot run {compiler}: {e}")
             2

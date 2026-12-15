@@ -444,6 +444,8 @@ struct Ran {
     ok: bool
     out: String
     err: String
+    /// How it ended, as `Exit` shows it: `exit status 7`, `signal 6`.
+    status: String
 }
 
 /// Runs `program` with `args` in `dir`, with `vars` added to the
@@ -459,7 +461,7 @@ fn ran(c: Ctx, dir: str, program: str, args: [str], vars: [(String, String)]) ->
         cmd = cmd.env(v.0.as_str(), v.1.as_str())
     }
     const e = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status().unwrap()
-    Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()) }
+    Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()), status: "{e}" }
 }
 
 /// The directory holding `p`.
@@ -1589,7 +1591,7 @@ fn main() {
     // `app wait STARTED GO` writes STARTED, waits for GO, and only then
     // calls the library: a program launched before a publication that
     // first calls the library after it.
-    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        while !std::path::Path::new(&args[3]).exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 1 && args[1] == \"exit\" {{\n        std::process::exit(7);\n    }}\n    if args.len() > 1 && args[1] == \"abort\" {{\n        std::process::abort();\n    }}\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        while !std::path::Path::new(&args[3]).exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
     var menv = List[(String, String)].new()
     for v in cenv {
         menv.push((v.0.clone(), v.1.clone()))
@@ -1763,6 +1765,11 @@ fn main() {
     const r2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], menv[..])
     const r3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
     expect(mut failed, r1.ok && r1.out == "Area 1306\n" && r1.err.as_str().contains("/target/release/app") && r2.ok && r2.out == "Area 1406\n" && r2.err.as_str().contains("provider   geom: built") && r2.err.as_str().contains("cargo      skipped") && r3.ok && r3.out == "Area 1406\n" && r3.err.as_str().contains("/target/debug/app"), "--release runs the release program with a release provider, a body edit reaches it with no Cargo, and the debug program is still the debug one ({r2.out.as_str().trim()})")
+    // The program's own status comes back, and a signal as a shell
+    // reports it, as with `andlang run`.
+    const x1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "exit"][..], menv[..])
+    const x2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "abort"][..], menv[..])
+    expect(mut failed, x1.status == "exit status 7" && x2.status == "exit status 134", "a managed program's exit 7 comes back as 7, and SIGABRT as 134 ({x1.status}, {x2.status})")
     const first_static_ms = (t2 - t1) / 1_000_000
     println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 

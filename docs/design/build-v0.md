@@ -126,7 +126,13 @@ compiler on unit-0000.c failed (signal 6):`, followed by what it printed.
 A tool's own exit code meant nothing to the dispatcher's protocol
 (`dispatcher.md`): a C compiler that aborted on Windows made `andlang
 build` exit with 0xC0000409 and name nothing. `tests/cli` section 24
-checks an exit 4 and a SIGABRT.
+checks an exit 4 and a SIGABRT. `fmt` in a package follows the same rule
+(section 17 crashes the compiler with SIGSEGV).
+
+A program run for the user, by `run` or by `cargo run` in managed mode,
+exits with the program's own status, or 128 plus the signal that ended
+it, as a shell reports it. `cargo run` had turned a signal into 1; the
+Cargo suite's section 16 checks an exit 7 and an abort, 134.
 
 `emit-c` reads the sources from the checkout, not from the store, so they
 can change after the build hashed them. When the compiler exits, the build
