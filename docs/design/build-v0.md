@@ -159,8 +159,12 @@ message, so nothing describes a program the build did not make.
 ### Explaining a build
 
 Each step also records `inputs`: the JSON its key is the SHA-256 of, so
-`key` can be checked against it. A successful build first renames the
-variant's previous successful trace to `build.prev.json`. A variant is
+`key` can be checked against it. Every build, successful or not, first
+renames the variant's trace to `build.prev.json` if that trace is of a
+successful build. A failed build's trace is not kept, so the build after
+a failure is explained against the last success. Before, only a
+successful build kept the trace, and a failure in between lost the last
+success (`tests/variants` section 3). A variant is
 the program or the test program, in debug or release, each with its own
 directory under `target/andl/`.
 

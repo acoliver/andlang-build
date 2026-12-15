@@ -92,7 +92,13 @@ remembered in the store, as the compiler's digest already is.
 - **What names the memory:** the package directory, the `cargo` and `rustc`
   found on `PATH`, rustup's settings file, `RUSTUP_TOOLCHAIN`, and any
   `rust-toolchain` file at or above the package. These decide which
-  toolchain rustup selects.
+  toolchain rustup selects. Cargo's and rustup's homes are found as they
+  find them: `CARGO_HOME` and `RUSTUP_HOME`, else `.cargo` and `.rustup`
+  in the user's home, which is `USERPROFILE` on Windows. Windows does not
+  normally set `HOME`, and with only `HOME` looked at, `rustup default`
+  switching the toolchain there went unnoticed. Cargo's home
+  configuration was not tracked either, and the ledger counted 0 bytes of
+  registry crates.
 - **What validates it:** the size, inode and modification time of the real
   `rustc` and `cargo` binaries in the selected toolchain.
 - **When the tools are asked again:** whenever Cargo is about to run. If
