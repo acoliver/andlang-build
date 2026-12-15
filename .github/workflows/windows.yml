@@ -209,4 +209,32 @@ jobs:
           Get-ChildItem target/andl/managed/providers | Select-Object Name, Length
           Pop-Location
           exit 0
+      - name: A relocated installation, and a second checkout sharing the store
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          # The installation is moved, so nothing can resolve through its
+          # old path, and the tools must find each other from their own.
+          Move-Item 'installed tools' 'moved tools dir'
+          if (Test-Path 'installed tools') { throw 'the old installation is still there' }
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          & $tool --version
+          if ($LASTEXITCODE -ne 0) { throw "the moved dispatcher exited with $LASTEXITCODE" }
+          # Another checkout of the package the first step built: the
+          # shared per-user store answers it, compiler and link included.
+          Copy-Item -Recurse cmd/andlang 'second checkout'
+          Set-Content 'second checkout/andlang.toml' "[package]`nname = `"hello`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Copy-Item third_party/andlang/tests/run/hello.and 'second checkout/src/main.and' -Force
+          Push-Location 'second checkout'
+          & $tool build --release 2> ../second.log
+          $status = $LASTEXITCODE
+          Get-Content ../second.log
+          if ($status -ne 0) { throw "the second checkout's build failed with status $status" }
+          foreach ($a in @('emit-c', 'cc-compile', 'link')) {
+            if (!(Select-String "^$a +hit" ../second.log)) { throw "the second checkout did not take $a from the store" }
+          }
+          $out = & $tool run --release
+          if ("$out" -ne 'Hello, world!') { throw "the second checkout printed: $out" }
+          Pop-Location
+          exit 0
 
