@@ -5,7 +5,7 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, write_atomic_str, touch}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
@@ -314,8 +314,27 @@ impl Store {
         const d = "{self.dir}/actions/{bucket(key)}"
         mkdirs(d.as_str())?
         const text = manifest_json(manifest).to_json()
+        const path = self.action_path(key)
+        // Created by hard link, not renamed into place: on Windows a file
+        // just renamed cannot be opened for a moment, while the rename
+        // still holds it, and a build looking the result up at that moment
+        // failed with access denied. A result already there is one this
+        // build found damaged, under the producer lock, and is replaced.
         const tmp = self.temp_path()
-        write_atomic_str(self.action_path(key).as_str(), tmp.as_str(), text.as_str())?
+        match create_atomic_str(path.as_str(), tmp.as_str(), text.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                if !e.already_exists() {
+                    return Err(e)
+                }
+                match remove_file(path.as_str()) {
+                    Ok(()) => {},
+                    Err(r) => if !r.is_not_found() { return Err(r) },
+                }
+                const again = self.temp_path()
+                create_atomic_str(path.as_str(), again.as_str(), text.as_str())?
+            },
+        }
         self.stored += text.len() as u64
         Ok(())
     }

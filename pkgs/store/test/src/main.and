@@ -796,3 +796,45 @@ fn bytes_written_are_counted_and_linked_inputs_are_not() {
     assert(metadata(work.as_str()).is_err())
     remove_dir_all(root.as_str()).unwrap()
 }
+
+@test
+fn a_damaged_result_is_replaced_when_published_again() {
+    const root = scratch("republish")
+    var s = Store.open(root.as_str()).unwrap()
+    const k = key("republished")
+    const d = s.put_bytes(hello()[..]).unwrap()
+    s.publish(k.as_str(), one_output(s, "out", d.as_str())).unwrap()
+    const path = "{s.root()}/actions/{k.as_str()[0..2]}/{k}"
+    fs.write_file(path.as_str(), "not a result").unwrap()
+    assert(describe(s.lookup(k.as_str()).unwrap()).as_str().starts_with("damaged"))
+    s.publish(k.as_str(), one_output(s, "out", d.as_str())).unwrap()
+    assert(s.lookup(k.as_str()).unwrap() is .Hit(_))
+    // Published by link: no staging file is left behind.
+    assert_eq(read_dir("{s.root()}/tmp".as_str()).unwrap().len(), 0)
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
+fn collection_stops_at_a_result_it_cannot_read_and_keeps_it() {
+    const root = scratch("unreadable")
+    var s = Store.open(root.as_str()).unwrap()
+    const k = key("unreadable")
+    const d = s.put_bytes(hello()[..]).unwrap()
+    s.publish(k.as_str(), one_output(s, "out", d.as_str())).unwrap()
+    const path = "{s.root()}/actions/{k.as_str()[0..2]}/{k}"
+    if effective_uid() == 0 {
+        println("    skipped: root can read a file of mode 000")
+        remove_dir_all(root.as_str()).unwrap()
+        return
+    }
+    // Unreadable, as a file being published is on Windows for a moment.
+    set_permissions(path.as_str(), 0o000).unwrap()
+    const r = collect(s, policy(1), false, wall_ns())
+    set_permissions(path.as_str(), 0o644).unwrap()
+    match r {
+        Ok(_) => assert(false),
+        Err(e) => assert("{e}".as_str().contains("read {path}".as_str())),
+    }
+    assert(s.lookup(k.as_str()).unwrap() is .Hit(_))
+    remove_dir_all(root.as_str()).unwrap()
+}

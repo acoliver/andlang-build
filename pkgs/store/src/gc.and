@@ -8,7 +8,7 @@
 
 import std.fs
 import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space, touch}
-import sys.os.{Error}
+import sys.os.{Error, ENOENT, EILSEQ}
 import sys.proc.{is_alive}
 import sha256.{Sha256, hex}
 import self.lib.{Store, manifest_of}
@@ -162,14 +162,26 @@ fn scan_results(s: Store) -> Result[List[ResultInfo], Error] {
             const path = "{root}/{bucket}/{key}"
             const m = metadata(path.as_str())?
             var digests = List[String].new()
+            // Damaged means what it holds is not a result. A result that
+            // cannot be read is not known to be damaged, and removing it
+            // could remove a good one: collection stops instead. One that
+            // vanished since it was listed is skipped.
             var damaged = true
-            if fs.read_to_string(path.as_str()) is Ok(text) {
-                if manifest_of(text.as_str()) is Ok(manifest) {
+            match fs.read_to_string(path.as_str()) {
+                Ok(text) => if manifest_of(text.as_str()) is Ok(manifest) {
                     damaged = false
                     for o in manifest.outputs {
                         digests.push(o.digest.clone())
                     }
-                }
+                },
+                Err(e) => {
+                    if e.code() == ENOENT {
+                        continue
+                    }
+                    if e.code() != EILSEQ {
+                        return Err(Error.new(e.code(), "read {path}"))
+                    }
+                },
             }
             results.push(ResultInfo { key: key.clone(), used_ns: m.modified_ns, digests, damaged })
         }
