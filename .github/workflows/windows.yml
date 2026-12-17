@@ -114,6 +114,68 @@ jobs:
           Pop-Location
           # The refused build's status would otherwise end the step.
           exit 0
+      - name: Compare cold Cargo provider builds across independent stores
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $root = Join-Path $env:LOCALAPPDATA ([IO.Path]::GetRandomFileName())
+          New-Item -ItemType Directory $root | Out-Null
+          function ColdBuild($app, $store, $expected) {
+            $env:ANDLANG_CACHE_DIR = $store
+            Push-Location $app
+            try {
+              & $tool build | Out-Host
+              $trace = Get-Content -Raw target/andl/debug/build.json | ConvertFrom-Json
+              $cargo = @($trace.steps | Where-Object kind -eq 'cargo')
+              if ($cargo.Count -ne 1 -or $cargo[0].outcome -ne 'built' -or $cargo[0].key -notmatch '^[a-f0-9]{64}$') {
+                throw "Expected one cold Cargo action in $store"
+              }
+              $archive = @($cargo[0].outputs | Where-Object name -eq 'provider.a')
+              if ($archive.Count -ne 1 -or $archive[0].blob -notmatch '^[a-f0-9]{64}$') { throw "Missing provider.a in $store" }
+              $digest = $archive[0].blob
+              $blob = Join-Path $store ("v1/blobs/{0}/{1}" -f $digest.Substring(0, 2), $digest)
+              if ((Get-FileHash -Algorithm SHA256 $blob).Hash -ne $digest) { throw "Wrong digest for $blob" }
+              $out = & $tool run
+              if ("$out" -ne $expected) { throw "$app printed '$out', expected '$expected'" }
+              Write-Host "$store $($cargo[0].key) $digest $out"
+              return "$($cargo[0].key) $digest"
+            } finally { Pop-Location }
+          }
+          foreach ($kind in 'single', 'combined') {
+            $app = "$root/$kind"
+            Copy-Item -Recurse tests/cargo/fixture/app $app
+            $expected = 'commas: 3'
+            if ($kind -eq 'combined') {
+              Copy-Item -Recurse tests/cargo/fixture/extra "$app/rust/extra"
+              Add-Content "$app/andlang.toml" 'extra = { provider = "cargo", path = "rust/extra" }'
+              [IO.File]::WriteAllText("$app/src/main.and", @'
+          extern "C" {
+              fn glue_count(data: *u8, len: usize, needle: u8) -> usize
+              fn extra_last(data: *u8, len: usize, needle: u8) -> usize
+          }
+
+          fn main() {
+              const text = "a,b,,c"
+              const n = unsafe { glue_count(text.as_ptr(), text.len(), 0x2c) }
+              const last = unsafe { extra_last(text.as_ptr(), text.len(), 0x2c) }
+              println("commas: {n}, last at {last}")
+          }
+          '@
+              )
+              $expected = 'commas: 3, last at 5'
+            }
+            $first = ColdBuild $app "$root/$kind-a" $expected
+            $second = ColdBuild $app "$root/$kind second store" $expected
+            if ($first -ne $second) { throw "$kind Cargo action or archive differs: $first vs $second" }
+          }
+          # Encoded environment flags would silently override the package's own flags.
+          $glue = "$root/single/rust/glue"
+          New-Item -ItemType Directory "$glue/.cargo" | Out-Null
+          [IO.File]::WriteAllText("$glue/.cargo/config.toml", "[build]`nrustflags = '--cfg provider_regression'`n")
+          $source = Get-Content -Raw "$glue/src/lib.rs"
+          [IO.File]::WriteAllText("$glue/src/lib.rs", $source.Replace('const BONUS: usize = 0;', 'const BONUS: usize = if cfg!(provider_regression) { 100 } else { 0 };'))
+          ColdBuild "$root/single" "$root/configured" 'commas: 103'
       - name: An Andlang library exported as a Cargo crate
         shell: pwsh
         run: |

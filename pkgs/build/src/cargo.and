@@ -61,7 +61,7 @@ import store.{Store, Output, Lookup, Slot, ProducerLock}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
 import self.toolchain.{keyed_environment, find_on_path, publish_memo}
-import sys.dirs.{canonical, is_absolute}
+import sys.dirs.{absolute, canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
@@ -71,6 +71,12 @@ import self.actions.{Step, Failure, Produced, fail, key_of, key_of_text, store_e
 /// changes.
 // 2: a result also stores rustc's warnings, so a build that reuses it shows
 // them again.
+// 4: remap the Windows target directory and give path dependencies
+// workspace-relative identities in a combined build on every platform.
+const TOGETHER_SCHEMA: i64 = 4
+@cfg(target_os = "windows")
+const CARGO_SCHEMA: i64 = 4
+@cfg(not(target_os = "windows"))
 const CARGO_SCHEMA: i64 = 3
 
 /// The outputs of the cargo action.
@@ -312,15 +318,17 @@ fn rustup_home() -> String? {
 
 /// The Cargo configuration files that apply to a build in `dir`, nearest
 /// first: in `dir` and each directory above it, then Cargo's home. Cargo
-/// takes a setting from the nearest file that has it.
-fn config_files(dir: str) -> List[String] {
-    var out = List[String].new()
+/// prefers `config` over `config.toml` when both exist in one directory.
+/// The second field marks the file in Cargo's home.
+fn config_files(dir: str) -> List[(String, bool)] {
+    var out = List[(String, bool)].new()
     var at = dir.to_string()
     loop {
-        for name in [".cargo/config.toml", ".cargo/config"] {
+        for name in [".cargo/config", ".cargo/config.toml"] {
             const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
             if metadata(file.as_str()) is Ok(_) {
-                out.push(take file)
+                out.push((take file, false))
+                break
             }
         }
         const up = match parent_of(at.as_str()) {
@@ -329,29 +337,75 @@ fn config_files(dir: str) -> List[String] {
         }
         at = up
     }
-    if cargo_home() is Some(home) {
-        for name in ["config.toml", "config"] {
+    if cargo_home() is Some(path) {
+        // Cargo resolves a relative CARGO_HOME from its working directory.
+        const home = absolute(path.as_str(), dir)
+        for name in ["config", "config.toml"] {
             const file = "{home}/{name}"
             if metadata(file.as_str()) is Ok(_) {
-                out.push(take file)
+                out.push((take file, true))
+                break
             }
         }
     }
     out
 }
 
-/// The targets `build.target` names for a build in `dir`, and the file
-/// that names them; None if no configuration sets it. Only a file can set
-/// it: the environment Cargo runs in has no CARGO_BUILD_TARGET.
-fn configured_target(dir: str) -> Result[(List[String], String)?, String] {
-    for file in config_files(dir) {
-        const text = match fs.read_to_string(file.as_str()) {
+/// Cargo's encoded flags replace, rather than extend, flags from config.
+/// Leave selection of custom flags (including target predicates) to Cargo.
+fn sets_rustflags(v: Value) -> bool {
+    if v.get("build") is Some(b) && b.get("rustflags") is Some(_) {
+        return true
+    }
+    if v.get("target") is Some(t) && t.as_object() is Some(targets) {
+        for member in targets {
+            if member.value.get("rustflags") is Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+struct Settings {
+    selected: (List[String], String)?
+    custom_flags: bool
+    configs: List[String]
+}
+
+/// Check every active file before review or lookup. Finding build.target
+/// does not rule out flags or an include in another file.
+fn cargo_settings(dir: str, together: bool) -> Result[Settings, Failure] {
+    var selected: (List[String], String)? = None
+    var custom_flags = false
+    var configs = List[String].new()
+    for entry in config_files(dir) {
+        const file = entry.0.as_str()
+        const home = entry.1
+        if together && !home {
+            return Err(usage("a Cargo configuration file in a directory above the build store ({file}) would apply to the Cargo packages built together, without being part of their key; move it, or the store"))
+        }
+        const text = match fs.read_to_string(file) {
             Ok(t) => t,
-            Err(e) => return Err("cannot read {file}: {e}"),
+            Err(e) => return Err(usage("cannot read {file}: {e}")),
         }
         const v = match parse_toml(text.as_str()) {
             Ok(v) => v,
-            Err(e) => return Err("{file}:{e.line}:{e.column}: {e.message}"),
+            Err(e) => return Err(usage("{file}:{e.line}:{e.column}: {e.message}")),
+        }
+        if v.get("include") is Some(_) {
+            return Err(usage("Cargo config {file} uses `include`. andlang-build does not track included files. Move the settings into {file} and remove `include`"))
+        }
+        const d = hex(digest_str(text.as_str())[..])
+        if home {
+            configs.push("home config {d}")
+        } else if !file.starts_with("{dir}/.cargo/".as_str()) {
+            // The package's own config is already in its file list.
+            configs.push("config {d}")
+        }
+        custom_flags = custom_flags || sets_rustflags(v)
+        if selected is Some(_) {
+            continue
         }
         const build = match v.get("build") {
             Some(b) => b,
@@ -369,9 +423,9 @@ fn configured_target(dir: str) -> Result[(List[String], String)?, String] {
                 targets.push(t.as_str().unwrap_or("").to_string())
             }
         }
-        return Ok(Some((targets, file.clone())))
+        selected = Some((take targets, file.to_string()))
     }
-    Ok(None)
+    Ok(Settings { selected, custom_flags, configs })
 }
 
 /// The host `rustc` builds for, from `rustc -vV`.
@@ -388,7 +442,7 @@ fn host_triple(mut st: Store, dir: str) -> Result[String, String] {
 /// Fails unless Cargo will build for the host: the program is linked for
 /// the host, and a library built for another target cannot be linked into
 /// it. Without this check the link fails, saying nothing of the cause.
-fn check_host_target(mut st: Store, dir: str, who: str) -> Result[(), String] {
+fn check_host_target(mut st: Store, dir: str, who: str, settings: Settings) -> Result[(), String] {
     // Andlang programs are linked by MinGW-w64 gcc on Windows, which
     // links the GNU target's `.a` libraries, not the MSVC target's `.lib`.
     if env.target_os().as_str() == "windows" {
@@ -397,16 +451,14 @@ fn check_host_target(mut st: Store, dir: str, who: str) -> Result[(), String] {
             return Err("{who}: rustc builds for {host}, and Andlang programs on Windows are linked by MinGW-w64 gcc, which cannot link that target's libraries. Use Rust's GNU toolchain: `rustup toolchain install stable-x86_64-pc-windows-gnu`, then `rustup default stable-x86_64-pc-windows-gnu`, or set RUSTUP_TOOLCHAIN to it")
         }
     }
-    const (targets, file) = match configured_target(dir)? {
-        Some(t) => t,
-        None => return Ok(()),
+    if settings.selected is Some(pair) {
+        const host = host_triple(mut st, dir)?
+        if pair.0.len() != 1 || pair.0[0] != host {
+            const named = pair.0.join(", ")
+            return Err("{who} is set to build for {named}, by `build.target` in {pair.1}. andlang-build builds programs for this machine, {host}, so their Rust libraries must be built for it too: remove the setting, or set it to {host}")
+        }
     }
-    const host = host_triple(mut st, dir)?
-    if targets.len() == 1 && targets[0] == host {
-        return Ok(())
-    }
-    const named = targets.join(", ")
-    Err("{who} is set to build for {named}, by `build.target` in {file}. andlang-build builds programs for this machine, {host}, so their Rust libraries must be built for it too: remove the setting, or set it to {host}")
+    Ok(())
 }
 
 /// What the cargo action reads besides the toolchain.
@@ -421,21 +473,10 @@ struct Inputs {
     external: List[String]
 }
 
-fn package_inputs(dir: str) -> Result[Inputs, String] {
+fn package_inputs(dir: str, settings: Settings) -> Result[Inputs, String] {
     var files = List[(String, String)].new()
     crate_files(dir, "", mut files)?
-    var above = List[String].new()
-    for d in files_up(dir, [".cargo/config.toml", ".cargo/config"][..], false) {
-        above.push("config {d}")
-    }
-    if cargo_home() is Some(home) {
-        for name in ["config.toml", "config"] {
-            if read_bytes("{home}/{name}".as_str()) is Ok(b) {
-                const d = hex(digest(b[..])[..])
-                above.push("home config {d}")
-            }
-        }
-    }
+    var above = settings.configs.clone()
     for d in files_up(dir, ["Cargo.toml"][..], false) {
         above.push("manifest {d}")
     }
@@ -445,8 +486,8 @@ fn package_inputs(dir: str) -> Result[Inputs, String] {
 // The operator reviews host code and declares additional data files.
 // Bind approval to the exact code, configuration, feature selection and
 // input names. Data contents can change without changing the approval.
-fn inputs_of(dir: str, label: str, features: [String], release: bool, report: bool) -> Result[Inputs, String] {
-    var inputs = package_inputs(dir)?
+fn inputs_of(dir: str, label: str, features: [String], release: bool, report: bool, settings: Settings) -> Result[Inputs, String] {
+    var inputs = package_inputs(dir, settings)?
     const approval = env.get("ANDLANG_CARGO_REVIEW").unwrap_or(String.new())
     if approval.is_empty() {
         return Ok(take inputs)
@@ -1091,7 +1132,8 @@ fn check_self_contained(mut st: Store, pr: Provider) -> Result[String, String] {
 }
 
 fn validate_inputs(dir: str, label: str, features: [String], release: bool, inputs: Inputs) -> Result[(), Failure] {
-    const after = match inputs_of(dir, label, features, release, false) {
+    const settings = cargo_settings(dir, false)?
+    const after = match inputs_of(dir, label, features, release, false, settings) {
         Ok(i) => i,
         Err(e) => return Err(usage(take e)),
     }
@@ -1114,7 +1156,8 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
         return Err(usage(take why))
     }
-    const inputs = match inputs_of(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, true) {
+    const settings = cargo_settings(pr.dir.as_str(), false)?
+    const inputs = match inputs_of(pr.dir.as_str(), pr.alias.as_str(), pr.features[..], release, true, settings) {
         Ok(i) => i,
         Err(e) => return Err(usage(take e)),
     }
@@ -1185,7 +1228,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     root_args.push("--remap-path-prefix={pr.dir}=.")
     const plan = Plan {
         dir: pr.dir.clone(), label: pr.alias.clone(), who: "the Cargo package {pr.dir} (`{pr.alias}`)", features: pr.features.clone(),
-        rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs),
+        rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs), settings,
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),
@@ -1208,7 +1251,7 @@ struct Plan {
     /// What messages call the Rust code, as the subject of a sentence.
     who: String
     features: List[String]
-    /// `RUSTFLAGS`, which reach every crate, or empty.
+    /// One source path remap for every crate, or empty.
     rustflags: String
     /// For the root crate only, after `--`.
     root_args: List[String]
@@ -1218,6 +1261,7 @@ struct Plan {
     read_root: String
     /// Hashed again after Cargo exits; a difference fails the build.
     recheck: Inputs?
+    settings: Settings
 }
 
 /// How many jobs Cargo may run: its own pool of `-j N`, or the tokens of the
@@ -1239,7 +1283,8 @@ impl Jobs {
 
 fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
     const dir = plan.dir.as_str()
-    match check_host_target(mut st, dir, plan.who.as_str()) {
+    const custom_flags = plan.settings.custom_flags
+    match check_host_target(mut st, dir, plan.who.as_str(), plan.settings) {
         Ok(()) => {},
         Err(e) => return Err(usage(take e)),
     }
@@ -1273,20 +1318,19 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     if !plan.features.is_empty() {
         cmd = cmd.arg("--features").arg(plan.features.join(",").as_str())
     }
-    // A reviewed build runs in a directory of its own, a new one each
-    // time. rustc writes the target directory into the library on Windows,
-    // as the path of each object it holds, so without this the library
-    // differs between builds and records a directory that no longer
-    // exists, and is never kept for reuse.
+    // Windows rustc records the object paths of dependencies too. Pass
+    // both mappings to every crate, without splitting paths at spaces.
     var rustflags = plan.rustflags.clone()
     if reviewed {
+        rustflags = "--remap-path-prefix={build_root}=/andlang-build"
+    } else if env.target_os().as_str() == "windows" && (!custom_flags || !rustflags.is_empty()) {
         if !rustflags.is_empty() {
-            rustflags.push_str(" ")
+            rustflags.push(0x1fu8 as char)
         }
-        rustflags.push_str("--remap-path-prefix={build_root}=/andlang-build".as_str())
+        rustflags.push_str("--remap-path-prefix={target}=/andlang-target".as_str())
     }
     if !rustflags.is_empty() {
-        cmd = cmd.env("RUSTFLAGS", rustflags.as_str())
+        cmd = cmd.env("CARGO_ENCODED_RUSTFLAGS", rustflags.as_str())
     }
     // For the root crate: say what a link needs, and, for one package,
     // record its directory as `.`, so the archive is the same from every
@@ -1371,6 +1415,11 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     // to a tracked package file while Cargo was running in either case.
     if plan.recheck is Some(inputs) {
         validate_inputs(dir, plan.label.as_str(), plan.features[..], release, inputs)?
+    } else {
+        const after = cargo_settings(dir, true)?
+        if after.configs != plan.settings.configs {
+            return Err(usage("Cargo configuration changed during the build".to_string()))
+        }
     }
     const libs = "{work}/{NATIVE_LIBS}"
     var listed = String.new()
@@ -1419,8 +1468,8 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
 // as the union of the packages' own locks; Cargo resolves from that, and a
 // resolution that changes any pinned crate fails the build, so the program
 // links the crates each package locked. A constant `--remap-path-prefix` in
-// RUSTFLAGS records the copies under `/andlang-src`, so the library is the
-// same from every checkout. A single package is built in place, as before.
+// the flags for every crate records the copies under `/andlang-src`. A
+// single package is built in place, as before.
 
 /// One of several packages built together.
 struct Member {
@@ -1454,7 +1503,7 @@ fn member_digest(pr: Provider, inputs: Inputs) -> String {
     key_of(v)
 }
 
-fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String]) -> String {
+fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [Provider], pinned: [String], settings: Settings) -> String {
     var ds = Value.array()
     for m in members {
         ds.push(Value.str(m.digest.as_str()))
@@ -1469,9 +1518,13 @@ fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [
         ps.push(Value.str(e.as_str()))
     }
     var v = Value.object()
+    // A registry-only graph has no local member to record Cargo's home.
+    if !settings.configs.is_empty() {
+        v.set("config", Value.str(settings.configs[0].as_str()))
+    }
     v.set("registry", take rs)
     v.set("pinned", take ps)
-    v.set("schema", Value.Int(CARGO_SCHEMA))
+    v.set("schema", Value.Int(TOGETHER_SCHEMA))
     v.set("kind", Value.str("cargo-together"))
     v.set("toolchain", Value.str(toolchain))
     v.set("release", Value.Bool(release))
@@ -1626,16 +1679,13 @@ fn registry_pins(entries: [String]) -> List[String] {
     out
 }
 
-/// Writes the generated package for `members` under `src` and resolves its
-/// lock: the directory Cargo runs in.
-/// The generated package's directory, and the registry entries of its
-/// resolved Cargo.lock, sorted: what the program's andlang.cargo.lock holds.
-struct Prepared {
-    dir: String
-    registry_entries: List[String]
-}
-
-fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], key: str, label: str) -> Result[Prepared, String] {
+/// Write the generated package at the root of the copies. For crates
+/// outside that root Cargo hashes absolute paths into crate identities
+/// before rustc can remap them. Exclude the copies from workspace
+/// membership so their dev dependencies do not enter the generated lock.
+/// Return the sorted registry entries of the resolved Cargo.lock.
+fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], label: str) -> Result[List[String], String] {
+    var excluded = List[String].new()
     var deps = String.new()
     var lib = String.new()
     var header = String.new()
@@ -1650,14 +1700,16 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         lib.push_str("extern crate r{k};\n".as_str())
     }
     for (k, m) in members.enumerate() {
-        const copied = "{src}/{m.digest.as_str()[0..16]}"
+        const name = m.digest.as_str()[0..16]
+        excluded.push(quote(name))
+        const copied = "{src}/{name}"
         place_copy(m, copied.as_str())?
         var features = String.new()
         for (i, f) in m.pr.features.enumerate() {
             features.push_str(if i == 0 { "" } else { ", " })
             features.push_str(quote(f.as_str()).as_str())
         }
-        deps.push_str("p{k} = {{ package = {quote(names[k].as_str())}, path = {quote(copied.as_str())}, features = [{features}] }}\n".as_str())
+        deps.push_str("p{k} = {{ package = {quote(names[k].as_str())}, path = {quote(name)}, features = [{features}] }}\n".as_str())
         lib.push_str("extern crate p{k};\n".as_str())
         const text = match fs.read_to_string("{copied}/Cargo.lock".as_str()) {
             Ok(t) => t,
@@ -1671,28 +1723,8 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
             push_once(mut pinned_entries, e.as_str())
         }
     }
-    // Only this build's generated package is kept: the others are small,
-    // and are made again from the copies when their key is next a miss.
-    const dir = "{src}/together-{key[0..16]}"
-    for name in match read_dir(src) {
-        Ok(n) => n,
-        Err(e) => return Err("{e}"),
-    } {
-        if name.as_str().starts_with("together-") {
-            match remove_dir_all("{src}/{name}".as_str()) {
-                Ok(()) => {},
-                Err(e) => return Err("{e}"),
-            }
-        }
-    }
-    match fs.create_dir_all(dir.as_str()) {
-        Ok(()) => {},
-        Err(e) => return Err("create {dir}: {e}"),
-    }
-    if !files_up(dir.as_str(), [".cargo/config.toml", ".cargo/config"][..], false).is_empty() {
-        return Err("a Cargo configuration file in a directory above the build store ({src}) would apply to the Cargo packages built together, without being part of their key; move it, or the store")
-    }
-    const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}\n[workspace]\n"
+    const exclude = excluded.join(", ")
+    const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}\n[workspace]\nexclude = [{exclude}]\n"
     // The program's own pins seed the lock too, but only the local
     // packages' pins must be kept: the program's lock is rewritten to
     // whatever Cargo resolves, unless --locked forbids it.
@@ -1713,17 +1745,17 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
     }
     seeded.push_str("\n")
     for (name, text) in [("Cargo.toml", manifest.as_str()), ("lib.rs", lib.as_str()), ("Cargo.lock", seeded.as_str())] {
-        match fs.write_file("{dir}/{name}".as_str(), text) {
+        match fs.write_file("{src}/{name}".as_str(), text) {
             Ok(()) => {},
-            Err(e) => return Err("write {dir}/{name}: {e}"),
+            Err(e) => return Err("write {src}/{name}: {e}"),
         }
     }
     // Resolve from the union: Cargo keeps every pinned crate it can. Not
     // offline, because it reads the manifest of every crate in the graph,
     // and on a new machine those are not downloaded yet; `cargo rustc`
     // below would download them anyway.
-    const said = capture(mut st, dir.as_str(), "cargo", ["metadata", "--format-version", "1"][..])
-    const resolved = match fs.read_to_string("{dir}/Cargo.lock".as_str()) {
+    const said = capture(mut st, src, "cargo", ["metadata", "--format-version", "1"][..])
+    const resolved = match fs.read_to_string("{src}/Cargo.lock".as_str()) {
         Ok(t) => t,
         Err(e) => return Err("cannot read the generated Cargo.lock: {e}"),
     }
@@ -1750,7 +1782,7 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         const which = dropped.join("; ")
         return Err("the Cargo.lock files of {label} do not make one Cargo graph: Cargo could not keep {which}. Several Cargo packages in one program are built together, with one version of each compatible crate; give them the same versions (`cargo update -p NAME --precise VERSION` in each)")
     }
-    Ok(Prepared { dir, registry_entries: sourced(lock_entries(resolved.as_str()).1[..]) })
+    Ok(sourced(lock_entries(resolved.as_str()).1[..]))
 }
 
 /// The entries that come from a registry or another source, not a local
@@ -1805,7 +1837,8 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
             return Err(usage(take why))
         }
-        const inputs = match package_inputs(pr.dir.as_str()) {
+        const settings = cargo_settings(pr.dir.as_str(), false)?
+        const inputs = match package_inputs(pr.dir.as_str(), settings) {
             Ok(i) => i,
             Err(e) => return Err(usage(take e)),
         }
@@ -1877,7 +1910,12 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Err(e) => return Err(usage(take e)),
     }
     var toolchain = remembered_toolchain.clone()
-    var key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+    const scratch = match canonical(probe_dir.as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err(fail("{e}")),
+    }
+    var settings = cargo_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), true)?
+    var key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..], settings)
     var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     if have_lock || registry.is_empty() {
@@ -1893,7 +1931,8 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..])
+        settings = cargo_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), true)?
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..], settings)
         key = key_of_text(key_inputs.as_str())
         damaged = None
         if have_lock || registry.is_empty() {
@@ -1935,28 +1974,27 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(()) => {},
         Err(e) => return Err(fail("create {src}: {e}")),
     }
-    const prepared = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], key.as_str(), label.as_str()) {
+    const resolved = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], label.as_str()) {
         Ok(d) => d,
         Err(e) => return Err(usage(take e)),
     }
-    const dir = prepared.dir.clone()
     // The program's registry pins are what Cargo resolved. If they moved,
     // the file is rewritten, unless --locked forbids it, and the key with
     // them.
     var key_lock: ProducerLock? = None
-    if !registry.is_empty() && (!have_lock || prepared.registry_entries.join("\n") != pinned.join("\n")) {
+    if !registry.is_empty() && (!have_lock || resolved.join("\n") != pinned.join("\n")) {
         if locked {
             const why = "{program_lock} does not match what Cargo resolves for {label}, and --locked forbids updating it"
             return Err(usage(take why))
         }
         const temp = "{program_lock}.tmp{process.id()}"
-        match write_atomic_str(program_lock, temp.as_str(), program_lock_text(prepared.registry_entries[..]).as_str()) {
+        match write_atomic_str(program_lock, temp.as_str(), program_lock_text(resolved[..]).as_str()) {
             Ok(()) => {},
             Err(e) => return Err(fail("cannot write {program_lock}: {e}")),
         }
         const verb = if have_lock { "updated" } else { "wrote" }
         eprintln("lock       {verb} {program_lock}")
-        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], prepared.registry_entries[..])
+        key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], resolved[..], settings)
         key = key_of_text(key_inputs.as_str())
         damaged = None
         key_lock = Some(match st.lock(key.as_str()) {
@@ -1981,8 +2019,8 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
     const plan = Plan {
-        dir: dir.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
-        rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None,
+        dir: src.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
+        rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None, settings,
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),

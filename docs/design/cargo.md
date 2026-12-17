@@ -78,10 +78,26 @@ records, which leave these out, so in one shared directory it reused
 objects built for macOS 11.0 under a key that said 12.0. `tests/cargo`
 section 11g checks both on macOS.
 
-rustc is told to record the package directory as `.`. Two checkouts of the
-same source then produce byte-identical archives and share one stored
-result. `tests/cargo` builds the same package from two directories and into
-two stores, and compares the bytes.
+For a single package, rustc records the package directory as `.`. On
+Windows it also records the path of each object in the archive, including
+objects from dependencies. The driver maps the shared target directory to
+`/andlang-target` for every crate. It passes the options through
+`CARGO_ENCODED_RUSTFLAGS`, separated by ASCII 31, so spaces in a store
+name stay part of the path.
+
+For an ordinary single package with `build.rustflags` or target-specific
+flags in Cargo config, environment flags would replace Cargo's choice.
+The driver leaves Cargo in charge and the archive may still name the
+store. `tests/cargo` section 7 compares the library bytes from two stores
+for the default configuration.
+
+Before computing a review digest or looking up a library, the driver
+checks each config file Cargo would read. Where both names exist, Cargo
+reads `config` and ignores `config.toml`. The driver refuses a top-level
+`include` even if the named file is in the package. An included file can
+in turn read settings outside the tracked files. Changing just one such
+setting left a warm build printing `commas: 3` while a clean build printed
+`commas: 13`. Put the settings directly in the active config file instead.
 
 ## Identifying the tools on a cache hit
 
@@ -278,8 +294,8 @@ error, not a guess:
   compiled into several objects, are legitimately duplicated.
 
 `tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
-twenty-seven of the safeguards from the source one at a time and reruns the checks; each
-removal makes at least one check fail.
+29 safeguards one at a time and reruns the checks. Each removal should
+make at least one check fail.
 
 ## Several Cargo packages in one program
 
@@ -296,23 +312,36 @@ On a miss the build:
    its directory, so Cargo reuses what it compiled from it. Every file is
    hashed again as it is copied and must match the key, so an edit during
    the build fails it.
-2. **Writes a package `andlang-providers`** that depends on the copies by
-   path (`p0 = { package = "glue", path = ..., features = [...] }`) and does
-   nothing else.
+2. **Writes a package `andlang-providers`** in the parent of the copies,
+   with a relative path dependency on each. Cargo uses paths relative to
+   the workspace root for crate identities under it. When the copies were
+   siblings of the generated package, the store path changed the symbol
+   names even after rustc had removed the path itself. `workspace.exclude`
+   keeps the copies as dependencies, so their development dependencies do
+   not enter the program's lock.
 3. **Seeds its `Cargo.lock`** with every `[[package]]` entry of the
    packages' own locks, then lets Cargo resolve from that. If any registry
    crate a package locked is not in the result, the build fails and names
    it: the program would otherwise link a version its package never locked.
    Locks that pin different versions of one semver-compatible crate cannot
    both be kept, so they must be brought to the same version.
-4. **Builds it** as in the single case, with
-   `RUSTFLAGS=--remap-path-prefix=<scratch>/src=/andlang-src` so every crate
-   records the same paths from any store. The library is checked for the
-   scratch path before it is stored.
+4. **Builds it** with `--remap-path-prefix=<scratch>/src=/andlang-src`
+   for every crate, alongside the target directory mapping on Windows.
+   Before storing the library, the driver checks it for the source path.
+   Section 11c compares two cold builds in different stores, one with a
+   space in its name, as well as a hit in a shared store.
 
-The key is the toolchain, the profile and each package's digest, in digest
-order, so it does not depend on where the packages are or which alias names
-them. Two aliases for byte-identical packages are one crate.
+The driver hashes the toolchain, the profile, the active config in Cargo's
+home and each package's digest, in digest order. This includes the home
+config even when every crate comes from a registry. The result does not
+depend on where the packages are or which alias names them. Two aliases
+for byte-identical packages are one crate.
+
+Section 11d of `tests/cargo` builds `memchr` without a local Rust package.
+It keeps the project, store and `CARGO_HOME` fixed and changes only
+`profile.dev.opt-level` in the home configuration from 1 to 2. Cargo
+builds a different archive. Restoring 1 reuses the original action and
+archive without running `cargo rustc`.
 
 Refused, because Cargo would ignore the setting without a word once the
 package is no longer the one it builds: a `.cargo/config` in or above one of
