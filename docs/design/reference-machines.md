@@ -87,11 +87,12 @@ that only Windows has, both from replacing files by rename (`store.md`):
 memos written by several builds at once, and results opened just as they
 were published.
 
-Three more steps run sections of `tests/cargo`, which is a POSIX program,
-on Windows:
+The Windows workflow repeats sections of `tests/cargo`, which is a POSIX
+program, in PowerShell:
 
 | Step | `tests/cargo` sections | Checks | Found on Windows |
 |---|---|---|---|
+| Compare cold Cargo provider builds across independent stores | 7 and 11c | two archive comparisons and a configured `--cfg` | Windows object paths include the store directory. Cargo also gives dependencies outside the workspace different crate identities in each store (`cargo.md`). Native run pending. |
 | What a Rust package reads that the key cannot cover | 8, 8b without the upward link, 9 | 11 | a library holding `CARGO_MANIFEST_DIR` was shared, because Cargo spells the directory with backslashes (`cargo.md`) |
 | The dependency ledger, and a keyed C environment | 11f, `CPATH`, `rustup default` | 9 | Cargo's and rustup's homes were looked for under `HOME`, which Windows does not set (`cargo.md`) |
 | Rust warnings, a Rust edit while Cargo runs, and Cargo's working files collected | 7b, 10, 13 | 10 | nothing |
