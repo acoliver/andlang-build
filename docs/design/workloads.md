@@ -11,7 +11,7 @@ Distinguish smoke, representative and release evidence."
 |---|---|---|
 | Self-build | `tests/scenarios` | andlang-build's own seven packages through every scenario of the measurement protocol |
 | Mid-stack replacement in real-disunity | `tests/workloads` | one Rust policy replaced by Andlang inside a real Rust workspace, with the crates around it unchanged |
-| GPUI and personal-agent (D025) | not yet | they need non-scalar types and generics across the boundary, which the exported crate does not project yet (#22) |
+| GPUI edit-loop smoke (D025) | [smoke replay](https://github.com/acoliver/andlang/issues/17#issuecomment-7452385905) | a private edit to `Rgba::blend` through a handwritten adapter, outside `scripts/workloads.sh` |
 
 ## The real-disunity replacement
 
@@ -141,10 +141,31 @@ workspace `andlang cargo test` would build and run every package's
 tests. It now takes `-p NAME`, repeated, and `--lib`
 (`cargo-andlang.md`).
 
+## Next smoke workload: GPUI
+
+The [D025 replay](https://github.com/acoliver/andlang/issues/17#issuecomment-7452385905)
+compares an edit to GPUI's `Rgba::blend` with Rust and Andlang providers
+behind the same shared library interface. Check the changed result and
+whether the caller binary was reused. The exporter can already project
+C-layout structs and function pointers (`cargo-export.md`). This replay
+uses a handwritten adapter, so it measures the edit loop only.
+
+The replay targets Linux x86-64 and links `libavblend.so`. It uses
+Rust 1.100.1, Andlang `37501b7e` and GPUI `c67328ab` with `test-support`.
+Resolve the dependencies before measuring offline. The caller checks 257
+blend cases and a value that alternates between `0.25` and `0.75` after
+edits. The published script runs real-disunity as well.
+
+[Compatibility](https://github.com/acoliver/andlang/issues/17#issuecomment-7453910050)
+requires unchanged application and test sources in personal-agent
+`183601b` (GPUI `c67328ab`) and Zed `7c643f45`. The two versions have
+different `Element` traits. Neither application's API can be generated
+from today's exported functions: `Entity<T>::read` borrows from `App`,
+`Element` has associated state, and the application supplies callbacks
+that GPUI retains. See `third_party/andlang/docs/design/rust-interop.md`
+section 7.1 for the two interfaces and how to measure them.
+
 ## Not covered
 
-- **GPUI and personal-agent,** until the exported crate projects the
-  types their APIs use.
-- **Windows.** The exported crate and managed mode are checked by the
-  `windows` workflow with small fixtures, but this workload is not run
-  there.
+The Windows workflow checks the exported crate and managed mode with
+small fixtures. It does not run the real-disunity workload.
