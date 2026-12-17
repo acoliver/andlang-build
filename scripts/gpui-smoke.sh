@@ -167,8 +167,12 @@ END_ANDLANG_FILE
 export ANDLANG="$PWD/a/andlang"
 
 # The measurement conditions the original replay pins for this experiment.
+# The compiler resolves its std and runtime directories relative to the
+# working directory, and every invocation below runs from the experiment
+# root, so the absolute paths under `a/` work everywhere.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_DIR CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ANDLANG_CACHE_DIR PYTHONOPTIMIZE
 export CARGO_BUILD_JOBS=4 CARGO_TERM_COLOR=never
+export ANDLANG_STD_DIR="$PWD/a/stage0/std" ANDLANG_RUNTIME_DIR="$PWD/a/stage0/runtime"
 
 # Only the directories this experiment uses.
 for x in a gp gtest colorlib; do [[ ! -e "$x" ]] || { echo "Use a fresh directory ($x exists)"; exit 1; }; done
