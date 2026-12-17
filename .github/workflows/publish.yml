@@ -39,14 +39,28 @@ jobs:
       - if: steps.gate.outputs.publish == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: release-plan
-          path: plan
+          pattern: release-plan-*
+          path: plans
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
+      # The plan is data from the release run: read, never sourced. A run
+      # of this repository's Release workflow makes exactly one plan.
+      - if: steps.gate.outputs.publish == 'true'
+        id: plan
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          plans=(plans/*/plan.txt)
+          [[ ${#plans[@]} == 1 ]] || { echo "expected one plan, found ${#plans[@]}" >&2; exit 1; }
+          mv "${plans[0]}" plan.txt
+          get() { grep -m1 "^$1=" plan.txt | cut -d= -f2-; }
+          [[ $(get source) == "$HEAD_SHA" ]] || { echo "the plan is for another commit" >&2; exit 1; }
+          echo "artifact=verified-$(get name)-$(get id)" >> "$GITHUB_OUTPUT"
       - if: steps.gate.outputs.publish == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: verified-release
+          name: ${{ steps.plan.outputs.artifact }}
           path: bundle
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
@@ -57,13 +71,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EVENT: ${{ github.event.workflow_run.event }}
           REF_NAME: ${{ github.event.workflow_run.head_branch }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -eo pipefail
-          # The plan is data from the release run: read, never sourced.
-          get() { grep -m1 "^$1=" plan/plan.txt | cut -d= -f2-; }
-          [[ $(get source) == "$HEAD_SHA" ]] || { echo "the plan is for another commit" >&2; exit 1; }
-          if [[ $(get unchanged) == true ]]; then echo "nightly inputs unchanged; nothing to publish"; exit 0; fi
+          get() { grep -m1 "^$1=" plan.txt | cut -d= -f2-; }
+          # Whether an unchanged nightly is skipped is decided by
+          # publish.sh under this job's publish lock, not by the plan.
           # Each lookup stops the job if the plan lacks the field, except
           # created, which the plan writes only for a scheduled run.
           TAG=$(get tag); SOURCE=$(get source); PRE=$(get pre)
