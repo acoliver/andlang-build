@@ -231,6 +231,9 @@ pub fn program_providers(g: Graph) -> Result[List[Provider], String] {
     var found = List[Provider].new()
     for pk in g.packages {
         for pr in pk.providers {
+            if pr.is_generate() {
+                continue
+            }
             var same = false
             for f in found {
                 if f.dir.as_str() == pr.dir.as_str() {
@@ -242,7 +245,7 @@ pub fn program_providers(g: Graph) -> Result[List[Provider], String] {
                 }
             }
             if !same {
-                found.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
+                found.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone(), generate: false })
             }
         }
     }
@@ -1985,7 +1988,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     for pr in prs {
         aliases.push(pr.alias.clone())
         if pr.is_registry() {
-            registry.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone() })
+            registry.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone(), generate: false })
             continue
         }
         if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
@@ -2011,7 +2014,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             }
         }
         if !known {
-            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new() }, inputs, digest: d })
+            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new(), generate: false }, inputs, digest: d })
         }
     }
     if members.len() == 1 && registry.is_empty() {

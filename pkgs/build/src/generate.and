@@ -8,19 +8,20 @@
 import std.fs
 import std.env
 import std.path
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import sha256.{digest, hex}
 import json.{Value}
 import toml.{parse}
 import store.{Store, Output, Lookup}
+import self.graph.{Graph, Generated, valid_generate_name}
 import self.actions.{Step, Failure, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
 import self.toolchain.{find_on_path, tool_digest}
 import self.view.{materialize}
 
 /// Bump when the meaning of a generate key's inputs changes.
-const GENERATE_SCHEMA: i64 = 1
+const GENERATE_SCHEMA: i64 = 2
 
 /// What `generate.toml` declares.
 pub struct Generator {
@@ -78,6 +79,9 @@ pub fn declaration(dir: str) -> Result[Generator, String] {
     }
     var g = Generator { dir: dir.to_string(), program: String.new(), args: List.new(), files: List.new(), env: List.new(), package: String.new(), cache: true }
     for t in v.as_object().unwrap() {
+        if t.key.as_str() != "tool" && t.key.as_str() != "inputs" && t.key.as_str() != "outputs" {
+            return Err("{file}: unknown table `{t.key}`")
+        }
         const table = match t.value.as_object() {
             Some(m) => m,
             None => return Err("{file}: `{t.key}` must be a table: [tool], [inputs] or [outputs]"),
@@ -111,6 +115,9 @@ pub fn declaration(dir: str) -> Result[Generator, String] {
     }
     if g.package.is_empty() {
         return Err("{file}: `outputs.package` is required")
+    }
+    if !valid_generate_name(g.package.as_str()) {
+        return Err("{file}: `outputs.package` must be a bare package name")
     }
     for f in g.files {
         var up = f.as_str().starts_with("/")
@@ -175,7 +182,7 @@ pub fn path_matches(pattern: [str], parts: [str]) -> bool {
 
 /// The regular files under `base`, as paths relative to it, skipping
 /// `target`, where outputs are materialized.
-fn files_under(base: str, rel: str, mut out: List[String]) -> Result[(), String] {
+fn files_under(base: str, rel: str, output: bool, mut out: List[String]) -> Result[(), String] {
     const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
     var names = match read_dir(dir.as_str()) {
         Ok(n) => n,
@@ -184,7 +191,7 @@ fn files_under(base: str, rel: str, mut out: List[String]) -> Result[(), String]
     names.sort()
     for name in names {
         const r = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
-        if r.as_str() == "target" {
+        if !output && r.as_str() == "target" {
             continue
         }
         const m = match symlink_metadata("{base}/{r}".as_str()) {
@@ -192,7 +199,10 @@ fn files_under(base: str, rel: str, mut out: List[String]) -> Result[(), String]
             Err(e) => return Err("{e}"),
         }
         if m.is_dir() {
-            files_under(base, r.as_str(), mut out)?
+            if output && r.as_str() != "src" && !r.as_str().starts_with("src/") {
+                return Err("the generator wrote a directory outside src: {r}")
+            }
+            files_under(base, r.as_str(), output, mut out)?
         } else {
             out.push(take r)
         }
@@ -243,7 +253,7 @@ pub fn substitute(arg: str, out: str) -> String {
 /// that matches nothing is an error, so a typo is not an empty input.
 pub fn inputs_of(g: Generator) -> Result[List[(String, String)], String] {
     var all = List[String].new()
-    files_under(g.dir.as_str(), "", mut all)?
+    files_under(g.dir.as_str(), "", false, mut all)?
     var out = List[(String, String)].new()
     for pattern in g.files {
         var segments = List[str].new()
@@ -302,6 +312,11 @@ pub fn generate_inputs(g: Generator, tool: str, inputs: [(String, String)]) -> S
     var v = Value.object()
     v.set("schema", Value.Int(GENERATE_SCHEMA))
     v.set("kind", Value.str("generate"))
+    // Uncached runs must not look like uses of a cached result made with
+    // the same tool and inputs when the driver refreshes action keys.
+    if !g.cache {
+        v.set("cache", Value.Bool(false))
+    }
     var tv = Value.object()
     // A program inside the declaration's directory is named as written;
     // one from PATH by its digest only, so checkouts agree.
@@ -344,15 +359,17 @@ pub fn generate_inputs(g: Generator, tool: str, inputs: [(String, String)]) -> S
 /// manifest and `src/**/*.and`, regular files only. Returns its files
 /// relative to `out`, in path order.
 pub fn validate_output(out: str, package: str) -> Result[List[String], String] {
+    if !(symlink_metadata(out) is Ok(m) && m.is_dir()) {
+        return Err("the generator's output is not a directory".to_string())
+    }
     var files = List[String].new()
-    match files_under(out, "", mut files) {
+    match files_under(out, "", true, mut files) {
         Ok(()) => {},
         Err(e) => return Err("cannot read the generator's output: {e}"),
     }
     var sources = 0
     for f in files {
-        const m = symlink_metadata("{out}/{f}".as_str()).unwrap()
-        if !m.is_file() {
+        if !(symlink_metadata("{out}/{f}".as_str()) is Ok(m) && m.is_file()) {
             return Err("the generator wrote {f}, which is not a regular file")
         }
         if f.as_str() == "andlang.toml" {
@@ -369,29 +386,48 @@ pub fn validate_output(out: str, package: str) -> Result[List[String], String] {
     if sources == 0 {
         return Err("the generator wrote no src/**/*.and file".to_string())
     }
-    const text = fs.read_to_string("{out}/andlang.toml".as_str()).unwrap()
+    const text = match fs.read_to_string("{out}/andlang.toml".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("the generated andlang.toml: {e}"),
+    }
     const v = match parse(text.as_str()) {
         Ok(v) => v,
         Err(e) => return Err("the generated andlang.toml: {e}"),
     }
     for t in v.as_object().unwrap() {
-        if t.key.as_str() == "dependencies" && t.value.as_object() is Some(d) && !d.is_empty() {
+        if t.key.as_str() == "dependencies" && !(t.value.as_object() is Some(d) && d.is_empty()) {
             return Err("the generated andlang.toml has dependencies; a generated package is a leaf".to_string())
         }
         if t.key.as_str() != "package" && t.key.as_str() != "dependencies" {
             return Err("the generated andlang.toml has a [{t.key}] table; it may have [package] only")
         }
     }
-    const name = match v.get("package") {
-        Some(p) => match p.get("name") {
-            Some(n) => n.as_str().unwrap_or("").to_string(),
-            None => String.new(),
-        },
-        None => String.new(),
+    const meta = match v.get("package") {
+        Some(p) => p,
+        None => return Err("the generated andlang.toml has no [package] table".to_string()),
     }
-    if name.as_str() != package {
+    const name = if meta.get("name") is Some(n) { n.as_str().unwrap_or("") } else { "" }
+    if name != package {
         return Err("the generated package is named `{name}`; generate.toml declares `{package}`")
     }
+    for field in ["version", "edition"] {
+        if !(meta.get(field) is Some(v) && v.as_str() is Some(s) && !s.is_empty()) {
+            return Err("the generated andlang.toml needs a nonempty package.{field}")
+        }
+    }
+    const library = match meta.get("kind") {
+        Some(k) => k.as_array() is Some(a) && a.len() == 1 && a[0].as_str() == Some("lib"),
+        None => !files.contains("src/main.and".to_string()),
+    }
+    if !library || !files.contains("src/lib.and".to_string()) {
+        return Err("the generated package must be a library with src/lib.and".to_string())
+    }
+    for field in meta.as_object().unwrap() {
+        if field.key.as_str() != "name" && field.key.as_str() != "version" && field.key.as_str() != "edition" && field.key.as_str() != "kind" {
+            return Err("the generated andlang.toml has an unsupported package key `{field.key}`")
+        }
+    }
+    files.sort()
     Ok(files)
 }
 
@@ -432,9 +468,13 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
             .Damaged(why) => { damaged = Some(why) },
         }
     }
-    const lock = match st.lock(key.as_str()) {
-        Ok(l) => l,
-        Err(e) => return Err(store_error(e)),
+    const lock = if g.cache {
+        match st.lock(key.as_str()) {
+            Ok(l) => Some(l),
+            Err(e) => return Err(store_error(e)),
+        }
+    } else {
+        None
     }
     if g.cache && lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
@@ -526,32 +566,140 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
     Ok((outputs, exit))
 }
 
-/// Lays out the generated package at `dest` from the pinned blobs, and
-/// removes any file there the package no longer has.
+/// Read all root declarations before invoking any generator. Run them in
+/// alias order, and give the compiler private snapshots of the pinned
+/// results: another build can update the worktree view while we compile.
+pub fn run_root_generators(mut st: Store, mut g: Graph, pins: str, origin: Instant, mut steps: List[Step]) -> Result[(), Failure] {
+    const root = g.packages[0].dir.as_str()
+    var wanted = List[Generator].new()
+    for pr in g.packages[0].providers {
+        if !pr.is_generate() {
+            continue
+        }
+        const decl = match declaration(pr.dir.as_str()) {
+            Ok(d) => d,
+            Err(e) => return Err(fail(e.as_str())),
+        }
+        if decl.package.as_str() != pr.alias.as_str() {
+            return Err(fail("{pr.dir}/generate.toml: the package it declares is named `{decl.package}`; the dependency is imported as `{pr.alias}`"))
+        }
+        wanted.push(take decl)
+    }
+    wanted.sort_by(by_package)
+    var done = List[Generated].new()
+    for decl in wanted {
+        const alias = decl.package.as_str()
+        const relative = "target/andl/gen/{alias}"
+        const dest = match view_dir(root, relative.as_str()) {
+            Ok(d) => d,
+            Err(e) => return Err(fail(e.as_str())),
+        }
+        const step = generate(mut st, decl, alias, pins, origin)?
+        var outputs = List[(String, String)].new()
+        for o in step.outputs {
+            outputs.push((o.name.clone(), o.digest.clone()))
+        }
+        outputs.sort_by(by_path)
+        const key = step.key.clone()
+        steps.push(take step)
+        const snapshot = match view_dir(pins, "generated/{done.len()}".as_str()) {
+            Ok(d) => d,
+            Err(e) => return Err(fail(e.as_str())),
+        }
+        ref generated = steps[steps.len() - 1]
+        for to in [snapshot.as_str(), dest.as_str()] {
+            if materialize_package(generated, pins, to) is Err(e) {
+                return Err(fail("cannot lay out the generated package `{alias}` at {to}: {e}"))
+            }
+        }
+        done.push(Generated { alias: alias.to_string(), dir: snapshot, input_digest: key, outputs })
+    }
+    g.packages[0].generated = done
+    Ok(())
+}
+
+fn by_package(a: Generator, b: Generator) -> Ordering {
+    a.package.as_str().cmp(b.package.as_str())
+}
+
+/// Creates the output directory below an already-resolved root, never
+/// traversing symlinks in the view's directory components.
+pub fn view_dir(root: str, relative: str) -> Result[String, String] {
+    var dir = root.to_string()
+    for part in relative.split("/") {
+        if !safe_component(part) {
+            return Err("unsafe generated output path `{relative}`")
+        }
+        dir.push_str("/{part}".as_str())
+        match symlink_metadata(dir.as_str()) {
+            Ok(m) => if !m.is_dir() { return Err("{dir}: expected a directory, not a file or symlink") },
+            Err(e) => {
+                if !e.is_not_found() {
+                    return Err("{e}")
+                }
+                if fs.create_dir_all(dir.as_str()) is Err(e) {
+                    return Err("create {dir}: {e}")
+                }
+            },
+        }
+    }
+    Ok(dir)
+}
+
+fn safe_component(part: str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains("\\") && !part.contains(":")
+}
+
+/// Drop paths the new package does not have, including directories where
+/// it will now have a file. Directory links are unlinked, never traversed.
+fn prune(dest: str, rel: str, wanted: [Output]) -> Result[(), String] {
+    const dir = if rel.is_empty() { dest.to_string() } else { "{dest}/{rel}" }
+    const names = match read_dir(dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        const child = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        const full = "{dest}/{child}"
+        const m = match symlink_metadata(full.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        var keep = false
+        const prefix = "{child}/"
+        for o in wanted {
+            keep = keep || if m.is_dir() { o.name.as_str().starts_with(prefix.as_str()) } else { m.is_file() && o.name == child }
+        }
+        if keep && m.is_dir() {
+            prune(dest, child.as_str(), wanted)?
+        } else if !keep {
+            if remove_dir_all(full.as_str()) is Err(e) {
+                return Err("remove {full}: {e}")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lays out the generated package in a directory made by `view_dir`.
 pub fn materialize_package(step: Step, pins: str, dest: str) -> Result[(), String] {
-    var wanted = List[String].new()
+    // Also validate paths from cached output manifests before using them.
     for o in step.outputs {
-        const to = "{dest}/{o.name}"
-        if path.parent(to.as_str()) is Some(d) {
-            match fs.create_dir_all(d) {
-                Ok(()) => {},
-                Err(e) => return Err("create {d}: {e}"),
+        if o.name.as_str() != "andlang.toml" && !(o.name.as_str().starts_with("src/") && o.name.as_str().ends_with(".and")) {
+            return Err("invalid generated output name `{o.name}`")
+        }
+        for part in o.name.as_str().split("/") {
+            if !safe_component(part) {
+                return Err("unsafe generated output name `{o.name}`")
             }
         }
-        materialize(pinned(pins, o.digest.as_str()).as_str(), to.as_str())?
-        wanted.push(o.name.clone())
     }
-    var present = List[String].new()
-    if metadata(dest) is Ok(_) {
-        files_under(dest, "", mut present)?
-    }
-    for f in present {
-        if !wanted.contains(f) {
-            match remove_file("{dest}/{f}".as_str()) {
-                Ok(()) => {},
-                Err(e) => return Err("remove {dest}/{f}: {e}"),
-            }
+    prune(dest, "", step.outputs[..])?
+    for o in step.outputs {
+        if path.parent(o.name.as_str()) is Some(d) && !d.is_empty() {
+            const _ = view_dir(dest, d)?
         }
+        const _ = materialize(pinned(pins, o.digest.as_str()).as_str(), "{dest}/{o.name}".as_str())?
     }
     Ok(())
 }

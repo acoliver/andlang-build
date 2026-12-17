@@ -6,6 +6,12 @@
 // A provider dependency (`provider = "cargo"`, D025) is not an Andlang
 // package and is not a node here. It is recorded on the package that
 // declares it, and `build.cargo` builds it.
+//
+// A `provider = "generate"` entry (docs/design/generated.md) is recorded
+// on the package that declares it the same way; the driver runs the
+// declaration's generator, lays the package out under `target/andl/gen`
+// and tells the compiler where it is. A generated package is a leaf, so
+// a generate entry in anything but the root manifest is refused here.
 
 import std.fs
 import json.{Value}
@@ -26,10 +32,21 @@ pub struct Dep {
     pub package: usize
 }
 
-/// A Cargo package this package links (`provider = "cargo"`).
+/// A generated package the root declares, once the driver has run its
+/// generator: where its package was laid out (not part of any key) and
+/// the generator input digest and identities of the files it produced.
+pub struct Generated {
+    pub alias: String
+    pub dir: String
+    pub input_digest: String
+    /// Package-relative names and blob digests, sorted by name.
+    pub outputs: List[(String, String)]
+}
+
+/// A dependency built by another tool.
 pub struct Provider {
     pub alias: String
-    /// The directory holding its Cargo.toml, absolute and with links
+    /// The directory holding Cargo.toml or generate.toml, absolute and with links
     /// resolved. Not part of any key. For a package named directly from the
     /// registry, `crates.io NAME VERSION`, which identifies it.
     pub dir: String
@@ -39,11 +56,15 @@ pub struct Provider {
     /// requirement. Empty for a local package.
     pub package: String
     pub version: String
+    pub generate: bool
 }
 
 impl Provider {
     /// Whether it is named directly from the registry, not by a path.
     pub fn is_registry(self) -> bool { !self.package.is_empty() }
+
+    /// Whether it is a `generate` entry, whose package the driver builds.
+    pub fn is_generate(self) -> bool { self.generate }
 }
 
 /// The `features` of a provider entry, sorted.
@@ -73,6 +94,9 @@ pub struct Package {
     pub files: List[SourceFile]
     pub deps: List[Dep]
     pub providers: List[Provider]
+    /// The generate providers the driver has run, with where each was
+    /// laid out and the identities of their inputs and outputs.
+    pub generated: List[Generated]
 }
 
 pub struct Graph {
@@ -164,9 +188,22 @@ fn declared_deps(m: Value, dir: str) -> Result[List[(String, String)], String] {
     Ok(out)
 }
 
+/// A bare manifest key and a single, safe output directory component.
+pkg fn valid_generate_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for b in name.bytes() {
+        if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-') {
+            return false
+        }
+    }
+    true
+}
+
 /// The provider dependencies a manifest declares. The compiler checks the
 /// entry's keys; this reads the ones a build needs.
-fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
+fn declared_providers(m: Value, dir: str, root: bool) -> Result[List[Provider], String] {
     var out = List[Provider].new()
     // `declared_deps` reports a [dependencies] that is not a table.
     const table = match m.get("dependencies") {
@@ -183,8 +220,40 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
             None => continue,
         }
         const at = "{dir}/andlang.toml: dependency `{member.key}`"
+        if provider.as_str() == Some("generate") {
+            if !root {
+                return Err("{at}: transitive generate dependencies are not supported")
+            }
+            if !valid_generate_name(member.key.as_str()) {
+                return Err("{at}: a generate dependency alias must be a bare name")
+            }
+            for field in member.value.as_object().unwrap() {
+                if field.key.as_str() != "provider" && field.key.as_str() != "path" {
+                    return Err("{at}: a generate dependency takes `provider` and `path` only")
+                }
+            }
+            const rel = match member.value.get("path") {
+                Some(p) => match p.as_str() {
+                    Some(s) => if s.is_empty() { return Err("{at}: path must not be empty") } else { s.to_string() },
+                    None => return Err("{at}: path is not a string"),
+                },
+                None => return Err("{at}: a generate dependency needs a `path`"),
+            }
+            const joined = if rel.as_str().starts_with("/") { rel.clone() } else { "{dir}/{rel}" }
+            const gen_dir = match canonical(joined.as_str()) {
+                Ok(c) => c,
+                Err(e) => return Err("{at}: {e}"),
+            }
+            const declaration = "{gen_dir}/generate.toml"
+            match metadata(declaration.as_str()) {
+                Ok(m) => if !m.is_file() { return Err("{at}: {declaration} is not a regular file") },
+                Err(e) => return Err("{at}: {e}"),
+            }
+            out.push(Provider { alias: member.key.clone(), dir: gen_dir, features: List.new(), package: String.new(), version: String.new(), generate: true })
+            continue
+        }
         if provider.as_str() != Some("cargo") {
-            return Err("{at}: the only provider is \"cargo\"")
+            return Err("{at}: the providers are \"cargo\" and \"generate\"")
         }
         // A key this tool does not read would be accepted and do nothing,
         // so every other key is refused, including any the compiler's
@@ -213,7 +282,7 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
                 None => return Err("{at}: a Cargo package named from the registry needs a `version`, such as \"1\""),
             }
             const features = provider_features(member.value, at.as_str())?
-            out.push(Provider { alias: member.key.clone(), dir: "crates.io {package} {version}", features, package, version })
+            out.push(Provider { alias: member.key.clone(), dir: "crates.io {package} {version}", features, package, version, generate: false })
             continue
         }
         const rel = match member.value.get("path") {
@@ -232,7 +301,7 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
             return Err("{at}: {e}")
         }
         const features = provider_features(member.value, at.as_str())?
-        out.push(Provider { alias: member.key.clone(), dir: target, features, package: String.new(), version: String.new() })
+        out.push(Provider { alias: member.key.clone(), dir: target, features, package: String.new(), version: String.new(), generate: false })
     }
     Ok(out)
 }
@@ -269,7 +338,7 @@ fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, Strin
     g.packages.push(Package {
         name: package_name(m, dir)?, dir: dir.to_string(),
         manifest_digest: file_digest("{dir}/andlang.toml".as_str())?, files, deps: List.new(),
-        providers: declared_providers(m, dir)?,
+        providers: declared_providers(m, dir, index == 0)?, generated: List.new(),
     })
     stack.push(dir.to_string())
     for d in declared_deps(m, dir)? {
@@ -308,6 +377,27 @@ pub fn key_input(g: Graph) -> Value {
         v.set("manifest", Value.str(p.manifest_digest.as_str()))
         v.set("files", take files)
         v.set("deps", take deps)
+        // A generator input digest is not an output identity: cache=false
+        // can produce different bytes for exactly the same inputs. Include
+        // both, and leave ordinary graph keys byte-for-byte unchanged.
+        if !p.generated.is_empty() {
+            var gv = Value.array()
+            for g in p.generated {
+                var entry = Value.object()
+                entry.set("alias", Value.str(g.alias.as_str()))
+                entry.set("input_digest", Value.str(g.input_digest.as_str()))
+                var outputs = Value.array()
+                for o in g.outputs {
+                    var pair = Value.array()
+                    pair.push(Value.str(o.0.as_str()))
+                    pair.push(Value.str(o.1.as_str()))
+                    outputs.push(take pair)
+                }
+                entry.set("outputs", take outputs)
+                gv.push(take entry)
+            }
+            v.set("generated", take gv)
+        }
         packages.push(take v)
     }
     packages
