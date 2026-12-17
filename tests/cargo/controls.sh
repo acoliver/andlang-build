@@ -55,7 +55,7 @@ control directory-link-followed \
     'if link.is_symlink() && m.is_dir() {' \
     'if false {'
 control recorded-directory-not-checked \
-    'if contains_bytes(built[..], needle[..]) {' \
+    'if contains_any(built[..], spellings(plan.needle.as_str())[..]) {' \
     'if false {'
 control warnings-not-collected \
     'm.warnings.push_str(shown)' \
@@ -77,8 +77,9 @@ control together-remap-dropped \
     'rustflags: "--remap-path-prefix={src}=/andlang-src",' \
     'rustflags: String.new(),'
 control copy-not-named-by-content \
-    'const copied = "{src}/{m.digest.as_str()[0..16]}"' \
-    'const copied = "{src}/p{k}"'
+    'const name = m.digest.as_str()[0..16]' \
+    'const fixed = "p{k}"
+        const name = fixed.as_str()'
 control profile-section-not-refused \
     'if t.starts_with(section) {' \
     'if false {'
@@ -94,7 +95,7 @@ control program-lock-not-refused \
     'if false {
             const why = "{program_lock} does not match'
 control program-lock-not-compared \
-    'if !registry.is_empty() && (!have_lock || prepared.registry_entries.join("\n") != pinned.join("\n")) {' \
+    'if !registry.is_empty() && (!have_lock || resolved.join("\n") != pinned.join("\n")) {' \
     'if !registry.is_empty() && !have_lock {'
 control missing-program-lock-not-refused \
     'Err(_) => if locked {' \
@@ -106,8 +107,14 @@ control_in cmd/andlang-build/src/main.and jobserver-ignored \
     'Some(t) => Jobs.Shared(t.makeflags()),' \
     'Some(_) => Jobs.Own(parallel),'
 control foreign-target-not-refused \
-    'if targets.len() == 1 && targets[0] == host {' \
-    'if true {'
+    'if pair.0.len() != 1 || pair.0[0] != host {' \
+    'if false {'
+control config-include-not-refused \
+    'if v.get("include") is Some(_) {' \
+    'if false {'
+control combined-home-config-not-keyed \
+    'if !settings.configs.is_empty() {' \
+    'if false {'
 control cc-environment-not-keyed \
     '    const set = keyed_environment()
     if set.is_empty() {
