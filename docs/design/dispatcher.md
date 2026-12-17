@@ -42,7 +42,13 @@ so `andlang check .` and `andlang check src/main.and` are unchanged.
 Tools are looked up only in `PREFIX/lib/andlang`. Never in `PATH`, never in
 the working directory, so a checkout cannot put a program behind a
 command. A built-in command cannot be shadowed by an installed tool of the
-same name, and a name with `/` or a leading `.` is never a tool.
+same name, and a name with `/` or a leading `.` is never a tool. The
+compiler's commands are `run`, `build`, `check`, `emit-c`, `test`, `ir`,
+`decls`, `types`, `flow`, `interp`, `core`, `facts`, `fmt`, `lex` and
+`parse`. `cmd/andlang` keeps this list in step with the pinned compiler, so
+a new compiler command needs an entry there. Section 3 of `tests/cli`
+installs `andlang-check` and `andlang-facts` and checks that the compiler
+still answers both.
 
 ## The tool protocol, version 1
 
