@@ -334,12 +334,31 @@ directory and Cargo home, takes the archive the first consumer's build
 stored (`hit` with the same key), and both link the same archive by the
 digest compiled into each.
 
+These checks compare archives within one store. Separate stores do not
+produce the same archive yet. On the pinned compiler, `andlang build
+--lib` names the archive member after a temporary file containing its
+process id. Its `cc -r` step also records that file's path and
+modification time in a debug map. Three fresh stores built the same key
+into three different archives, and the compiler alone gives different
+bytes when it writes the same output path twice. The machine code is the
+same. The cache stays correct because it keys on inputs, but two machines
+cannot compare `ANDLANG_LIBRARY_DIGEST` values. This was
+[reported on compiler #232](https://github.com/acoliver/andlang/issues/232#issuecomment-7810023293),
+whose archive changes touch the same code. A check across two fresh
+stores belongs here once a fixed compiler is pinned.
+
 Section 15d uses `tests/cargo/export-deps`: a library of two files whose
 dependency has a dependency of its own. The crate carries all three, each
 with its license, with the paths rewritten and no machine path in any
-file; Cargo verifies it; a Rust program calls it; an edit two dependencies
-down reaches the next `cargo run`; and a Cargo dependency in the carried
-dependency is refused, saying why.
+file; Cargo verifies it; a Rust program passes `cargo check --offline`
+and calls it; an edit two dependencies down reaches the next `cargo run`;
+and a Cargo dependency in the carried dependency is refused, saying why.
+The consumer prints `ANDLANG_LIBRARY_DIGEST` with its answer. Adding a
+module that `more.and` imports puts the file in the crate and changes the
+answer from 42 to 45 and the digest. Removing it again takes the file out
+of the crate and brings back the first answer and digest. The consumer
+keeps incremental compilation on throughout, so a stale archive or a stale
+copy of the source would show in the output.
 
 Section 15e uses `tests/cargo/export-rust/zsum`, an Andlang library that
 calls zlib's `crc32` through `libz-sys`:
