@@ -77,14 +77,17 @@ and run ID, and an index that already links a newer run is left alone. A
 retry keeps the original date.
 
 **Compatibility floors.** `scripts/release/floors.conf` states the oldest
-supported hosts: glibc 2.35 (Ubuntu 22.04) for Linux x86-64 and macOS
-13.0 for arm64. Windows records the MinGW-w64 GCC the archives were
+supported hosts: glibc 2.38 (Ubuntu 24.04, Debian 13) for Linux x86-64
+and macOS 13.0 for arm64. 2.38 is what the `ubuntu-latest` image
+produces; supporting Ubuntu 22.04 would need a build on an older image or
+in a container. Windows records the MinGW-w64 GCC the archives were
 linked with. `release.yml` builds macOS archives with
 `MACOSX_DEPLOYMENT_TARGET` at the floor, and `floor.sh` reads the newest
 `GLIBC_` symbol version every Linux ELF needs and the `LC_BUILD_VERSION`
 minos of every Mach-O file, writes them to the run summary and fails the
 run if either is above the floor. These are checks of what the
-executables require, not runs on an old host.
+executables require, not runs on an old host. The first checked run
+recorded glibc 2.38, macOS minos 13.0 and MinGW-w64 GCC 15.2.0.
 
 The compiler repository still needs its own publishing workflow. It
 calls `release.yml` to build and verify, which has no write job; a
