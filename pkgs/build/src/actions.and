@@ -169,6 +169,17 @@ pub fn check_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.to_json()
 }
 
+/// The `--package-dir` arguments for `g`'s generate providers, each as
+/// `ALIAS=DIR`, in alias order. The directories are absolute and
+/// private to this invocation and are never part of an action key.
+fn package_dirs(g: Graph) -> List[String] {
+    var out = List[String].new()
+    for entry in g.packages[0].generated {
+        out.push("{entry.alias}={entry.dir}")
+    }
+    out
+}
+
 /// Flags that make debug information independent of the directory the
 /// tool ran in. Not part of any key: they change no bytes across runs
 /// except the paths they remove.
@@ -404,6 +415,12 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
         1 => "--contracts=safety",
         _ => "--contracts=all",
     })
+    // Each generate provider's package, where the driver laid it out:
+    // one repeatable `--package-dir` per alias. The directories are
+    // not in any key; their content identities are, in `key_input`.
+    for mapping in package_dirs(g) {
+        cmd = cmd.arg("--package-dir").arg(mapping.as_str())
+    }
     // The compiler reports paths relative to its working directory.
     cmd = cmd.arg(g.packages[0].dir.as_str()).arg("-o").arg(dir.as_str())
         .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
@@ -496,6 +513,9 @@ fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work:
         1 => "--contracts=safety",
         _ => "--contracts=all",
     })
+    for mapping in package_dirs(g) {
+        cmd = cmd.arg("--package-dir").arg(mapping.as_str())
+    }
     // The compiler reports paths relative to its working directory.
     cmd = cmd.arg(g.packages[0].dir.as_str())
         .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())

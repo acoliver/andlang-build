@@ -44,7 +44,7 @@ import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_t
 import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
-import build.generate.{declaration, generate, materialize_package}
+import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -459,6 +459,9 @@ fn show_step(s: Step) {
         }
         line.push_str("  {s.outputs.len()} files, {bytes} bytes")
     }
+    if s.kind.as_str() == "generate" {
+        line.push_str("  {s.label}".as_str())
+    }
     if s.damaged is Some(why) {
         line.push_str("  (stored result unusable: {why})")
     }
@@ -678,9 +681,8 @@ fn failed(f: Failure) -> i32 {
     f.status
 }
 
-/// What a build did: its actions in order, and how the view was made.
+/// How the executable view was made.
 struct Ran {
-    steps: List[Step]
     view: Made
     /// Bytes copied to make the views, where a link was not possible.
     view_bytes: u64
@@ -720,9 +722,13 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool, offline: bool) -> Result[Ran, Failure] {
-    var steps = List[Step].new()
+fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
     var cargo_run: CargoRun? = None
+    const generated = run_root_generators(mut st, mut g, pins, origin, mut steps)
+    for step in steps {
+        show_step(step)
+    }
+    generated?
     const c = emit_c(mut st, g, tc, p, pins, origin)?
     show_step(c)
     const u = units_of(c, pins)?
@@ -855,7 +861,13 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         const _ = remove_dir_all(bundle.as_str())
     }
     steps.push(take l)
-    Ok(Ran { steps, view: made, view_bytes, cargo_run })
+    Ok(Ran { view: made, view_bytes, cargo_run })
+}
+
+fn refresh_step(st: Store, step: Step) {
+    if st.refresh(step.key.as_str()) is Err(e) {
+        eprintln("store      cannot mark a result as used: {e}")
+    }
 }
 
 /// Builds the package; the path of its program, or the exit status.
@@ -869,7 +881,7 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     const graph_start = Instant.now()
-    const g = match load(o.package.as_str()) {
+    var g = match load(o.package.as_str()) {
         Ok(g) => g,
         Err(e) => {
             eprintln("andlang-build: {e}")
@@ -916,7 +928,18 @@ fn build(o: Options) -> Result[String, i32] {
     const root = g.packages[0].dir.as_str()
     // A test program is a different program: it gets its own directory,
     // so building one never replaces the other's view or trace.
-    const dir = if p.test { "{root}/target/andl/{p.name()}-test" } else { "{root}/target/andl/{p.name()}" }
+    const variant = if p.test { "{p.name()}-test" } else { p.name().to_string() }
+    const relative_view = "target/andl/{variant}"
+    for pr in g.packages[0].providers {
+        if pr.is_generate() {
+            if view_dir(root, relative_view.as_str()) is Err(e) {
+                eprintln("andlang-build: {e}")
+                return Err(2)
+            }
+            break
+        }
+    }
+    const dir = "{root}/{relative_view}"
     const ext = if env.target_os().as_str() == "windows" { ".exe" } else { "" }
     const exe = "{dir}/{g.packages[0].name}{ext}"
     // This build's pins of the blobs it uses; see build.actions.pin.
@@ -928,19 +951,17 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
-    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked, o.offline)
+    var steps = List[Step].new()
+    const ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked, o.offline, mut steps)
     // Every result this build used counts as used when it finished, so
     // that eviction does not treat the ones it began with as the oldest
     // (`Store.refresh`). This comes before the pins go: once they are gone
     // nothing else may hold those blobs, and a collection in between would
     // evict, as the least recently used, results this build just used.
     // Like collection, this cannot fail a build that succeeded.
-    if ran is Ok(r) {
-        for step in r.steps {
-            match st.refresh(step.key.as_str()) {
-                Ok(()) => {},
-                Err(e) => eprintln("store      cannot mark a result as used: {e}"),
-            }
+    if ran.is_ok() {
+        for step in steps {
+            refresh_step(st, step)
         }
     }
     const _ = remove_dir_all(pins.as_str())
@@ -959,7 +980,13 @@ fn build(o: Options) -> Result[String, i32] {
             fv.set("status", Value.Int(f.status as i64))
             fv.set("message", Value.str(f.message.as_str()))
             trace.set("failed", take fv)
-            trace.set("steps", Value.array())
+            var generated = Value.array()
+            for step in steps {
+                if step.kind.as_str() == "generate" {
+                    generated.push(step_json(step))
+                }
+            }
+            trace.set("steps", take generated)
             if fs.create_dir_all(dir.as_str()) is Ok(()) {
                 // The last success is kept for `explain` first; otherwise
                 // a build after this failure has nothing to compare with.
@@ -982,7 +1009,7 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     var step_values = Value.array()
-    for s in done.steps {
+    for s in steps {
         step_values.push(step_json(s))
     }
     var trace = Value.object()
@@ -1037,7 +1064,7 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     if o.timings {
-        show_timings(done.steps[..], start.elapsed_ns(), graph_ns, tc_ns, tc.timings[..])
+        show_timings(steps[..], start.elapsed_ns(), graph_ns, tc_ns, tc.timings[..])
     }
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
@@ -1828,7 +1855,7 @@ fn check(o: Options) -> i32 {
             return 2
         },
     }
-    const g = match load(o.package.as_str()) {
+    var g = match load(o.package.as_str()) {
         Ok(g) => g,
         Err(e) => {
             eprintln("andlang-build: {e}")
@@ -1855,7 +1882,16 @@ fn check(o: Options) -> i32 {
             return 2
         },
     }
-    const ran = check_package(mut st, g, tc, p, pins.as_str(), start)
+    // The generated packages, before the compiler reads them.
+    var steps = List[Step].new()
+    const generated = run_root_generators(mut st, mut g, pins.as_str(), start, mut steps)
+    for step in steps {
+        show_step(step)
+    }
+    const ran = match take generated {
+        Ok(()) => check_package(mut st, g, tc, p, pins.as_str(), start),
+        Err(f) => Err(f),
+    }
     var status = 0
     match ran {
         Ok(step) => {
@@ -1871,6 +1907,12 @@ fn check(o: Options) -> i32 {
             }
             eprint(said)
             show_step(step)
+            if status == 0 {
+                for generator in steps {
+                    refresh_step(st, generator)
+                }
+                refresh_step(st, step)
+            }
         },
         Err(f) => { status = failed(f) },
     }
@@ -2320,17 +2362,17 @@ fn tree_command(o: Options) -> i32 {
     match o.target {
         Some(name) => {
             const found = named(g, name.as_str())
-            const cargo = named_providers(g, name.as_str())
-            if found.is_empty() && cargo.is_empty() {
+            const providers = named_providers(g, name.as_str())
+            if found.is_empty() && providers.is_empty() {
                 eprintln("andlang-build: no package `{name}` is a dependency of the selected packages")
                 return 2
             }
             var shown = if found.is_empty() { String.new() } else { tree(g, found[..], true, base.as_str()) }
-            for dir in cargo {
+            for pr in providers {
                 if !shown.is_empty() {
                     shown.push_str("\n")
                 }
-                shown.push_str(provider_tree(g, dir.as_str(), name.as_str(), base.as_str()).as_str())
+                shown.push_str(provider_tree(g, pr.0.as_str(), pr.1, name.as_str(), base.as_str()).as_str())
             }
             print(shown)
         },
@@ -2522,9 +2564,9 @@ fn generate_command(o: Options) -> i32 {
                     },
                 }
             } else {
-                const dest = "{o.package}/target/andl/gen/{g.package}"
-                match materialize_package(step, pins.as_str(), dest.as_str()) {
-                    Ok(()) => {
+                match generated_view(o.package.as_str(), g.package.as_str(), step, pins.as_str()) {
+                    Ok(dest) => {
+                        refresh_step(st, step)
                         eprintln("view       {dest}")
                         0
                     },
@@ -2538,6 +2580,16 @@ fn generate_command(o: Options) -> i32 {
     }
     const _ = remove_dir_all(pins.as_str())
     status
+}
+
+fn generated_view(root: str, name: str, step: Step, pins: str) -> Result[String, String] {
+    const base = match canonical(root) {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    const dest = view_dir(base.as_str(), "target/andl/gen/{name}".as_str())?
+    materialize_package(step, pins, dest.as_str())?
+    Ok(dest)
 }
 
 /// `explain [--release] [--tests] [--json]`: why the last build of one

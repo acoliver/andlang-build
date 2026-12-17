@@ -1,9 +1,11 @@
 # Generated actions
 
-Status: the action and `andlang generate` are built
-(`pkgs/build/src/generate.and`, checked by `tests/cli` section 12). The
-dependency entry waits on the compiler (acoliver/andlang#112). For
-acoliver/andlang#20: "Support generated actions with
+`andlang generate` runs a generator on its own. A root package can also
+name the generator as a dependency of `build`, `check` and `test`. This
+requires a compiler with [`--package-dir`](https://github.com/acoliver/andlang/issues/112),
+which the current compiler pin lacks.
+
+For acoliver/andlang#20: "Support generated actions with
 declared tools, inputs, environment, directory membership, outputs and
 host/target roles. Isolate or rerun uncontrolled actions. Detect changed
 inputs during a build. Publish immutable results transactionally after
@@ -57,11 +59,11 @@ without a word. Each part of #20's sentence maps to one field:
 
 ## The generate action
 
-Today `andlang generate DIR` runs it and lays the package out at
-`DIR/target/andl/gen/NAME`, which a program can name as an ordinary path
-dependency. Once the compiler accepts the `generate` provider, `build`
-runs it itself, before `emit-c`, once per generated package the build
-reaches:
+`andlang generate DIR` writes the package to `DIR/target/andl/gen/NAME`.
+A program can use it as an ordinary path dependency. With a `generate`
+provider, `build`, `check` and `test` run the generators declared by the
+root package in alias order. The alias must match `[outputs] package`.
+For a program that also uses Cargo, the build runs these actions:
 
 ```
 generate (each) -> emit-c -> cargo -> cc-compile (each unit) -> link
@@ -141,23 +143,35 @@ Two negative controls fail these checks. Leaving the variables out of the
 key fails two of them, and accepting any output file fails the stray-file
 check.
 
-## What the compiler must do
+`tests/generate/generated.sh` takes the path to `andlang-build` and uses
+`ANDLANG_COMPILER`, `ANDLANG_STD_DIR` and `ANDLANG_RUNTIME_DIR`. It checks
+`build`, `check` and `test` with a generated dependency. A second checkout
+reuses the generated package, check, C emission and link results. Editing
+one CSV row changes the program's output from 49 to 50. With `cache = false`,
+changing only an undeclared file changes the output from 150 to 250.
+The script also checks that `tree`, `tree -i`, `why` and `metadata` do not
+run the generator, even when a Cargo crate shares its directory. The driver
+refuses a transitive declaration.
 
-Two things are needed from the compiler (acoliver/andlang):
+## How the compiler finds the package
 
-1. **Accept `provider = "generate"`** with a `path`, as it accepts
-   `cargo` (#34), and leave the entry to the build tool.
-2. **Find the generated package.** It reads every dependency from the
-   manifests itself. Today nothing tells it that `tables` is at
-   `target/andl/gen/tables` rather than `gen/tables`. Two ways:
-   - **a.** A flag such as `--package-dir tables=DIR` for `emit-c`, `check`
-     and `test`, which the build tool passes. The resolution stays the
-     build tool's, as build-architecture.md section 4 says it should be.
-   - **b.** A fixed rule: a `generate` dependency at `path = P` is read
-     from `target/andl/gen/<alias>` beside the manifest.
+The driver passes `--package-dir tables=DIR` once per generated alias.
+`DIR` is a private snapshot of the pinned outputs. Another build can
+update `target/andl/gen/tables` without changing the files this compiler
+reads. The compiler reads `DIR/andlang.toml` and the library sources,
+including `src/lib.and`. It never runs the generator or looks for sources
+under `gen/tables`.
 
-   I prefer (a), because it does not put a build-tool layout into the
-   language. It is the compiler lead's choice.
+Only the root package can declare a generated dependency. The compiler
+refuses missing or duplicate mappings and mappings for unknown aliases,
+ordinary paths or Cargo dependencies. A generated library cannot declare
+dependencies of its own.
+
+The driver records the alias, the digest of the generator inputs and each
+output's relative name and content digest in the inputs to `check` and
+`emit-c`. The snapshot directory does not enter either action's digest.
+This lets two checkouts reuse a result and distinguishes different outputs
+from an uncached generator with identical declared inputs.
 
 ## Not in the first version
 
