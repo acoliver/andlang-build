@@ -1,0 +1,81 @@
+name: gpui-smoke
+
+# The D025 GPUI Rgba::blend edit-loop smoke (acoliver/andlang#17, issue
+# #17 here) on x86-64 Linux. scripts/gpui-smoke.sh replays that one
+# experiment from the build validation comment: pinned sources, the
+# libavblend.so adapter, the Andlang and Rust providers, the linked caller
+# that checks 257 blend cases, and the timing JSONL. The cold GPUI build is
+# the long part; the timeout below is for that build plus the edit loop.
+on:
+  pull_request:
+    paths:
+      - scripts/gpui-smoke.sh
+      - .github/workflows/gpui-smoke.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpui-smoke:
+    name: gpui-smoke (ubuntu-latest, x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space before
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+            /usr/share/swift /usr/local/.ghcup || true
+          df -h /
+      - name: Install Linux GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxi-dev libgl1-mesa-dev libasound2-dev libssl-dev \
+            libxcb1-dev libxcb-xkb-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev wayland-protocols \
+            libfontconfig1-dev libfreetype-dev
+      - name: Install Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup override set 1.100.1
+          rustc -vV
+          cargo -vV
+      - name: Record the runner
+        run: |
+          echo "cores: $(nproc)"
+          echo "load: $(cat /proc/loadavg)"
+          lscpu | grep -E 'Model name|^CPU\(s\)' || true
+          free -h || true
+      - name: Run the GPUI blend smoke
+        run: scripts/gpui-smoke.sh
+      - name: Collect the results
+        if: always()
+        run: |
+          work=$(find "$PWD" -maxdepth 1 -name 'andlang-bench.*' -type d | head -1)
+          mkdir -p gpui-smoke-out
+          cp "$work/gp_bridge.jsonl" gpui-smoke-out/
+          {
+            echo "cores: $(nproc)"
+            echo "load average at collection: $(cat /proc/loadavg)"
+            lscpu | grep -E 'Model name|^CPU\(s\)' || true
+            rustc -vV
+            cargo -vV
+            echo "df after:"
+            df -h /
+          } > gpui-smoke-out/summary.txt
+          df -h /
+      - name: Upload the JSONL and summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-smoke-results
+          path: gpui-smoke-out/
+          if-no-files-found: error
