@@ -1,0 +1,134 @@
+name: Release
+on:
+  workflow_call:
+    inputs:
+      tools_commit:
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - cmd/distribute/**
+      - scripts/release/**
+      - third_party/andlang
+      - cmd/andlang/**
+      - cmd/andlang-build/**
+      - pkgs/**
+  workflow_dispatch:
+  schedule:
+    - cron: '37 4 * * *'
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      unchanged: ${{ steps.plan.outputs.unchanged }}
+      created: ${{ steps.plan.outputs.created }}
+      lang: ${{ steps.plan.outputs.lang }}
+      tools: ${{ steps.plan.outputs.tools }}
+      source: ${{ steps.plan.outputs.source }}
+      name: ${{ steps.plan.outputs.name }}
+      id: ${{ steps.plan.outputs.id }}
+      tag: ${{ steps.plan.outputs.tag }}
+      pre: ${{ steps.plan.outputs.pre }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+      - if: github.repository == 'acoliver/andlang'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: acoliver/andlang-build
+          ref: ${{ inputs.tools_commit }}
+          path: andlang-build
+          persist-credentials: false
+      - name: Test release decisions without publishing
+        run: bash andlang-build/scripts/release/test.sh
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS_PIN: ${{ inputs.tools_commit }}
+          PROJECT: ${{ github.event.repository.name }}
+        run: |
+          set -eo pipefail
+          bash andlang-build/scripts/release/plan.sh "$PROJECT" | tee plan.txt >> "$GITHUB_OUTPUT"
+          cat plan.txt
+      # Read by publish.yml, which runs from main once this run succeeds.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-plan
+          path: plan.txt
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, platform: linux-x86_64, arch: X64}
+          - {runner: macos-15, platform: macos-arm64, arch: Arm64}
+          - {runner: windows-latest, platform: windows-x86_64, arch: X64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: acoliver/andlang
+          ref: ${{ needs.plan.outputs.lang }}
+          path: lang
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: acoliver/andlang-build
+          ref: ${{ needs.plan.outputs.tools }}
+          path: tools
+          persist-credentials: false
+      - name: Bootstrap, rebuild twice in Andlang and test the unpacked tools
+        shell: pwsh
+        env:
+          LANG_SHA: ${{ needs.plan.outputs.lang }}
+          TOOLS_SHA: ${{ needs.plan.outputs.tools }}
+          NAME: ${{ needs.plan.outputs.name }}
+          BUILD_ID: ${{ needs.plan.outputs.id }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: ./tools/scripts/release/package.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package-${{ matrix.platform }}
+          path: archives/*
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: acoliver/andlang-build
+          ref: ${{ needs.plan.outputs.tools }}
+          path: tools
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: package-*
+          path: incoming
+      - name: Check the complete set
+        env:
+          BASE: ${{ needs.plan.outputs.name }}-${{ needs.plan.outputs.id }}
+        run: bash tools/scripts/release/verify.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release
+          path: bundle/*
+          if-no-files-found: error
+          overwrite: true
