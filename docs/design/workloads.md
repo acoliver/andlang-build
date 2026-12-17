@@ -134,6 +134,53 @@ is the remedy; a killed step is never counted.
 - **Release:** the representative run on the reference machines of
   `reference-machines.md`, at the pins of a release. Not run yet.
 
+## Next smoke workload: GPUI
+
+The [D025 replay](https://github.com/acoliver/andlang/issues/17#issuecomment-7452385905)
+compares an edit to GPUI's `Rgba::blend` with Rust and Andlang providers
+behind the same shared library interface. Check the changed result and
+whether the caller binary was reused. The exporter can already project
+C-layout structs and function pointers (`cargo-export.md`). This replay
+uses a handwritten adapter, so it measures the edit loop only.
+
+The replay targets Linux x86-64 and links `libavblend.so`. It uses
+Rust 1.100.1, Andlang `37501b7e` and GPUI `c67328ab` with `test-support`.
+Resolve the dependencies before measuring offline. The caller checks 257
+blend cases and a value that alternates between `0.25` and `0.75` after
+edits. The published script runs real-disunity as well.
+
+[Compatibility](https://github.com/acoliver/andlang/issues/17#issuecomment-7453910050)
+requires unchanged application and test sources in personal-agent
+`183601b` (GPUI `c67328ab`) and Zed `7c643f45`. The two versions have
+different `Element` traits. Neither application's API can be generated
+from today's exported functions: `Entity<T>::read` borrows from `App`,
+`Element` has associated state, and the application supplies callbacks
+that GPUI retains. See `third_party/andlang/docs/design/rust-interop.md`
+section 7.1 for the two interfaces and how to measure them.
+
+### The first smoke run on x86-64 Linux
+
+`scripts/gpui-smoke.sh` replays the GPUI edit loop only, and
+`.github/workflows/gpui-smoke.yml` runs it on `ubuntu-latest` when the
+script or workflow changes and on demand. The run
+[50105426191](https://github.com/acoliver/andlang-build/actions/runs/50105426191)
+(2026-12-17, PR #104) passed on a GitHub-hosted runner: AMD EPYC 9V74,
+4 cores, load average 1.12 at the start, rustc and Cargo 1.100.1. The
+`gtest` lockfile hash check passed. Medians over the six private edits,
+next to the numbers from the original comment on the shared Linux VM:
+
+| Provider | This run | Original comment |
+|---|---:|---:|
+| Andlang body in `libavblend.so` | 0.629 s | 0.585 s |
+| Same ABI with a Rust shared body | 0.305 s | 0.284 s |
+| Rust body inside GPUI | 12.795 s | 15.211 s |
+
+The ordering and the size of the gap match: the caller executable hash
+was unchanged across all private provider edits
+(`bf4f8777...`), and no Cargo unit rebuilt during them. The inline edit
+was faster here than on the original machine; both runs are on shared
+EPYC hardware, so small differences are not conclusive.
+
 ## Found by the workload
 
 `andlang cargo` had no way to select packages, so in a 33-package
