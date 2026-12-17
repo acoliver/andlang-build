@@ -1,0 +1,121 @@
+// Both release workflows check out the compiler as lang/ and the project
+// tools as tools/. Build each generation with the previous pair of
+// compiler and driver. Never replace a tool that is still in use.
+import std.env
+import std.fs
+import std.process
+import sys.proc.{Command}
+import sys.dirs.{current_dir, user_cache_dir}
+
+fn fail(msg: str) -> Never {
+    eprintln("distribute: {msg}")
+    process.exit(1)
+}
+
+fn run(cmd: Command, what: str) {
+    const status = cmd.status().unwrap()
+    if !status.success() { fail("{what}: {status}".as_str()) }
+}
+
+fn suffix() -> str {
+    if env.target_os().as_str() == "windows" { ".exe" } else { "" }
+}
+
+fn prepare(prefix: str, rev: str) {
+    fs.create_dir_all("{prefix}/bin".as_str()).unwrap()
+    const lib = "{prefix}/lib/andlang"
+    for dir in ["std", "runtime"] {
+        const src = "lang/stage0/{dir}"
+        fs.create_dir_all("{lib}/{dir}".as_str()).unwrap()
+        for name in fs.read_dir(src.as_str()).unwrap() {
+            fs.copy_file("{src}/{name}".as_str(), "{lib}/{dir}/{name}".as_str()).unwrap()
+        }
+    }
+    fs.write_file("{lib}/compiler.rev".as_str(), rev).unwrap()
+}
+
+// Each entry names its source package, output in that package and
+// destination in the installed tree.
+const TOOLS: [(str, str, str); 3] = [
+    ("lang/compiler", "andlang", "lib/andlang/compiler"),
+    ("tools/cmd/andlang-build", "andlang_build", "lib/andlang/andlang-build"),
+    ("tools/cmd/andlang", "andlang", "bin/andlang"),
+]
+
+fn installed(prefix: str) -> Command {
+    Command.new("{prefix}/bin/andlang{suffix()}".as_str())
+        .env_remove("ANDLANG_COMPILER").env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR")
+}
+
+fn rebuild(previous: str, next: str, cache: str) {
+    for tool in TOOLS {
+        eprintln("distribute: {previous} builds {tool.0}")
+        var cmd = installed(previous).current_dir(tool.0).env("ANDLANG_CACHE_DIR", cache)
+            .arg("build").arg("--release")
+        // A checkout with a committed workspace lock must match it.
+        if tool.0 == "lang/compiler" && fs.exists("lang/andlang.toml").unwrap() {
+            cmd = cmd.arg("--locked")
+        }
+        run(cmd, tool.0)
+        const exe = "{tool.0}/target/andl/release/{tool.1}{suffix()}"
+        fs.copy_file(exe.as_str(), "{next}/{tool.2}{suffix()}".as_str()).unwrap()
+        fs.remove_file(exe.as_str()).unwrap()
+    }
+}
+
+fn compare(first: str, second: str) {
+    for tool in TOOLS {
+        for pair in [(first, "first.c"), (second, "second.c")] {
+            run(installed(pair.0).arg("emit-c").arg(tool.0).arg("-o").arg(pair.1), tool.0)
+        }
+        const a = fs.read_to_string("first.c").unwrap()
+        const b = fs.read_to_string("second.c").unwrap()
+        if a.is_empty() || a.as_str() != b.as_str() {
+            fail("bootstrap mismatch in {tool.0}".as_str())
+        }
+        fs.remove_file("first.c").unwrap()
+        fs.remove_file("second.c").unwrap()
+        println("identical emitted C for {tool.0}")
+    }
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 2 { fail("expected the compiler revision") }
+    const root = current_dir().unwrap()
+    const cache = "{user_cache_dir().unwrap()}/andlang-release-{process.id()}"
+    if fs.exists(cache.as_str()).unwrap() { fail("release cache already exists") }
+    // Independent bootstrap reference. Invoke stage2 directly, without
+    // the dispatcher, build driver or either generation's store.
+    const stage3 = "{root}/stage3{suffix()}"
+    run(Command.new("{root}/stage2{suffix()}".as_str())
+        .env("ANDLANG_CACHE_DIR", "{cache}/direct".as_str())
+        .arg("build").arg("--release").arg("--error-format=short")
+        .arg("lang/compiler").arg("-o").arg(stage3.as_str()), "direct stage3")
+    const seed = "{root}/initial"
+    const first = "{root}/rebuilt"
+    const final_dir = "{root}/distribution"
+    for path in [seed.as_str(), first.as_str(), final_dir.as_str()] {
+        prepare(path, args[1].as_str())
+    }
+    const compiler = "{seed}/lib/andlang/compiler{suffix()}"
+    fs.copy_file("stage2{suffix()}".as_str(), compiler.as_str()).unwrap()
+    for tool in TOOLS {
+        if tool.0 != "lang/compiler" {
+            run(Command.new(compiler.as_str()).arg("build").arg("--release").arg("--error-format=short")
+                .arg(tool.0).arg("-o").arg("{seed}/{tool.2}{suffix()}".as_str()), tool.0)
+        }
+    }
+    rebuild(seed.as_str(), first.as_str(), "{cache}/first".as_str())
+    rebuild(first.as_str(), final_dir.as_str(), "{cache}/second".as_str())
+    run(Command.new(stage3.as_str()).arg("emit-c").arg("lang/compiler").arg("-o").arg("direct.c"), "stage3 emit")
+    run(installed(final_dir.as_str()).arg("emit-c").arg("lang/compiler").arg("-o").arg("package.c"), "packaged emit")
+    const direct = fs.read_to_string("direct.c").unwrap()
+    if direct.is_empty() || direct.as_str() != fs.read_to_string("package.c").unwrap().as_str() {
+        fail("direct stage3 and the packaged compiler disagree")
+    }
+    println("packaged compiler matches independent stage3")
+    compare(first.as_str(), final_dir.as_str())
+    compare(seed.as_str(), final_dir.as_str())
+    run(installed(final_dir.as_str()).arg("run").arg("--error-format=short").arg("lang/tests/run/hello.and"), "hello")
+}
