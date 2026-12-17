@@ -7,11 +7,11 @@ tool source to one reviewed commit here. Update those two hashes together.
 Advance the compiler gitlink only after testing the new pair. Neither
 workflow downloads previous binaries or starts a second workflow.
 
-PR and manual runs only stage artifacts. Scheduled and tag runs also
-stage artifacts until the repository variable `ANDLANG_RELEASES_ENABLED`
-is set to `true`. Leave it unset while the pre-0.9 private sharing rule
-applies. Publication needs a separate policy decision. GitHub prereleases
-are public. No workflow changes that setting.
+PR and manual runs only stage artifacts. Scheduled and tag runs publish
+once the repository variable `ANDLANG_RELEASES_ENABLED` is `true`.
+Nightly builds are published before 0.9
+([#45](https://github.com/acoliver/andlang-build/issues/45)). GitHub
+prereleases are public. No workflow changes that setting.
 
 Two workflows divide the work. `release.yml` plans, builds, smoke-tests
 and verifies, and has no job with write access, so a pull request, a
@@ -39,45 +39,57 @@ can supply the value.
 
 Every release run, including a dry run, uploads the platform archives as
 Actions artifacts, which anyone signed in to GitHub can download from
-these public repositories for 90 days. Whether that counts as sharing
-before 0.9 is an open question, asked on
-[#45](https://github.com/acoliver/andlang-build/issues/45#issuecomment-7681012984).
+these public repositories for 90 days.
 
-## Before publication is enabled
+## What the publisher checks
 
-A review of the publisher found these. They matter only once publication
-is on, and each must be fixed first:
+**The bundle is bound to its commits.** `verify.sh` writes
+`manifest.json` beside `SHA256SUMS`: the compiler and tools commits and
+each archive's SHA-256. The publisher checks the manifest against the
+commits it was given before it starts and again on the downloaded copy.
+Artifact names carry the project and build ID, and none is overwritten,
+so two calls in one run cannot mix their files.
 
-- **The compiler repository needs its own publishing workflow.** It calls
-  `release.yml` to build and verify, which now has no write job; a
-  `workflow_run` workflow on its `main` would publish, as `publish.yml`
-  does here.
-- **Assets are public before they are checked.** `gh release create`
-  publishes and then the remote bytes and tag are compared. Create a
-  draft, check its assets and tag, then publish it. An interrupted upload
-  leaves a draft that retries reject; resume only a draft for the same
-  commits and digests.
-- **The bundle is not bound to its commits.** Verification checks names
-  and bytes. Two calls in one run share artifact names. Give artifacts
-  unique names, and record each archive's digest with both commits.
-- **The nightly skip trusts the index note,** and is decided before the
-  publish lock. Check that the linked release exists before skipping,
-  decide again under the lock, and put both commits in the nightly's name.
-- **The offline tests** do not model first publication, a stable tag that
-  succeeds, or state across retries.
-- **Compatibility** is checked only on the build images. Define the
-  oldest supported glibc, macOS and Windows toolchain, and test on them.
+**Nothing is public until it has been checked.** The release is created
+as a draft. Every asset is uploaded, downloaded again and compared byte
+for byte with the verified bundle and manifest, and the tag is resolved
+to its target, before the draft is published. A retry accepts an existing
+release only for the same commits: a draft holding some of the expected
+files (an interrupted upload) is completed and published, and a published
+release holding all of them is left as it is so the index can still be
+updated. Any other release, including a draft with a stale or foreign
+file, stops the run for a person to inspect.
 
-Once enabled, the 04:37 UTC run publishes a dated prerelease and updates
-[the nightly index](https://github.com/acoliver/andlang-build/releases/tag/nightly).
-A schedule still builds and verifies the packages when neither commit
-changed. It skips publication if the nightly index already records that
-compiler and tools pair. A version tag always follows the tag path.
+**The nightly skip is decided under the publish lock.** `publish.yml`
+runs with concurrency group `publish`, and `publish.sh` makes the
+decision there, not from the plan. A schedule publishes nothing when the
+[nightly index](https://github.com/acoliver/andlang-build/releases/tag/nightly)
+records the same compiler and tools pair and the release it links to
+exists and is published. If that release is missing or still a draft,
+the nightly is published again and the index repaired. The plan's
+`unchanged` line is information only. A nightly's tag carries both
+short commits, `nightly-DATE-gCOMPILER-tTOOLS`, so a tools change on the
+same compiler gets its own release. A version tag always follows the tag
+path and never touches the index.
 
 The index links to the latest verified run by original UTC creation time
-and run ID. A retry keeps the original date. The workflow resolves the
-tag, checks the release state and downloads all four remote files to
-compare the actual bytes with the verified bundle before moving the link.
+and run ID, and an index that already links a newer run is left alone. A
+retry keeps the original date.
+
+**Compatibility floors.** `scripts/release/floors.conf` states the oldest
+supported hosts: glibc 2.35 (Ubuntu 22.04) for Linux x86-64 and macOS
+13.0 for arm64. Windows records the MinGW-w64 GCC the archives were
+linked with. `release.yml` builds macOS archives with
+`MACOSX_DEPLOYMENT_TARGET` at the floor, and `floor.sh` reads the newest
+`GLIBC_` symbol version every Linux ELF needs and the `LC_BUILD_VERSION`
+minos of every Mach-O file, writes them to the run summary and fails the
+run if either is above the floor. These are checks of what the
+executables require, not runs on an old host.
+
+The compiler repository still needs its own publishing workflow. It
+calls `release.yml` to build and verify, which has no write job; a
+`workflow_run` workflow on its `main` would publish, as `publish.yml`
+does here.
 
 Run `bash scripts/release/test.sh` on Linux with git and jq for offline
 controls. It substitutes a local test double for GitHub. No token is needed.
