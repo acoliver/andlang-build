@@ -479,6 +479,17 @@ fn main() {
     set_permissions("{lib}/andlang-check".as_str(), 0o755).unwrap()
     same(mut failed, c, "an installed andlang-check does not replace check", ["check", "bad.and"][..], s.as_str(), null)
     fs.remove_file("{lib}/andlang-check".as_str()).unwrap()
+    // `facts` is a compiler command that analysis tools read, so a tool of
+    // that name must not answer in the compiler's place. Byte 22 is `x`.
+    write("{lib}/andlang-facts".as_str(), TOOL)
+    set_permissions("{lib}/andlang-facts".as_str(), 0o755).unwrap()
+    write("{s}/facts.and".as_str(), "fn main() {{\n    const x = 1 + 2\n    println(\"{{x}}\")\n}}\n")
+    const typed = direct(c, strs(["facts", "--at", "22", "facts.and"][..])[..], s.as_str(), null)
+    const answer = "\"query\":{{\"source\":\"u0:facts\",\"path\":\"facts.and\",\"offset\":22,\"type\":\"i64\",\"span\":{{\"start\":22,\"end\":23}}}}"
+    expect(mut failed, typed.status == "exit status 0" && typed.out.as_str().contains(answer), "the compiler answers a facts query at a local with its type ({typed.out.as_str().trim()})")
+    same(mut failed, c, "an installed andlang-facts does not replace facts", ["facts", "--at", "22", "facts.and"][..], s.as_str(), null)
+    same(mut failed, c, "nor a facts usage error", ["facts", "--source", "nope", "facts.and"][..], s.as_str(), null)
+    fs.remove_file("{lib}/andlang-facts".as_str()).unwrap()
     // Tools in the working directory or PATH are never run.
     const bin = "{s}/bin"
     fs.create_dir_all(bin.as_str()).unwrap()

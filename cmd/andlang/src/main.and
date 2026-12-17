@@ -47,9 +47,9 @@ const PROTOCOL: str = "1"
 
 /// The compiler's commands (compiler/src/driver.and COMMANDS, and the ones
 /// main.and handles before option parsing).
-const COMPILER_COMMANDS: [str; 14] = [
+const COMPILER_COMMANDS: [str; 15] = [
     "run", "build", "check", "emit-c", "test", "ir", "decls", "types", "flow", "interp", "core",
-    "fmt", "lex", "parse",
+    "facts", "fmt", "lex", "parse",
 ]
 
 /// Commands this program handles itself.
