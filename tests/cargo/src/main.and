@@ -1362,14 +1362,37 @@ fn main() {
     const geo_use = "{xd}/geo-consumer"
     fs.create_dir_all("{geo_use}/src".as_str()).unwrap()
     write("{geo_use}/Cargo.toml".as_str(), "[package]\nname = \"geouse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"{geo_crate}\" }}\n".as_str())
-    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n}}\n")
+    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n    println!(\"{{}}\", geo::ANDLANG_LIBRARY_DIGEST);\n}}\n")
+    const checked = ran(c, geo_use.as_str(), "cargo", ["check", "--offline"][..], cenv[..])
+    expect(mut failed, checked.ok, "the downstream Rust program passes cargo check offline")
     const z2 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
-    expect(mut failed, z2.ok && z2.out == "six 42\n", "a Rust program calls it ({z2.out.as_str().trim()})")
+    const original = line_of(z2.out.as_str(), 1)
+    expect(mut failed, z2.ok && original.len() == 64 && z2.out == "six 42\n{original}\n", "a Rust program calls it and reports the linked archive ({z2.out.as_str().trim()})")
+    // Keep the Rust consumer and the exported signature unchanged through
+    // both edits. A leftover file can go unnoticed once its import is gone.
+    const more = "{dd}/geo/src/more.and"
+    const previous = read(more.as_str())
+    const added = "{dd}/geo/src/offset.and"
+    const packaged = "{geo_crate}/andlang/src/offset.and"
+    write(added.as_str(), "pub fn offset() -> i32 {{ 1 }}\n")
+    write(more.as_str(), "import self.offset.{{offset}}\n\npub fn twice(x: i32) -> i32 {{\n    x * 2 + offset()\n}}\n")
+    const add_module = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    const with_module = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    const module_digest = line_of(with_module.out.as_str(), 1)
+    expect(mut failed, add_module.ok && fs.exists(packaged.as_str()) is Ok(true) && read(packaged.as_str()) == read(added.as_str()), "the exported crate includes the new module")
+    expect(mut failed, with_module.ok && module_digest.len() == 64 && module_digest != original && with_module.out == "six 45\n{module_digest}\n", "the incremental consumer picks up the new module and a different archive ({with_module.out.as_str().trim()})")
+    write(more.as_str(), previous.as_str())
+    remove_file(added.as_str()).unwrap()
+    const drop_module = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
+    const restored = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
+    expect(mut failed, drop_module.ok && fs.exists(packaged.as_str()) is Ok(false), "the exported crate no longer contains the removed module")
+    expect(mut failed, restored.ok && restored.out == z2.out, "removing the module restores both the answer and the original archive digest ({restored.out.as_str().trim()})")
     // An edit two dependencies down reaches the program.
     edit("{dd}/base/src/lib.and".as_str(), "    1\n", "    11\n")
     const z3 = ran(c, xd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "{dd}/geo".as_str()][..], tool_env[..])
     const z4 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
-    expect(mut failed, z3.ok && z4.ok && z4.out == "six 52\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
+    const base_digest = line_of(z4.out.as_str(), 1)
+    expect(mut failed, z3.ok && z4.ok && base_digest.len() == 64 && base_digest != original && z4.out == "six 52\n{base_digest}\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
     // A local Cargo package cannot travel in a published crate, even two
     // packages down.
     fs.create_dir_all("{dd}/helper/rust/glue/src".as_str()).unwrap()
