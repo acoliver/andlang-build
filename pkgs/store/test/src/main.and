@@ -10,7 +10,7 @@ import store.gc.{Policy, usage, collect, verify, collect_if_due}
 import store.location.{choose_root, setting_in, Setting, Choice}
 import sys.dirs.{config_dir_for, canonical}
 import sys.time.{wall_ns}
-import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
+import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions, available_space}
 import sys.proc.{Command, Child}
 import sys.os.{effective_uid}
 import store.private.{octal}
@@ -655,6 +655,31 @@ fn staging_counts_toward_the_cap_and_pins_do_not_count_twice() {
     assert(u3.blob_bytes >= 200000)
     assert(u3.staging_bytes < 100000)
     remove_dir_all(pin_root.as_str()).unwrap()
+}
+
+@test
+fn a_reserve_the_store_cannot_restore_evicts_nothing() {
+    const root = scratch("reserve")
+    var st = Store.open(root.as_str()).unwrap()
+    const _ = publish_blob(mut st, "a", 200000)
+    const _ = publish_blob(mut st, "b", 200000)
+    // A reserve 1 GiB above what the volume has free: even an empty store
+    // leaves it short, so collection evicts nothing for it and says that
+    // files outside the store hold the space.
+    const free = available_space(root.as_str()).unwrap()
+    const far = Policy { max_bytes: 1 << 40, max_entries: 1 << 40, target_percent: 50, min_free_bytes: free + (1 << 30), grace_ns: 0 }
+    const r = collect(st, far, false, wall_ns()).unwrap()
+    assert_eq(r.evicted_results, 0)
+    assert_eq(r.freed_bytes, 0)
+    assert(r.short_bytes >= 1 << 30)
+    assert_eq(r.holders.len(), 1)
+    assert(r.holders[0].what.as_str().starts_with("files outside the store: the volume has "))
+    assert(r.holders[0].what.as_str().contains("no collection can restore the reserve and none is evicted for it"))
+    assert(st.lookup(key("a").as_str()).unwrap() is .Hit(_))
+    assert(st.lookup(key("b").as_str()).unwrap() is .Hit(_))
+    // A reserve the store can restore is restored by eviction: tests/diskfull
+    // checks that on a volume of its own, where free space holds still.
+    remove_dir_all(root.as_str()).unwrap()
 }
 
 @test

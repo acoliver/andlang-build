@@ -466,9 +466,18 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     if held > policy.max_bytes {
         need = held - policy.max_bytes * policy.target_percent / 100
     }
+    // A reserve the store cannot restore even emptied is held by other
+    // files on the volume. Evicting for it would only cost rebuilds, every
+    // build, so nothing is evicted for it and the shortfall says so.
     const free = available_space(s.dir.as_str())?
-    if free < policy.min_free_bytes && policy.min_free_bytes - free > need {
-        need = policy.min_free_bytes - free
+    var unreachable: u64 = 0
+    if free < policy.min_free_bytes {
+        const deficit = policy.min_free_bytes - free
+        if deficit > held {
+            unreachable = deficit
+        } else if deficit > need {
+            need = deficit
+        }
     }
     // How many results must go: past the entry cap, down to the target.
     // Damaged results are not counted, as they are removed anyway.
@@ -655,8 +664,14 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
             holders.push(Holder { bytes: l.1, what: "staging of process {l.0}, still running" })
         }
     }
-    if report.freed_bytes < need {
-        report.short_bytes = need - report.freed_bytes
+    if unreachable > 0 {
+        holders.push(Holder { bytes: unreachable, what: "files outside the store: the volume has {free} bytes free, under the {policy.min_free_bytes}-byte reserve, and the store holds only {held} bytes, so no collection can restore the reserve and none is evicted for it; free space outside the store or lower ANDLANG_CACHE_MIN_FREE_BYTES" })
+    }
+    if report.freed_bytes < need || unreachable > 0 {
+        report.short_bytes = unreachable
+        if report.freed_bytes < need {
+            report.short_bytes += need - report.freed_bytes
+        }
         holders.sort_by(by_size)
         report.holders = holders
     }
