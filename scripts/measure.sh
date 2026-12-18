@@ -6,14 +6,13 @@
 # 100); they depend on the machine's load, which is printed with them.
 #
 #   scripts/measure.sh [RUNS]
-#
-# Needs python3 for the timing loop.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 runs=${1:-100}
 work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-measure.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 "$root/scripts/install.sh" "$work/prefix" > /dev/null
+"$root/scripts/andlang" build --error-format=short "$root/tests/harness" -o "$root/out/bin/harness"
 prefix=$(cd "$work/prefix" && pwd -P)
 lib="$prefix/lib/andlang"
 
@@ -49,26 +48,17 @@ export ANDLANG_CACHE_DIR="$work/store"
 (cd "$pkg" && "$prefix/bin/andlang" build > /dev/null 2>&1)
 
 echo "== start to exit, $runs runs each (ms)"
-python3 - "$runs" "$prefix" "$lib" "$work" "$pkg" <<'PY'
-import os, statistics, subprocess, sys, time
-runs, prefix, lib, work, pkg = int(sys.argv[1]), *sys.argv[2:]
-andlang = f"{prefix}/bin/andlang"
-env = dict(os.environ, ANDLANG_STD_DIR=f"{lib}/std", ANDLANG_RUNTIME_DIR=f"{lib}/runtime")
-cases = [
-    ("compiler lex, run directly", [f"{lib}/compiler", "lex", f"{work}/empty.and"], work),
-    ("andlang lex, through the dispatcher", [andlang, "lex", f"{work}/empty.and"], work),
-    ("andlang --version", [andlang, "--version"], work),
-    ("andlang metadata (build tool)", [andlang, "metadata"], pkg),
-    ("andlang build, warm", [andlang, "build"], pkg),
-]
-for name, argv, cwd in cases:
-    times = []
-    for _ in range(runs):
-        t = time.perf_counter()
-        subprocess.run(argv, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        times.append((time.perf_counter() - t) * 1000)
-    times.sort()
-    print(f"  {name:38} median {statistics.median(times):7.2f}  p90 {times[int(len(times) * 0.9) - 1]:7.2f}")
-PY
+export ANDLANG_STD_DIR="$lib/std" ANDLANG_RUNTIME_DIR="$lib/runtime"
+time_it() { # label, directory, program and arguments
+    label=$1
+    dir=$2
+    shift 2
+    "$root/out/bin/harness" time "$runs" "$label" "$dir" "$@"
+}
+time_it "compiler lex, run directly" "$work" "$lib/compiler" lex "$work/empty.and"
+time_it "andlang lex, through the dispatcher" "$work" "$prefix/bin/andlang" lex "$work/empty.and"
+time_it "andlang --version" "$work" "$prefix/bin/andlang" --version
+time_it "andlang metadata (build tool)" "$pkg" "$prefix/bin/andlang" metadata
+time_it "andlang build, warm" "$pkg" "$prefix/bin/andlang" build
 echo "== load after"
 uptime | sed 's/^/  /'

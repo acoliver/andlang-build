@@ -18,6 +18,7 @@ functions=${2:-50}
 edits=${3:-5}
 profile=${4:-debug}
 "$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/andlang" build --error-format=short "$root/tests/harness" -o "$root/out/bin/harness"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
 ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
@@ -29,7 +30,7 @@ CARGO_INCREMENTAL=1
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR ANDLANG ANDLANG_CACHE_DIR CARGO_INCREMENTAL
 trap 'rm -rf "$work"' EXIT
 
-ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+ms() { "$root/out/bin/harness" ms; }
 kb() { du -sk "$1" 2>/dev/null | cut -f1; }
 
 cp -R "$root/tests/cargo/export-structs/geom" "$work/geom"
@@ -42,34 +43,7 @@ gen() {
     mkdir -p "$app/src"
     printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ngeom = { path = "../geom/target/andl/package/cargo/geom-0.1.0" }\n' > "$app/Cargo.toml"
     printf 'libraries = ["../geom"]\n' > "$app/andlang-managed.toml"
-    python3 - "$app" "$modules" "$functions" <<'PY'
-import sys
-app, modules, functions = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-main = []
-for m in range(modules):
-    main.append(f"mod m{m};")
-    body = []
-    for f in range(functions):
-        body.append(f"""pub fn f{f}(x: u64) -> u64 {{
-    let mut v: Vec<u64> = (0..(x % 7 + {f % 5 + 1})).map(|i| i * {m + 1} + {f}).collect();
-    v.sort_unstable_by(|a, b| b.cmp(a));
-    let s: String = v.iter().map(|n| format!("{{n:x}}")).collect::<Vec<_>>().join("-");
-    (s.len() as u64).wrapping_mul({f + 3}).wrapping_add(x)
-}}
-""")
-    calls = " ^ ".join(f"f{f}(x)" for f in range(functions))
-    body.append(f"pub fn all(x: u64) -> u64 {{\n    {calls}\n}}\n")
-    open(f"{app}/src/m{m}.rs", "w").write("\n".join(body))
-total = " ^ ".join(f"m{m}::all(7)" for m in range(modules))
-main.append(f"""
-fn main() {{
-    let r = geom::make(2.0, 3.0);
-    let work = {total};
-    println!("area {{}} work {{}}", geom::area(r), work % 10);
-}}
-""")
-open(f"{app}/src/main.rs", "w").write("\n".join(main))
-PY
+    "$root/out/bin/harness" gen-rust "$app" "$modules" "$functions"
 }
 gen "$work/static"
 gen "$work/managed"
