@@ -234,7 +234,9 @@ The disk-full suite now mounts its image with `-owners on`.
   otherwise the oldest in the store and was evicted while every build was
   still using it (`tests/cargo` section 14d). Once the last link is gone,
   such a result is evicted like any other. Blobs no result names (left by a producer that died
-  before publishing) and staging files go once older than the grace period.
+  before publishing) go once older than the grace period. Staging left by a
+  process that has ended goes first, before scratch and results, once older
+  than the grace period.
 - **Safety.** Collection holds `gc.lock` exclusively. A build holds it
   shared only for short steps, never while compiling: looking a result up
   and pinning its blobs; storing outputs, publishing the result and
@@ -246,7 +248,12 @@ The disk-full suite now mounts its image with `-owners on`.
   for example because it was killed, they go after the grace period. Builds
   create and remove staging entries without the lock, so collection skips
   entries that vanish while it scans.
-- **Accounting.** Bytes are allocated blocks, counted once per blob. A blob
+- **Accounting.** Bytes are allocated blocks, counted once per blob.
+  Staging (`tmp/`) counts toward the byte cap with the blobs and scratch,
+  at the bytes no blob holds: a running build's pins are hard links to
+  blobs and add nothing, and a file hard-linked twice within staging, as
+  Cargo links its outputs, counts once. A running build's staging cannot
+  be collected until the build ends; a shortfall names its process. A blob
   also hard-linked from a worktree view is reported as shared; removing the
   store's name for it frees nothing until the view goes, and the report
   says so (`still_linked_bytes`).
@@ -416,15 +423,14 @@ monitored external writers, and to refuse an unsupported strict mode.
 | Limit | How it is held |
 |---|---|
 | Job slots | Hard: a tool runs only while it holds one of the N slot files |
-| Byte and entry caps | Restored by collection: after a successful build at most every 5 minutes, before a build under the reserve, and by `cache gc`. A build's writes are not checked against them, so a store can be over its caps between collections |
+| Byte and entry caps | The byte cap covers blobs, scratch and staging together. Restored by collection: after a successful build at most every 5 minutes, before a build under the reserve, and by `cache gc`. A build's writes are not checked against them, so a store can be over its caps between collections |
 | Free-space reserve | Checked before a build starts, collecting if free space is under it |
 | Grace period | Not a limit: collection keeps unnamed blobs and staging younger than it, which is one reason a collection can fall short |
 
 Writers the caps do not cover:
 
-- **In the store:** staging, which holds running actions' work
-  directories, pins and a reviewed Cargo build's target directory; and
-  the producer lock files and tool memos, which are never collected.
+- **In the store:** the producer lock files and tool memos, which are
+  never collected.
 - **In each checkout,** removed by `clean`: program and dSYM views, which
   are copies when the store is on another volume, and generated packages,
   docs and packages.

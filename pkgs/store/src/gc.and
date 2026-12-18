@@ -96,6 +96,8 @@ struct BlobInfo {
     modified_ns: i64
     refs: u64
     removed: bool
+    /// Its inode: a file in staging with the same one is a pin of it.
+    ino: u64
 }
 
 fn by_digest(a: BlobInfo, b: BlobInfo) -> Ordering {
@@ -150,7 +152,7 @@ fn scan_blobs(s: Store) -> Result[List[BlobInfo], Error] {
             const m = metadata(path.as_str())?
             blobs.push(BlobInfo {
                 digest: digest.clone(), path, bytes: m.allocated_bytes(), shared: m.nlink > 1,
-                modified_ns: m.modified_ns, refs: 0, removed: false,
+                modified_ns: m.modified_ns, refs: 0, removed: false, ino: m.ino,
             })
         }
     }
@@ -211,10 +213,63 @@ fn usage_of(results: [ResultInfo], blobs: [BlobInfo], staging: [(String, u64, i6
     u
 }
 
+/// The blobs' inodes, sorted.
+fn blob_inodes(blobs: [BlobInfo]) -> List[u64] {
+    var out = List[u64].new()
+    for b in blobs {
+        out.push(b.ino)
+    }
+    out.sort()
+    out
+}
+
+fn has_inode(sorted: [u64], ino: u64) -> bool {
+    var lo: usize = 0
+    var hi = sorted.len()
+    while lo < hi {
+        const mid = lo + (hi - lo) / 2
+        if sorted[mid] == ino {
+            return true
+        }
+        if sorted[mid] < ino {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// The bytes allocated under `path` that no blob holds, each inode once.
+/// A running build's pins are hard links to blobs, already counted with
+/// them, and a tool such as Cargo hard-links its own outputs within its
+/// target directory.
+fn own_under(path: str, blob_inos: [u64], mut seen: List[u64]) -> Result[u64, Error] {
+    const m = match present(symlink_metadata(path))? {
+        Some(m) => m,
+        None => return Ok(0),
+    }
+    if m.is_dir() {
+        var total = m.allocated_bytes()
+        for name in listing(path)? {
+            total += own_under("{path}/{name}".as_str(), blob_inos, mut seen)?
+        }
+        return Ok(total)
+    }
+    if m.nlink > 1 {
+        if has_inode(blob_inos, m.ino) || seen[..].contains(m.ino) {
+            return Ok(0)
+        }
+        seen.push(m.ino)
+    }
+    Ok(m.allocated_bytes())
+}
+
 // Staging holds files and, for actions whose tools leave more than their
 // output, whole directories. Builds create and remove them without the GC
 // lock, so an entry can vanish while it is scanned; it is then skipped.
-fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
+// Each entry's bytes are those no blob holds (`own_under`).
+fn scan_staging(s: Store, blob_inos: [u64]) -> Result[List[(String, u64, i64)], Error] {
     var out = List[(String, u64, i64)].new()
     const root = "{s.dir}/tmp"
     for name in listing(root.as_str())? {
@@ -223,7 +278,8 @@ fn scan_staging(s: Store) -> Result[List[(String, u64, i64)], Error] {
             Some(m) => m,
             None => continue,
         }
-        const bytes = allocated_under(path.as_str())?
+        var seen = List[u64].new()
+        const bytes = own_under(path.as_str(), blob_inos, mut seen)?
         out.push((path, bytes, m.modified_ns))
     }
     Ok(out)
@@ -321,7 +377,7 @@ pub fn allocated_under(path: str) -> Result[u64, Error] {
 pub fn usage(s: Store) -> Result[Usage, Error] {
     const results = scan_results(s)?
     const blobs = scan_blobs(s)?
-    const staging = scan_staging(s)?
+    const staging = scan_staging(s, blob_inodes(blobs[..])[..])?
     const scratch = scan_scratch(s)?
     Ok(usage_of(results[..], blobs[..], staging[..], scratch[..]))
 }
@@ -385,7 +441,7 @@ fn frees_space(r: ResultInfo, blobs: [BlobInfo]) -> bool {
 fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[Report, Error] {
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
-    const staging = scan_staging(s)?
+    const staging = scan_staging(s, blob_inodes(blobs[..])[..])?
     const scratch = scan_scratch(s)?
     const before = usage_of(results[..], blobs[..], staging[..], scratch[..])
     var report = Report {
@@ -404,9 +460,9 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
 
     // How many bytes must go: past the cap, down to the target, and enough
     // to restore the free-space reserve.
-    // Scratch areas count toward the cap with the blobs.
+    // Scratch areas and staging count toward the cap with the blobs.
     var need: u64 = 0
-    const held = before.blob_bytes + before.scratch_bytes
+    const held = before.blob_bytes + before.scratch_bytes + before.staging_bytes
     if held > policy.max_bytes {
         need = held - policy.max_bytes * policy.target_percent / 100
     }
@@ -427,7 +483,25 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         excess = entries - policy.max_entries * policy.target_percent / 100
     }
 
-    // Scratch goes first, whole: its tool can make it again, where an
+    // Staging left by processes that have ended goes first, once older
+    // than the grace period: nothing can use it.
+    for t in staging {
+        const owner = owner_of(t.0.as_str())
+        if now_ns - t.2 >= policy.grace_ns && !is_alive(owner) {
+            report.removed_staging += 1
+            report.freed_bytes += t.1
+            if !dry_run {
+                match remove_dir_all(t.0.as_str()) {
+                    Ok(()) => {},
+                    Err(e) => if !e.is_not_found() {
+                        return Err(e)
+                    },
+                }
+            }
+        }
+    }
+
+    // Scratch goes next, whole: its tool can make it again, where an
     // evicted result costs a rebuild of something that was finished. An
     // area in use is left alone.
     for a in scratch {
@@ -554,21 +628,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     }
     for t in staging {
         // A staging entry is named `<pid>-...` by the process that made it.
-        // One whose process still runs may be a compile in progress.
+        // One whose process still runs may be a compile in progress. Its
+        // pins hold no bytes of their own; the pinned results say so.
         const owner = owner_of(t.0.as_str())
-        if is_alive(owner) && report.freed_bytes < need {
+        if is_alive(owner) && t.1 > 0 && report.freed_bytes < need {
             holders.push(Holder { bytes: t.1, what: "staging of process {owner}, still running" })
-        }
-        if now_ns - t.2 >= policy.grace_ns && !is_alive(owner) {
-            report.removed_staging += 1
-            if !dry_run {
-                match remove_dir_all(t.0.as_str()) {
-                    Ok(()) => {},
-                    Err(e) => if !e.is_not_found() {
-                        return Err(e)
-                    },
-                }
-            }
         }
     }
     if report.freed_bytes < need {

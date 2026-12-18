@@ -605,6 +605,59 @@ fn scratch_areas_are_counted_and_collected_before_results() {
 }
 
 @test
+fn staging_counts_toward_the_cap_and_pins_do_not_count_twice() {
+    const me = process.id()
+    // A running build's staging alone, over a cap of 100000 bytes: nothing
+    // can be freed, and the staging is named.
+    const live_root = scratch("staging-live")
+    var live = Store.open(live_root.as_str()).unwrap()
+    const work = live.scratch_path(".work")
+    fs.create_dir_all(work.as_str()).unwrap()
+    write_bytes("{work}/part".as_str(), filler(300000)[..]).unwrap()
+    const r1 = collect(live, policy(100000), false, wall_ns()).unwrap()
+    const mine = "staging of process {me}, still running"
+    assert(r1.before.staging_bytes >= 300000)
+    assert(r1.short_bytes >= 200000)
+    assert_eq(r1.holders.len(), 1)
+    assert(r1.holders[0].what == mine)
+    remove_dir_all(live_root.as_str()).unwrap()
+
+    // Staging of a process that has ended goes before any result.
+    const dead_root = scratch("staging-dead")
+    var dead = Store.open(dead_root.as_str()).unwrap()
+    const kept = publish_blob(mut dead, "kept", 60000)
+    const said = "{dead_root}/pid"
+    Command.new("/bin/sh").arg("-c").arg("echo $$").stdout_to(said.as_str()).status().unwrap()
+    const ended = fs.read_to_string(said.as_str()).unwrap()
+    const left = "{dead.root()}/tmp/{ended.as_str().trim()}-1-1"
+    fs.create_dir_all(left.as_str()).unwrap()
+    write_bytes("{left}/part".as_str(), filler(300000)[..]).unwrap()
+    const u = usage(dead).unwrap()
+    const r2 = collect(dead, policy(u.blob_bytes + 100000), false, wall_ns()).unwrap()
+    assert_eq(r2.removed_staging, 1)
+    assert(r2.freed_bytes >= 300000)
+    assert_eq(r2.evicted_results, 0)
+    assert_eq(r2.short_bytes, 0)
+    assert(metadata(left.as_str()) is Err(_))
+    assert(dead.lookup(key("kept").as_str()).unwrap() is .Hit(_))
+    const _ = kept
+    remove_dir_all(dead_root.as_str()).unwrap()
+
+    // A pin is a hard link to a blob: its bytes are the blob's, not
+    // staging's.
+    const pin_root = scratch("staging-pins")
+    var pinning = Store.open(pin_root.as_str()).unwrap()
+    const blob = publish_blob(mut pinning, "pinned", 200000)
+    const pins = pinning.scratch_path(".pins")
+    fs.create_dir_all(pins.as_str()).unwrap()
+    hard_link(pinning.blob_path(blob.as_str()).as_str(), "{pins}/{blob}".as_str()).unwrap()
+    const u3 = usage(pinning).unwrap()
+    assert(u3.blob_bytes >= 200000)
+    assert(u3.staging_bytes < 100000)
+    remove_dir_all(pin_root.as_str()).unwrap()
+}
+
+@test
 fn a_shortfall_names_what_holds_the_space() {
     const root = scratch("shortfall")
     var st = Store.open(root.as_str()).unwrap()
@@ -630,8 +683,8 @@ fn a_shortfall_names_what_holds_the_space() {
     const r = collect(st, policy(1), false, wall_ns()).unwrap()
     assert(r.short_bytes >= 200000)
     const me = process.id()
-    // Largest first: the area, then the pinned result and the pins'
-    // staging (the same blocks), then the viewed result, then staging.
+    // Largest first: the area, then the pinned result, then the viewed
+    // result, then staging. The pins' staging holds no bytes of its own.
     const area_holder = "scratch area tool, in use by process {me}"
     const pinned_holder = "1 results whose blobs running builds have pinned until they finish: process {me}"
     const my_staging = "staging of process {me}"
@@ -655,9 +708,9 @@ fn a_shortfall_names_what_holds_the_space() {
         k += 1
     }
     assert(pinned_at != 99 && viewed_at != 99 && pinned_at < viewed_at)
-    // The work directory and the pins directory.
-    assert_eq(staged, 2)
-    assert_eq(r.holders.len(), 5)
+    // The work directory; the pins directory holds only blobs' bytes.
+    assert_eq(staged, 1)
+    assert_eq(r.holders.len(), 4)
     // A record caught before its newline is written names no one.
     fs.write_file("{st.root()}/scratch/tool.holder".as_str(), "{me}".as_str()).unwrap()
     const torn = collect(st, policy(1), false, wall_ns()).unwrap()
@@ -665,7 +718,7 @@ fn a_shortfall_names_what_holds_the_space() {
 
     // Within the limits there is no shortfall, and no holders are named.
     const u = usage(st).unwrap()
-    const fine = collect(st, policy(u.blob_bytes + u.scratch_bytes), false, wall_ns()).unwrap()
+    const fine = collect(st, policy(u.blob_bytes + u.scratch_bytes + u.staging_bytes), false, wall_ns()).unwrap()
     assert_eq(fine.short_bytes, 0)
     assert(fine.holders.is_empty())
     remove_dir_all(root.as_str()).unwrap()
