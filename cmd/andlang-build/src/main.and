@@ -49,7 +49,7 @@ import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
-import build.view.{materialize}
+import build.view.{materialize, materialize_writable}
 import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
@@ -61,7 +61,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]"
 
 struct Options {
     command: String
@@ -111,6 +111,9 @@ struct Options {
     against: String?
     /// `--dsym`: on macOS, also a debug-info bundle beside the program.
     dsym: bool
+    /// `--writable`: the program is a copy the checkout may write, never a
+    /// link to the stored blob.
+    writable: bool
     /// `add --path DIR`.
     dep_path: String?
     /// `add --rename ALIAS`.
@@ -176,7 +179,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, no_run: o.no_run, against: match o.against {
             Some(a) => Some(a.clone()),
             None => None,
-        }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
+        }, dsym: o.dsym, writable: o.writable, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
         }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: o.runs,
@@ -188,7 +191,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         command: String.new(), sub: String.new(), release: false, json_errors: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, max_entries: None, strict: false, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false, offline: false,
-        lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
+        lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, writable: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
         example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: None,
     }
@@ -259,6 +262,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             return Err("`{a}`: the formats are short and json; the compiler has not ported its human-readable diagnostics")
         } else if a == "--dsym" {
             o.dsym = true
+        } else if a == "--writable" {
+            o.writable = true
         } else if a == "--timings" {
             o.timings = true
         } else if a == "--json" {
@@ -722,7 +727,7 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
+fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, writable: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
     var cargo_run: CargoRun? = None
     const generated = run_root_generators(mut st, mut g, pins, origin, mut steps)
     for step in steps {
@@ -825,11 +830,16 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const l = linked.pop().unwrap()
     show_step(l)
-    const made = match materialize(pinned(pins, l.outputs[0].digest.as_str()).as_str(), exe) {
+    const program = pinned(pins, l.outputs[0].digest.as_str())
+    const made = match if writable { materialize_writable(program.as_str(), exe) } else { materialize(program.as_str(), exe) } {
         Ok(m) => m,
         Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
     }
-    eprintln("view       {made}  {exe}")
+    if writable {
+        eprintln("view       {made}, writable  {exe}")
+    } else {
+        eprintln("view       {made}  {exe}")
+    }
     var view_bytes = copied_bytes(made)
     const bundle = "{exe}.dSYM"
     if dsym && env.target_os().as_str() != "macos" {
@@ -953,7 +963,7 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     var steps = List[Step].new()
-    const ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked, o.offline, mut steps)
+    const ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.writable, o.locked, o.offline, mut steps)
     // Every result this build used counts as used when it finished, so
     // that eviction does not treat the ones it began with as the oldest
     // (`Store.refresh`). This comes before the pins go: once they are gone
@@ -1043,7 +1053,11 @@ fn build(o: Options) -> Result[String, i32] {
     } else {
         trace.set("cargo_run", Value.Null)
     }
-    trace.set("view", Value.str("{done.view}".as_str()))
+    if o.writable {
+        trace.set("view", Value.str("{done.view}, writable".as_str()))
+    } else {
+        trace.set("view", Value.str("{done.view}".as_str()))
+    }
     // What the build wrote: files tools left in their work directories,
     // copies into the store and its records, and views that had to be
     // copied. Cargo's target directory is not counted.

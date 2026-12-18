@@ -158,6 +158,18 @@ wrapper that edits a source, and fails without the check. `cc-compile` and
 The executable is hard-linked to `PACKAGE/target/andl/<profile>/<name>`,
 replacing any previous view by rename. Across filesystems it is cloned,
 then copied; a copy is reported because its bytes belong to the worktree.
+
+A hard link shares the blob's inode, so changing its mode or writing
+through it changes the stored program for every checkout. A tool that
+edits its input in place, such as `codesign`, must be given
+`build --writable` (or `run --writable`). The program is then always a
+clone or copy with the owner's write permission, made anew each build,
+reported and traced as `cloned, writable` or `copied N bytes, writable`.
+Without it, `cache verify` finds such an edit as a blob that no longer
+matches its digest, and the next build that pins it makes it again.
+`tests/cli` section 9b edits a writable program in place and checks
+that every blob still matches. Its control, linking as before, leaves
+one blob that does not match.
 `build.json` beside it records the store, every action's key, outcome
 and output blobs, and how the view was made. A build that fails
 replaces it with a trace that holds only `failed`, its status and
