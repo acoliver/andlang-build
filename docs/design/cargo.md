@@ -51,6 +51,14 @@ compiler's warnings. Cargo's own warnings about its manifest are not shown.
 It comes after `emit-c` so that an error in the Andlang code is reported
 before a Rust build starts.
 
+Only a program that reaches a provider has a `cargo` action. A program
+with no provider starts no Rust tool (`tests/cargo` section 12). Neither
+does a native member of a workspace whose other member uses Rust, so it
+builds with no `cargo` or `rustc` installed. Its actions are keyed on its
+own graph, not on the workspace's members or its `andlang.lock`. Built in
+a workspace without the Rust member, it has the same three keys and takes
+the same results (section 12b).
+
 ## What the action is keyed on
 
 Like the other actions, the key holds what the tool reads and no paths.
