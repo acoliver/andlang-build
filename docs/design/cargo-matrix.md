@@ -73,7 +73,7 @@ every command the records run must be cited by a row that names it.
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15; conformance | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
 | `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23; conformance | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
-| `cargo doc` | none | not yet | | Doc comments are tested (`andlang test --doc`) but not rendered. Planned in #19 |
+| `cargo doc` | `andlang doc` | done | cli 22b | One HTML page per library: public items with their signatures as written, doc comments as Markdown, fields, variants and methods (`docs.md`). No links between items yet |
 
 ## Dependencies and the graph
 
@@ -120,7 +120,7 @@ The rows above that are not done, by what they wait on:
   andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** `cargo doc`; on Windows, running
+- **On this repository:** on Windows, running
   `tests/cargo`; and an exported crate statically linked into an MSVC
   Rust program, which is refused, while managed mode works
   (`cargo-export.md`). It needs the compiler to make MSVC archives

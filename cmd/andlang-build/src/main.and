@@ -55,12 +55,13 @@ import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
 import build.semantic.{UNIT_BINDING, semantic_rule_ids, semantic_findings}
-import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
+import build.workspace.{Workspace, discover, select, metadata_json, names, package_name, package_version}
+import build.docs.{DocFile, page}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -4506,6 +4507,112 @@ fn lint_facts(o: Options, ws: Workspace, selected: [usize], levels: [List[Level]
     Ok(())
 }
 
+/// `doc` (docs/design/docs.md): a page of each selected library's public
+/// items and their doc comments, at target/andl/doc/NAME/index.html.
+fn doc_command(o: Options) -> i32 {
+    const compiler = match env.get("ANDLANG_COMPILER") {
+        Some(c) => c,
+        None => {
+            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler whose parser reads the sources")
+            return 2
+        },
+    }
+    const (ws, selected) = match selection(o) {
+        Ok(s) => s,
+        Err(status) => return status,
+    }
+    const tmp = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    const dump = "{tmp}/andlang-doc-{process.id()}.dump"
+    var programs = List[String].new()
+    var documented: usize = 0
+    for k in selected {
+        ref mb = ws.members[k]
+        if !(mb.kind is .Lib) {
+            programs.push(mb.name.clone())
+            continue
+        }
+        const listed = match sources_under(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        // The root module first, then the others in path order.
+        var ordered = List[String].new()
+        ordered.push("src/lib.and".to_string())
+        for f in listed {
+            if f.as_str() != "src/lib.and" {
+                ordered.push(f.clone())
+            }
+        }
+        var files = List[DocFile].new()
+        for f in ordered {
+            const path = "{mb.dir}/{f}"
+            const source = match fs.read_to_string(path.as_str()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln("andlang-build: cannot read {path}: {e}")
+                    return 2
+                },
+            }
+            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
+            if ran is Err(e) {
+                eprintln("andlang-build: cannot run {compiler}: {e}")
+                return 2
+            }
+            const text = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
+            const _ = remove_file(dump.as_str())
+            const nodes = match read_dump(text.as_str()) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln("andlang-build: {path} does not parse ({e.0} at byte {e.1}); `andlang check` says why")
+                    return 1
+                },
+            }
+            files.push(DocFile { path: f.clone(), source, nodes })
+        }
+        const version = match package_version(mb.dir.as_str()) {
+            Ok(v) => v,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        const (html, count) = page(mb.name.as_str(), version.as_str(), files[..])
+        const out_dir = "{mb.dir}/target/andl/doc/{mb.name}"
+        const out = "{out_dir}/index.html"
+        match fs.create_dir_all(out_dir.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: create {out_dir}: {e}")
+                return 2
+            },
+        }
+        match fs.write_file(out.as_str(), html.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                eprintln("andlang-build: write {out}: {e}")
+                return 2
+            },
+        }
+        eprintln("doc        {mb.name}: {count} items in {out}")
+        documented += 1
+    }
+    if !programs.is_empty() {
+        const sep = ", "
+        eprintln("doc        not documented: {programs.join(sep)}, a program has no public items")
+    }
+    if documented == 0 {
+        eprintln("andlang-build: no library is selected; doc documents libraries")
+        return 2
+    }
+    0
+}
+
 fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
     const version = match captured(Command.new(sg).arg("--version"), work, "version") {
         Ok((_, out, _)) => out,
@@ -4963,6 +5070,7 @@ fn main() {
         "metrics" => metrics_command(o),
         "bench" => bench_command(o),
         "lint" => lint_command(o),
+        "doc" => doc_command(o),
         "cargo-shim" => cargo_shim(),
         "fmt" => fmt_command(o),
         _ => {

@@ -137,6 +137,24 @@ pub fn package_name(dir: str) -> Result[String, String] {
     }
 }
 
+/// The `[package] version` of the package in `dir`.
+pub fn package_version(dir: str) -> Result[String, String] {
+    const m = match manifest(dir)? {
+        Some(m) => m,
+        None => return Err("{dir}: no andlang.toml"),
+    }
+    match m.get("package") {
+        Some(p) => match p.get("version") {
+            Some(n) => match n.as_str() {
+                Some(s) => Ok(s.to_string()),
+                None => Err("{dir}/andlang.toml: [package] version is not a string"),
+            },
+            None => Err("{dir}/andlang.toml: [package] has no version"),
+        },
+        None => Err("{dir}/andlang.toml: no [package] table"),
+    }
+}
+
 /// Whether the manifest's `[package] kind` is given and lists `bin`:
 /// None if there is no `kind`, or it is not an array of strings (which
 /// the compiler reports).

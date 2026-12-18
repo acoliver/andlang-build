@@ -203,6 +203,13 @@ fn mode_of(info: str) -> Result[(String, List[String])?, String] {
     Ok(Some((mode, codes)))
 }
 
+/// Whether a fence with info string `info` holds Andlang, whose hidden
+/// lines the documentation leaves out. A malformed `compile_fail` block is
+/// still Andlang; `andlang test` reports it.
+pub fn is_andlang_fence(info: str) -> bool {
+    !(mode_of(info) is Ok(None))
+}
+
 /// The doc tests of the file `rel` (relative to its package), whose text
 /// is `source` and whose `andlang parse` output is `dump`.
 pub fn doc_tests_in(source: str, dump: str, rel: str) -> Result[List[DocTest], String] {

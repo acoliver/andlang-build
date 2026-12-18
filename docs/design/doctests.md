@@ -2,7 +2,8 @@
 
 Status: built, for acoliver/andlang#19 ("Cover unit/integration/doc
 tests"). Checked by `tests/cli` section 22. Generated documentation
-(`andlang doc`) is a separate step, not yet built.
+is `andlang doc` (`docs.md`), which shows these blocks without their
+hidden lines.
 
 Doc comments are Markdown ([lex.comment]). A fenced code block in one is
 an example of use, and `andlang test` compiles and runs it, so an example
