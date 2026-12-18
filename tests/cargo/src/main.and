@@ -1232,6 +1232,41 @@ fn main() {
     const lp = ledger_of(c, plain.as_str(), store.as_str(), false)
     expect(mut failed, lp.as_str().contains("rust       none\n") && lp.as_str().contains("cc-compile: 1 action, 1 built") && rust_tools(c).is_empty(), "its ledger has no Rust part, and still no Rust tool ran: {lp}")
 
+    println("12b. A native member of a workspace whose other member uses Rust")
+    // Building only the native member needs no Rust tool, so it is built
+    // with neither cargo nor rustc on PATH. Its actions must not depend on
+    // whether the workspace has a Rust member at all.
+    const mixed_ws = "{work}/mixed-ws"
+    const native_ws = "{work}/native-ws"
+    const member_store = "{work}/member-store"
+    const no_rust = "{work}/no-rust:/usr/bin:/bin"
+    fs.create_dir_all("{work}/no-rust".as_str()).unwrap()
+    for w in [mixed_ws.as_str(), native_ws.as_str()] {
+        fs.create_dir_all("{w}/nat/src".as_str()).unwrap()
+        write("{w}/nat/andlang.toml".as_str(), "[package]\nname = \"nat\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        write("{w}/nat/src/main.and".as_str(), "fn main() {{\n    println(\"native\")\n}}\n")
+    }
+    fs.create_dir_all("{mixed_ws}/mixed/src".as_str()).unwrap()
+    write("{mixed_ws}/andlang.toml".as_str(), "[workspace]\nmembers = [\"nat\", \"mixed\"]\n")
+    write("{mixed_ws}/mixed/andlang.toml".as_str(), "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nglue = {{ provider = \"cargo\", path = \"{b}/rust/glue\" }}\n".as_str())
+    write("{mixed_ws}/mixed/src/main.and".as_str(), "fn main() {{\n    println(\"mixed\")\n}}\n")
+    write("{native_ws}/andlang.toml".as_str(), "[workspace]\nmembers = [\"nat\"]\n")
+    var no_rust_path = List[(String, String)].new()
+    no_rust_path.push(("PATH".to_string(), no_rust.to_string()))
+    const probe = ran(c, work.as_str(), "/bin/sh", ["-c", "command -v cargo || command -v rustc"][..], no_rust_path[..])
+    var native_built = List[Built].new()
+    for w in [mixed_ws.as_str(), native_ws.as_str()] {
+        const err = "{c.work}/build.stderr"
+        const exit = Command.new(c.tool.as_str()).arg("build").arg("-p").arg("nat").arg(w)
+            .env("ANDLANG_CACHE_DIR", member_store.as_str()).env("PATH", no_rust)
+            .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+        native_built.push(read_built("{w}/nat".as_str(), exit.code.unwrap_or(-1), read(err.as_str()).as_str()))
+    }
+    ref in_mixed = native_built[0]
+    ref in_native = native_built[1]
+    expect(mut failed, !probe.ok && in_mixed.status == 0 && summary(in_mixed) == "emit-c=built cc-compile=built link=built" && ran(c, work.as_str(), "{mixed_ws}/nat/target/andl/debug/nat".as_str(), [][..], no_rust_path[..]).out == "native\n", "with no cargo or rustc on PATH, the native member of a workspace with a Rust member builds and runs ({summary(in_mixed)})")
+    expect(mut failed, in_native.status == 0 && summary(in_native) == "emit-c=hit cc-compile=hit link=hit" && in_native.keys.len() == in_mixed.keys.len() && in_native.keys[0] == in_mixed.keys[0] && in_native.keys[1] == in_mixed.keys[1] && in_native.keys[2] == in_mixed.keys[2], "in a workspace without the Rust member, the same member has the same three action keys and takes all three results ({summary(in_native)})")
+
     println("13. Cargo's working files are counted and collected")
     const before = scratch_bytes(cache(c, store.as_str(), ["status"][..]).as_str())
     expect(mut failed, before > 1024 * 1024, "cache status counts Cargo's target directory: {before} bytes of scratch")
