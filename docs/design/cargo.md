@@ -307,9 +307,22 @@ error, not a guess:
   compiler declares each foreign function with `AND_SYM("name")`. Only
   called functions are checked, because weak definitions, such as inline C
   compiled into several objects, are legitimately duplicated.
+- **An Andlang package carried by the Rust library.** A crate that
+  `package --for cargo` made links `andlang_NAME` from its build script,
+  which Cargo reports. If the Rust library carries such a crate and NAME is
+  a package of this program, the build fails before linking, naming the
+  package and the crate, and says whether it is a cycle (the package, or
+  one it depends on, declares the Rust provider) or a second copy. The
+  crate is a snapshot of the package from when it was made, and which copy
+  a call reaches would depend on the link order. The fix is to drop the
+  crate and declare the package's exports in an `extern "C"` block in
+  Rust. The cargo result records what it carries (`andlang-libs`), so a
+  stored result is checked too. acoliver/andlang#21 asks for dependency
+  cycles and duplicated link inputs to be detected explicitly; a cycle
+  through crates.io is Cargo's own to refuse.
 
 `tests/cargo` has a check for each. `tests/cargo/controls.sh` removes
-29 safeguards one at a time and reruns the checks. Each removal should
+30 safeguards one at a time and reruns the checks. Each removal should
 make at least one check fail.
 
 ## Several Cargo packages in one program

@@ -73,11 +73,12 @@ import self.actions.{Step, Failure, Produced, fail, key_of, key_of_text, store_e
 // them again.
 // 4: remap the Windows target directory and give path dependencies
 // workspace-relative identities in a combined build on every platform.
-const TOGETHER_SCHEMA: i64 = 4
+const TOGETHER_SCHEMA: i64 = 5
+// Each was raised by one when the result began to hold `ANDLANG_LIBS`.
 @cfg(target_os = "windows")
-const CARGO_SCHEMA: i64 = 4
+const CARGO_SCHEMA: i64 = 5
 @cfg(not(target_os = "windows"))
-const CARGO_SCHEMA: i64 = 3
+const CARGO_SCHEMA: i64 = 4
 
 /// The outputs of the cargo action.
 pub const ARCHIVE: str = "provider.a"
@@ -87,6 +88,10 @@ const WARNINGS: str = "warnings"
 /// KIND is lib, build-script or proc-macro and SOURCE is registry, git,
 /// path or generated. No paths, since the result is shared.
 pub const CRATES: str = "crates"
+/// The Andlang libraries the Rust library carries, one a line:
+/// `andlang_NAME CRATE VERSION`, from the build scripts of crates that
+/// `package --for cargo` made (they link `static=andlang_NAME`).
+const ANDLANG_LIBS: str = "andlang-libs"
 
 /// The environment Cargo runs with, taken from the caller's: where the
 /// tools and their homes are, which toolchain rustup selects, how to reach
@@ -162,6 +167,61 @@ fn keyed(mut v: Value) {
 }
 
 // ------------------------------------------------------------ the program
+
+/// Whether package `i` of `g`, or a package it depends on, declares a
+/// Cargo provider: so the Rust library is built from what `i` uses.
+fn reaches_rust(g: Graph, i: usize, mut seen: List[usize]) -> bool {
+    if seen[..].contains(i) {
+        return false
+    }
+    seen.push(i)
+    if !g.packages[i].providers.is_empty() {
+        return true
+    }
+    for d in g.packages[i].deps {
+        if reaches_rust(g, d.package, mut seen) {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuses a program whose Rust library carries one of the program's own
+/// Andlang packages, through a crate `package --for cargo` made from it
+/// (acoliver/andlang#21: detect dependency cycles and duplicated link
+/// inputs explicitly). The program would hold the package twice, once
+/// compiled from its sources and once as the crate's snapshot of them,
+/// and which copy a symbol resolves to would depend on the link order.
+/// `libs` is the cargo result's `ANDLANG_LIBS`.
+pub fn carried_twice(g: Graph, libs: [String], label: str) -> Result[(), Failure] {
+    var message = String.new()
+    for line in libs {
+        var words = List[str].new()
+        for w in line.as_str().split(" ") {
+            words.push(w)
+        }
+        const lib = words[0]
+        const from = "{words[1]} {words[2]}"
+        var i: usize = 0
+        while i < g.packages.len() {
+            ref p = g.packages[i]
+            if lib == "andlang_{p.name}".as_str() {
+                var seen = List[usize].new()
+                const how = if reaches_rust(g, i, mut seen) {
+                    "This is a dependency cycle: `{p.name}` uses the Rust library, which uses `{p.name}`."
+                } else {
+                    "The program holds `{p.name}` twice."
+                }
+                message.push_str("the Rust library of `{label}` carries the Andlang package `{p.name}` ({p.dir}) through the crate {from}, which `package --for cargo` made from it and which links {lib}. {how} The crate is a snapshot of `{p.name}` taken when it was made, and which copy a call reaches would depend on the link order. Remove the crate from the Rust package's dependencies; Rust code there can declare the functions `{p.name}` exports in an `extern \"C\"` block, and the program's own `{p.name}` defines them\n".as_str())
+            }
+            i += 1
+        }
+    }
+    if message.is_empty() {
+        return Ok(())
+    }
+    Err(usage(message.trim_end().to_string()))
+}
 
 /// The Cargo packages the program of `g` links, each directory once. One
 /// is built where it is; several are built together as one static library
@@ -750,6 +810,9 @@ struct Messages {
     /// The units Cargo reported as fresh: reused from its working files in
     /// this run, not compiled. Not stored, as it depends on the run.
     reused: List[String]
+    /// Andlang libraries linked by build scripts, as stored in
+    /// `ANDLANG_LIBS`.
+    andlang_libs: List[String]
 }
 
 /// What one run of Cargo did: the units it compiled and the units it
@@ -793,6 +856,35 @@ fn package_dir_name(manifest: str) -> String {
         }
     }
     dir[start..dir.len()].to_string()
+}
+
+/// A build script's `linked_libs` that name an Andlang library:
+/// `[KIND[:MODIFIERS]=]andlang_NAME`.
+fn read_linked(mut m: Messages, v: Value) {
+    const libs = match v.get("linked_libs") {
+        Some(l) => l,
+        None => return,
+    }
+    const list = match libs.as_array() {
+        Some(a) => a,
+        None => return,
+    }
+    const (crate_name, version, _) = package_of(text_of(v, "package_id").as_str())
+    for l in list {
+        const text = l.as_str().unwrap_or("")
+        var start: usize = 0
+        var i: usize = 0
+        for b in text.bytes() {
+            i += 1
+            if b == 0x3d {
+                start = i
+            }
+        }
+        const lib = text[start..text.len()]
+        if lib.starts_with("andlang_") {
+            push_once(mut m.andlang_libs, "{lib} {crate_name} {version}".as_str())
+        }
+    }
 }
 
 fn read_artifact(mut m: Messages, v: Value) {
@@ -865,7 +957,7 @@ fn read_diagnostic(mut m: Messages, v: Value) {
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new(), reused: List.new() }
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new(), reused: List.new(), andlang_libs: List.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -879,9 +971,12 @@ fn messages_of(text: str) -> Messages {
             read_artifact(mut m, v)
         } else if reason.as_str() == "compiler-message" {
             read_diagnostic(mut m, v)
+        } else if reason.as_str() == "build-script-executed" {
+            read_linked(mut m, v)
         }
     }
     // Cargo reports artifacts in the order they finish.
+    m.andlang_libs.sort()
     m.opaque.sort()
     m.units.sort()
     m.reused.sort()
@@ -1083,6 +1178,8 @@ fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
 /// What a program gets from its provider.
 pub struct Provided {
     pub step: Step
+    /// The Andlang libraries the Rust library carries (`ANDLANG_LIBS`).
+    pub andlang_libs: List[String]
     /// Arguments rustc says a link with the archive needs, in its order.
     pub native_libs: List[String]
     /// Why Cargo runs on every build of this provider, if it does.
@@ -1104,6 +1201,17 @@ fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
     }
 }
 
+fn andlang_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
+    const blob = match step.output(ANDLANG_LIBS) {
+        Some(b) => b,
+        None => return Err(fail("the cargo result has no `{ANDLANG_LIBS}`")),
+    }
+    match fs.read_to_string(pinned(pins, blob).as_str()) {
+        Ok(t) => Ok(lines(t.as_str())),
+        Err(e) => Err(fail("cannot read the cargo result's {ANDLANG_LIBS}: {e}")),
+    }
+}
+
 fn warnings_of(step: Step, pins: str) -> Result[String, Failure] {
     const blob = match step.output(WARNINGS) {
         Some(b) => b,
@@ -1120,7 +1228,8 @@ fn stored(label: str, key: str, key_inputs: str, outcome: str, take outputs: Lis
     const step = Step { kind: "cargo".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs, inputs: key_inputs.to_string() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build: List.new(), warnings, ran: None })
+    const andlang_libs = andlang_libs_of(step, pins)?
+    Ok(Provided { step, andlang_libs, native_libs, every_build: List.new(), warnings, ran: None })
 }
 
 fn usage(take message: String) -> Failure {
@@ -1258,7 +1367,8 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build, warnings, ran: Some(ran) })
+    const andlang_libs = andlang_libs_of(step, pins)?
+    Ok(Provided { step, andlang_libs, native_libs, every_build, warnings, ran: Some(ran) })
 }
 
 /// One Cargo build: where it runs, and what its result must not depend on.
@@ -1475,11 +1585,21 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         Ok(()) => {},
         Err(e) => return Err(fail("build store: write {warned}: {e}")),
     }
+    const carried = "{work}/{ANDLANG_LIBS}"
+    var carried_text = String.new()
+    for l in m.andlang_libs {
+        carried_text.push_str("{l}\n".as_str())
+    }
+    match fs.write_file(carried.as_str(), carried_text.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {carried}: {e}")),
+    }
     var files = List[Produced].new()
     files.push(Produced { name: ARCHIVE.to_string(), path: archive, executable: false })
     files.push(Produced { name: NATIVE_LIBS.to_string(), path: libs, executable: false })
     files.push(Produced { name: WARNINGS.to_string(), path: warned, executable: false })
     files.push(Produced { name: CRATES.to_string(), path: crates, executable: false })
+    files.push(Produced { name: ANDLANG_LIBS.to_string(), path: carried, executable: false })
     var publish_as: str? = None
     if reasons.is_empty() {
         publish_as = Some(key)
@@ -2066,5 +2186,6 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build, warnings, ran: Some(ran) })
+    const andlang_libs = andlang_libs_of(step, pins)?
+    Ok(Provided { step, andlang_libs, native_libs, every_build, warnings, ran: Some(ran) })
 }

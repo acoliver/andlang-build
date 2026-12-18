@@ -130,6 +130,9 @@ control area-shared-across-environments \
         return "cargo-{toolchain[0..12]}"' \
     '    if true {
         return "cargo-{toolchain[0..12]}"'
+control carried-package-not-refused \
+    'if lib == "andlang_{p.name}".as_str() {' \
+    'if false {'
 control_in pkgs/build/src/ledger.and duplicate-not-reported \
     '                    if vs.len() > 1 {' \
     '                    if false {'

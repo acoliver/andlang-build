@@ -34,7 +34,7 @@ import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
-import build.cargo.{program_providers, provide, provide_together, ARCHIVE, Jobs, cargo_home, CargoRun}
+import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
@@ -790,6 +790,7 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
             const cpu = seconds(provided.step.cpu_ns)
             eprintln("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU")
         }
+        carried_twice(g, provided.andlang_libs[..], label.as_str())?
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
         check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), label.as_str())?
         // What rustc says a link with the archive needs, in its order and
