@@ -5,7 +5,7 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, write_atomic_str, touch}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
@@ -406,9 +406,14 @@ impl Store {
     pub fn lock_area(self, name: str) -> Result[AreaLock, Error] {
         var f = File.append("{self.dir}/scratch/{name}.lock".as_str())?
         f.lock_exclusive()?
+        // Rewritten in place, not replaced: Windows refuses to rename over
+        // a file a collection has open to read. A read that catches the
+        // write midway lacks the final newline and names no one.
         const holder = "{self.dir}/scratch/{name}.holder"
-        // Only the lock's holder writes this, so the temporary name is free.
-        write_atomic_str(holder.as_str(), "{holder}.{process.id()}".as_str(), "{process.id()}")?
+        match fs.write_file(holder.as_str(), "{process.id()}\n".as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(Error.new(e.code(), "write {holder}")),
+        }
         Ok(AreaLock { file: f })
     }
 
