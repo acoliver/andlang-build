@@ -20,6 +20,7 @@ extern "C" {
 
 @cfg(not(target_os = "windows"))
 extern "C" {
+    fn fstat(fd: i32, out: *mut u64) -> i32
     fn fsync(fd: i32) -> i32
     fn flock(fd: i32, op: i32) -> i32
     fn readlink(path: *u8, buf: *mut u8, size: usize) -> isize
@@ -169,6 +170,17 @@ unsafe fn decode_stat(b: *u64) -> Metadata {
         read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
 }
 
+@cfg(not(target_os = "windows"))
+fn file_metadata(fd: i32, path: str) -> Result[Metadata, Error] {
+    var buf = [0u64; STRUCT_WORDS]
+    unsafe {
+        if fstat(fd, buf.as_mut_ptr()) != 0 {
+            return Err(last_error("fstat {path}"))
+        }
+        Ok(decode_stat(buf.as_ptr()))
+    }
+}
+
 /// Metadata of `path`, following symbolic links.
 @cfg(not(target_os = "windows"))
 pub fn metadata(path: str) -> Result[Metadata, Error] {
@@ -244,6 +256,12 @@ fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
 impl File {
     /// The file descriptor.
     pub fn fd(self) -> i32 { unsafe { fileno(self.fp) } }
+
+    /// Metadata of the open file, which may no longer have the name it was
+    /// opened by.
+    pub fn metadata(self) -> Result[Metadata, Error] {
+        file_metadata(self.fd(), self.path.as_str())
+    }
 
     /// Opens `path` for reading.
     pub fn open(path: str) -> Result[File, Error] {
@@ -766,14 +784,28 @@ fn win_info(path: str, follow: bool) -> Result[Metadata, Error] {
         return Err(err)
     }
     unsafe { CloseHandle(h) }
+    Ok(decode_win_info(info[..], follow))
+}
+
+@cfg(target_os = "windows")
+fn file_metadata(fd: i32, path: str) -> Result[Metadata, Error] {
+    var info = [0u32; 13]
+    if unsafe { GetFileInformationByHandle(_get_osfhandle(fd), info.as_mut_ptr()) } == 0 {
+        return Err(os.win_error("metadata {path}"))
+    }
+    Ok(decode_win_info(info[..], true))
+}
+
+@cfg(target_os = "windows")
+fn decode_win_info(info: [u32], follow: bool) -> Metadata {
     const kind = if !follow && (info[0] & 1024) != 0 { Kind.Symlink }
         else if (info[0] & 16) != 0 { Kind.Dir } else { Kind.File }
     const len = (info[8] as u64) << 32 | info[9] as u64
     const ino = (info[11] as u64) << 32 | info[12] as u64
     const ticks = (info[6] as u64) << 32 | info[5] as u64
     const modified_ns = ((ticks as! i64) - 116444736000000000).wrapping_mul(100)
-    Ok(Metadata { kind, len, ino, modified_ns, dev: info[7] as u64, nlink: info[10] as u64,
-        blocks: (len + 511) / 512, permissions: 0, uid: 0 })
+    Metadata { kind, len, ino, modified_ns, dev: info[7] as u64, nlink: info[10] as u64,
+        blocks: (len + 511) / 512, permissions: 0, uid: 0 }
 }
 @cfg(target_os = "windows")
 pub fn metadata(path: str) -> Result[Metadata, Error] { win_info(path, true) }

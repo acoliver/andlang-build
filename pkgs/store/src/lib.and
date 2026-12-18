@@ -430,18 +430,26 @@ impl Store {
     /// Check `lookup` again after this returns: another producer may have
     /// finished while this one waited.
     pub fn lock(self, key: str) -> Result[ProducerLock, Error] {
-        var f = self.open_lock(key)?
-        f.lock_exclusive()?
-        Ok(ProducerLock { file: f })
+        loop {
+            var f = self.open_lock(key)?
+            f.lock_exclusive()?
+            if still_named(f, self.lock_path(key).as_str())? {
+                return Ok(ProducerLock { file: f })
+            }
+        }
     }
 
     /// The lock for `key` if no other process holds it.
     pub fn try_lock(self, key: str) -> Result[ProducerLock?, Error] {
-        var f = self.open_lock(key)?
-        if f.try_lock_exclusive()? {
-            return Ok(Some(ProducerLock { file: f }))
+        loop {
+            var f = self.open_lock(key)?
+            if !f.try_lock_exclusive()? {
+                return Ok(None)
+            }
+            if still_named(f, self.lock_path(key).as_str())? {
+                return Ok(Some(ProducerLock { file: f }))
+            }
         }
-        Ok(None)
     }
 
     /// A free job slot of `count`, or `None` if every one is held. Every
@@ -466,11 +474,26 @@ impl Store {
         Ok(None)
     }
 
+    fn lock_path(self, key: str) -> String {
+        "{self.dir}/locks/{bucket(key)}/{key}"
+    }
+
     fn open_lock(self, key: str) -> Result[File, Error] {
         assert(is_digest(key))
-        const d = "{self.dir}/locks/{bucket(key)}"
-        mkdirs(d.as_str())?
-        File.append("{d}/{key}".as_str())
+        mkdirs("{self.dir}/locks/{bucket(key)}".as_str())?
+        File.append(self.lock_path(key).as_str())
+    }
+}
+
+/// Whether `path` still names the file `f` has open. Collection removes
+/// lock files nobody holds (`gc.collect`), so one a build opened may be
+/// gone by the time it holds the lock, and another build may have made a
+/// new one under the name; holding the old one then excludes no one.
+fn still_named(f: File, path: str) -> Result[bool, Error] {
+    const mine = f.metadata()?
+    match metadata(path) {
+        Ok(m) => Ok(m.dev == mine.dev && m.ino == mine.ino),
+        Err(e) => if e.is_not_found() { Ok(false) } else { Err(e) },
     }
 }
 

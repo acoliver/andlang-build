@@ -57,6 +57,10 @@ pub struct Report {
     /// Bytes of removed blobs that stay allocated through outside links.
     pub still_linked_bytes: u64
     pub removed_staging: u64
+    /// Producer lock files removed because no build held them.
+    pub removed_locks: u64
+    /// Tool memos removed for their age (`MEMO_AGE_NS`).
+    pub removed_memos: u64
     /// Allocated bytes of scratch areas removed.
     pub removed_scratch_bytes: u64
     /// Results removed because they could not be read as results.
@@ -350,6 +354,96 @@ fn pinner(pins: [(String, i32)], digest: str) -> i32? {
 }
 
 /// `Ok(None)` for a file that no longer exists.
+// A producer lock file is made for every action a build produces, and
+// nothing else removes it. One nobody holds is removed: a build that locks
+// one checks afterwards that its name still names the file it locked
+// (`Store.lock`), and opens it again if not. Bucket directories stay, as a
+// build may be about to create a file in one.
+fn collect_locks(s: Store, mut report: Report, dry_run: bool) -> Result[(), Error] {
+    const root = "{s.dir}/locks"
+    for bucket in listing(root.as_str())? {
+        for key in listing("{root}/{bucket}".as_str())? {
+            if remove_unheld_lock("{root}/{bucket}/{key}".as_str(), dry_run)? {
+                report.removed_locks += 1
+            }
+        }
+    }
+    Ok(())
+}
+
+// Removed while held, so that no build can take it between the check and
+// the removal; a build waiting on it gets it after, and finds it gone.
+@cfg(not(target_os = "windows"))
+fn remove_unheld_lock(path: str, dry_run: bool) -> Result[bool, Error] {
+    var f = File.append(path)?
+    if !f.try_lock_exclusive()? {
+        return Ok(false)
+    }
+    if !dry_run {
+        remove_file(path)?
+    }
+    f.unlock()?
+    Ok(true)
+}
+
+// Windows does not remove a file another process has open, so the check
+// closes the file first, and a removal refused because a build opened it
+// since means the lock is in use.
+@cfg(target_os = "windows")
+fn remove_unheld_lock(path: str, dry_run: bool) -> Result[bool, Error] {
+    if !unheld(path)? {
+        return Ok(false)
+    }
+    if dry_run {
+        return Ok(true)
+    }
+    match remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) => if e.is_denied() { Ok(false) } else { Err(e) },
+    }
+}
+
+@cfg(target_os = "windows")
+fn unheld(path: str) -> Result[bool, Error] {
+    var f = File.append(path)?
+    const free = f.try_lock_exclusive()?
+    if free {
+        f.unlock()?
+    }
+    Ok(free)
+}
+
+// A memo is a fact about a tool, remembered by the tool's file identity, so
+// one is left behind whenever a tool is replaced or a checkout's copy of
+// it is deleted. Builds read memos without a lock: a memo removed while
+// one reads it is made again. A build may also remove a stale memo itself
+// (`publish_memo`), and on Windows one being read cannot be removed; both
+// are left out of the count.
+fn collect_memos(s: Store, mut report: Report, dry_run: bool, now_ns: i64) -> Result[(), Error] {
+    const root = "{s.dir}/memo"
+    for name in listing(root.as_str())? {
+        const path = "{root}/{name}"
+        const m = match present(symlink_metadata(path.as_str()))? {
+            Some(m) => m,
+            None => continue,
+        }
+        if now_ns - m.modified_ns < MEMO_AGE_NS {
+            continue
+        }
+        if dry_run {
+            report.removed_memos += 1
+            continue
+        }
+        match remove_file(path.as_str()) {
+            Ok(()) => { report.removed_memos += 1 },
+            Err(e) => if !e.is_not_found() && !e.is_denied() {
+                return Err(e)
+            },
+        }
+    }
+    Ok(())
+}
+
 fn present(take r: Result[Metadata, Error]) -> Result[Metadata?, Error] {
     match take r {
         Ok(m) => Ok(Some(m)),
@@ -395,6 +489,12 @@ pub fn collect(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Result[R
     lock.unlock()?
     report
 }
+
+/// A tool memo older than this is removed by collection, so memos of tools
+/// that were replaced or deleted do not stay. One still in use is made
+/// again by the next build that needs it, at the cost of hashing the tool
+/// or asking it its version once.
+pub const MEMO_AGE_NS: i64 = 7 * 24 * 3600 * 1_000_000_000
 
 /// How often a build collects on its own: at most once per this interval
 /// per store, whichever build gets there first.
@@ -446,7 +546,7 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     const before = usage_of(results[..], blobs[..], staging[..], scratch[..])
     var report = Report {
         before, evicted_results: 0, removed_blobs: 0, freed_bytes: 0, still_linked_bytes: 0,
-        removed_staging: 0, removed_scratch_bytes: 0, damaged: List.new(),
+        removed_staging: 0, removed_locks: 0, removed_memos: 0, removed_scratch_bytes: 0, damaged: List.new(),
         short_bytes: 0, holders: List.new(),
     }
     var holders = List[Holder].new()
@@ -667,6 +767,8 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     if unreachable > 0 {
         holders.push(Holder { bytes: unreachable, what: "files outside the store: the volume has {free} bytes free, under the {policy.min_free_bytes}-byte reserve, and the store holds only {held} bytes, so no collection can restore the reserve and none is evicted for it; free space outside the store or lower ANDLANG_CACHE_MIN_FREE_BYTES" })
     }
+    collect_locks(s, mut report, dry_run)?
+    collect_memos(s, mut report, dry_run, now_ns)?
     if report.freed_bytes < need || unreachable > 0 {
         report.short_bytes = unreachable
         if report.freed_bytes < need {

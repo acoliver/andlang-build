@@ -470,6 +470,32 @@ fn summed(text: str, marker: str) -> u64 {
     total
 }
 
+/// The sum, over `text`'s lines, of the number just before `marker`, as
+/// in "removed 3 results, ..., 12 lock files".
+fn summed_before(text: str, marker: str) -> u64 {
+    var total: u64 = 0
+    for line in text.lines() {
+        if line.find(marker) is Some(at) {
+            var b = List[u8].new()
+            for c in line.bytes() {
+                b.push(c)
+            }
+            var start = at
+            while start > 0 && b[start - 1] >= 0x30 && b[start - 1] <= 0x39 {
+                start -= 1
+            }
+            var n: u64 = 0
+            var k = start
+            while k < at {
+                n = n * 10 + (b[k] - 0x30) as u64
+                k += 1
+            }
+            total += n
+        }
+    }
+    total
+}
+
 const MANY: usize = 20
 
 const ALL_BUILT: str = "emit-c=built cargo=built cc-compile=built link=built"
@@ -1459,7 +1485,10 @@ fn main() {
     expect(mut failed, gc_exit.success() && pressed_bad.is_empty(), "every build succeeds and prints its own result {pressed_bad}".as_str())
     const evicted = summed(collected.as_str(), "staging files")
     const scratch_removed = summed(collected.as_str(), "bytes of scratch")
-    expect(mut failed, evicted > 0 && scratch_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch removed".as_str())
+    // Producer lock files are removed while builds wait on them; each build
+    // still printed its own result above, with one Cargo at a time below.
+    const locks_removed = summed_before(collected.as_str(), " lock files")
+    expect(mut failed, evicted > 0 && scratch_removed > 0 && locks_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch and {locks_removed} unheld producer lock files removed".as_str())
     expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once")
     const after = build(c, dirs[0].as_str(), many_store.as_str())
     expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())

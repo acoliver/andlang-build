@@ -120,6 +120,10 @@ impl Error {
     pub fn is_cross_device(self) -> bool { self.code == EXDEV }
 
     pub fn would_block(self) -> bool { self.code == EAGAIN }
+
+    /// Permission denied. On Windows also a sharing violation: another
+    /// process has the file open in a way that forbids this.
+    pub fn is_denied(self) -> bool { self.code == EACCES }
 }
 
 impl Display for Error {
