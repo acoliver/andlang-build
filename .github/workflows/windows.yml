@@ -662,7 +662,7 @@ jobs:
           # The ledger: what was compiled and where it came from.
           $ledger = (& $tool ledger 2>&1 | Out-String)
           Write-Output $ledger
-          Expect ($ledger -match 'compiled, local: glue 0\.1\.0' -and $ledger -match 'compiled, from a registry: memchr ') 'the ledger lists glue as local and memchr from a registry'
+          Expect ($ledger -match 'in the library, local: glue 0\.1\.0' -and $ledger -match 'in the library, from a registry: memchr ' -and $ledger -match 'this build: ') 'the ledger lists glue as local and memchr from a registry, and what Cargo did in this build'
           Expect ($ledger -match "(?m)^ +[1-9][0-9]* bytes in Cargo's home for these registry crates") "and counts what Cargo's home holds for them, more than 0 bytes"
           $json = (& $tool ledger --json 2>$null | Out-String) | ConvertFrom-Json
           Expect ($json.rust.crates.Count -ge 2 -and $json.link.program_bytes -gt 0 -and $null -eq $json.failed) "--json: $($json.rust.crates.Count) crates, a $($json.link.program_bytes)-byte program, no failure"
