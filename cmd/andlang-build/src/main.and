@@ -27,7 +27,7 @@ import sys.time.{Instant, wall_ns}
 import json.{Value, parse}
 import store.{Store, Output, Manifest}
 import store.location.{default_root}
-import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS}
+import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS, MEMO_AGE_NS}
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
@@ -2745,7 +2745,7 @@ fn show_writers(st: Store) {
     const locks = count_entries("{root}/locks".as_str(), true)
     const memos = count_entries("{root}/memo".as_str(), false)
     println("in the store, not under the caps:")
-    println("  locks, memo   {locks} producer lock files and {memos} tool memos, never collected")
+    println("  locks, memo   {locks} producer lock files and {memos} tool memos; each collection removes the lock files nobody holds and memos older than {MEMO_AGE_NS / 86_400_000_000_000} days")
     println("outside the store, owned by each checkout and removed by `clean`:")
     println("  target/andl   program and dSYM views (copies when the store is on another volume), generated packages, docs and packages")
     println("written by other tools, monitored or not measured:")
@@ -2799,7 +2799,7 @@ fn cache(o: Options) -> i32 {
         const verb = if o.dry_run { "would remove" } else { "removed" }
         println("before:")
         show_usage(r.before)
-        println("{verb} {r.evicted_results} results, {r.damaged.len()} damaged results, {r.removed_blobs} blobs, {r.removed_staging} staging files")
+        println("{verb} {r.evicted_results} results, {r.damaged.len()} damaged results, {r.removed_blobs} blobs, {r.removed_staging} staging files, {r.removed_locks} lock files, {r.removed_memos} memos")
         if r.removed_scratch_bytes > 0 {
             println("{verb} {r.removed_scratch_bytes} bytes of scratch")
         }

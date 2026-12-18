@@ -71,7 +71,11 @@ already there is one the build found damaged, under the producer lock, and
 it is removed first. Memos under `memo/` are published the same way: builds
 race to write the same one outside any lock, and one already there with
 the same text was written by another build. Renaming over one another build
-had open failed on Windows too.
+had open failed on Windows too. A memo is named by its tool's path and
+file identity, so one stays behind whenever a tool is replaced or a
+checkout's copy of the compiler is deleted. Collection removes memos older
+than a week (`MEMO_AGE_NS`). One still in use is made again by the next
+build that needs it, by hashing the tool or asking it its version once.
 
 ## One producer per action
 
@@ -85,6 +89,20 @@ stale lease to clean up; its staging files are removed by GC by age.
 Different actions use different lock files, so 20 worktrees building
 different things never wait on each other, and nothing holds a lock across
 the whole store.
+
+A lock file is made for every action ever produced, so collection removes
+the ones nobody holds. On Unix it removes each while holding its lock. A
+build may have opened that file before and be waiting on it; once it
+holds the lock, it checks that the name still refers to the file it locked
+(device and inode against `fstat`). If not, it opens the name again, which
+makes a new file, so it cannot hold a lock alongside another build that
+made one. Windows does not remove a file another process has open, so
+there collection closes the file after checking it is free, and a removal
+refused because a build opened it since leaves it. The store test
+`collection_removes_lock_files_nobody_holds` makes a build wait on a lock
+file that is then removed, and checks that it excludes this process once
+it has the lock. Bucket directories stay, as a build may be about to
+create a file in one.
 
 ## Location
 
@@ -437,10 +455,12 @@ monitored external writers, and to refuse an unsupported strict mode.
 | Free-space reserve | Checked before a build starts, collecting if free space is under it |
 | Grace period | Not a limit: collection keeps unnamed blobs and staging younger than it, which is one reason a collection can fall short |
 
+Producer lock files and tool memos are not under the caps, which count
+bytes and results. Each collection removes the lock files nobody holds and
+the memos older than a week.
+
 Writers the caps do not cover:
 
-- **In the store:** the producer lock files and tool memos, which are
-  never collected.
 - **In each checkout,** removed by `clean`: program and dSYM views, which
   are copies when the store is on another volume, and generated packages,
   docs and packages.
