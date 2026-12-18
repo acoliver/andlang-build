@@ -671,6 +671,9 @@ fn a_shortfall_names_what_holds_the_space() {
     const staged = st.scratch_path(".work")
     fs.create_dir_all(staged.as_str()).unwrap()
     write_bytes("{staged}/part".as_str(), filler(30000)[..]).unwrap()
+    const staged2 = st.scratch_path(".work")
+    fs.create_dir_all(staged2.as_str()).unwrap()
+    write_bytes("{staged2}/part".as_str(), filler(30000)[..]).unwrap()
 
     // A result whose blob this process, a running build, has pinned.
     const pinned = publish_blob(mut st, "pinned", 100000)
@@ -684,7 +687,7 @@ fn a_shortfall_names_what_holds_the_space() {
     assert(r.short_bytes >= 200000)
     const me = process.id()
     // Largest first: the area, then the pinned result, then the viewed
-    // result, then staging. The pins' staging holds no bytes of its own.
+    // result, then this process's staging, in one line.
     const area_holder = "scratch area tool, in use by process {me}"
     const pinned_holder = "1 results whose blobs running builds have pinned until they finish: process {me}"
     const my_staging = "staging of process {me}"
@@ -704,11 +707,13 @@ fn a_shortfall_names_what_holds_the_space() {
             assert(r.holders[k].bytes >= 60000 && r.holders[k].bytes < 100000)
         } else if what.starts_with(my_staging.as_str()) {
             staged += 1
+            assert(r.holders[k].bytes >= 60000)
         }
         k += 1
     }
     assert(pinned_at != 99 && viewed_at != 99 && pinned_at < viewed_at)
-    // The work directory; the pins directory holds only blobs' bytes.
+    // One line for this process: its two work directories, and its pins
+    // directory's own blocks, which some file systems give a directory.
     assert_eq(staged, 1)
     assert_eq(r.holders.len(), 4)
     // A record caught before its newline is written names no one.
