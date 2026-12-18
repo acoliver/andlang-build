@@ -753,7 +753,11 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         eprint(provided.warnings)
         if !provided.every_build.is_empty() {
             const reasons = provided.every_build.join(", ")
-            eprintln("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}")
+            // What the fallback costs: Cargo's time in this build, from the
+            // start of its run to its end, and the CPU it used.
+            const spent = seconds(provided.step.ns())
+            const cpu = seconds(provided.step.cpu_ns)
+            eprintln("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU")
         }
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
         check_one_definition(pins, unit_blobs[..], provided.step.output(ARCHIVE).unwrap(), label.as_str())?

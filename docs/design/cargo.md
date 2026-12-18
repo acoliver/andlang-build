@@ -232,7 +232,9 @@ See the [measurements](../results/cargo-review.md) for costs and coverage.
 
 A key can only cover what the tool can see. Where it cannot see, the result
 is not stored, and Cargo runs on every build. Cargo's own freshness rules
-then decide what it redoes, as in a plain `cargo build`. The build reports the scripts and macros Cargo identified. If either is
+then decide what it redoes, as in a plain `cargo build`. The build reports the scripts and macros Cargo identified, and what the fallback
+cost that build: the time spent in Cargo and the CPU it used, as in
+`note: ... This build spent 0.183s in Cargo, 0.410s of CPU`. If either is
 present, the driver skips the extra archive read and checkout-path scan.
 It still hashes the archive for linking. For a graph without host code,
 the path scan remains necessary before sharing a result.
