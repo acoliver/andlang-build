@@ -2610,7 +2610,7 @@ fn show_usage(u: Usage) {
 const READS_ONLY: [str; 13] = ["metadata", "tree", "why", "new", "init", "add", "remove", "fmt", "explain", "ledger", "uninstall", "clean", "cache"]
 
 /// Why strict mode is refused for anything but `cache gc` (#20).
-const STRICT_REFUSED: str = "strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building: the store's byte and entry caps are restored by collection after a build, not checked while it writes; its staging is not counted; and Cargo, rustup, build scripts, generators and the C tools write outside it. `cache status` lists the limits and these writers. `cache gc --strict` fails if the store cannot be brought within its limits"
+const STRICT_REFUSED: str = "strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building: the store's byte and entry caps are restored by collection after a build, not checked while it writes, and Cargo, rustup, build scripts, generators and the C tools write outside it. `cache status` lists the limits and these writers. `cache gc --strict` fails if the store cannot be brought within its limits"
 
 /// ANDLANG_CACHE_STRICT: `1` or `0`; anything else is an error rather than
 /// silently ignored.
@@ -2644,7 +2644,7 @@ fn show_limits() {
     const grace_from = source_of("ANDLANG_CACHE_GRACE_SECONDS")
     println("limits a build uses, and how each is held:")
     println("  job slots     {parallelism()} ({jobs_from}): hard, at most this many tools run at once across the store")
-    println("  byte cap      {p.max_bytes} bytes ({bytes_from}): restored by collection, not checked while a build writes")
+    println("  byte cap      {p.max_bytes} bytes ({bytes_from}): blobs, scratch and staging together, restored by collection, not checked while a build writes")
     println("  entry cap     {p.max_entries} results ({entries_from}): restored by collection, not checked while a build writes")
     println("  free reserve  {p.min_free_bytes} bytes ({free_from}): checked before a build starts, collecting if under it")
     println("  grace period  {p.grace_ns / 1_000_000_000}s ({grace_from}): collection keeps unnamed blobs and staging younger than this")
@@ -2678,7 +2678,6 @@ fn show_writers(st: Store) {
     const locks = count_entries("{root}/locks".as_str(), true)
     const memos = count_entries("{root}/memo".as_str(), false)
     println("in the store, not under the caps:")
-    println("  staging       work directories of running actions, pins, and reviewed Cargo builds' target directories (the staging line above)")
     println("  locks, memo   {locks} producer lock files and {memos} tool memos, never collected")
     println("outside the store, owned by each checkout and removed by `clean`:")
     println("  target/andl   program and dSYM views (copies when the store is on another volume), generated packages, docs and packages")
