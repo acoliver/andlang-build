@@ -304,7 +304,49 @@ fn publish_blob(mut st: Store, name: str, size: usize) -> String {
 }
 
 fn policy(max_bytes: u64) -> Policy {
-    Policy { max_bytes, target_percent: 50, min_free_bytes: 0, grace_ns: 0 }
+    Policy { max_bytes, max_entries: 1 << 40, target_percent: 50, min_free_bytes: 0, grace_ns: 0 }
+}
+
+@test
+fn gc_evicts_past_the_entry_cap_least_recently_used_first() {
+    const root = scratch("gc-entries")
+    var st = Store.open(root.as_str()).unwrap()
+    for name in ["a", "b", "c", "d"] {
+        const _ = publish_blob(mut st, name, 100)
+    }
+    // A result whose blob a view links: evicting it frees no bytes, but
+    // past the entry cap it still counts.
+    const viewed = publish_blob(mut st, "viewed", 100)
+    hard_link(st.blob_path(viewed.as_str()).as_str(), "{root}/view.o".as_str()).unwrap()
+    Command.new("/bin/sleep").arg("1").status().unwrap()
+    // Use "a" and "viewed", so b, c and d are the least recently used.
+    assert(st.lookup(key("a").as_str()).unwrap() is .Hit(_))
+    assert(st.lookup(key("viewed").as_str()).unwrap() is .Hit(_))
+    var p = policy(1 << 40)
+    // Within the cap: nothing happens.
+    p.max_entries = 5
+    assert_eq(collect(st, p, false, wall_ns()).unwrap().evicted_results, 0)
+    // Four entries at most, evicted down to half of that: three go, the
+    // least recently used, though the byte cap is far away.
+    p.max_entries = 4
+    const preview = collect(st, p, true, wall_ns()).unwrap()
+    assert_eq(preview.evicted_results, 3)
+    assert_eq(usage(st).unwrap().results, 5)
+    const r = collect(st, p, false, wall_ns()).unwrap()
+    assert_eq(r.evicted_results, 3)
+    assert_eq(usage(st).unwrap().results, 2)
+    for gone in ["b", "c", "d"] {
+        assert(st.lookup(key(gone).as_str()).unwrap() is .Miss)
+    }
+    assert(st.lookup(key("a").as_str()).unwrap() is .Hit(_))
+    assert(st.lookup(key("viewed").as_str()).unwrap() is .Hit(_))
+    // Past the cap again, the entry whose bytes a view holds goes too:
+    // the cap is on entries.
+    p.max_entries = 1
+    const r2 = collect(st, p, false, wall_ns()).unwrap()
+    assert_eq(r2.evicted_results, 2)
+    assert_eq(usage(st).unwrap().results, 0)
+    remove_dir_all(root.as_str()).unwrap()
 }
 
 @test

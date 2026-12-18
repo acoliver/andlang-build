@@ -6,7 +6,7 @@
 //   andlang-build explain [--release] [PACKAGE]
 //   andlang-build cache status [--cache-dir DIR]
 //   andlang-build cache verify [--cache-dir DIR] [--dry-run]
-//   andlang-build cache gc [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]
+//   andlang-build cache gc [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--dry-run]
 //
 // PACKAGE is a package directory, the current directory by default. The
 // compiler is named by ANDLANG_COMPILER, with ANDLANG_STD_DIR and
@@ -61,7 +61,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -72,6 +72,7 @@ struct Options {
     cache_dir: String?
     package: String
     max_bytes: u64?
+    max_entries: u64?
     grace_seconds: u64?
     dry_run: bool
     /// `generate --check`: run the generator twice and compare.
@@ -164,7 +165,7 @@ fn with_package(o: Options, dir: str) -> Options {
             Some(c) => Some(c.clone()),
             None => None,
         },
-        package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run, twice: o.twice,
+        package: dir.to_string(), max_bytes: o.max_bytes, max_entries: o.max_entries, grace_seconds: o.grace_seconds, dry_run: o.dry_run, twice: o.twice,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
         target: None, duplicates: false, locked: o.locked, offline: o.offline, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, jobs: match o.jobs {
             Some(j) => Some(j.clone()),
@@ -182,7 +183,7 @@ fn with_package(o: Options, dir: str) -> Options {
 fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, json_errors: false, cache_dir: None, package: ".".to_string(),
-        max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
+        max_bytes: None, max_entries: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false, offline: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
@@ -332,7 +333,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             o.twice = true
         } else if a == "--dry-run" {
             o.dry_run = true
-        } else if a == "--cache-dir" || a == "--max-bytes" || a == "--grace-seconds" {
+        } else if a == "--cache-dir" || a == "--max-bytes" || a == "--max-entries" || a == "--grace-seconds" {
             if k >= args.len() {
                 return Err("`{a}` needs a value")
             }
@@ -342,6 +343,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 o.cache_dir = Some(v)
             } else if a == "--max-bytes" {
                 o.max_bytes = Some(parse_u64(v.as_str())?)
+            } else if a == "--max-entries" {
+                o.max_entries = Some(parse_u64(v.as_str())?)
             } else {
                 o.grace_seconds = Some(parse_u64(v.as_str())?)
             }
@@ -872,7 +875,7 @@ fn build(o: Options) -> Result[String, i32] {
     // A store already short of its free-space reserve is collected before
     // the build writes anything, even the tools' memos, so the build has room. This waits for the
     // GC lock, unlike the collection after a build.
-    const policy = default_policy(None, None)
+    const policy = default_policy(None, None, None)
     if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
         match collect(st, policy, false, wall_ns()) {
             Ok(r) => {
@@ -1033,7 +1036,7 @@ fn build(o: Options) -> Result[String, i32] {
     }
     // Keep the store within its limits without anyone running `cache gc`.
     // Failing to collect does not fail a build that succeeded.
-    match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
+    match collect_if_due(st, default_policy(None, None, None), AUTO_INTERVAL_NS, wall_ns()) {
         Ok(Some(r)) => {
             if r.freed_bytes > 0 || r.removed_staging > 0 {
                 eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
@@ -1063,11 +1066,12 @@ fn shortfall(r: Report) -> List[String] {
     out
 }
 
-/// The store's limits: the given cap and grace period, then
-/// `ANDLANG_CACHE_MAX_BYTES`, `ANDLANG_CACHE_MIN_FREE_BYTES` and
-/// `ANDLANG_CACHE_GRACE_SECONDS`, then the defaults. A malformed variable
-/// is an error rather than silently ignored.
-fn default_policy(max_bytes: u64?, grace_seconds: u64?) -> Policy {
+/// The store's limits: the given caps and grace period, then
+/// `ANDLANG_CACHE_MAX_BYTES`, `ANDLANG_CACHE_MAX_ENTRIES`,
+/// `ANDLANG_CACHE_MIN_FREE_BYTES` and `ANDLANG_CACHE_GRACE_SECONDS`, then
+/// the defaults. A malformed variable is an error rather than silently
+/// ignored.
+fn default_policy(max_bytes: u64?, max_entries: u64?, grace_seconds: u64?) -> Policy {
     const max = match max_bytes {
         Some(m) => m,
         None => env_u64("ANDLANG_CACHE_MAX_BYTES", DEFAULT_MAX_BYTES),
@@ -1079,8 +1083,12 @@ fn default_policy(max_bytes: u64?, grace_seconds: u64?) -> Policy {
             None => DEFAULT_GRACE_NS,
         },
     }
+    const entries = match max_entries {
+        Some(n) => n,
+        None => env_u64("ANDLANG_CACHE_MAX_ENTRIES", DEFAULT_MAX_ENTRIES),
+    }
     const min_free = env_u64("ANDLANG_CACHE_MIN_FREE_BYTES", DEFAULT_MIN_FREE)
-    Policy { max_bytes: max, target_percent: 80, min_free_bytes: min_free, grace_ns: grace }
+    Policy { max_bytes: max, max_entries: entries, target_percent: 80, min_free_bytes: min_free, grace_ns: grace }
 }
 
 /// The variable `name` as a number, or `default` if unset.
@@ -1862,7 +1870,7 @@ fn check(o: Options) -> i32 {
         Err(f) => { status = failed(f) },
     }
     const _ = remove_dir_all(pins.as_str())
-    match collect_if_due(st, default_policy(None, None), AUTO_INTERVAL_NS, wall_ns()) {
+    match collect_if_due(st, default_policy(None, None, None), AUTO_INTERVAL_NS, wall_ns()) {
         Ok(Some(r)) => {
             if r.freed_bytes > 0 || r.removed_staging > 0 {
                 eprintln("gc         freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
@@ -2594,6 +2602,7 @@ fn show_usage(u: Usage) {
 
 // Proposed defaults until measurements choose them (#20).
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024
+const DEFAULT_MAX_ENTRIES: u64 = 50_000
 const DEFAULT_MIN_FREE: u64 = 1024 * 1024 * 1024
 const DEFAULT_GRACE_NS: i64 = 3_600_000_000_000
 
@@ -2624,7 +2633,7 @@ fn cache(o: Options) -> i32 {
         return 0
     }
     if o.sub.as_str() == "gc" {
-        const policy = default_policy(o.max_bytes, o.grace_seconds)
+        const policy = default_policy(o.max_bytes, o.max_entries, o.grace_seconds)
         const r = match collect(st, policy, o.dry_run, wall_ns()) {
             Ok(r) => r,
             Err(e) => {

@@ -17,8 +17,12 @@ import self.lib.{Store, manifest_of}
 pub copy struct Policy {
     /// Allocated bytes of blobs above which results are evicted.
     pub max_bytes: u64
-    /// Eviction continues down to this percentage of `max_bytes`, so that a
-    /// store near its limit is not collected on every build.
+    /// Results above which the least recently used are evicted, whatever
+    /// their size: each costs an index entry and the files it names.
+    pub max_entries: u64
+    /// Eviction continues down to this percentage of `max_bytes`, and of
+    /// `max_entries`, so that a store near its limit is not collected on
+    /// every build.
     pub target_percent: u64
     /// Free space to keep on the store's filesystem, whatever its size.
     pub min_free_bytes: u64
@@ -364,6 +368,18 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     if free < policy.min_free_bytes && policy.min_free_bytes - free > need {
         need = policy.min_free_bytes - free
     }
+    // How many results must go: past the entry cap, down to the target.
+    // Damaged results are not counted, as they are removed anyway.
+    var entries: u64 = 0
+    for r in results {
+        if !r.damaged {
+            entries += 1
+        }
+    }
+    var excess: u64 = 0
+    if entries > policy.max_entries {
+        excess = entries - policy.max_entries * policy.target_percent / 100
+    }
 
     // Scratch goes first, whole: its tool can make it again, where an
     // evicted result costs a rebuild of something that was finished. An
@@ -390,9 +406,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         lock.unlock()?
     }
 
+    // Results are in order of last use, oldest first. Past the entry cap a
+    // result goes even if it frees no bytes, since the cap is on entries.
     var k: usize = 0
     while k < results.len() {
-        const evict = results[k].damaged || (report.freed_bytes < need && frees_space(results[k], blobs[..]))
+        const evict = results[k].damaged || (report.freed_bytes < need && frees_space(results[k], blobs[..])) || report.evicted_results < excess
         if evict {
             if results[k].damaged {
                 report.damaged.push(results[k].key.clone())
