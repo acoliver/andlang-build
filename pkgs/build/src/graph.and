@@ -186,6 +186,20 @@ fn declared_providers(m: Value, dir: str) -> Result[List[Provider], String] {
         if provider.as_str() != Some("cargo") {
             return Err("{at}: the only provider is \"cargo\"")
         }
+        // A key this tool does not read would be accepted and do nothing,
+        // so every other key is refused, including any the compiler's
+        // manifest reader comes to accept later.
+        if member.value.as_object() is Some(fields) {
+            for f in fields {
+                const k = f.key.as_str()
+                if k == "import" {
+                    return Err("{at}: `import` selects declarations projected from the crate (D025), which the compiler does not make yet. Declare the functions this package calls with `extern \"C\"` and remove `import`")
+                }
+                if k != "provider" && k != "path" && k != "package" && k != "version" && k != "features" {
+                    return Err("{at}: unsupported key `{k}`; a Cargo provider dependency takes `provider`, either `path` or `package` with `version`, and `features`")
+                }
+            }
+        }
         if member.value.get("package") is Some(pv) {
             const package = match pv.as_str() {
                 Some(s) => s.to_string(),

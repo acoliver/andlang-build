@@ -894,6 +894,17 @@ fn main() {
     const no_version = build(c, b.as_str(), store.as_str())
     expect(mut failed, no_version.status == 2 && no_version.stderr.as_str().contains("a Cargo package named from the registry needs a `version`"), "a registry package without a version: refused, saying what is needed ({summary(no_version)})")
     write(manifest.as_str(), manifest_text.as_str())
+    // A key the build tool does not read would be accepted and do nothing.
+    // `import` waits on the compiler's projected declarations (D025).
+    write(manifest.as_str(), replaced(manifest_text.as_str(), ", path = \"rust/glue\"", ", path = \"rust/glue\", import = [\"glue_count\"]").as_str())
+    clear_log(c)
+    const imported = build(c, b.as_str(), store.as_str())
+    expect(mut failed, imported.status == 2 && imported.stderr.as_str().contains("dependency `glue`: `import` selects declarations projected from the crate (D025), which the compiler does not make yet") && rust_tools(c).is_empty(), "a provider with `import`: refused before any Rust tool runs, since nothing projects declarations yet ({summary(imported)})")
+    write(manifest.as_str(), replaced(manifest_text.as_str(), ", path = \"rust/glue\"", ", path = \"rust/glue\", branch = \"main\"").as_str())
+    clear_log(c)
+    const unknown_key = build(c, b.as_str(), store.as_str())
+    expect(mut failed, unknown_key.status == 2 && unknown_key.stderr.as_str().contains("dependency `glue`: unsupported key `branch`") && rust_tools(c).is_empty(), "a provider key the build tool does not read: refused, naming it, before any Rust tool runs ({summary(unknown_key)})")
+    write(manifest.as_str(), manifest_text.as_str())
     // A Cargo configuration that builds for another target: the library
     // could not be linked into the program, so Cargo is not started.
     const target_config = "{b}/rust/glue/.cargo/config.toml"

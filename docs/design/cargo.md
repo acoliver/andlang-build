@@ -21,7 +21,12 @@ Both compilers accept the entry and leave it to the build tool
 (acoliver/andlang#34, merged).
 The keys may be in any order. An entry the compiler rejects, such as a
 `version` beside a `path`, fails the build before any Rust tool starts.
-`features = [...]` is passed to Cargo. `tree` lists the package marked
+`features = [...]` is passed to Cargo. The compiler also accepts
+`import = [...]`, which selects declarations projected from the crate
+(D025). Nothing projects them yet, so the build tool refuses an entry with
+`import`, saying to declare the functions with `extern "C"` instead. It
+also refuses any key it does not read, so a key cannot be accepted and
+then do nothing (`tests/cargo` section 11). `tree` lists the package marked
 `[cargo]`, and `metadata` lists it under `providers`. `tree -i ALIAS`
 shows what imports it and what depends on those packages, and `why ALIAS`
 lists the paths to it. Both name it by its alias and identify it by its
