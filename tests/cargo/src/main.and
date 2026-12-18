@@ -824,7 +824,7 @@ fn main() {
     copy_tree("{args[2]}/extras/build.rs".as_str(), "{b}/rust/glue/build.rs".as_str())
     write(b_rust.as_str(), read("{args[2]}/extras/lib.rs".as_str()).as_str())
     const g1 = build(c, b.as_str(), store.as_str())
-    expect(mut failed, g1.status == 0 && g1.stderr.as_str().contains("note: Cargo runs on every build of `glue`") && g1.stderr.as_str().contains("the build script of glue"), "built, with a note that Cargo runs every time and why")
+    expect(mut failed, g1.status == 0 && g1.stderr.as_str().contains("note: Cargo runs on every build of `glue`") && g1.stderr.as_str().contains("the build script of glue") && g1.stderr.as_str().contains(". This build spent ") && g1.stderr.as_str().contains("s in Cargo, ") && g1.stderr.as_str().contains("s of CPU\n"), "built, with a note that Cargo runs every time, why, and what it cost this build")
     if g1.status != 0 {
         println("    got {summary(g1)}")
     }
