@@ -112,6 +112,8 @@ pub copy struct Profile {
     /// 0 none, 1 safety, 2 all; the compiler's defaults are 2 for debug and
     /// 1 for release.
     pub contracts: i32
+    /// The compiler's diagnostics as JSON lines (`--error-format=json`).
+    pub json_errors: bool
 }
 
 impl Profile {
@@ -120,7 +122,12 @@ impl Profile {
 
 /// A test build of the same configuration.
 pub fn for_test(p: Profile) -> Profile {
-    Profile { release: p.release, test: true, contracts: p.contracts }
+    Profile { release: p.release, test: true, contracts: p.contracts, json_errors: p.json_errors }
+}
+
+/// The compiler's option for the format of its diagnostics under `p`.
+fn error_format(p: Profile) -> str {
+    if p.json_errors { "--error-format=json" } else { "--error-format=short" }
 }
 
 /// The emit-c key: everything the compiler reads to translate the program.
@@ -133,6 +140,11 @@ pub fn emit_c_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("contracts", Value.Int(p.contracts as i64))
     v.set("test", Value.Bool(p.test))
     v.set("packages", key_input(g))
+    // The format of the diagnostics stored with the result. Recorded only
+    // for JSON, so keys for the default format are unchanged.
+    if p.json_errors {
+        v.set("error_format", Value.str("json"))
+    }
     // The one environment variable the compiler reads that changes its C:
     // where programs are split into units. Recorded only when set, so
     // keys without it are unchanged.
@@ -151,6 +163,9 @@ pub fn check_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("release", Value.Bool(p.release))
     v.set("contracts", Value.Int(p.contracts as i64))
     v.set("packages", key_input(g))
+    if p.json_errors {
+        v.set("error_format", Value.str("json"))
+    }
     v.to_json()
 }
 
@@ -377,7 +392,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
 fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
     const dir = "{work}/c"
     const errors = "{work}/stderr"
-    var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--units").arg("--error-format=short")
+    var cmd = Command.new(tc.compiler.as_str()).arg("emit-c").arg("--units").arg(error_format(p))
     if p.release {
         cmd = cmd.arg("--release")
     }
@@ -472,7 +487,7 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
 
 fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
     const said = "{work}/{DIAGNOSTICS}"
-    var cmd = Command.new(tc.compiler.as_str()).arg("check").arg("--error-format=short")
+    var cmd = Command.new(tc.compiler.as_str()).arg("check").arg(error_format(p))
     if p.release {
         cmd = cmd.arg("--release")
     }

@@ -63,7 +63,7 @@ other. Version 1 is what the dispatcher has always done, written down:
 | Added environment | `ANDLANG_PROTOCOL=1`, replacing any value the caller had; `ANDLANG_COMPILER`, the installed compiler, unless the caller names one; `ANDLANG_STD_DIR` and `ANDLANG_RUNTIME_DIR`, the installed copies, unless the caller names others |
 | Response | The tool's own exit status: 0 success; 1 the work failed (a test, a compile error); 2 a usage or setup error; 101 a panic; a signal as the shell reports it. Standard output carries results (program output, `metadata` JSON, test reports), standard error carries progress and diagnostics |
 | Cancellation | The tool is the process the caller started, so its signals reach it directly |
-| Diagnostics | The compiler's `--error-format=short`, the only format it has |
+| Diagnostics | The compiler's `--error-format=short`, or its JSON lines with `--error-format=json`, passed through unchanged |
 
 The formats a tool writes carry their own versions: `metadata` JSON
 (`version` 1), `build.json` (`schema` 2), the store (`v1`), action keys
