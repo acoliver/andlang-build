@@ -1746,7 +1746,7 @@ fn main() {
     var denv = List[(String, String)].new()
     denv.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/doctests-store".to_string()))
     const d1 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
-    expect(mut failed, d1.status == "exit status 0" && d1.out.as_str().contains("running 5 doc tests\ntest src/lib.and:3 ... ok\ntest src/lib.and:10 ... ok\ntest src/lib.and:25 ... ok\ntest src/lib.and:30 ... ignored\ntest src/lib.and:34 ... ok\n") && d1.out.as_str().contains("test result: ok. 4 passed; 0 failed; 1 ignored; 0 filtered out"), "test runs each code block in the doc comments, by mode, and skips other languages, strings and block comments")
+    expect(mut failed, d1.status == "exit status 0" && d1.out.as_str().contains("running 6 doc tests\ntest src/lib.and:3 ... ok\ntest src/lib.and:10 ... ok\ntest src/lib.and:25 ... ok\ntest src/lib.and:30 ... ignored\ntest src/lib.and:34 ... ok\ntest src/lib.and:56 ... ok\n") && d1.out.as_str().contains("test result: ok. 5 passed; 0 failed; 1 ignored; 0 filtered out") && !d1.err.as_str().contains("error[E0401]"), "test runs each code block in the doc comments, by mode, and skips other languages, strings and block comments; a compile_fail block's expected error is not printed")
     const hidden = fs.read_to_string("{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and".as_str()).unwrap_or(String.new())
     const prog = "{dl}/target/andl/doctests/doc_src_lib_and_10/src/main.and"
     const prog_time = match metadata(prog.as_str()) {
@@ -1757,7 +1757,7 @@ fn main() {
     expect(mut failed, hidden.as_str().contains("fn main() {{\nconst setup = 2\nassert_eq(twice(setup), 4)\n}}") && hidden.as_str().starts_with("import calc.{{twice}}\n") && d2.status == "exit status 0" && !d2.err.as_str().contains("its own") && !d2.err.as_str().contains("emit-c     built") && d2.err.as_str().contains("emit-c     hit") && prog_time != 0 && metadata(prog.as_str()).unwrap().modified_ns == prog_time, "a block without main becomes its body, hidden lines included; --doc runs only doc tests, from the store, without rewriting them")
     const d3 = run(c, c.andlang.as_str(), strs(["test", "--doc", "--", "lib.and:10"][..])[..], dl.as_str(), null, denv[..])
     const d4 = run(c, c.andlang.as_str(), strs(["test", "--", "lib.and:99"][..])[..], dl.as_str(), null, denv[..])
-    expect(mut failed, d3.status == "exit status 0" && d3.out.as_str().contains("running 1 doc test\n") && d3.out.as_str().contains("4 filtered out") && d4.status == "exit status 1" && d4.err.as_str().contains("error: no test matches `lib.and:99`"), "a filter selects doc tests by file and line, and one that selects nothing fails")
+    expect(mut failed, d3.status == "exit status 0" && d3.out.as_str().contains("running 1 doc test\n") && d3.out.as_str().contains("5 filtered out") && d4.status == "exit status 1" && d4.err.as_str().contains("error: no test matches `lib.and:99`"), "a filter selects doc tests by file and line, and one that selects nothing fails")
     // Each kind of failure, at its place in the source file.
     var broken = swap(good_lib.as_str(), "/// assert_eq(twice(setup), 4)", "/// println(\"before\")\n/// assert_eq(twice(setup), 5)")
     broken = swap(broken.as_str(), "//! assert_eq(twice(3), 6)", "//! const n: i32 = true")
@@ -1765,11 +1765,26 @@ fn main() {
     write(dlib.as_str(), broken.as_str())
     const d5 = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
     write(dlib.as_str(), good_lib.as_str())
-    expect(mut failed, d5.status == "exit status 1" && d5.err.as_str().contains("src/lib.and:5:20: error[E0401]") && !d5.err.as_str().contains("src/main.and") && d5.out.as_str().contains("---- src/lib.and:10 ----\nbefore\npanic: assertion failed: `twice(setup) == 5`: left is 4, right is 5\n  at src/lib.and:14:5") && d5.out.as_str().contains("---- src/lib.and:26 ----\nnote: the test was expected to panic, but it returned") && d5.out.as_str().contains("1 passed; 3 failed; 1 ignored"), "a block that does not compile, one that panics and a should_panic one that returns each fail, at their line and column in the source")
+    expect(mut failed, d5.status == "exit status 1" && d5.err.as_str().contains("src/lib.and:5:20: error[E0401]") && !d5.err.as_str().contains("src/main.and") && d5.out.as_str().contains("---- src/lib.and:10 ----\nbefore\npanic: assertion failed: `twice(setup) == 5`: left is 4, right is 5\n  at src/lib.and:14:5") && d5.out.as_str().contains("---- src/lib.and:26 ----\nnote: the test was expected to panic, but it returned") && d5.out.as_str().contains("2 passed; 3 failed; 1 ignored"), "a block that does not compile, one that panics and a should_panic one that returns each fail, at their line and column in the source")
     write(dlib.as_str(), swap(good_lib.as_str(), "/// }}\n/// ```\npub fn half", "/// }}\npub fn half").as_str())
     const d6 = run(c, c.andlang.as_str(), strs(["test"][..])[..], dl.as_str(), null, denv[..])
     write(dlib.as_str(), good_lib.as_str())
     expect(mut failed, d6.status == "exit status 2" && d6.err.as_str().contains("src/lib.and:34: a code block in a doc comment has no closing ```"), "a code block with no closing fence is an error naming its line")
+    // compile_fail: the block must fail to build with each error code it
+    // names. Another error, or none, fails the test.
+    const only = strs(["test", "--doc", "--", "lib.and:56"][..])
+    write(dlib.as_str(), swap(good_lib.as_str(), "compile_fail,E0401", "compile_fail,E0305").as_str())
+    const d7 = run(c, c.andlang.as_str(), only[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), swap(good_lib.as_str(), "const n: bool = third(9)", "const n: i32 = third(9)").as_str())
+    const d8 = run(c, c.andlang.as_str(), only[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d7.status == "exit status 1" && d7.out.as_str().contains("---- src/lib.and:56 ----\nsrc/lib.and:58:21: error[E0401]: mismatched types") && d7.out.as_str().contains("note: the block was expected to fail with E0305, and the build reported E0401") && d8.status == "exit status 1" && d8.out.as_str().contains("note: the block was expected not to compile, with E0401, but it built"), "a compile_fail block that fails with another error, or builds, fails, showing the error at its place in the source")
+    write(dlib.as_str(), swap(good_lib.as_str(), "compile_fail,E0401", "compile_fail").as_str())
+    const d9 = run(c, c.andlang.as_str(), only[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), swap(good_lib.as_str(), "```compile_fail,E0401", "```no_run,E0401").as_str())
+    const d10 = run(c, c.andlang.as_str(), only[..], dl.as_str(), null, denv[..])
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, d9.status == "exit status 2" && d9.err.as_str().contains("src/lib.and:56: `compile_fail` needs the error code the block must produce") && d10.status == "exit status 2" && d10.err.as_str().contains("src/lib.and:56: an error code such as `E0401` is only meaningful with `compile_fail`"), "compile_fail without an error code, and an error code without compile_fail, are errors naming the line")
 
     println("21b. examples and integration tests of several files")
     fs.create_dir_all("{shapes}/examples/report".as_str()).unwrap()

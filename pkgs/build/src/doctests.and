@@ -7,8 +7,11 @@ pub struct DocTest {
     /// `FILE:LINE`, the file relative to the package and the line of the
     /// opening fence.
     pub name: String
-    /// "run", "no_run", "should_panic" or "ignore".
+    /// "run", "no_run", "should_panic", "compile_fail" or "ignore".
     pub mode: String
+    /// For `compile_fail`, the error codes the build must report, such as
+    /// `E0401`; empty for the other modes.
+    pub codes: List[String]
     /// The code, hidden lines included and their `# ` removed.
     pub lines: List[String]
     /// For each line: its line in the file, from 1, and how many
@@ -153,10 +156,16 @@ fn doc_lines(source: str, literals: [(usize, usize)]) -> List[(usize, usize, Str
     out
 }
 
-/// What a fence's info string makes of its block: a mode, or None if it
-/// is not Andlang.
-fn mode_of(info: str) -> String? {
+/// Whether `w` is an error code: `E` and four digits.
+fn is_code(w: str) -> bool {
+    w.len() == 5 && w.starts_with("E") && number(w[1..5]) is Some(_)
+}
+
+/// What a fence's info string makes of its block: its mode and expected
+/// error codes, None if it is not Andlang, or why the string is wrong.
+fn mode_of(info: str) -> Result[(String, List[String])?, String] {
     var mode = "run".to_string()
+    var codes = List[String].new()
     var word = String.new()
     var words = List[String].new()
     for ch in info.chars() {
@@ -175,13 +184,23 @@ fn mode_of(info: str) -> String? {
     for w in words {
         if w.as_str() == "andlang" {
             continue
-        } else if w.as_str() == "no_run" || w.as_str() == "should_panic" || w.as_str() == "ignore" {
+        } else if w.as_str() == "no_run" || w.as_str() == "should_panic" || w.as_str() == "ignore" || w.as_str() == "compile_fail" {
             mode = w.clone()
+        } else if is_code(w.as_str()) {
+            codes.push(w.clone())
         } else {
-            return None
+            return Ok(None)
         }
     }
-    Some(mode)
+    // A block that must not compile has to say which error it expects;
+    // otherwise any mistake in it, such as a typo, would pass.
+    if mode.as_str() == "compile_fail" && codes.is_empty() {
+        return Err("`compile_fail` needs the error code the block must produce, as ```compile_fail,E0401".to_string())
+    }
+    if mode.as_str() != "compile_fail" && !codes.is_empty() {
+        return Err("an error code such as `{codes[0]}` is only meaningful with `compile_fail`")
+    }
+    Ok(Some((mode, codes)))
 }
 
 /// The doc tests of the file `rel` (relative to its package), whose text
@@ -202,7 +221,10 @@ pub fn doc_tests_in(source: str, dump: str, rel: str) -> Result[List[DocTest], S
         }
         const fence_line = docs[k].0
         const info = text.trim()[3..text.trim().len()].trim()
-        const mode = mode_of(info)
+        const mode = match mode_of(info) {
+            Ok(m) => m,
+            Err(m) => return Err("{rel}:{fence_line}: {m}"),
+        }
         // The block runs to the closing fence, within one comment: the
         // next doc line must be the next line of the file.
         var lines = List[String].new()
@@ -232,7 +254,7 @@ pub fn doc_tests_in(source: str, dump: str, rel: str) -> Result[List[DocTest], S
             return Err("{rel}:{fence_line}: a code block in a doc comment has no closing ```")
         }
         if mode is Some(m) {
-            out.push(DocTest { name: "{rel}:{fence_line}", mode: m.clone(), lines, from })
+            out.push(DocTest { name: "{rel}:{fence_line}", mode: m.0.clone(), codes: m.1.clone(), lines, from })
         }
         k = j + 1
     }
@@ -325,4 +347,28 @@ pub fn at_source(text: str, file: str, map: [(usize, usize)]) -> String {
             _ => out.push_str("{file} (a line andlang-build added around the doc test):"),
         }
     }
+}
+
+/// The error codes in `text`, compiler output, each once, in order: the
+/// `E0401` of `error[E0401]`.
+pub fn error_codes(text: str) -> List[String] {
+    var out = List[String].new()
+    var rest = text
+    while rest.find("error[") is Some(at) {
+        const after = rest[at + 6..rest.len()]
+        if after.len() >= 6 && after.byte_at(5) == 0x5d && is_code(after[0..5]) {
+            const code = after[0..5].to_string()
+            var seen = false
+            for c in out {
+                if c == code {
+                    seen = true
+                }
+            }
+            if !seen {
+                out.push(take code)
+            }
+        }
+        rest = after
+    }
+    out
 }
