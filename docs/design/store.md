@@ -448,10 +448,12 @@ variable; `--strict` on them is a usage error.
 
 Some of the store cannot be freed yet:
 
-- a scratch area a tool holds;
-- the staging of a running build;
-- results whose blobs are linked outside the store by checkouts' views or
-  a running build's pins;
+- a scratch area a tool holds, named with the process that locked it
+  (`lock_area` writes its id beside the lock);
+- the staging of a running build, named with its process;
+- results whose blobs a running build has pinned, named with the builds'
+  processes, since they are free once those builds end;
+- results whose blobs are linked by checkouts' views, which `clean` frees;
 - blobs no result names that are younger than the grace period, which a
   build may be about to publish, including the blobs of results this
   collection just evicted;
@@ -464,7 +466,7 @@ first. `cache gc`, and the collections a build runs, print it:
 
 ```
 44256 bytes more could not be freed; held by:
-  45056 bytes: 1 results whose blobs are linked outside the store, by checkouts' views or running builds
+  45056 bytes: 1 results whose blobs are linked by checkouts' views; cleaning those checkouts frees them
 ```
 
 The space stays in use until its holders finish, their checkouts are
