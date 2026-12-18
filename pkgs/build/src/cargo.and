@@ -1437,7 +1437,8 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     const target = if reviewed { "{build_root}/target" } else { "{area}/target" }
     var cmd = with_env(Command.new("cargo").current_dir(dir))
         // Incremental compilation would make the archive depend on the
-        // edits that came before, and grows the target directory.
+        // edits that came before, and grows the target directory: measured
+        // in cargo.md, "Incremental compilation and sccache".
         .env("CARGO_INCREMENTAL", "0")
         .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
         .arg("--message-format=json").arg("--target-dir").arg(target.as_str())
