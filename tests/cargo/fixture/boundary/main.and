@@ -1,0 +1,40 @@
+// Errors, panics and ownership across the C boundary, for tests/cargo
+// section 11j. It replaces the fixture's src/main.and.
+
+extern "C" {
+    fn glue_parse(data: *u8, len: usize, out: *mut i64) -> i32
+    fn glue_upper(data: *u8, len: usize) -> *mut u8
+    fn glue_free(p: *mut u8, len: usize)
+    fn glue_live() -> usize
+}
+
+/// What Rust made of `text`: the number, or the error code it returned.
+fn parsed(text: str) -> String {
+    var out = [0i64; 1]
+    const code = unsafe { glue_parse(text.as_ptr(), text.len(), out.as_mut_ptr()) }
+    if code == 0 {
+        return "{out[0]}"
+    }
+    "error {code}"
+}
+
+fn main() {
+    for text in ["42", "-7", "x1", "99999999999999999999", "panic"] {
+        const result = parsed(text)
+        println("{text}: {result}")
+    }
+    // A buffer Rust allocates is the caller's until it gives it back.
+    const word = "boundary"
+    const p = unsafe { glue_upper(word.as_ptr(), word.len()) }
+    var upper = String.new()
+    var i: usize = 0
+    while i < word.len() {
+        const b = unsafe { *p.add(i) }
+        upper.push(b as char)
+        i += 1
+    }
+    const held = unsafe { glue_live() }
+    unsafe { glue_free(p, word.len()) }
+    const after = unsafe { glue_live() }
+    println("{upper}: {held} held, {after} after freeing")
+}
