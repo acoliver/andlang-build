@@ -160,6 +160,10 @@ dependencies = { "base" = "shared/base", "u" = "util" }
 - **Contents:** no absolute paths and no source digests. Moving or copying
   the checkout, or editing code, leaves the lock unchanged. Only a
   manifest that changes the graph changes it.
+- **Not an input:** no action's key holds the lock. A missing or stale
+  lock is rewritten with every result a hit, and in a workspace another
+  member's new dependency rewrites the lock without rebuilding a program
+  that does not reach it (`tests/variants` section 2).
 - **Comparison:** by meaning. Comments and spacing do not count.
 - **Updating:** when the graph changes, the lock is rewritten atomically
   and the build prints what was added, removed or changed.

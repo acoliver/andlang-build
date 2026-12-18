@@ -15,7 +15,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{metadata, read_dir, remove_dir_all}
+import sys.fs.{metadata, read_dir, remove_dir_all, remove_file}
 import sys.proc.{Command}
 import json.{Value, parse}
 
@@ -55,11 +55,16 @@ fn lib_manifest(version: str) -> String {
 
 /// A program and the library it depends on, in a new git repository.
 fn make_repo(c: Ctx, app: str) {
+    make_app(app)
+    const _ = Command.new("git").arg("init").arg("-q").arg(app).env("PATH", env.get("PATH").unwrap_or(String.new()).as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status()
+}
+
+/// The program and its library, as `make_repo` writes them.
+fn make_app(app: str) {
     write("{app}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
     write("{app}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n\n@test\nfn answers() {{\n    assert_eq(answer(), 42)\n}}\n")
     write("{app}/lib/andlang.toml".as_str(), lib_manifest("0.1.0").as_str())
     write("{app}/lib/src/lib.and".as_str(), lib_source(41).as_str())
-    const _ = Command.new("git").arg("init").arg("-q").arg(app).env("PATH", env.get("PATH").unwrap_or(String.new()).as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status()
 }
 
 /// What one build did.
@@ -285,6 +290,30 @@ fn main() {
     unrelated.push(("LANG", "C"))
     const a2 = build(c, mut produced, a.as_str(), "build", [][..], unrelated[..], "debug")
     expect(mut failed, a2.all("hit"), "a README, a file outside src, a rewritten source with the same bytes and two unrelated variables: all hits ({a2.summary()})")
+    // andlang.lock records the graph; no action reads it. A missing or
+    // stale lock is rewritten, and every result is still a hit.
+    const lock = "{a}/andlang.lock"
+    const lock_text = read(lock.as_str())
+    remove_file(lock.as_str()).unwrap()
+    const l1 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, l1.all("hit") && l1.stderr.as_str().contains("lock       updated andlang.lock: it does not exist") && read(lock.as_str()) == lock_text, "a missing andlang.lock is written again and every result is a hit ({l1.summary()})")
+    write(lock.as_str(), "version = 1\n")
+    const l2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
+    expect(mut failed, l2.all("hit") && l2.stderr.as_str().contains("lock       updated andlang.lock: ") && read(lock.as_str()) == lock_text, "a stale andlang.lock is rewritten and every result is a hit ({l2.summary()})")
+    // In a workspace, another member's new dependency changes the lock and
+    // nothing this program reads.
+    const ws = "{work}/ws"
+    const wapp = "{ws}/app"
+    make_app(wapp.as_str())
+    write("{ws}/andlang.toml".as_str(), "[workspace]\nmembers = [\"app\", \"tool\"]\n")
+    write("{ws}/tool/andlang.toml".as_str(), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{ws}/tool/src/main.and".as_str(), "fn main() {{}}\n")
+    const w1 = build(c, mut produced, wapp.as_str(), "build", [][..], none, "debug")
+    const ws_lock = read("{ws}/andlang.lock".as_str())
+    write("{ws}/tool/andlang.toml".as_str(), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"../app/lib\" }}\n")
+    const w2 = build(c, mut produced, wapp.as_str(), "build", [][..], none, "debug")
+    const ws_lock2 = read("{ws}/andlang.lock".as_str())
+    expect(mut failed, w1.all("hit") && w2.all("hit") && ws_lock != ws_lock2 && ws_lock2.as_str().contains("[package.\"tool\"]") && w2.stderr.as_str().contains("lock       updated andlang.lock: ") && run_program(c, wapp.as_str(), "debug") == "answer 42", "as a workspace member, and after another member gains a dependency that rewrites the workspace's andlang.lock, the program is all hits ({w1.summary()}; {w2.summary()})")
 
     println("3. A second version of the library")
     write("{b}/lib/andlang.toml".as_str(), lib_manifest("0.2.0").as_str())
