@@ -249,10 +249,14 @@ pub fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
 
 /// Who holds scratch area `name`: the process `lock_area` recorded, if it
 /// is still running. The record is written just after the lock is taken,
-/// so in that moment, or if the record is unreadable, the tool is unnamed.
+/// in place, so in that moment, or if the record is unreadable or not yet
+/// whole (`PID` and a newline), the tool is unnamed.
 fn area_holder(s: Store, name: str) -> String {
     match fs.read_to_string("{s.dir}/scratch/{name}.holder".as_str()) {
         Ok(text) => {
+            if !text.as_str().ends_with("\n") {
+                return "its tool".to_string()
+            }
             const pid = owner_of(text.as_str().trim())
             if pid > 0 && is_alive(pid) { "process {pid}" } else { "its tool".to_string() }
         },

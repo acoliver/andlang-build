@@ -658,6 +658,10 @@ fn a_shortfall_names_what_holds_the_space() {
     // The work directory and the pins directory.
     assert_eq(staged, 2)
     assert_eq(r.holders.len(), 5)
+    // A record caught before its newline is written names no one.
+    fs.write_file("{st.root()}/scratch/tool.holder".as_str(), "{me}".as_str()).unwrap()
+    const torn = collect(st, policy(1), false, wall_ns()).unwrap()
+    assert_eq(torn.holders[0].what.as_str(), "scratch area tool, in use by its tool")
 
     // Within the limits there is no shortfall, and no holders are named.
     const u = usage(st).unwrap()
