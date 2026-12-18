@@ -626,13 +626,33 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     if report.still_linked_bytes > 0 {
         holders.push(Holder { bytes: report.still_linked_bytes, what: "blobs removed from the store but still linked by checkouts' views; cleaning those checkouts frees them".to_string() })
     }
-    for t in staging {
-        // A staging entry is named `<pid>-...` by the process that made it.
-        // One whose process still runs may be a compile in progress. Its
-        // pins hold no bytes of their own; the pinned results say so.
-        const owner = owner_of(t.0.as_str())
-        if is_alive(owner) && t.1 > 0 && report.freed_bytes < need {
-            holders.push(Holder { bytes: t.1, what: "staging of process {owner}, still running" })
+    // A staging entry is named `<pid>-...` by the process that made it.
+    // One whose process still runs may be a compile in progress. A process
+    // has several (work directories, its pins), so its bytes are named in
+    // one line. Pins add only their directory's blocks: the pinned blobs
+    // are the pinned results' bytes.
+    if report.freed_bytes < need {
+        var live = List[(i32, u64)].new()
+        for t in staging {
+            const owner = owner_of(t.0.as_str())
+            if t.1 == 0 || !is_alive(owner) {
+                continue
+            }
+            var found = false
+            var k: usize = 0
+            while k < live.len() {
+                if live[k].0 == owner {
+                    live[k].1 += t.1
+                    found = true
+                }
+                k += 1
+            }
+            if !found {
+                live.push((owner, t.1))
+            }
+        }
+        for l in live {
+            holders.push(Holder { bytes: l.1, what: "staging of process {l.0}, still running" })
         }
     }
     if report.freed_bytes < need {
