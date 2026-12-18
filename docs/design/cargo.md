@@ -411,10 +411,11 @@ ledger     d, debug: the last build succeeded
 native     emit-c: 1 action, 1 built, 85214 bytes of C, CPU 0.038s
            cc-compile: 1 action, 0 built, 68960 bytes of objects, CPU 0.000s
 rust       glue, old: cargo built, a 19348424-byte library, CPU 0.672s
-           compiled, local: glue 0.1.0
-           compiled, from a registry: libc 0.2.191, memchr 1.0.2, memchr 2.8.4
+           in the library, local: glue 0.1.0
+           in the library, from a registry: libc 0.2.191, memchr 1.0.2, memchr 2.8.4
            host code: build-script libc
            duplicated: memchr (1.0.2, 2.8.4)
+           this build: Cargo compiled glue 0.1.0; reused from its working files: libc 0.2.191, build-script libc, memchr 1.0.2, memchr 2.8.4
 glue       no projected adapters, as the boundary is hand-written `extern "C"`; generated packages: andlang-providers
 link       built: a 1594680-byte program from 68960 bytes of objects and a 19348424-byte Rust library, CPU 0.107s
 disk       21097474 bytes in the store for this build's results
@@ -422,11 +423,18 @@ disk       21097474 bytes in the store for this build's results
            101302272 bytes in Cargo's home for these registry crates, outside the store's limit
 ```
 
-- **Rust** lists what Cargo compiled. The cargo action stores this as an
-  output, `crates`, one line per unit: kind, name, version and kind of
+- **Rust** lists what is in the library. The cargo action stores this as
+  an output, `crates`, one line per unit: kind, name, version and kind of
   source, with no paths. It includes crates that only build scripts use,
   which Cargo's messages do not mark. If the result has been evicted since
   the build, the ledger says the crates are not known.
+- **This build** says what Cargo did in the last build: the units it
+  compiled, and the units it reused from its working files in the store,
+  which Cargo marks `fresh`. Two programs whose Cargo packages share a
+  crate compile it once (`tests/cargo` section 11h). This comes from the
+  build's trace, not from the stored library, since another run with the
+  same key could reuse more or less. When the library came from the store,
+  Cargo did not run, and the ledger says so.
 - **Duplicated** names each library compiled in more than one version.
 - **Glue** is empty until D025 generates adapters. The generated package
   that joins several Cargo packages holds only `extern crate` lines.
