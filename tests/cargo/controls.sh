@@ -1,5 +1,5 @@
 #!/bin/sh
-# Negative controls for tests/cargo. Run by hand; needs python3.
+# Negative controls for tests/cargo. Run by hand.
 #
 # Removes one safeguard at a time, from pkgs/build/src/cargo.and unless
 # another file is named, and shows which check of scripts/cargo.sh then
@@ -9,6 +9,7 @@
 # this script exists to find. ONLY=LABEL runs one control.
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
+"$root/scripts/andlang" build --error-format=short "$root/tests/harness" -o "$root/out/bin/harness"
 files="pkgs/build/src/cargo.and pkgs/build/src/archive.and pkgs/build/src/ledger.and cmd/andlang-build/src/main.and"
 for rel in $files; do
     cp "$root/$rel" "/tmp/control-$(basename "$rel").good"
@@ -21,7 +22,7 @@ control_in() { # file, label, text to replace (must occur once), replacement
     f="$root/$1"
     good="/tmp/control-$(basename "$1").good"
     cp "$good" "$f"
-    python3 "$root/tests/cargo/replace-once.py" "$f" "$3" "$4"
+    "$root/out/bin/harness" replace-once "$f" "$3" "$4"
     if cmp -s "$good" "$f"; then
         echo "== $2: the edit did not apply; no result"
         return
