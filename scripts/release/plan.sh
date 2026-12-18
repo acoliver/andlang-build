@@ -39,7 +39,9 @@ if [[ $GITHUB_EVENT_NAME == push && ${GITHUB_REF:-} == refs/tags/* ]]; then
     id=${tag#v}
     if [[ "$id" == "$version" && ! $id =~ ^0\.[0-8]\. ]]; then pre=false; fi
 else
-    if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+    # A nightly is a scheduled run or a manual run on main (gate.sh). It
+    # records when the run was created, which orders the index.
+    if [[ $GITHUB_EVENT_NAME == schedule || ($GITHUB_EVENT_NAME == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main) ]]; then
         created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
         [[ $created =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
         # GNU date parses the run's creation time; test.sh runs on Linux.

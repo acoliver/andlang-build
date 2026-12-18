@@ -17,6 +17,12 @@ check_manifest .
 
 inputs="<!-- inputs $LANG_SHA $TOOLS_SHA -->"
 
+# A nightly is a scheduled run or a manual run on main, as gate.sh allows.
+nightly=false
+if [[ $EVENT == schedule || ($EVENT == workflow_dispatch && $REF_NAME == main) ]]; then
+    nightly=true
+fi
+
 # The linked release in an index note, or nothing.
 linked_tag() { sed -n 's/.*releases\/tag\/\([^) ]*\).*/\1/p' <<<"$1" | head -1; }
 
@@ -28,12 +34,12 @@ published() {
 }
 
 # The nightly skip is decided here, under the publish lock, not from the
-# plan: a schedule publishes nothing when the index already records this
+# plan: a nightly publishes nothing when the index already records this
 # compiler and tools pair and the release it links to exists. An index
 # that records the pair but links to a missing or unpublished release is
 # repaired by publishing again.
 index=
-if [[ $EVENT == schedule ]] && index=$(gh release view nightly --json body,isDraft,isPrerelease); then
+if [[ $nightly == true ]] && index=$(gh release view nightly --json body,isDraft,isPrerelease); then
     body=$(jq -er 'select(.isDraft == false and .isPrerelease == true) | .body' <<<"$index")
     if [[ $body == *"$inputs"* ]]; then
         linked=$(linked_tag "$body")
@@ -59,9 +65,9 @@ check_tag() {
         { echo "tag $TAG moved or has the wrong target" >&2; exit 1; }
 }
 
-# Only a scheduled run may create a tag. If the tag already exists the
-# create request can fail, but the exact ref must still resolve correctly.
-if [[ $EVENT == schedule ]]; then
+# Only a nightly may create a tag. If the tag already exists the create
+# request can fail, but the exact ref must still resolve correctly.
+if [[ $nightly == true ]]; then
     if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
         gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SOURCE" --silent
     fi
@@ -123,7 +129,7 @@ if [[ $draft == true ]]; then
     [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == false ]]
 fi
 
-if [[ $EVENT == schedule ]]; then
+if [[ $nightly == true ]]; then
     # created_at and the run ID survive retries, even across UTC midnight.
     order="$CREATED_AT/$GITHUB_RUN_ID"
     link="[$TITLE](https://github.com/$GH_REPO/releases/tag/$TAG)"$'\n\n'"<!-- run $order -->"

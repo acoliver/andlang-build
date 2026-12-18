@@ -7,8 +7,11 @@ tool source to one reviewed commit here. Update those two hashes together.
 Advance the compiler gitlink only after testing the new pair. Neither
 workflow downloads previous binaries or starts a second workflow.
 
-PR and manual runs only stage artifacts. Scheduled and tag runs publish
-once the repository variable `ANDLANG_RELEASES_ENABLED` is `true`.
+PR runs, and manual runs on any branch but `main`, only stage artifacts.
+Scheduled runs, manual runs on `main` and tag runs publish once the
+repository variable `ANDLANG_RELEASES_ENABLED` is `true`. A manual run on
+`main` is a nightly, exactly as the schedule makes one, for when a nightly
+is wanted before the next scheduled run.
 Nightly builds are published before 0.9
 ([#45](https://github.com/acoliver/andlang-build/issues/45)). GitHub
 prereleases are public. No workflow changes that setting.
@@ -32,7 +35,9 @@ publication only when all of these hold:
   the script;
 - the run is in `acoliver/andlang` or `acoliver/andlang-build`, so a fork
   never publishes;
-- the release run was the nightly schedule or a push of a `v` tag.
+- the release run was the nightly schedule, a manual run on `main`, or a
+  push of a `v` tag. Only `main` is reviewed code, so a manual run on any
+  other branch never publishes.
 
 Both repositories belong to a user account, so no organization variable
 can supply the value.
@@ -101,8 +106,9 @@ controls. It substitutes a local test double for GitHub. No token is needed.
 
 1. On the intended branch, align the versions in both command manifests
    and the dispatcher VERSION. Keep the tool protocol independent.
-2. Select **Release → Run workflow** for that branch. This only uploads
-   Actions artifacts. Check the Linux x86-64, macOS arm64 and Windows x64
+2. Select **Release → Run workflow** for that branch. On any branch but
+   `main` this only uploads Actions artifacts; on `main` it also publishes
+   a nightly, so cut a dry run from a release branch. Check the Linux x86-64, macOS arm64 and Windows x64
    packages and SHA256SUMS in the verified-release artifact. Each runner builds the C seed, builds the
    compiler and distribution program in Andlang, then uses the installed
    Andlang tools to rebuild all three executables twice with fresh stores.

@@ -146,6 +146,13 @@ GITHUB_REF_NAME=v0.1.0-01 reject bash "$scripts/plan.sh" andlang
 GITHUB_REF_NAME=v0.1.0-rc.1 bash "$scripts/plan.sh" andlang | grep -q '^pre=true$'
 # A branch push, even one named like a version, is staged as a nightly.
 GITHUB_REF=refs/heads/v0.1.0 GITHUB_REF_NAME=v0.1.0 bash "$scripts/plan.sh" andlang | grep -q '^tag=nightly-'
+# A manual run on main is a nightly and records when it was created; on
+# another branch it is staged without that record.
+GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main bash "$scripts/plan.sh" andlang > plan
+grep -q "^created=$CREATED_AT$" plan
+grep -q "^tag=nightly-20261231-g${lang:0:7}-t${TOOLS_PIN:0:7}$" plan
+GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/feature bash "$scripts/plan.sh" andlang > plan
+if grep -q '^created=' plan; then exit 1; fi
 export GITHUB_EVENT_NAME=schedule
 
 export PREFIX=package
@@ -204,6 +211,17 @@ CASE=clean bash "$scripts/publish.sh"
 grep -q "releases/tag/$TAG)" index
 grep -qF '<!-- inputs lang tools -->' index
 for file in "${files[@]}"; do cmp "bundle/$file" "releases/$TAG/$file"; done
+
+# A manual run on main publishes a nightly as the schedule does, creating
+# its tag and the index. On any other branch it creates and publishes
+# nothing.
+reset_state
+CASE=clean EVENT=workflow_dispatch REF_NAME=main bash "$scripts/publish.sh"
+[[ $(state) == published && -e created && -e index ]]
+grep -q "releases/tag/$TAG)" index
+reset_state
+CASE=clean EVENT=workflow_dispatch REF_NAME=feature reject bash "$scripts/publish.sh"
+[[ ! -e created && ! -e "releases/$TAG" && ! -e index ]]
 
 # A stable tag is published, not a prerelease, and leaves no index.
 reset_state
@@ -296,18 +314,22 @@ sed -e 's/inputs lang tools/inputs lang older/' -e 's|run [^ ]*|run 2027-01-01T0
 newer=$(cat index)
 CASE=clean bash "$scripts/publish.sh"
 [[ $(state) == published && ! -e promoted && $(cat index) == "$newer" ]]
-# The publication gate: only an exact `true`, upstream, on the schedule or
-# a version tag.
+# The publication gate: only an exact `true`, upstream, on the schedule, a
+# manual run on main or a version tag.
 gate() { ENABLED=$1 REPOSITORY=$2 EVENT=$3 REF=$4 bash "$scripts/gate.sh"; }
 [[ $(gate true acoliver/andlang-build schedule refs/heads/main) == publish=true ]]
 [[ $(gate true acoliver/andlang push refs/tags/v0.1.0) == publish=true ]]
+[[ $(gate true acoliver/andlang-build workflow_dispatch refs/heads/main) == publish=true ]]
+for ref in refs/heads/feature refs/heads/main-old refs/tags/v0.1.0 ''; do
+    [[ $(gate true acoliver/andlang-build workflow_dispatch "$ref") == publish=false ]]
+done
 for enabled in '' false TRUE True ' true' 'true '; do
     [[ $(gate "$enabled" acoliver/andlang-build schedule refs/heads/main) == publish=false ]]
 done
 for repo in someone/andlang-build acoliver/andlang-build-fork ''; do
     [[ $(gate true "$repo" schedule refs/heads/main) == publish=false ]]
 done
-for event in pull_request workflow_dispatch workflow_call ''; do
+for event in pull_request workflow_call ''; do
     [[ $(gate true acoliver/andlang-build "$event" refs/heads/main) == publish=false ]]
 done
 [[ $(gate true acoliver/andlang-build push refs/heads/v0.1.0) == publish=false ]]
