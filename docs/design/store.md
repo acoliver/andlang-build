@@ -393,6 +393,16 @@ changes in the store and the volume filled to 16 KiB free, a level at
 which builds fail, a build with a 1 MiB reserve evicts the oldest
 results and succeeds.
 
+A reserve that emptying the store would not restore is held by other
+files on the volume. Collection then evicts nothing for it, since every
+build would evict every result and rebuild it while the volume stayed
+under the reserve. The byte and entry caps still apply. The shortfall
+names the files outside the store and says to free space there or lower
+`ANDLANG_CACHE_MIN_FREE_BYTES`, and `cache gc --strict` fails. Before
+this, a 32 MiB volume under the default 1 GiB reserve evicted every
+result on every build while freeing nothing, since the blobs were
+younger than the grace period, and reported a shortfall held by nothing.
+
 ## Policy settings
 
 | Setting | Flag (`cache gc`) | Environment | Default |
@@ -464,7 +474,9 @@ Some of the store cannot be freed yet:
   build may be about to publish, including the blobs of results this
   collection just evicted;
 - blobs removed from the store whose space a view still holds through a
-  hard link.
+  hard link;
+- files outside the store, when the free-space reserve is more than
+  emptying the store would restore.
 
 When collection cannot reach the cap or the reserve, it frees what it may
 and then says how far short it fell and what holds the rest, largest
