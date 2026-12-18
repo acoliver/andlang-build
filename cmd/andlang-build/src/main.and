@@ -61,7 +61,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--grace-seconds N] [--dry-run]"
 
 struct Options {
     command: String
@@ -89,6 +89,8 @@ struct Options {
     duplicates: bool
     /// `--locked`, `--frozen`: andlang.lock must already match the graph.
     locked: bool
+    /// `--offline`, or `--frozen`: Cargo uses only what its home holds.
+    offline: bool
     /// `new --lib`, `init --lib`.
     lib: bool
     /// `--timings`: after building, how the time was spent.
@@ -164,7 +166,7 @@ fn with_package(o: Options, dir: str) -> Options {
         },
         package: dir.to_string(), max_bytes: o.max_bytes, grace_seconds: o.grace_seconds, dry_run: o.dry_run, twice: o.twice,
         run_args: o.run_args.clone(), contracts: o.contracts, packages: List.new(), workspace: false,
-        target: None, duplicates: false, locked: o.locked, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, jobs: match o.jobs {
+        target: None, duplicates: false, locked: o.locked, offline: o.offline, lib: false, name: None, package_given: true, timings: o.timings, json: o.json, tests: o.tests, jobs: match o.jobs {
             Some(j) => Some(j.clone()),
             None => None,
         }, no_run: o.no_run, against: match o.against {
@@ -181,7 +183,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     var o = Options {
         command: String.new(), sub: String.new(), release: false, json_errors: false, cache_dir: None, package: ".".to_string(),
         max_bytes: None, grace_seconds: None, dry_run: false, twice: false, run_args: List.new(), contracts: None,
-        packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
+        packages: List.new(), workspace: false, target: None, duplicates: false, locked: false, offline: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
         example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: None,
@@ -308,8 +310,14 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             }
             o.name = Some(args[k].clone())
             k += 1
-        } else if a == "--locked" || a == "--frozen" {
+        } else if a == "--locked" {
             o.locked = true
+        } else if a == "--offline" {
+            o.offline = true
+        } else if a == "--frozen" {
+            // As with Cargo: --locked and --offline together.
+            o.locked = true
+            o.offline = true
         } else if a == "-d" || a == "--duplicates" {
             o.duplicates = true
         } else if a == "--workspace" {
@@ -704,7 +712,7 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool) -> Result[Ran, Failure] {
+fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, locked: bool, offline: bool) -> Result[Ran, Failure] {
     var steps = List[Step].new()
     var cargo_run: CargoRun? = None
     const c = emit_c(mut st, g, tc, p, pins, origin)?
@@ -757,10 +765,10 @@ fn pipeline(mut st: Store, g: Graph, tc: Toolchain, p: Profile, exe: str, pins: 
         // A registry crate is always built through a generated package,
         // whose resolved crates the program's andlang.cargo.lock pins.
         var provided = if providers.len() == 1 && !providers[0].is_registry() {
-            provide(mut st, providers[0], p.release, cargo_jobs, pins, origin)?
+            provide(mut st, providers[0], p.release, cargo_jobs, pins, origin, offline)?
         } else {
             const program_lock = "{g.packages[0].dir}/andlang.cargo.lock"
-            provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin, program_lock.as_str(), locked)?
+            provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin, program_lock.as_str(), locked, offline)?
         }
         const label = provided.step.label.clone()
         show_step(provided.step)
@@ -912,7 +920,7 @@ fn build(o: Options) -> Result[String, i32] {
             return Err(2)
         },
     }
-    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked)
+    const ran = pipeline(mut st, g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.locked, o.offline)
     // Every result this build used counts as used when it finished, so
     // that eviction does not treat the ones it began with as the oldest
     // (`Store.refresh`). This comes before the pins go: once they are gone

@@ -1244,6 +1244,51 @@ fn main() {
     const again_json = parse(ledger_of(c, first_app.as_str(), share_store.as_str(), true).as_str()).unwrap()
     expect(mut failed, again.outcomes[at(again, "cargo")] == "hit" && again_ledger.as_str().contains("this build: the library came from the store, so Cargo did not run\n") && again_json.get("rust").unwrap().get("this_build").unwrap().is_null(), "the first program again takes its library from the store, and its ledger says Cargo did not run, in text and in JSON")
 
+    println("11i. --offline, --frozen and CARGO_NET_OFFLINE")
+    // reg_c names memchr from crates.io. With an empty Cargo home nothing
+    // is downloaded yet, so an offline build must stop with Cargo's own
+    // offline message. A proxy that refuses connections makes sure no
+    // build quietly reaches the network instead.
+    const empty_home = "{work}/offline/empty-home"
+    const warm_home = "{work}/offline/warm-home"
+    fs.create_dir_all(empty_home.as_str()).unwrap()
+    fs.create_dir_all(warm_home.as_str()).unwrap()
+    const outer_home = match env.get("CARGO_HOME") {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            const user = env.get("HOME").unwrap()
+            "{user}/.cargo"
+        },
+    }
+    symlink_to(canonical("{outer_home}/registry".as_str()).unwrap().as_str(), "{warm_home}/registry".as_str()).unwrap()
+    var offline_runs = List[(String, Ran)].new()
+    for case in ["flag", "variable", "frozen", "warm"] {
+        var vars = List[(String, String)].new()
+        vars.push(("ANDLANG_CACHE_DIR".to_string(), "{work}/offline/store-{case}"))
+        vars.push(("HTTPS_PROXY".to_string(), "http://127.0.0.1:9".to_string()))
+        vars.push(("CARGO_HOME".to_string(), if case == "warm" { warm_home.clone() } else { empty_home.clone() }))
+        var args = List[str].new()
+        args.push("build")
+        if case == "flag" || case == "warm" {
+            args.push("--offline")
+        } else if case == "frozen" {
+            args.push("--frozen")
+        } else {
+            vars.push(("CARGO_NET_OFFLINE".to_string(), "true".to_string()))
+        }
+        args.push(reg_c.as_str())
+        offline_runs.push((case.to_string(), ran(c, work.as_str(), c.tool.as_str(), args[..], vars[..])))
+    }
+    for r in offline_runs {
+        if r.0.as_str() == "warm" {
+            expect(mut failed, r.1.ok && r.1.err.as_str().contains("cargo      built") && run(c, reg_c.as_str()) == "commas: 3", "--offline with the crates already downloaded: Cargo builds them offline, through a proxy that refuses connections")
+        } else {
+            // Online, Cargo would try the proxy and say it could not connect.
+            expect(mut failed, r.1.status == "exit status 2" && r.1.err.as_str().contains("offline mode") && !r.1.err.as_str().contains("Couldn't connect") && !r.1.err.as_str().contains("Updating crates.io index"), "{r.0}: with nothing downloaded, the build stops with Cargo's offline message and never tries the network ({r.1.status})".as_str())
+        }
+    }
+    remove_file("{warm_home}/registry".as_str()).unwrap()
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()
