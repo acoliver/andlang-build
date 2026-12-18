@@ -2,7 +2,9 @@
 
 [Compiler #27](https://github.com/acoliver/andlang/issues/27) started with
 `83de6800`. We checked the examples below with `scripts/andlang` on macOS
-arm64 at the build tool's pin, `827bcbf6`. None blocks the toolchain.
+arm64 at the build tool's pin at the time, `827bcbf6`. None blocks the
+toolchain. The pin moved to `7d82d188` on 2026-12-18, and the examples
+have not been rechecked there.
 
 ## What to use on this pin
 
