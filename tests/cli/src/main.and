@@ -44,6 +44,14 @@ fn run(c: Ctx, program: str, args: [String], cwd: str, stdin: str, vars: [(Strin
 }
 
 /// The compiler run directly, configured as the dispatcher configures it.
+/// The first line of `text`, without its newline.
+fn first_line(text: str) -> String {
+    for line in text.lines() {
+        return line.to_string()
+    }
+    String.new()
+}
+
 fn direct(c: Ctx, args: [String], cwd: str, stdin: str) -> Ran {
     var vars = List[(String, String)].new()
     vars.push(("ANDLANG_STD_DIR".to_string(), "{c.prefix}/lib/andlang/std"))
@@ -1059,6 +1067,14 @@ fn main() {
     }
     const bad2 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
     expect(mut failed, bad2.status == "exit status 1" && bad2.err == bad1.err, "and again: a rejected package is not remembered as checked")
+    // The compiler's JSON diagnostics, passed through unchanged.
+    const bad_json_direct = direct(c, strs(["check", "--error-format=json", "."][..])[..], "{cw}/tools/fmt".as_str(), null)
+    const bad_json = via(c, strs(["check", "-p", "fmt", "--error-format=json"][..])[..], cw.as_str(), null)
+    const bad_line = parse(first_line(bad_json.err.as_str()).as_str())
+    expect(mut failed, bad_json.status == "exit status 1" && bad_json.err == bad_json_direct.err && bad_line is Ok(v) && v.get("code") is Some(code) && code.as_str() == Some("E0401"), "with --error-format=json, the compiler's JSON diagnostics and status 1, unchanged")
+    if bad_json.err != bad_json_direct.err {
+        println("    compiler: {bad_json_direct.status} {bad_json_direct.err}    via check: {bad_json.status} {bad_json.err}")
+    }
     const stop = via(c, strs(["check", "--workspace"][..])[..], cw.as_str(), null)
     expect(mut failed, stop.status == "exit status 1" && stop.err.as_str().contains("== fmt") && !stop.err.as_str().contains("== legacy"), "check --workspace stops at the first member with an error")
     // Warnings of an accepted package are shown on every check, not only
@@ -1072,8 +1088,17 @@ fn main() {
     if !w2.err.as_str().starts_with(warned) {
         println("    first: {w1.err}    second: {w2.err}")
     }
-    const fmt_json = via(c, strs(["check", "--error-format=json"][..])[..], cw.as_str(), null)
-    expect(mut failed, fmt_json.status == "exit status 2" && fmt_json.err.as_str().contains("only --error-format=short is available"), "a diagnostic format the compiler has not ported is refused, saying which one there is")
+    // A stored check keeps its diagnostics in the format it was made in,
+    // so JSON results are kept apart from short ones.
+    const j1 = via(c, strs(["check", "-p", "fmt", "--error-format=json"][..])[..], cw.as_str(), null)
+    const j2 = via(c, strs(["check", "-p", "fmt", "--error-format=json"][..])[..], cw.as_str(), null)
+    const j_line = parse(first_line(j1.err.as_str()).as_str())
+    expect(mut failed, j1.status == "exit status 0" && j1.err.as_str().contains("check      built") && j_line is Ok(v) && v.get("code") is Some(code) && code.as_str() == Some("W0801"), "with --error-format=json, the warning is a JSON line and the check is made again, not taken from the short result")
+    expect(mut failed, j2.status == "exit status 0" && j2.err.as_str().contains("check      hit") && first_line(j2.err.as_str()) == first_line(j1.err.as_str()), "and the JSON warning is shown again from the store")
+    const w3 = via(c, strs(["check", "-p", "fmt"][..])[..], cw.as_str(), null)
+    expect(mut failed, w3.status == "exit status 0" && w3.err.as_str().starts_with(warned) && w3.err.as_str().contains("check      hit"), "the short result is still in the store, with its short warning")
+    const fmt_human = via(c, strs(["check", "--error-format=human"][..])[..], cw.as_str(), null)
+    expect(mut failed, fmt_human.status == "exit status 2" && fmt_human.err.as_str().contains("the formats are short and json; the compiler has not ported its human-readable diagnostics"), "a diagnostic format the compiler has not ported is refused, naming the ones there are")
 
     println("12. generate")
     // A shell generator: one Andlang function per line of data/*.csv.

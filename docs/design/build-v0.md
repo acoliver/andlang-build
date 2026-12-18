@@ -72,9 +72,16 @@ no view, no trace file, and nothing written into the package.
 - **A build does not reuse a check, or the reverse.** `emit-c` runs the
   same front end again. Sharing it needs the compiler to expose that
   result (acoliver/andlang#3).
-- **Diagnostic format.** The tool always asks the compiler for
-  `--error-format=short`, the only format the self-hosted compiler has.
-  `check --error-format=short` is accepted and any other value is refused.
+- **Diagnostic format.** The tool asks the compiler for
+  `--error-format=short` unless the command was given
+  `--error-format=json`, which it passes to `emit-c` and `check`. The
+  compiler's JSON lines reach standard error unchanged; the tool's own
+  progress lines stay text, as Cargo's do beside rustc's JSON. A stored
+  check keeps its warnings in the format it was made in, so the JSON format
+  is in its key, and in emit-c's. Keys for the short format are unchanged.
+  Doc tests always ask for the short format, since they read the
+  compiler's diagnostics themselves. `human` is refused: the self-hosted
+  compiler has not ported it.
 
 The compiler splits a program with more than 256 live functions into units
 (`compiler/src/emit_split.and`); smaller programs are one unit. Compiles
