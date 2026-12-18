@@ -1291,6 +1291,18 @@ fn main() {
     expect(mut failed, in6.status == "exit status 0" && ir6.out == "Hello, world!\n", "--force replaces it, and the program is then andlang's")
     // Cleaning the package and emptying the store leave it working.
     const _ = run(c, c.andlang.as_str(), strs(["clean"][..])[..], ihello.as_str(), null, ienv[..])
+    // The entry cap alone: one entry at most, collected down to 80% of
+    // that, which is none, with a byte cap far above the store's size.
+    const held = run(c, c.andlang.as_str(), strs(["cache", "status"][..])[..], s.as_str(), null, ienv[..])
+    var held_results = String.new()
+    for line in held.out.as_str().lines() {
+        if line.starts_with("results ") {
+            held_results = line[8..line.len()].trim().to_string()
+        }
+    }
+    const by_count = run(c, c.andlang.as_str(), strs(["cache", "gc", "--max-entries", "1", "--max-bytes", "1099511627776", "--grace-seconds", "0"][..])[..], s.as_str(), null, ienv[..])
+    const after_count = run(c, c.andlang.as_str(), strs(["cache", "status"][..])[..], s.as_str(), null, ienv[..])
+    expect(mut failed, by_count.status == "exit status 0" && !held_results.is_empty() && held_results.as_str() != "0" && by_count.out.as_str().contains("removed {held_results} results,".as_str()) && after_count.out.as_str().contains("results       0\n"), "cache gc --max-entries 1 evicts every result by count, with the byte cap far away ({held_results} results)")
     const gc = run(c, c.andlang.as_str(), strs(["cache", "gc", "--max-bytes", "0", "--grace-seconds", "0"][..])[..], s.as_str(), null, ienv[..])
     // metadata follows links: a link into the worktree would dangle now.
     const still = metadata(installed.as_str()).is_ok()

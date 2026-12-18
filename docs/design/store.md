@@ -391,11 +391,19 @@ results and succeeds.
 | Setting | Flag (`cache gc`) | Environment | Default |
 |---|---|---|---|
 | Byte cap on blobs | `--max-bytes` | `ANDLANG_CACHE_MAX_BYTES` | 10 GiB |
+| Entry cap on results | `--max-entries` | `ANDLANG_CACHE_MAX_ENTRIES` | 50,000 |
 | Free space to keep | | `ANDLANG_CACHE_MIN_FREE_BYTES` | 1 GiB |
 | Grace period | `--grace-seconds` | `ANDLANG_CACHE_GRACE_SECONDS` | 1 hour |
 | Job slots | | `ANDLANG_JOBS` | processors |
 
 Flags override the environment. A malformed value is an error.
+
+Each cap is collected down to 80% of itself. The entry cap counts results,
+not bytes: many small results each cost an index entry and the files they
+name, which the byte cap does not see. Past it, the least recently used
+results are evicted even if their blobs are linked by a view and free no
+bytes. The defaults for both caps are proposals until measurements of real
+workloads choose them.
 
 ## When live work does not fit
 
