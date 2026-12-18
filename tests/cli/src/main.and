@@ -1691,6 +1691,36 @@ fn main() {
         const n4 = run(c, c.andlang.as_str(), strs(["metrics", "-p", "a"][..])[..], lw.as_str(), null, kenv[..])
         fs.remove_file("{lw}/a/src/bad.and".as_str()).unwrap()
         expect(mut failed, n3.status == "exit status 1" && n3.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.status == "exit status 1" && n4.err.as_str().contains("a/src/bad.and:1: does not parse") && n4.err.as_str().contains("metrics    2 files: 2 from the store, 0 parsed"), "a file that does not parse is reported again from the store, without parsing it")
+        // A rule over the compiler's checked facts: a local holding `()`.
+        // Its result depends on every file of the program, so an edit to
+        // one file gives a finding in another that did not change.
+        const ft = "{lt}/facts"
+        fs.create_dir_all("{ft}/src".as_str()).unwrap()
+        write("{ft}/andlang.toml".as_str(), "[package]\nname = \"ft\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        write("{ft}/src/main.and".as_str(), "import self.util.{{log}}\n\nfn main() {{\n    const r = log()\n    println(\"done\")\n}}\n")
+        const returns = "pub fn log() -> i32 {{\n    1\n}}\n"
+        write("{ft}/src/util.and".as_str(), returns)
+        var fenv2 = List[(String, String)].new()
+        fenv2.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/facts-store".to_string()))
+        const fa = run(c, "/usr/bin/git", strs(["init", "-q"][..])[..], ft.as_str(), null, git_env[..])
+        const fb = run(c, "/usr/bin/git", strs(["add", "-A"][..])[..], ft.as_str(), null, git_env[..])
+        const fc = run(c, "/usr/bin/git", strs(["commit", "-qm", "base"][..])[..], ft.as_str(), null, git_env[..])
+        const f1 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], ft.as_str(), null, fenv2[..])
+        const f2 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], ft.as_str(), null, fenv2[..])
+        expect(mut failed, fa.status == "exit status 0" && fb.status == "exit status 0" && fc.status == "exit status 0" && f1.status == "exit status 0" && !f1.out.as_str().contains("unit-binding") && f1.err.as_str().contains("lint       facts of 1 programs: 0 from the store, 1 checked") && f2.err.as_str().contains("lint       facts of 1 programs: 1 from the store, 0 checked") && f2.out == f1.out, "a program's checked facts are read once and then kept in the store")
+        write("{ft}/src/util.and".as_str(), "pub fn log() {{\n    println(\"x\")\n}}\n")
+        const f3 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], ft.as_str(), null, fenv2[..])
+        const f4 = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], ft.as_str(), null, fenv2[..])
+        expect(mut failed, f3.status == "exit status 1" && f3.out.as_str().contains("src/main.and:4:11: warning[andlang.unit-binding]: `r` holds `()`, which carries no information") && f3.err.as_str().contains("0 from the store, 1 checked") && f4.out.as_str().contains("src/main.and:4:11: warning[andlang.unit-binding]") && f4.err.as_str().contains("1 from the store, 0 checked"), "changing only what util.and's function returns gives a finding in main.and, which did not change, with --changed too")
+        write("{ft}/andlang-lint.toml".as_str(), "[lint.rules]\n\"andlang.unit-binding\" = \"off\"\n")
+        const f5 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], ft.as_str(), null, fenv2[..])
+        fs.remove_file("{ft}/andlang-lint.toml".as_str()).unwrap()
+        write("{ft}/src/util.and".as_str(), returns)
+        const f6 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], ft.as_str(), null, fenv2[..])
+        expect(mut failed, f5.status == "exit status 0" && !f5.out.as_str().contains("unit-binding") && f6.status == "exit status 0" && !f6.out.as_str().contains("unit-binding") && f6.err.as_str().contains("1 from the store, 0 checked"), "andlang-lint.toml can turn the rule off, and restoring util.and takes the first result from the store")
+        const _ = via(c, strs(["new", "--lib", "flib"][..])[..], lt.as_str(), null)
+        const f7 = run(c, c.andlang.as_str(), strs(["lint"][..])[..], "{lt}/flib".as_str(), null, fenv2[..])
+        expect(mut failed, f7.status == "exit status 0" && f7.err.as_str().contains("lint       andlang.unit-binding did not check flib (a library)"), "a library, which the compiler's facts do not cover, is named as not checked")
     }
 
     println("21. examples and integration tests")

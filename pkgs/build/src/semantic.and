@@ -1,0 +1,131 @@
+// Lint rules over the compiler's checked facts (`andlang facts`, version
+// 1), for acoliver/andlang#23. Version 1 gives each definition's checked
+// type as display text and its span, and nothing about what a name refers
+// to, moves or effects. A rule here may only use what that states for
+// certain: a local whose checked type is `()` holds no information, however
+// it was inferred. See docs/design/lint.md, "Rules over checked facts".
+
+import std.fs
+import json.{Value, parse}
+import self.lint.{Finding}
+
+/// The one rule so far.
+pub const UNIT_BINDING: str = "andlang.unit-binding"
+
+/// The rules this file adds, for checking rule levels.
+pub fn semantic_rule_ids() -> List[String] {
+    var out = List[String].new()
+    out.push(UNIT_BINDING.to_string())
+    out
+}
+
+fn field(v: Value, key: str) -> Result[String, String] {
+    match v.get(key) {
+        Some(x) => match x.as_str() {
+            Some(s) => Ok(s.to_string()),
+            None => Err("`{key}` is not a string"),
+        },
+        None => Err("`{key}` is missing"),
+    }
+}
+
+fn offset(v: Value, key: str) -> Result[u64, String] {
+    match v.get("span") {
+        Some(s) => match s.get(key) {
+            Some(x) => match x.as_i64() {
+                Some(n) if n >= 0 => Ok(n as! u64),
+                _ => Err("`span.{key}` is not a byte offset"),
+            },
+            None => Err("`span.{key}` is missing"),
+        },
+        None => Err("`span` is missing".to_string()),
+    }
+}
+
+/// Line and column, from 1, of byte `at` in `text`; columns count
+/// characters, as the compiler's do.
+fn place(text: str, at: u64) -> Result[(u64, u64), String] {
+    if at > text.len() as u64 {
+        return Err("byte {at} is past the end of the file")
+    }
+    var line: u64 = 1
+    var column: u64 = 1
+    var i: usize = 0
+    for b in text.bytes() {
+        if i as u64 == at {
+            return Ok((line, column))
+        }
+        if b == 0x0a {
+            line += 1
+            column = 1
+        } else if (b & 0xc0) != 0x80 {
+            column += 1
+        }
+        i += 1
+    }
+    Ok((line, column))
+}
+
+/// The findings of the rules here in the program package at `dir`, from
+/// `facts`, the compiler's output for it. Only the package's own modules
+/// (labelled `u0:`) are read; a dependency's are reported when it is
+/// linted itself.
+pub fn semantic_findings(facts: str, dir: str) -> Result[List[Finding], String] {
+    const v = match parse(facts) {
+        Ok(v) => v,
+        Err(_) => return Err("the compiler's facts are not JSON".to_string()),
+    }
+    match v.get("version") {
+        Some(x) if x.as_i64() == Some(1) => {},
+        _ => return Err("the compiler's facts are not version 1, which this andlang-build reads".to_string()),
+    }
+    const listed = match v.get("definitions") {
+        Some(d) => d,
+        None => return Err("the compiler's facts have no list of definitions".to_string()),
+    }
+    const defs = match listed.as_array() {
+        Some(a) => a,
+        None => return Err("the compiler's facts have no list of definitions".to_string()),
+    }
+    var out = List[Finding].new()
+    for d in defs {
+        const source = field(d, "source")?
+        if !source.as_str().starts_with("u0:") {
+            continue
+        }
+        const kind = field(d, "kind")?
+        const ty = field(d, "type")?
+        if kind.as_str() != "local" || ty.as_str() != "()" {
+            continue
+        }
+        const name = field(d, "name")?
+        const rel = field(d, "path")?
+        const file = "{dir}/{rel}"
+        const text = match fs.read_to_string(file.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("{file}: {e}"),
+        }
+        const start = offset(d, "start")?
+        const end = offset(d, "end")?
+        const (line, column) = place(text.as_str(), start)?
+        const (end_line, end_column) = place(text.as_str(), end)?
+        out.push(Finding {
+            rule: UNIT_BINDING.to_string(),
+            severity: "warning".to_string(),
+            message: "`{name}` holds `()`, which carries no information",
+            note: "What it is bound to returns nothing; write the expression as a statement.".to_string(),
+            file,
+            line,
+            column,
+            end_line,
+            end_column,
+            byte_start: start,
+            byte_end: end,
+            text: name.clone(),
+            fix: None,
+            fix_start: 0,
+            fix_end: 0,
+        })
+    }
+    Ok(out)
+}

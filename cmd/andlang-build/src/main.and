@@ -54,6 +54,7 @@ import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_arg
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
+import build.semantic.{UNIT_BINDING, semantic_rule_ids, semantic_findings}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
@@ -4374,6 +4375,137 @@ fn lint_command(o: Options) -> i32 {
     status
 }
 
+/// The inputs of a `facts` run on the program at `dir`: every package's
+/// manifest and sources, with the program, the compiler, std and runtime
+/// identities and the rules. None if a package uses a Cargo provider,
+/// which `facts` is not given.
+fn facts_inputs(me: str, compiler: str, dir: str) -> Result[String?, String] {
+    const g = load(dir)?
+    var text = "lint-facts 1\n{me}\n{compiler}\n"
+    for r in semantic_rule_ids() {
+        text.push_str("rule {r}\n")
+    }
+    for p in g.packages {
+        if !p.providers.is_empty() {
+            return Ok(None)
+        }
+        text.push_str("package {p.name} {p.manifest_digest}\n")
+        for f in p.files {
+            text.push_str("file {f.path} {f.digest}\n")
+        }
+    }
+    Ok(Some(text))
+}
+
+/// The rules over checked facts (pkgs/build/src/semantic.and), on each
+/// selected program. Each result is kept in the store under every input
+/// of the run, so a program is checked again only when one of them,
+/// in any of its packages, changed.
+fn lint_facts(o: Options, ws: Workspace, selected: [usize], levels: [List[Level]], work: str, mut found: List[Finding]) -> Result[(), i32] {
+    var st = match open_store(o) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return Err(2)
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {UNIT_BINDING} needs the compiler: {m}")
+            return Err(2)
+        },
+    }
+    const me = match self_identity(mut st) {
+        Ok(d) => d,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return Err(2)
+        },
+    }
+    var not_checked = List[String].new()
+    var kept_count = 0
+    var ran_count = 0
+    var j: usize = 0
+    while j < selected.len() {
+        ref mb = ws.members[selected[j]]
+        const k = j
+        j += 1
+        // The compiler's facts cover a program; a library is reported
+        // only as far as a program reaches it.
+        if mb.kind is .Lib {
+            not_checked.push("{mb.name} (a library)")
+            continue
+        }
+        const inputs = match facts_inputs(me.as_str(), tc.compiler_identity.as_str(), mb.dir.as_str()) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                not_checked.push("{mb.name} (it uses a Cargo provider)")
+                continue
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        const key = key_of_text(inputs.as_str())
+        const facts = match recall(st, key.as_str()) {
+            Ok(Some(t)) => {
+                kept_count += 1
+                t
+            },
+            Ok(None) => {
+                const (e, out, err) = match captured(Command.new(tc.compiler.as_str()).arg("facts").arg("--error-format=short").arg(mb.dir.as_str()), work, "facts") {
+                    Ok(r) => r,
+                    Err(m) => {
+                        eprintln("andlang-build: cannot run {tc.compiler}: {m}")
+                        return Err(2)
+                    },
+                }
+                if !e.success() {
+                    var first = String.new()
+                    for line in err.as_str().trim().lines() {
+                        if first.is_empty() {
+                            first = line.to_string()
+                        }
+                    }
+                    not_checked.push("{mb.name} (it does not check: {first})")
+                    continue
+                }
+                ran_count += 1
+                // Kept only if no input changed while the compiler read it.
+                if facts_inputs(me.as_str(), tc.compiler_identity.as_str(), mb.dir.as_str()) is Ok(Some(again)) && again == inputs {
+                    if remember(mut st, key.as_str(), out.as_str()) is Err(m) {
+                        eprintln("andlang-build: {m}")
+                        return Err(2)
+                    }
+                }
+                out
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return Err(2)
+            },
+        }
+        const these = match semantic_findings(facts.as_str(), mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {mb.name}: {m}")
+                return Err(2)
+            },
+        }
+        with_levels(these[..], "{mb.dir}/".as_str(), levels[k][..], mut found)
+    }
+    if kept_count + ran_count > 0 {
+        eprintln("lint       facts of {kept_count + ran_count} programs: {kept_count} from the store, {ran_count} checked")
+    }
+    if !not_checked.is_empty() {
+        const sep = ", "
+        eprintln("lint       {UNIT_BINDING} did not check {not_checked.join(sep)}")
+    }
+    Ok(())
+}
+
 fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
     const version = match captured(Command.new(sg).arg("--version"), work, "version") {
         Ok((_, out, _)) => out,
@@ -4446,6 +4578,9 @@ fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
         if fs.exists(td.as_str()).unwrap_or(false) {
             test_dirs.push(take td)
         }
+    }
+    for r in semantic_rule_ids() {
+        ids.push((r.clone(), "andlang-build".to_string()))
     }
     // The levels each selected member's findings take: the root's
     // andlang-lint.toml, then the member's own, which wins.
@@ -4667,8 +4802,15 @@ fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
             with_levels(raw[..], prefix.as_str(), member_levels[j][..], mut found)
             j += 1
         }
-        found.sort_by(by_place_of)
     }
+    // The rules over checked facts read whole programs, so they run on
+    // every selected program, with --changed too: an edit in one file can
+    // give a finding in another that did not change.
+    match lint_facts(o, ws, selected[..], member_levels[..], work, mut found) {
+        Ok(()) => {},
+        Err(status) => return status,
+    }
+    found.sort_by(by_place_of)
     const here = match current_dir() {
         Ok(d) => match canonical(d.as_str()) {
             Ok(c) => c,
