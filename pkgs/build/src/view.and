@@ -6,6 +6,12 @@
 // view cannot be used to change shared data. Across filesystems a
 // copy-on-write clone is tried, then a plain copy, which is reported
 // because those bytes belong to the worktree, not the store.
+//
+// A tool that edits its input in place, such as `codesign`, must not be
+// given a link: a mode change or a write through one name of a file is
+// seen through all of them, so it would change the stored blob for every
+// checkout. `build --writable` asks for a clone or copy the owner may
+// write instead.
 
 import std.fs
 import std.path
@@ -37,12 +43,24 @@ impl Display for Made {
 /// replacing what was there atomically so a running program keeps the
 /// file it opened.
 pub fn materialize(pinned: str, dest: str) -> Result[Made, String] {
+    place(pinned, dest, false)
+}
+
+/// As `materialize`, but `dest` is always a clone or copy of its own,
+/// with the owner's write permission added: never a link to the blob. It
+/// is made anew each build, since an edited copy is not the build's
+/// output.
+pub fn materialize_writable(pinned: str, dest: str) -> Result[Made, String] {
+    place(pinned, dest, true)
+}
+
+fn place(pinned: str, dest: str, writable: bool) -> Result[Made, String] {
     const blob = pinned
     const b = match metadata(blob) {
         Ok(m) => m,
         Err(e) => return Err("{e}"),
     }
-    if metadata(dest) is Ok(d) && d.dev == b.dev && d.ino == b.ino {
+    if !writable && metadata(dest) is Ok(d) && d.dev == b.dev && d.ino == b.ino {
         return Ok(Made.Unchanged)
     }
     if path.parent(dest) is Some(dir) && !dir.is_empty() {
@@ -54,14 +72,18 @@ pub fn materialize(pinned: str, dest: str) -> Result[Made, String] {
     const tmp = "{dest}.tmp{process.id()}"
     const _ = remove_file(tmp.as_str())
     var made = Made.Linked
-    match hard_link(blob, tmp.as_str()) {
-        Ok(()) => {},
-        Err(e) => {
-            if !e.is_cross_device() {
-                return Err("{e}")
-            }
-            made = copy_across(blob, tmp.as_str(), b.permissions, b.len)?
-        },
+    if writable {
+        made = copy_across(blob, tmp.as_str(), b.permissions | 0o200, b.len)?
+    } else {
+        match hard_link(blob, tmp.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                if !e.is_cross_device() {
+                    return Err("{e}")
+                }
+                made = copy_across(blob, tmp.as_str(), b.permissions, b.len)?
+            },
+        }
     }
     match rename_file(tmp.as_str(), dest) {
         Ok(()) => Ok(made),
@@ -74,7 +96,10 @@ pub fn materialize(pinned: str, dest: str) -> Result[Made, String] {
 
 fn copy_across(blob: str, tmp: str, permissions: u32, len: u64) -> Result[Made, String] {
     match clone_file(blob, tmp) {
-        Ok(()) => return Ok(Made.Cloned),
+        Ok(()) => return match set_permissions(tmp, permissions) {
+            Ok(()) => Ok(Made.Cloned),
+            Err(e) => Err("{e}"),
+        },
         Err(e) => if !e.is_unsupported() && !e.is_cross_device() {
             return Err("{e}")
         },

@@ -985,6 +985,29 @@ fn main() {
         expect(mut failed, d1.status == "exit status 2" && d1.err.as_str().contains("--dsym is for macOS"), "--dsym elsewhere says the debug information is already in the program")
     }
 
+    println("9b. --writable")
+    // A view is a hard link to the stored blob. A tool that makes it
+    // writable and edits it in place, as codesign does, would change the
+    // blob for every checkout; --writable gives it a copy of its own.
+    const dexe = "{dbg}/target/andl/debug/debugged"
+    const w0 = via(c, strs(["build"][..])[..], dbg.as_str(), null)
+    const linked = metadata(dexe.as_str()).unwrap()
+    expect(mut failed, w0.status == "exit status 0" && linked.nlink >= 2 && (linked.permissions & 0o222) == 0, "a plain build links the program to its read-only blob")
+    const w1 = via(c, strs(["build", "--writable"][..])[..], dbg.as_str(), null)
+    const own = metadata(dexe.as_str()).unwrap()
+    const wtrace = fs.read_to_string("{dbg}/target/andl/debug/build.json".as_str()).unwrap()
+    expect(mut failed, w1.status == "exit status 0" && w1.err.as_str().contains(", writable  ") && own.nlink == 1 && own.ino != linked.ino && (own.permissions & 0o200) != 0 && wtrace.as_str().contains(", writable\""), "build --writable makes the program a copy of its own that the owner may write, reported and traced as writable")
+    if !w1.err.as_str().contains(", writable  ") {
+        println("    got {w1.status}: {w1.err}")
+    }
+    set_permissions(dexe.as_str(), 0o755).unwrap()
+    fs.write_file(dexe.as_str(), "edited in place\n").unwrap()
+    const wv = via(c, strs(["cache", "verify"][..])[..], dbg.as_str(), null)
+    expect(mut failed, wv.out.as_str().contains("0 did not match"), "editing the copy in place leaves every stored blob matching its digest: {wv.out.as_str().trim()}")
+    const w2 = via(c, strs(["build"][..])[..], dbg.as_str(), null)
+    const back = run(c, dexe.as_str(), [][..], s.as_str(), null, [][..])
+    expect(mut failed, w2.status == "exit status 0" && w2.err.as_str().contains("view       linked") && back.out.as_str().trim() == "debugged {s}", "the next plain build links the stored program again, and it runs")
+
     println("10. a parent's jobserver")
     // Two packages of 11 units each, built as separate units, with a C
     // compiler wrapper that records how many compiles run at once.

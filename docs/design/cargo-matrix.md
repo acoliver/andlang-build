@@ -62,6 +62,7 @@ every command the records run must be cited by a row that names it.
 | `build.rs`, code generation | `andlang generate DIR`, `generate.toml` | partial | cli 12 | Declared tools, inputs and outputs only. `build` does not run generators yet (acoliver/andlang#112) (`generated.md`) |
 | `cargo build` of Rust dependencies | `provider = "cargo"` dependencies | done | cargo | Static libraries through `extern "C"`, host target only (`cargo.md`) |
 | Split debug info (`split-debuginfo`) | `--dsym` on macOS | done | cli 9 | |
+| A program a tool may edit in place | `--writable` | done | cli 9b | Cargo's `target/` holds copies; Andlang's views are links to the store unless asked |
 
 ## Testing and documentation
 
