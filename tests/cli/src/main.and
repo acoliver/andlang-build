@@ -361,6 +361,41 @@ fn main() {
     expect(mut failed, both.status == "exit status 0" && fs.exists("{tpkg}/target/andl/debug/tpkg".as_str()).unwrap() && fs.exists("{tpkg}/target/andl/debug-test/tpkg".as_str()).unwrap(), "the program and its test program have separate views")
     const st = via(c, strs(["cache", "status"][..])[..], package.as_str(), null)
     expect(mut failed, st.status == "exit status 0" && st.out.as_str().contains("{s}/cache") && st.out.as_str().contains("chosen by     ANDLANG_CACHE_DIR\n"), "cache status reports the store ANDLANG_CACHE_DIR names, and that the variable chose it")
+    // Limits by how each is held, and what writes outside them (#20).
+    expect(mut failed, st.out.as_str().contains("  job slots     ") && st.out.as_str().contains("hard, at most this many tools") && st.out.as_str().contains("  byte cap      10737418240 bytes (default): restored by collection, not checked while a build writes") && st.out.as_str().contains("  entry cap     50000 results (default)") && st.out.as_str().contains("in the store, not under the caps:") && st.out.as_str().contains("written by other tools, monitored or not measured:"), "cache status says which limit is hard and which collection restores, and lists the writers outside them")
+    // Strict mode: refused for building, before anything is built.
+    const strict_pkg = "{s}/strictpkg"
+    fs.create_dir_all("{strict_pkg}/src".as_str()).unwrap()
+    write("{strict_pkg}/andlang.toml".as_str(), "[package]\nname = \"strictpkg\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{strict_pkg}/src/main.and".as_str(), "fn main() {{}}\n")
+    var strict_env = List[(String, String)].new()
+    strict_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/strict-store"))
+    const strict_flag = run(c, c.andlang.as_str(), strs(["build", "--strict"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    expect(mut failed, strict_flag.status == "exit status 2" && strict_flag.err.as_str().contains("strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building") && !strict_flag.err.as_str().contains("emit-c") && !fs.exists("{s}/strict-store".as_str()).unwrap(), "build --strict is refused before the store is opened")
+    var strict_on = strict_env.clone()
+    strict_on.push(("ANDLANG_CACHE_STRICT".to_string(), "1".to_string()))
+    const strict_var = run(c, c.andlang.as_str(), strs(["build"][..])[..], strict_pkg.as_str(), null, strict_on[..])
+    const strict_tree = run(c, c.andlang.as_str(), strs(["tree"][..])[..], strict_pkg.as_str(), null, strict_on[..])
+    expect(mut failed, strict_var.status == "exit status 2" && strict_var.err.as_str().contains("is not supported for building") && strict_tree.status == "exit status 0", "ANDLANG_CACHE_STRICT=1 refuses a build, and not `tree`, which writes nothing ({strict_tree.status})")
+    var strict_bad = strict_env.clone()
+    strict_bad.push(("ANDLANG_CACHE_STRICT".to_string(), "yes".to_string()))
+    const strict_yes = run(c, c.andlang.as_str(), strs(["build"][..])[..], strict_pkg.as_str(), null, strict_bad[..])
+    expect(mut failed, strict_yes.status == "exit status 2" && strict_yes.err.as_str().contains("ANDLANG_CACHE_STRICT must be 1 or 0, not `yes`"), "ANDLANG_CACHE_STRICT=yes is an error, not ignored")
+    // The dispatcher takes the `1` for a file and sends this to the
+    // compiler, so the build tool is run directly.
+    const cap_flag = run(c, "{c.prefix}/lib/andlang/andlang-build".as_str(), strs(["build", "--max-bytes", "1"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    expect(mut failed, cap_flag.status == "exit status 2" && cap_flag.err.as_str().contains("apply to cache gc; a build reads ANDLANG_CACHE_MAX_BYTES"), "build --max-bytes is refused rather than ignored")
+    // cache gc --strict fails while a view holds results over the cap, and
+    // succeeds once the checkout is cleaned.
+    const strict_built = run(c, c.andlang.as_str(), strs(["build"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    const gc_held = run(c, c.andlang.as_str(), strs(["cache", "gc", "--strict", "--max-bytes", "1", "--grace-seconds", "0"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    const gc_plain = run(c, c.andlang.as_str(), strs(["cache", "gc", "--max-bytes", "1", "--grace-seconds", "0"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    const _ = run(c, c.andlang.as_str(), strs(["clean"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    const gc_free = run(c, c.andlang.as_str(), strs(["cache", "gc", "--strict", "--max-bytes", "1", "--grace-seconds", "0"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    expect(mut failed, strict_built.status == "exit status 0" && gc_held.status == "exit status 1" && gc_held.err.as_str().contains("strict: the store is ") && gc_plain.status == "exit status 0" && gc_free.status == "exit status 0", "cache gc --strict exits 1 while a view holds results over the cap, plain gc exits 0, and strict gc passes once the checkout is cleaned ({gc_held.status}, {gc_plain.status}, {gc_free.status})")
+    const status_strict = run(c, c.andlang.as_str(), strs(["cache", "status", "--strict"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    const tree_strict = run(c, c.andlang.as_str(), strs(["tree", "--strict"][..])[..], strict_pkg.as_str(), null, strict_env[..])
+    expect(mut failed, status_strict.status == "exit status 2" && status_strict.err.as_str().contains("`--strict` applies to cache gc") && tree_strict.status == "exit status 2" && tree_strict.err.as_str().contains("`--strict` applies to cache gc"), "cache status --strict and tree --strict are usage errors")
     // The user's setting: `dir` in [store] of andlang/config.toml in the
     // configuration directory, relative to that file. An empty
     // ANDLANG_CACHE_DIR counts as unset.

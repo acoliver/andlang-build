@@ -396,7 +396,9 @@ results and succeeds.
 | Grace period | `--grace-seconds` | `ANDLANG_CACHE_GRACE_SECONDS` | 1 hour |
 | Job slots | | `ANDLANG_JOBS` | processors |
 
-Flags override the environment. A malformed value is an error.
+The flags apply to `cache gc` only, and override the environment there. A
+build reads the environment, so `build --max-bytes` is refused rather than
+ignored. A malformed value is an error.
 
 Each cap is collected down to 80% of itself. The entry cap counts results,
 not bytes: many small results each cost an index entry and the files they
@@ -404,6 +406,43 @@ name, which the byte cap does not see. Past it, the least recently used
 results are evicted even if their blobs are linked by a view and free no
 bytes. The defaults for both caps are proposals until measurements of real
 workloads choose them.
+
+## Hard limits, restored limits and outside writers
+
+acoliver/andlang#20 asks to distinguish enforceable hard limits from
+monitored external writers, and to refuse an unsupported strict mode.
+`cache status` prints both after the store's usage.
+
+| Limit | How it is held |
+|---|---|
+| Job slots | Hard: a tool runs only while it holds one of the N slot files |
+| Byte and entry caps | Restored by collection: after a successful build at most every 5 minutes, before a build under the reserve, and by `cache gc`. A build's writes are not checked against them, so a store can be over its caps between collections |
+| Free-space reserve | Checked before a build starts, collecting if free space is under it |
+| Grace period | Not a limit: collection keeps unnamed blobs and staging younger than it, which is one reason a collection can fall short |
+
+Writers the caps do not cover:
+
+- **In the store:** staging, which holds running actions' work
+  directories, pins and a reviewed Cargo build's target directory; and
+  the producer lock files and tool memos, which are never collected.
+- **In each checkout,** removed by `clean`: program and dSYM views, which
+  are copies when the store is on another volume, and generated packages,
+  docs and packages.
+- **Other tools:** Cargo's target directory grows while Cargo runs and is
+  counted as scratch once it exits. Cargo's home is not counted; `ledger`
+  reports what a program's registry crates use there. RUSTUP_HOME, TMPDIR
+  (C compilers' temporary files, `package --for cargo` checks), build
+  scripts, proc macros, generators and `andlang cargo`'s own target
+  directory are not measured.
+
+**Strict mode** is `--strict` or `ANDLANG_CACHE_STRICT=1` (`0` or unset is
+off; anything else is an error). `cache gc --strict` exits 1 if the store
+is still over its limits after collection, naming what holds the space.
+Every command that builds, and `andlang cargo`, refuses strict mode with
+status 2 before it opens the store, because the tool cannot keep a store
+within its caps while a build writes. Commands that write nothing to the
+store (`tree`, `why`, `metadata`, `cache status` and the like) ignore the
+variable; `--strict` on them is a usage error.
 
 ## When live work does not fit
 
