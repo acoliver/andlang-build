@@ -500,6 +500,16 @@ fn ran(c: Ctx, dir: str, program: str, args: [str], vars: [(String, String)]) ->
     Ran { ok: e.success(), out: read(out.as_str()), err: read(err.as_str()), status: "{e}" }
 }
 
+/// `vars` with `name` set to `value`.
+fn with_var(vars: [(String, String)], name: str, value: str) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for v in vars {
+        out.push((v.0.clone(), v.1.clone()))
+    }
+    out.push((name.to_string(), value.to_string()))
+    out
+}
+
 /// The directory holding `p`.
 fn parent_of(p: str) -> String {
     var cut: usize = 0
@@ -1440,12 +1450,15 @@ fn main() {
     const geo_use = "{xd}/geo-consumer"
     fs.create_dir_all("{geo_use}/src".as_str()).unwrap()
     write("{geo_use}/Cargo.toml".as_str(), "[package]\nname = \"geouse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngeo = {{ path = \"{geo_crate}\" }}\n".as_str())
-    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n    println!(\"{{}}\", geo::ANDLANG_LIBRARY_DIGEST);\n}}\n")
+    write("{geo_use}/src/main.rs".as_str(), "fn main() {{\n    println!(\"six {{}}\", geo::six(7));\n    println!(\"{{}}\", geo::ANDLANG_LIBRARY_DIGEST);\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn six_is_what_the_library_says() {{\n        let expected: i32 = std::env::var(\"EXPECT_SIX\").unwrap().parse().unwrap();\n        assert_eq!(geo::six(7), expected);\n    }}\n}}\n")
     const checked = ran(c, geo_use.as_str(), "cargo", ["check", "--offline"][..], cenv[..])
     expect(mut failed, checked.ok, "the downstream Rust program passes cargo check offline")
     const z2 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
     const original = line_of(z2.out.as_str(), 1)
     expect(mut failed, z2.ok && original.len() == 64 && z2.out == "six 42\n{original}\n", "a Rust program calls it and reports the linked archive ({z2.out.as_str().trim()})")
+    // The consumer's own Rust test calls the library through cargo test.
+    const t1 = ran(c, geo_use.as_str(), "cargo", ["test", "-q", "--offline"][..], with_var(cenv[..], "EXPECT_SIX", "42")[..])
+    expect(mut failed, t1.ok && t1.out.as_str().contains("1 passed"), "the consumer's cargo test calls the exported function ({t1.out.as_str().trim()})")
     // Keep the Rust consumer and the exported signature unchanged through
     // both edits. A leftover file can go unnoticed once its import is gone.
     const more = "{dd}/geo/src/more.and"
@@ -1471,6 +1484,10 @@ fn main() {
     const z4 = ran(c, geo_use.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
     const base_digest = line_of(z4.out.as_str(), 1)
     expect(mut failed, z3.ok && z4.ok && base_digest.len() == 64 && base_digest != original && z4.out == "six 52\n{base_digest}\n", "after an edit to the dependency's dependency and making the crate again, the next cargo run shows it ({z4.out.as_str().trim()})")
+    // cargo test sees the edit too: the new answer passes, the old one fails.
+    const t2 = ran(c, geo_use.as_str(), "cargo", ["test", "-q", "--offline"][..], with_var(cenv[..], "EXPECT_SIX", "52")[..])
+    const t3 = ran(c, geo_use.as_str(), "cargo", ["test", "-q", "--offline"][..], with_var(cenv[..], "EXPECT_SIX", "42")[..])
+    expect(mut failed, t2.ok && t2.out.as_str().contains("1 passed") && !t3.ok && t3.out.as_str().contains("left: 52") && t3.out.as_str().contains("right: 42"), "after the edit, the consumer's cargo test runs against the new library: expecting 52 passes, 42 fails")
     // A local Cargo package cannot travel in a published crate, even two
     // packages down.
     fs.create_dir_all("{dd}/helper/rust/glue/src".as_str()).unwrap()

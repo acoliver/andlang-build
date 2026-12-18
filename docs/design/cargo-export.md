@@ -360,6 +360,13 @@ of the crate and brings back the first answer and digest. The consumer
 keeps incremental compilation on throughout, so a stale archive or a stale
 copy of the source would show in the output.
 
+The consumer also has a Rust `#[test]` that calls the library and
+compares it with `EXPECT_SIX`. Its `cargo test` passes with 42 before the
+edit two dependencies down. After the edit and making the crate again,
+it passes with 52 and fails with 42, so `cargo test` links the new
+library too. When the crate is not made again, the test still sees 42
+and the check fails.
+
 Section 15e uses `tests/cargo/export-rust/zsum`, an Andlang library that
 calls zlib's `crc32` through `libz-sys`:
 
