@@ -3,8 +3,8 @@
 acoliver/andlang#19 asks for "a feature matrix mapping Cargo use cases to
 Andlang commands, intentional differences and tested status", and
 acoliver/andlang#24 for "a Cargo-equivalence table with explicit
-differences and missing features". This is both, as of andlang-build main
-after #68. `andlang` is the installed dispatcher
+differences and missing features". This is both, kept current with
+andlang-build main. `andlang` is the installed dispatcher
 (`dispatcher.md`), which sends each command to the compiler or to
 andlang-build.
 
@@ -51,8 +51,8 @@ every command the records run must be cited by a row that names it.
 | `--bin`, `--example`, `examples/` | `andlang build --example NAME`, `andlang build --examples`, `andlang run --example NAME` | partial | cli 21, 21b; conformance | `examples/NAME.and` or `examples/NAME/main.and` with its modules, built as programs of their own that import the library (`targets.md`). One `src/main.and` per package, so no `--bin` |
 | `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
 | `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
-| `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5 | The lock records the package graph, without digests. Source edits do not change it |
-| `--offline` | not needed | by design | | Path dependencies need no network. Cargo providers run with Cargo's own `--locked` (`cargo.md`) |
+| `--locked`, `--frozen` | the same, on `andlang.lock` | done | cli 5; cargo 11i | The lock records the package graph, without digests. Source edits do not change it. `--frozen` is `--locked` and `--offline`, as in Cargo |
+| `--offline` | `--offline`, or `CARGO_NET_OFFLINE` | done | cargo 11i | Path dependencies need no network. Cargo providers named from crates.io are resolved and built with Cargo's own `--offline` from what Cargo's home holds |
 | `--timings` | `--timings`, and `target/andl/*/build.json` | done | cli 7 | Per action: wait, run, CPU, peak memory, outcome |
 | Why something rebuilt | `andlang explain [--release] [--tests] [--against V]` | done | cli 2; variants | Names the input that changed for each rebuilt action |
 | `--message-format=json` | `--error-format=json` | done | cli 11 | The compiler's JSON diagnostics, one object per line, passed through unchanged; the tool's own progress stays text, as Cargo's does. `--error-format=short` is the default. The compiler has not ported `human`, which is refused |

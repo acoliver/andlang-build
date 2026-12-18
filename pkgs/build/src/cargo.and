@@ -93,8 +93,8 @@ pub const CRATES: str = "crates"
 /// a registry, and where temporary files go. None of these change what a
 /// locked build produces, except the toolchain, which is in the key.
 @cfg(not(target_os = "windows"))
-const PASSED: [str; 14] = [
-    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR",
+const PASSED: [str; 15] = [
+    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR", "CARGO_NET_OFFLINE",
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR",
 ]
@@ -103,8 +103,8 @@ const PASSED: [str; 14] = [
 /// for temporary files. Variable names are not case-sensitive there, so
 /// one spelling of each proxy variable is enough.
 @cfg(target_os = "windows")
-const PASSED: [str; 18] = [
-    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR",
+const PASSED: [str; 19] = [
+    "PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "TMPDIR", "CARGO_NET_OFFLINE",
     "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
     "SystemRoot", "SystemDrive", "windir", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP",
 ]
@@ -1169,7 +1169,7 @@ fn validate_inputs(dir: str, label: str, features: [String], release: bool, inpu
 /// The provider's static library: from the store, or by running Cargo.
 /// `jobs` bounds Cargo's `-j`, and that many job slots are held while it
 /// runs, as many as are free.
-pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str, origin: Instant) -> Result[Provided, Failure] {
+pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str, origin: Instant, offline: bool) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
@@ -1247,7 +1247,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     root_args.push("--remap-path-prefix={pr.dir}=.")
     const plan = Plan {
         dir: pr.dir.clone(), label: pr.alias.clone(), who: "the Cargo package {pr.dir} (`{pr.alias}`)", features: pr.features.clone(),
-        rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs), settings,
+        rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs), settings, offline,
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),
@@ -1280,6 +1280,8 @@ struct Plan {
     read_root: String
     /// Hashed again after Cargo exits; a difference fails the build.
     recheck: Inputs?
+    /// `--offline`: Cargo uses only what its home already holds.
+    offline: bool
     settings: Settings
 }
 
@@ -1326,6 +1328,9 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         .env("CARGO_INCREMENTAL", "0")
         .arg("rustc").arg("--lib").arg("--locked").arg("--crate-type").arg("staticlib")
         .arg("--message-format=json").arg("--target-dir").arg(target.as_str())
+    if plan.offline {
+        cmd = cmd.arg("--offline")
+    }
     match jobs {
         .Own(n) => { cmd = cmd.arg("-j").arg("{n}".as_str()) },
         // Cargo takes its jobs from an inherited jobserver and ignores -j.
@@ -1710,7 +1715,7 @@ fn registry_pins(entries: [String]) -> List[String] {
 /// before rustc can remap them. Exclude the copies from workspace
 /// membership so their dev dependencies do not enter the generated lock.
 /// Return the sorted registry entries of the resolved Cargo.lock.
-fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], label: str) -> Result[List[String], String] {
+fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], label: str, offline: bool) -> Result[List[String], String] {
     var excluded = List[String].new()
     var deps = String.new()
     var lib = String.new()
@@ -1777,10 +1782,14 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         }
     }
     // Resolve from the union: Cargo keeps every pinned crate it can. Not
-    // offline, because it reads the manifest of every crate in the graph,
-    // and on a new machine those are not downloaded yet; `cargo rustc`
-    // below would download them anyway.
-    const said = capture(mut st, src, "cargo", ["metadata", "--format-version", "1"][..])
+    // offline unless asked, because it reads the manifest of every crate in
+    // the graph, and on a new machine those are not downloaded yet; `cargo
+    // rustc` below would download them anyway.
+    const said = if offline {
+        capture(mut st, src, "cargo", ["metadata", "--format-version", "1", "--offline"][..])
+    } else {
+        capture(mut st, src, "cargo", ["metadata", "--format-version", "1"][..])
+    }
     const resolved = match fs.read_to_string("{src}/Cargo.lock".as_str()) {
         Ok(t) => t,
         Err(e) => return Err("cannot read the generated Cargo.lock: {e}"),
@@ -1845,7 +1854,7 @@ fn program_lock_text(entries: [String]) -> String {
 
 /// Several Cargo packages, built together as one static library: from the
 /// store, or by running Cargo. As `provide` for one.
-pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Jobs, pins: str, origin: Instant, program_lock: str, locked: bool) -> Result[Provided, Failure] {
+pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Jobs, pins: str, origin: Instant, program_lock: str, locked: bool, offline: bool) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
     if env.get("ANDLANG_CARGO_REVIEW").unwrap_or(String.new()).as_str() == "show" {
         return Err(usage("Cargo review requires a single local provider".to_string()))
@@ -1886,7 +1895,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         }
     }
     if members.len() == 1 && registry.is_empty() {
-        return provide(mut st, members[0].pr, release, jobs, pins, origin)
+        return provide(mut st, members[0].pr, release, jobs, pins, origin, offline)
     }
     // In the order of their digests, so the key and the generated package
     // do not depend on where the packages are.
@@ -2000,7 +2009,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(()) => {},
         Err(e) => return Err(fail("create {src}: {e}")),
     }
-    const resolved = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], label.as_str()) {
+    const resolved = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], label.as_str(), offline) {
         Ok(d) => d,
         Err(e) => return Err(usage(take e)),
     }
@@ -2046,7 +2055,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     const work = work_dir(mut st)?
     const plan = Plan {
         dir: src.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
-        rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None, settings,
+        rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None, settings, offline,
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),
