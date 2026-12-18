@@ -1714,6 +1714,56 @@ fn main() {
     const u2 = ran(c, guse.as_str(), "cargo", ["run", "-q", "--offline"][..], cenv[..])
     expect(mut failed, u2.ok && u2.out == "tag 7 w 3 area 9 total 10 apply 42 peek 12 shift 42 0.5\n" && !u2.err.as_str().contains("warning"), "a Rust program builds structs and a tuple struct, passes them both ways, and passes a Rust function for Andlang to call ({u2.out.as_str().trim()})")
 
+    println("15h. A Rust provider that carries one of the program's Andlang packages")
+    // ell is exported as a crate, and the Rust package rr depends on that
+    // crate. The provider's Cargo runs the crate's build script, which finds
+    // the toolchain on PATH: Cargo's environment keeps PATH and not the
+    // compiler's variables, so a wrapper sets them.
+    const hd = "{work}/carried"
+    const ell = "{hd}/ell"
+    const rr = "{hd}/rr"
+    const capp = "{hd}/app"
+    fs.create_dir_all("{ell}/src".as_str()).unwrap()
+    fs.create_dir_all("{rr}/src".as_str()).unwrap()
+    fs.create_dir_all("{capp}/src".as_str()).unwrap()
+    fs.create_dir_all("{hd}/bin".as_str()).unwrap()
+    const ell_plain = "[package]\nname = \"ell\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+    const ell_seven = "/// Seven.\n@export(\"ell_seven\")\npub extern \"C\" fn seven() -> i32 {{\n    7\n}}\n"
+    write("{ell}/andlang.toml".as_str(), ell_plain)
+    write("{ell}/src/lib.and".as_str(), ell_seven)
+    const hx = ran(c, hd.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", "--no-license", ell.as_str()][..], tool_env[..])
+    const ell_crate = "{ell}/target/andl/package/cargo/ell-0.1.0"
+    write("{rr}/Cargo.toml".as_str(), "[package]\nname = \"rr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nell = {{ path = \"{ell_crate}\" }}\n".as_str())
+    write("{rr}/src/lib.rs".as_str(), "/// Eight, from ell's seven.\n#[no_mangle]\npub extern \"C\" fn rr_eight() -> i32 {{\n    ell::seven() + 1\n}}\n")
+    const hl = ran(c, rr.as_str(), "cargo", ["generate-lockfile", "--offline"][..], [][..])
+    const compiler = env.get("ANDLANG_COMPILER").unwrap()
+    const std_dir = env.get("ANDLANG_STD_DIR").unwrap()
+    const runtime_dir = env.get("ANDLANG_RUNTIME_DIR").unwrap()
+    const wrapper = "{hd}/bin/andlang"
+    write(wrapper.as_str(), "#!/bin/sh\nANDLANG_COMPILER='{compiler}' ANDLANG_STD_DIR='{std_dir}' ANDLANG_RUNTIME_DIR='{runtime_dir}' ANDLANG_CACHE_DIR='{store}' exec '{c.tool}' \"$@\"\n".as_str())
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    const with_andlang = "{hd}/bin:{c.path}"
+    expect(mut failed, hx.ok && hl.ok, "the crate is made from ell, and rr, which depends on it, is locked ({hx.err}{hl.err})")
+    // Not a cycle: the program uses ell and rr, and rr carries ell again.
+    write("{capp}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nell = {{ path = \"../ell\" }}\nrr = {{ provider = \"cargo\", path = \"../rr\" }}\n")
+    write("{capp}/src/main.and".as_str(), "import ell.{{seven}}\n\nextern \"C\" {{\n    fn rr_eight() -> i32\n}}\n\nfn main() {{\n    const e = unsafe {{ rr_eight() }}\n    println(\"{{seven()}} {{e}}\")\n}}\n")
+    const h1 = build_env(c, capp.as_str(), store.as_str(), "PATH", with_andlang.as_str())
+    expect(mut failed, h1.status == 2 && h1.stderr.as_str().contains("the Rust library of `rr` carries the Andlang package `ell` (") && h1.stderr.as_str().contains("through the crate ell 0.1.0, which `package --for cargo` made from it and which links andlang_ell. The program holds `ell` twice.") && !h1.stderr.as_str().contains("link       "), "a program that uses ell and a Rust package carrying ell's crate is refused before linking, naming both ({h1.status}): {h1.stderr}")
+    // A cycle: ell itself declares rr, which carries ell.
+    write("{capp}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nell = {{ path = \"../ell\" }}\n")
+    write("{capp}/src/main.and".as_str(), "import ell.{{seven, eight}}\n\nfn main() {{\n    println(\"{{seven()}} {{eight()}}\")\n}}\n")
+    write("{ell}/andlang.toml".as_str(), "{ell_plain}\n[dependencies]\nrr = {{ provider = \"cargo\", path = \"../rr\" }}\n".as_str())
+    write("{ell}/src/lib.and".as_str(), "extern \"C\" {{\n    fn rr_eight() -> i32\n}}\n\n{ell_seven}\npub fn eight() -> i32 {{\n    unsafe {{ rr_eight() }}\n}}\n".as_str())
+    const h2 = build_env(c, capp.as_str(), store.as_str(), "PATH", with_andlang.as_str())
+    expect(mut failed, h2.status == 2 && h2.stderr.as_str().contains("This is a dependency cycle: `ell` uses the Rust library, which uses `ell`.") && h2.stderr.as_str().contains("Remove the crate from the Rust package's dependencies"), "when ell declares rr and rr carries ell's crate, the build names the cycle ({h2.status})")
+    // What the message says to do: rr declares ell's export itself, and the
+    // program's own ell defines it.
+    write("{rr}/Cargo.toml".as_str(), "[package]\nname = \"rr\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{rr}/src/lib.rs".as_str(), "extern \"C\" {{\n    fn ell_seven() -> i32;\n}}\n\n/// Eight, from ell's seven.\n#[no_mangle]\npub extern \"C\" fn rr_eight() -> i32 {{\n    unsafe {{ ell_seven() + 1 }}\n}}\n")
+    const hl2 = ran(c, rr.as_str(), "cargo", ["generate-lockfile", "--offline"][..], [][..])
+    const h3 = build_env(c, capp.as_str(), store.as_str(), "PATH", with_andlang.as_str())
+    expect(mut failed, hl2.ok && h3.status == 0 && run(c, capp.as_str()) == "7 8", "with the crate removed and ell_seven declared in Rust, the program builds and runs ({h3.status}): {h3.stderr}")
+
     println("15b. The crate through Git, an isolated test registry, and the docs")
     const ex2 = "{xd}/calc2"
     copy_tree("{args[2]}/../export-fixture".as_str(), ex2.as_str())
