@@ -1293,6 +1293,23 @@ fn main() {
     }
     remove_file("{warm_home}/registry".as_str()).unwrap()
 
+    println("11j. Errors, panics and ownership across the boundary")
+    // The fixture with a Rust interface that returns error codes, catches
+    // its own panics, and hands out a buffer the program must give back.
+    const bnd = "{work}/boundary/app"
+    fs.create_dir_all("{work}/boundary".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), bnd.as_str())
+    write("{bnd}/rust/glue/src/lib.rs".as_str(), read("{args[2]}/boundary/lib.rs".as_str()).as_str())
+    write("{bnd}/src/main.and".as_str(), read("{args[2]}/boundary/main.and".as_str()).as_str())
+    const bb = build(c, bnd.as_str(), store.as_str())
+    const br = ran(c, bnd.as_str(), "{bnd}/target/andl/debug/app".as_str(), [][..], [][..])
+    const want = "42: 42\n-7: -7\nx1: error 1\n99999999999999999999: error 2\npanic: error 3\nBOUNDARY: 1 held, 0 after freeing\n"
+    expect(mut failed, bb.status == 0 && br.ok && br.out.as_str() == want, "Rust's errors arrive as codes, a panic is caught before it reaches Andlang, and the buffer Rust allocated is given back")
+    if br.out.as_str() != want {
+        println("    got {br.status}: {br.out}{br.err}")
+    }
+    expect(mut failed, br.err.as_str().contains("glue_parse was asked to panic"), "the caught panic still reports its message on stderr")
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()
