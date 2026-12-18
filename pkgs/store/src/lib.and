@@ -5,7 +5,7 @@
 
 import std.fs
 import std.process
-import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, touch}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, write_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
 import sha256.{Sha256, hex}
@@ -401,9 +401,14 @@ impl Store {
     }
 
     /// Blocks until this process is the only user of scratch area `name`.
+    /// Its process id is then written beside the lock, so that a
+    /// collection that finds the area in use can say which process holds it.
     pub fn lock_area(self, name: str) -> Result[AreaLock, Error] {
         var f = File.append("{self.dir}/scratch/{name}.lock".as_str())?
         f.lock_exclusive()?
+        const holder = "{self.dir}/scratch/{name}.holder"
+        // Only the lock's holder writes this, so the temporary name is free.
+        write_atomic_str(holder.as_str(), "{holder}.{process.id()}".as_str(), "{process.id()}")?
         Ok(AreaLock { file: f })
     }
 

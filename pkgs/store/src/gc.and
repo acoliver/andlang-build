@@ -247,6 +247,48 @@ pub fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
     Ok(out)
 }
 
+/// Who holds scratch area `name`: the process `lock_area` recorded, if it
+/// is still running. The record is written just after the lock is taken,
+/// so in that moment, or if the record is unreadable, the tool is unnamed.
+fn area_holder(s: Store, name: str) -> String {
+    match fs.read_to_string("{s.dir}/scratch/{name}.holder".as_str()) {
+        Ok(text) => {
+            const pid = owner_of(text.as_str().trim())
+            if pid > 0 && is_alive(pid) { "process {pid}" } else { "its tool".to_string() }
+        },
+        Err(_) => "its tool".to_string(),
+    }
+}
+
+/// The blobs running builds have pinned, each with the build's process:
+/// every `<pid>-...pins` directory in staging whose process is alive.
+fn live_pins(staging: [(String, u64, i64)]) -> Result[List[(String, i32)], Error] {
+    var out = List[(String, i32)].new()
+    for t in staging {
+        if !t.0.as_str().ends_with(".pins") {
+            continue
+        }
+        const pid = owner_of(t.0.as_str())
+        if !is_alive(pid) {
+            continue
+        }
+        for name in listing(t.0.as_str())? {
+            out.push((name.clone(), pid))
+        }
+    }
+    Ok(out)
+}
+
+/// The process that has pinned blob `digest`, if any.
+fn pinner(pins: [(String, i32)], digest: str) -> i32? {
+    for p in pins {
+        if p.0.as_str() == digest {
+            return Some(p.1)
+        }
+    }
+    None
+}
+
 /// `Ok(None)` for a file that no longer exists.
 fn present(take r: Result[Metadata, Error]) -> Result[Metadata?, Error] {
     match take r {
@@ -390,7 +432,7 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         }
         var lock = File.append("{s.dir}/scratch/{a.0}.lock".as_str())?
         if !lock.try_lock_exclusive()? {
-            holders.push(Holder { bytes: a.1, what: "scratch area {a.0}, in use by its tool" })
+            holders.push(Holder { bytes: a.1, what: "scratch area {a.0}, in use by {area_holder(s, a.0.as_str())}" })
             continue
         }
         report.removed_scratch_bytes += a.1
@@ -433,22 +475,57 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         k += 1
     }
     // What the eviction could not reach: results whose every blob is
-    // linked outside the store, by a view or a running build's pins.
+    // linked outside the store, by a running build's pins or by a view. A
+    // blob a running build has pinned is that build's until it ends, even
+    // if a view links it too.
     if report.freed_bytes < need {
-        var linked: u64 = 0
-        var n = 0
+        const pins = live_pins(staging[..])?
+        var pinned_bytes: u64 = 0
+        var pinned_n = 0
+        var pids = List[i32].new()
+        var viewed_bytes: u64 = 0
+        var viewed_n = 0
         for r in results {
             if !frees_space(r, blobs[..]) {
+                var by_pin = false
+                var by_view = false
                 for d in r.digests {
                     if find(blobs[..], d.as_str()) is Some(i) {
-                        linked += blobs[i].bytes
+                        match pinner(pins[..], d.as_str()) {
+                            Some(pid) => {
+                                pinned_bytes += blobs[i].bytes
+                                by_pin = true
+                                if !pids[..].contains(pid) {
+                                    pids.push(pid)
+                                }
+                            },
+                            None => {
+                                viewed_bytes += blobs[i].bytes
+                                by_view = true
+                            },
+                        }
                     }
                 }
-                n += 1
+                if by_pin {
+                    pinned_n += 1
+                }
+                if by_view {
+                    viewed_n += 1
+                }
             }
         }
-        if linked > 0 {
-            holders.push(Holder { bytes: linked, what: "{n} results whose blobs are linked outside the store, by checkouts' views or running builds" })
+        if pinned_bytes > 0 {
+            pids.sort()
+            var named = List[String].new()
+            for p in pids {
+                named.push("{p}")
+            }
+            const word = if pids.len() == 1 { "process" } else { "processes" }
+            const list = named.join(", ")
+            holders.push(Holder { bytes: pinned_bytes, what: "{pinned_n} results whose blobs running builds have pinned until they finish: {word} {list}" })
+        }
+        if viewed_bytes > 0 {
+            holders.push(Holder { bytes: viewed_bytes, what: "{viewed_n} results whose blobs are linked by checkouts' views; cleaning those checkouts frees them" })
         }
     }
     // Blobs no result names: left by a producer that died before

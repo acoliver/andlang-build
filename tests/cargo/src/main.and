@@ -1014,7 +1014,9 @@ fn main() {
     // store, so Cargo can reuse what it compiled from it.
     var copies_before = List[String].new()
     for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
-        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+        // Areas are `cargo-<hex>`; the files beside them (`.lock`,
+        // `.holder`) are not.
+        if area.as_str().starts_with("cargo-") && !area.as_str().contains(".") {
             for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
                 if d.len() == 16 {
                     copies_before.push(d.clone())
@@ -1026,7 +1028,9 @@ fn main() {
     const t3 = build(c, two_b.as_str(), store.as_str())
     var copies_after = List[String].new()
     for area in read_dir("{store}/v1/scratch".as_str()).unwrap() {
-        if area.as_str().starts_with("cargo-") && !area.as_str().ends_with(".lock") {
+        // Areas are `cargo-<hex>`; the files beside them (`.lock`,
+        // `.holder`) are not.
+        if area.as_str().starts_with("cargo-") && !area.as_str().contains(".") {
             for d in read_dir("{store}/v1/scratch/{area}/src".as_str()).unwrap() {
                 if d.len() == 16 {
                     copies_after.push(d.clone())
