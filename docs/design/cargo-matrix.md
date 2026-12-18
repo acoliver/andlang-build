@@ -69,7 +69,7 @@ every command the records run must be cited by a row that names it.
 |---|---|---|---|---|
 | `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4; conformance | `@test` functions in the entry module. A filter that matches nothing is an error |
 | Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
-| Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `ignore` and hidden lines; failures at their line and column (`doctests.md`). No `compile_fail` |
+| Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `compile_fail` with required error codes, `ignore` and hidden lines; failures at their line and column (`doctests.md`) |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15; conformance | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
 | `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23; conformance | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |
@@ -112,8 +112,7 @@ every command the records run must be cited by a row that names it.
 The rows above that are not done, by what they wait on:
 
 - **On the compiler:** `[dev-dependencies]`, message
-  formats other than `--error-format=short`, `compile_fail` doc tests,
-  semantic lint rules, a benchmark attribute, more than one program per
+  formats other than `--error-format=short`, semantic lint rules, a benchmark attribute, more than one program per
   package (`--bin`), `@repr(C)` enums for the Cargo export (E0200), and
   running generators from `build` (acoliver/andlang#112).
 - **On both:** workspace inheritance, in v0.3 with D022, and custom

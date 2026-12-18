@@ -28,8 +28,9 @@ pub fn twice(x: i32) -> i32 {
   are read. A block is a test unless its info string names another
   language, such as `text`, `toml` or `sh`.
 - **Recognized words** in the info string, separated by commas or spaces,
-  are `andlang`, `no_run`, `should_panic` and `ignore`. Any other word
-  means the block is not Andlang, and it is not a test.
+  are `andlang`, `no_run`, `should_panic`, `compile_fail`, `ignore` and
+  error codes such as `E0401`. Any other word means the block is not
+  Andlang, and it is not a test.
 - **Comments, not text.** A doc comment is a line comment starting with
   `///` or `//!`. The file is scanned with the string literals the
   compiler's parser reports (`andlang parse`), and with `/* */` comments
@@ -41,7 +42,18 @@ pub fn twice(x: i32) -> i32 {
 | none, or `andlang` | builds and runs it; it must exit 0 |
 | `no_run` | builds it only |
 | `should_panic` | builds and runs it; it must panic (exit status 101) |
+| `compile_fail,E0401` | builds it; the build must fail and report every error code named |
 | `ignore` | reports it as ignored |
+
+A `compile_fail` block must name at least one error code, because a
+block that fails for any reason, a typo included, would otherwise pass.
+Rust accepts `compile_fail` alone and checks codes only on nightly; here
+the code is required. Naming a code without `compile_fail` is also an
+error. Both errors give the file and the line of the fence, and stop the
+run before any test is built. When the block passes, the expected error
+is not printed. When it fails, the report shows the build's error at its
+line and column in the source and says which codes were expected and
+which were reported, or that the block built.
 
 ## The program
 
@@ -90,7 +102,12 @@ blocks inside a multi-line string and a block comment:
   fails;
 - a block that does not compile, one that panics and a `should_panic`
   block that returns each fail, at their line and column in `src/lib.and`;
-- a block with no closing fence is an error naming its line.
+- a block with no closing fence is an error naming its line;
+- a `compile_fail,E0401` block passes without printing its error; with
+  another code it fails, showing the error at `src/lib.and:58:21` and both
+  codes; changed so that it builds, it fails saying so;
+- `compile_fail` with no code, and a code without `compile_fail`, are
+  errors naming the fence's line.
 
 Three negative controls each fail their checks: string literals not
 skipped (four checks), block comments not followed (four), and columns not
@@ -103,6 +120,6 @@ shifted past the comment marker (one).
 - **One program per block.** Rust 2024 joins doc tests into one program to
   build them faster. Here each block is a build of its own, and the store
   makes a repeat run cheap.
-- **No `compile_fail`.** Checking that a block fails for the right reason
-  needs the expected error, which there is no syntax for yet.
+- **`compile_fail` checks error codes, not messages or places.** A block
+  that fails with the right code at another line still passes.
 - **Executable packages** have no doc tests, as in Rust.

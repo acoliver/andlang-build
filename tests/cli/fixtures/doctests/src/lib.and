@@ -50,3 +50,13 @@ pub fn half(x: i32) -> i32 {
 /* /// ```
    /// nor this
    /// ``` */
+
+/// A third of `x`, for integers only.
+///
+/// ```compile_fail,E0401
+/// import calc.{third}
+/// const n: bool = third(9)
+/// ```
+pub fn third(x: i32) -> i32 {
+    x / 3
+}

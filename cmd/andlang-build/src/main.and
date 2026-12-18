@@ -53,7 +53,7 @@ import build.view.{materialize}
 import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
-import build.doctests.{DocTest, doc_tests_in, program_of, at_source}
+import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
 import build.workspace.{Workspace, discover, select, metadata_json, names, package_name}
 import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
@@ -142,6 +142,9 @@ struct Options {
     /// program line the file line and the characters removed before it.
     doc_file: String
     doc_map: List[(usize, usize)]
+    /// For a `compile_fail` doc test: where a failed build writes its
+    /// message, rather than printing it, so the runner can check it.
+    doc_failure: String
     /// `bench --bench NAME`: that benchmark only.
     bench_name: String?
     /// `bench --runs N`: timed runs of each benchmark.
@@ -166,7 +169,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, dsym: o.dsym, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
-        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: o.runs,
+        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: o.runs,
     }
 }
 
@@ -177,7 +180,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
-        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), bench_name: None, runs: None,
+        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: None,
     }
     var have_package = false
     var k: usize = 1
@@ -931,6 +934,12 @@ fn build(o: Options) -> Result[String, i32] {
             if !o.doc_file.is_empty() {
                 message = at_source(message.as_str(), o.doc_file.as_str(), o.doc_map[..])
             }
+            if !o.doc_failure.is_empty() {
+                match fs.write_file(o.doc_failure.as_str(), message.as_str()) {
+                    Ok(()) => return Err(f.status),
+                    Err(e) => eprintln("andlang-build: cannot write {o.doc_failure}: {e}"),
+                }
+            }
             return Err(failed(Failure { message, status: f.status }))
         },
     }
@@ -1260,7 +1269,7 @@ fn doc_tests_of(ws: Workspace, selected: [usize]) -> Result[List[(usize, DocTest
             match doc_tests_in(source.as_str(), out_text.as_str(), f.as_str()) {
                 Ok(list) => {
                     for t in list {
-                        out.push((k, DocTest { name: t.name.clone(), mode: t.mode.clone(), lines: t.lines.clone(), from: t.from.clone() }))
+                        out.push((k, DocTest { name: t.name.clone(), mode: t.mode.clone(), codes: t.codes.clone(), lines: t.lines.clone(), from: t.from.clone() }))
                     }
                 },
                 Err(m) => {
@@ -1320,6 +1329,47 @@ fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, 
         po.command = "build".to_string()
         po.doc_file = file.clone()
         po.doc_map = map.clone()
+        if t.mode.as_str() == "compile_fail" {
+            po.doc_failure = "{made}/compile-fail.txt"
+            const _ = remove_file(po.doc_failure.as_str())
+            const expected = t.codes.join(", ")
+            match build(po) {
+                Ok(_) => {
+                    println("test {t.name} ... FAILED")
+                    failures.push((t.name.clone(), "note: the block was expected not to compile, with {expected}, but it built\n"))
+                },
+                Err(_) => {
+                    const said = fs.read_to_string(po.doc_failure.as_str()).unwrap_or(String.new())
+                    const got = error_codes(said.as_str())
+                    var missing = List[String].new()
+                    for want in t.codes {
+                        var found = false
+                        for g in got {
+                            if g == want {
+                                found = true
+                            }
+                        }
+                        if !found {
+                            missing.push(want.clone())
+                        }
+                    }
+                    if missing.is_empty() {
+                        println("test {t.name} ... ok")
+                        passed += 1
+                    } else {
+                        println("test {t.name} ... FAILED")
+                        const reported = if got.is_empty() { "no error code".to_string() } else { got.join(", ") }
+                        var why = said.clone()
+                        if !why.as_str().ends_with("\n") {
+                            why.push_str("\n")
+                        }
+                        why.push_str("note: the block was expected to fail with {expected}, and the build reported {reported}\n")
+                        failures.push((t.name.clone(), why))
+                    }
+                },
+            }
+            continue
+        }
         const exe = match build(po) {
             Ok(e) => e,
             Err(_) => {
