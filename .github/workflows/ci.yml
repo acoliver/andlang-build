@@ -30,6 +30,7 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/variants.sh
       - run: env PATH=/usr/bin:/bin scripts/incremental.sh
       - run: env PATH=/usr/bin:/bin scripts/graphs.sh
+      - run: env PATH=/usr/bin:/bin scripts/generated.sh
       - run: env PATH=/usr/bin:/bin scripts/scenarios.sh 2
       - run: env PATH=/usr/bin:/bin scripts/faults.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
@@ -96,6 +97,7 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/variants.sh
       - run: env PATH=/usr/bin:/bin scripts/incremental.sh
       - run: env PATH=/usr/bin:/bin scripts/graphs.sh
+      - run: env PATH=/usr/bin:/bin scripts/generated.sh
       - run: env PATH=/usr/bin:/bin scripts/scenarios.sh 2
       - run: env PATH=/usr/bin:/bin scripts/faults.sh
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
