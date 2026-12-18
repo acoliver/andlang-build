@@ -508,6 +508,43 @@ The archive size matters for the store's limit. Each distinct version of the
 Rust source stores a new 19 MB library, against about 0.5 MB for a distinct
 Andlang change. The default 10 GiB cap holds roughly 500 of them.
 
+### Incremental compilation and sccache
+
+Cargo runs with `CARGO_INCREMENTAL=0`. Measured on 2026-12-18 (macOS
+arm64, load 32 to 45) with a generated local crate of 12 modules of 60
+functions using `memchr` 2. It was built as the cargo action builds it,
+with `cargo rustc --lib --locked --crate-type staticlib -j 2` in debug
+and the package directory remapped to `.`:
+
+| | `CARGO_INCREMENTAL=0` | `CARGO_INCREMENTAL=1` |
+|---|---|---|
+| Cold build, two runs each | 2.0 s, 2.0 s | 2.3 s, 2.2 s |
+| An edit to one function's body, median of 3 | 1.84 s | 0.29 s |
+| Target directory after the edits | 159 MB | 227 MB, of which 109 MB is `incremental/` |
+| Archive bytes: cold, after three edits and their revert, and a clean build in a second target directory | all three identical | all three different |
+
+Incremental compilation saves about 1.5 s for each Rust edit of a crate
+this size. But it gives a different archive for the same source,
+depending on what was built before and in which target directory, and
+two clean builds of one source differ too. The store holds one result
+for each key and shares it between checkouts, on the premise that the
+same inputs give the same bytes, which a reproducibility check can
+test. So the setting stays.
+
+sccache (0.20.1, `RUSTC_WRAPPER`) gave the same archive bytes as a build
+without it. Into a new target directory with its cache warm, the build
+took 0.4 s against 2.0 s without it, with a 9 MB cache. Its gain is
+where Cargo cannot reuse its own work:
+- after collection has removed the Cargo scratch area;
+- for a second set of `CC_KEYED` values, which gets a target directory of
+  its own.
+
+Within one scratch area Cargo already reuses every registry crate. Cargo
+runs with a cleared environment, so a `RUSTC_WRAPPER` in the caller's
+shell does not reach it. Passing one through would put a program the
+key does not identify between Cargo and rustc. It is not passed until
+there is a way to name the wrapper in the key.
+
 ## On Windows
 
 A `provider = "cargo"` dependency builds on Windows x64 with Rust's GNU
