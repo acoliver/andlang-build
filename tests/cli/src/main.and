@@ -1816,6 +1816,35 @@ fn main() {
     write(dlib.as_str(), good_lib.as_str())
     expect(mut failed, d9.status == "exit status 2" && d9.err.as_str().contains("src/lib.and:56: `compile_fail` needs the error code the block must produce") && d10.status == "exit status 2" && d10.err.as_str().contains("src/lib.and:56: an error code such as `E0401` is only meaningful with `compile_fail`"), "compile_fail without an error code, and an error code without compile_fail, are errors naming the line")
 
+    println("22b. doc")
+    // The same library: its public items, their doc comments and code
+    // blocks, rendered as one HTML page.
+    const page_path = "{dl}/target/andl/doc/calc/index.html"
+    const g1 = run(c, c.andlang.as_str(), strs(["doc"][..])[..], dl.as_str(), null, denv[..])
+    const page1 = fs.read_to_string(page_path.as_str()).unwrap_or(String.new())
+    expect(mut failed, g1.status == "exit status 0" && g1.err.as_str().contains("doc        calc: 3 items in {page_path}".as_str()) && page1.as_str().contains("<title>calc 0.1.0</title>") && page1.as_str().contains("<p>Arithmetic.</p>") && page1.as_str().contains("<pre class=\"signature\"><code>pub fn twice(x: i32) -&gt; i32</code></pre>\n<p>Doubles <code>x</code>.</p>") && page1.as_str().contains("<li><a href=\"#fn.third\">third</a></li>"), "doc writes a page with the crate docs, each public function's signature as written and its doc comment")
+    expect(mut failed, page1.as_str().contains("<pre class=\"andlang\"><code>import calc.{{twice}}\nassert_eq(twice(setup), 4)\n</code></pre>") && !page1.as_str().contains("const setup") && page1.as_str().contains("<pre><code>not code\n</code></pre>") && !page1.as_str().contains("does not compile") && !page1.as_str().contains("nor this") && !page1.as_str().contains("decoy"), "code blocks leave out hidden lines; a text block stays; blocks in a string, a block comment and a function body are not documentation")
+    const g2 = run(c, c.andlang.as_str(), strs(["doc"][..])[..], dl.as_str(), null, denv[..])
+    const page2 = fs.read_to_string(page_path.as_str()).unwrap_or(String.new())
+    expect(mut failed, g2.status == "exit status 0" && page2 == page1 && !page1.as_str().contains(s.as_str()) && !page1.as_str().contains(dl.as_str()), "the page is the same bytes again, and names no path on this machine")
+    // Text is escaped, and only web, relative and in-page links are made.
+    write(dlib.as_str(), swap(good_lib.as_str(), "/// Doubles `x`.", "/// Doubles <script>x</script>, see [docs](https://example.com) and [no](javascript:alert(1)).").as_str())
+    const g3 = run(c, c.andlang.as_str(), strs(["doc"][..])[..], dl.as_str(), null, denv[..])
+    const page3 = fs.read_to_string(page_path.as_str()).unwrap_or(String.new())
+    write(dlib.as_str(), good_lib.as_str())
+    expect(mut failed, g3.status == "exit status 0" && page3.as_str().contains("Doubles &lt;script&gt;x&lt;/script&gt;, see <a href=\"https://example.com\">docs</a> and [no](javascript:alert(1)).") && !page3.as_str().contains("<script>") && !page3.as_str().contains("href=\"javascript"), "HTML in a doc comment is escaped, a web link is made and a javascript: link is left as text")
+    // Structs, enums, methods and modules, with private items left out.
+    write("{dl}/src/shapes.and".as_str(), "//! Shapes.\n\n/// A point.\npub struct Point {{\n    /// Across.\n    pub x: i32\n    y: i32\n}}\n\n/// Ways to fail.\npub enum Fault {{\n    /// Not found.\n    Missing,\n    Bad(String),\n}}\n\nimpl Point {{\n    /// The origin.\n    pub fn origin() -> Point {{\n        Point {{ x: 0, y: 0 }}\n    }}\n\n    fn secret() {{}}\n}}\n\nfn private_helper() {{}}\n")
+    const g4 = run(c, c.andlang.as_str(), strs(["doc"][..])[..], dl.as_str(), null, denv[..])
+    const page4 = fs.read_to_string(page_path.as_str()).unwrap_or(String.new())
+    fs.remove_file("{dl}/src/shapes.and".as_str()).unwrap()
+    expect(mut failed, g4.status == "exit status 0" && g4.err.as_str().contains("calc: 6 items") && page4.as_str().contains("<section id=\"mod.shapes\">\n<h2>src/shapes.and</h2>\n<p>Shapes.</p>") && page4.as_str().contains("<pre class=\"signature\"><code>pub struct Point</code></pre>\n<p>A point.</p>\n<ul class=\"members\">\n<li><code>pub x: i32</code>\n<p>Across.</p>\n</li>\n</ul>\n<p class=\"source\">Some fields are private.</p>") && page4.as_str().contains("<li><code>Missing</code>\n<p>Not found.</p>\n</li>\n<li><code>Bad(String)</code>") && page4.as_str().contains("<li><code>pub fn origin() -&gt; Point</code>\n<p>The origin.</p>") && !page4.as_str().contains("secret") && !page4.as_str().contains("private_helper") && !page4.as_str().contains("y: i32"), "a module's structs, enums and public methods are documented with their fields, variants and docs; private items and fields are not")
+    // A program has no public items.
+    fs.create_dir_all("{s}/doc-program".as_str()).unwrap()
+    const _ = via(c, strs(["new", "docprog"][..])[..], "{s}/doc-program".as_str(), null)
+    const g5 = run(c, c.andlang.as_str(), strs(["doc"][..])[..], "{s}/doc-program/docprog".as_str(), null, denv[..])
+    expect(mut failed, g5.status == "exit status 2" && g5.err.as_str().contains("doc        not documented: docprog, a program has no public items") && g5.err.as_str().contains("no library is selected; doc documents libraries"), "doc on a program says it documents libraries, and fails")
+
     println("21b. examples and integration tests of several files")
     fs.create_dir_all("{shapes}/examples/report".as_str()).unwrap()
     write("{shapes}/examples/report/main.and".as_str(), "import self.fmt.{{line}}\n\nfn main() {{\n    println(line(3, 4))\n}}\n")

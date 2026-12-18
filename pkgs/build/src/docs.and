@@ -1,0 +1,599 @@
+// `andlang doc` (docs/design/docs.md): one HTML page per library, made from
+// the compiler's parse of each source file (`andlang parse`) and the doc
+// comments above each public item. Signatures are copied from the source
+// at the ranges the parser reports, so they read as written. The page
+// names no path outside the package and is the same bytes for the same
+// sources.
+
+import self.metrics.{Node}
+import self.doctests.{is_andlang_fence}
+
+/// One source file of a library: its path in the package (`src/x.and`),
+/// its text and the compiler's parse of it.
+pub struct DocFile {
+    pub path: String
+    pub source: String
+    pub nodes: List[Node]
+}
+
+/// One public item, as the page shows it.
+struct Entry {
+    anchor: String
+    kind: String
+    name: String
+    signature: String
+    docs: List[String]
+    /// Fields, variants or methods: the code shown and its docs.
+    members: List[(String, List[String])]
+    note: String
+}
+
+fn words(s: str) -> List[String] {
+    var out = List[String].new()
+    for w in s.split(" ") {
+        if !w.is_empty() {
+            out.push(w.to_string())
+        }
+    }
+    out
+}
+
+fn number(s: str) -> usize {
+    var n: usize = 0
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return n
+        }
+        n = n * 10 + (b - 0x30) as usize
+    }
+    n
+}
+
+/// `NAME@START:END` as the name and where it starts.
+fn named(word: str) -> (String, usize) {
+    match word.find("@") {
+        Some(at) => {
+            const rest = word[at + 1..word.len()]
+            const colon = rest.find(":").unwrap_or(rest.len())
+            (word[0..at].to_string(), number(rest[0..colon]))
+        },
+        None => (word.to_string(), 0),
+    }
+}
+
+/// `START:END` as a range.
+fn range(word: str) -> (usize, usize) {
+    match word.find(":") {
+        Some(at) => (number(word[0..at]), number(word[at + 1..word.len()])),
+        None => (0, 0),
+    }
+}
+
+/// The value of `key` (such as `sig=`) among `ws`.
+fn option(ws: [String], key: str) -> String {
+    for w in ws {
+        if w.as_str().starts_with(key) {
+            return w.as_str()[key.len()..w.len()].to_string()
+        }
+    }
+    String.new()
+}
+
+fn line_start(source: str, at: usize) -> usize {
+    var k = at
+    while k > 0 && source.byte_at(k - 1) != 0x0a {
+        k -= 1
+    }
+    k
+}
+
+fn line_end(source: str, at: usize) -> usize {
+    var k = at
+    while k < source.len() && source.byte_at(k) != 0x0a {
+        k += 1
+    }
+    k
+}
+
+/// The line holding byte `at`, trimmed, without a trailing comma.
+fn line_text(source: str, at: usize) -> String {
+    const t = source[line_start(source, at)..line_end(source, at)].trim()
+    if t.ends_with(",") { t[0..t.len() - 1].to_string() } else { t.to_string() }
+}
+
+/// From the start of the line holding `at` to the first `{` after `at`, or
+/// to `end`: a declaration without its body.
+fn header(source: str, at: usize, end: usize) -> String {
+    var k = at
+    while k < end && source.byte_at(k) != 0x7b {
+        k += 1
+    }
+    source[line_start(source, at)..k].trim().to_string()
+}
+
+/// The `///` lines just above byte `offset` of `source`, without the marker
+/// and one space after it.
+fn docs_above(source: str, offset: usize) -> List[String] {
+    var lines = List[String].new()
+    var start: usize = 0
+    var k: usize = 0
+    for b in source.bytes() {
+        if k >= offset {
+            break
+        }
+        if b == 0x0a {
+            lines.push(source[start..k].to_string())
+            start = k + 1
+        }
+        k += 1
+    }
+    var docs = List[String].new()
+    var j = lines.len()
+    while j > 0 {
+        const t = lines[j - 1].as_str().trim()
+        if !t.starts_with("///") || t.starts_with("////") {
+            break
+        }
+        const text = t[3..t.len()]
+        docs.insert(0, (if text.starts_with(" ") { text[1..text.len()] } else { text }).to_string())
+        j -= 1
+    }
+    docs
+}
+
+/// The `//!` lines at the top of `source`.
+fn module_docs(source: str) -> List[String] {
+    var out = List[String].new()
+    for line in source.lines() {
+        const t = line.trim()
+        if t.starts_with("//!") {
+            const text = t[3..t.len()]
+            out.push((if text.starts_with(" ") { text[1..text.len()] } else { text }).to_string())
+        } else if t.is_empty() || (out.is_empty() && t.starts_with("//")) {
+            continue
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn escape(s: str) -> String {
+    var out = String.new()
+    for ch in s.chars() {
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// The byte after the character at `i`.
+fn next_char(text: str, i: usize) -> usize {
+    var k = i + 1
+    while k < text.len() && (text.byte_at(k) & 0xc0) == 0x80 {
+        k += 1
+    }
+    k
+}
+
+/// Where a run of exactly `run` backticks starts, from `from`.
+fn closing_ticks(text: str, from: usize, run: usize) -> usize? {
+    var k = from
+    while k < text.len() {
+        if text.byte_at(k) == 0x60 {
+            var r: usize = 0
+            while k + r < text.len() && text.byte_at(k + r) == 0x60 {
+                r += 1
+            }
+            if r == run {
+                return Some(k)
+            }
+            k += r
+        } else {
+            k += 1
+        }
+    }
+    None
+}
+
+/// A link `[label](url)` at `i`: the label, the url and the byte after it.
+/// Only web, relative and in-page links are made; anything else, such as
+/// `javascript:`, stays text.
+fn link_at(text: str, i: usize) -> (String, String, usize)? {
+    const rest = text[i + 1..text.len()]
+    const close = rest.find("](")?
+    const label = rest[0..close]
+    const after = rest[close + 2..rest.len()]
+    const end = after.find(")")?
+    const url = after[0..end]
+    if label.is_empty() || url.is_empty() || url.contains(" ") {
+        return None
+    }
+    const safe = url.starts_with("https://") || url.starts_with("http://") || url.starts_with("#") || !url.contains(":")
+    if !safe {
+        return None
+    }
+    Some((label.to_string(), url.to_string(), i + 1 + close + 2 + end + 1))
+}
+
+/// Where the `*` or `**` closing one opened just before `from` starts.
+fn closing_star(text: str, from: usize, width: usize) -> usize? {
+    if from >= text.len() || text.byte_at(from) == 0x20 || text.byte_at(from) == 0x2a {
+        return None
+    }
+    var k = from + 1
+    while k + width <= text.len() {
+        var all = true
+        var w: usize = 0
+        while w < width {
+            if text.byte_at(k + w) != 0x2a {
+                all = false
+            }
+            w += 1
+        }
+        const single_ok = width != 1 || (k + 1 >= text.len() || text.byte_at(k + 1) != 0x2a)
+        if all && text.byte_at(k - 1) != 0x20 && single_ok {
+            return Some(k)
+        }
+        k += 1
+    }
+    None
+}
+
+/// Markdown inline text as HTML: code spans, links, strong and emphasis.
+/// Everything else is escaped.
+fn inline(text: str) -> String {
+    var out = String.new()
+    var i: usize = 0
+    const n = text.len()
+    while i < n {
+        const b = text.byte_at(i)
+        if b == 0x60 {
+            var j = i
+            while j < n && text.byte_at(j) == 0x60 {
+                j += 1
+            }
+            match closing_ticks(text, j, j - i) {
+                Some(end) => {
+                    out.push_str("<code>{escape(text[j..end].trim())}</code>")
+                    i = end + (j - i)
+                },
+                None => {
+                    out.push_str(text[i..j])
+                    i = j
+                },
+            }
+            continue
+        }
+        if b == 0x5b {
+            if link_at(text, i) is Some(l) {
+                out.push_str("<a href=\"{escape(l.1.as_str())}\">{inline(l.0.as_str())}</a>")
+                i = l.2
+                continue
+            }
+        }
+        if b == 0x2a {
+            const width: usize = if i + 1 < n && text.byte_at(i + 1) == 0x2a { 2 } else { 1 }
+            if closing_star(text, i + width, width) is Some(end) {
+                const tag = if width == 2 { "strong" } else { "em" }
+                out.push_str("<{tag}>{inline(text[i + width..end])}</{tag}>")
+                i = end + width
+                continue
+            }
+        }
+        const next = next_char(text, i)
+        out.push_str(escape(text[i..next]).as_str())
+        i = next
+    }
+    out
+}
+
+/// A list item at the start of `t`: whether it is numbered, and its text.
+fn list_item(t: str) -> (bool, String)? {
+    if t.starts_with("- ") || t.starts_with("* ") {
+        return Some((false, t[2..t.len()].to_string()))
+    }
+    var k: usize = 0
+    while k < t.len() && t.byte_at(k) >= 0x30 && t.byte_at(k) <= 0x39 {
+        k += 1
+    }
+    if k > 0 && t[k..t.len()].starts_with(". ") {
+        return Some((true, t[k + 2..t.len()].to_string()))
+    }
+    None
+}
+
+fn flush(mut out: String, mut para: List[String], mut items: List[String], ordered: bool) {
+    if !para.is_empty() {
+        const sep = " "
+        out.push_str("<p>{inline(para.join(sep).as_str())}</p>\n")
+        para.clear()
+    }
+    if !items.is_empty() {
+        const tag = if ordered { "ol" } else { "ul" }
+        out.push_str("<{tag}>\n")
+        for it in items {
+            out.push_str("<li>{inline(it.as_str())}</li>\n")
+        }
+        out.push_str("</{tag}>\n")
+        items.clear()
+    }
+}
+
+/// Markdown `lines` as HTML: paragraphs, headings (from level `top`),
+/// lists and fenced code. An Andlang block leaves out its hidden lines, `#`
+/// and `# CODE`, as `andlang test` compiles them.
+pub fn render_markdown(lines: [String], top: usize) -> String {
+    var out = String.new()
+    var para = List[String].new()
+    var items = List[String].new()
+    var ordered = false
+    var k: usize = 0
+    while k < lines.len() {
+        const line = lines[k].as_str()
+        const t = line.trim()
+        if t.starts_with("```") {
+            flush(mut out, mut para, mut items, ordered)
+            const andlang = is_andlang_fence(t[3..t.len()].trim())
+            var code = String.new()
+            k += 1
+            while k < lines.len() && !lines[k].as_str().trim().starts_with("```") {
+                const c = lines[k].as_str()
+                if !(andlang && (c == "#" || c.starts_with("# "))) {
+                    code.push_str(escape(c).as_str())
+                    code.push_str("\n")
+                }
+                k += 1
+            }
+            k += 1
+            const class = if andlang { " class=\"andlang\"" } else { "" }
+            out.push_str("<pre{class}><code>{code}</code></pre>\n")
+            continue
+        }
+        k += 1
+        if t.is_empty() {
+            flush(mut out, mut para, mut items, ordered)
+            continue
+        }
+        var hashes: usize = 0
+        while hashes < t.len() && t.byte_at(hashes) == 0x23 {
+            hashes += 1
+        }
+        if hashes >= 1 && hashes <= 6 && (hashes == t.len() || t.byte_at(hashes) == 0x20) {
+            flush(mut out, mut para, mut items, ordered)
+            var level = top + hashes - 1
+            if level > 6 {
+                level = 6
+            }
+            out.push_str("<h{level}>{inline(t[hashes..t.len()].trim())}</h{level}>\n")
+            continue
+        }
+        if list_item(t) is Some(item) {
+            if !para.is_empty() || (!items.is_empty() && item.0 != ordered) {
+                flush(mut out, mut para, mut items, ordered)
+            }
+            ordered = item.0
+            items.push(item.1.clone())
+            continue
+        }
+        if !items.is_empty() && line.starts_with("  ") {
+            const last = items.len() - 1
+            items[last].push_str(" ")
+            items[last].push_str(t)
+            continue
+        }
+        if !items.is_empty() {
+            flush(mut out, mut para, mut items, ordered)
+        }
+        para.push(t.to_string())
+    }
+    flush(mut out, mut para, mut items, ordered)
+    out
+}
+
+/// The module a file is, as shown: its path without `src/` and `.and`,
+/// with `.` between directories; the root module is empty.
+fn module_of(path: str) -> String {
+    var p = path
+    if p.starts_with("src/") {
+        p = p[4..p.len()]
+    }
+    if p.ends_with(".and") {
+        p = p[0..p.len() - 4]
+    }
+    if p == "lib" {
+        return String.new()
+    }
+    var out = String.new()
+    for ch in p.chars() {
+        out.push(if ch == '/' { '.' } else { ch })
+    }
+    out
+}
+
+/// The members of a struct, enum or trait node `i`, and how many fields
+/// are not public.
+fn members_of(f: DocFile, i: usize, mut members: List[(String, List[String])]) -> usize {
+    const src = f.source.as_str()
+    var hidden: usize = 0
+    for c in f.nodes[i].children {
+        ref m = f.nodes[c]
+        const ws = words(m.rest.as_str())
+        if m.kind.as_str() == "field" && ws.len() >= 2 {
+            const (_, at) = named(ws[1].as_str())
+            if ws[0].as_str() == "pub" {
+                members.push((line_text(src, at), docs_above(src, at)))
+            } else {
+                hidden += 1
+            }
+        } else if m.kind.as_str() == "variant" && !ws.is_empty() {
+            const (_, at) = named(ws[0].as_str())
+            members.push((line_text(src, at), docs_above(src, at)))
+        } else if m.kind.as_str() == "fn" && !ws.is_empty() {
+            const (_, at) = named(ws[0].as_str())
+            const (_, sig_end) = range(option(ws[..], "sig=").as_str())
+            members.push((src[line_start(src, at)..sig_end].trim().to_string(), docs_above(src, at)))
+        }
+    }
+    hidden
+}
+
+/// The public methods of the `impl` node `i`; for a trait's
+/// implementation, every method.
+fn methods_of(f: DocFile, i: usize, mut members: List[(String, List[String])]) {
+    const src = f.source.as_str()
+    var for_trait = false
+    for c in f.nodes[i].children {
+        if f.nodes[c].kind.as_str() == "trait" {
+            for_trait = true
+        }
+    }
+    for c in f.nodes[i].children {
+        ref m = f.nodes[c]
+        if m.kind.as_str() != "fn" {
+            continue
+        }
+        const ws = words(m.rest.as_str())
+        if ws.is_empty() || !(for_trait || option(ws[..], "vis=").as_str() == "pub") {
+            continue
+        }
+        const (_, at) = named(ws[0].as_str())
+        const (_, sig_end) = range(option(ws[..], "sig=").as_str())
+        members.push((src[line_start(src, at)..sig_end].trim().to_string(), docs_above(src, at)))
+    }
+}
+
+/// The public items of `f`, in source order.
+fn entries_of(f: DocFile) -> List[Entry] {
+    var out = List[Entry].new()
+    if f.nodes.is_empty() {
+        return out
+    }
+    const src = f.source.as_str()
+    const module = module_of(f.path.as_str())
+    const prefix = if module.is_empty() { String.new() } else { "{module}." }
+    var impls: usize = 0
+    for it in f.nodes[0].children {
+        ref item = f.nodes[it]
+        if item.kind.as_str() != "item" || item.children.is_empty() {
+            continue
+        }
+        const iw = words(item.rest.as_str())
+        if iw.len() < 2 {
+            continue
+        }
+        const public = iw[0].as_str() == "pub"
+        const (item_start, item_end) = range(iw[1].as_str())
+        const d = item.children[0]
+        ref decl = f.nodes[d]
+        const kind = decl.kind.clone()
+        const ws = words(decl.rest.as_str())
+        var members = List[(String, List[String])].new()
+        if kind.as_str() == "impl" {
+            methods_of(f, d, mut members)
+            if members.is_empty() {
+                continue
+            }
+            impls += 1
+            const signature = header(src, item_start, item_end)
+            const name = if signature.as_str().starts_with("impl ") { signature.as_str()[5..signature.len()].trim().to_string() } else { signature.clone() }
+            out.push(Entry { anchor: "{prefix}impl.{impls}", kind, name, signature, docs: docs_above(src, item_start), members, note: String.new() })
+            continue
+        }
+        if !public || ws.is_empty() || !ws[0].as_str().contains("@") {
+            continue
+        }
+        if kind.as_str() == "fn" && option(ws[..], "test=").as_str() != "-" {
+            continue
+        }
+        const (name, at) = named(ws[0].as_str())
+        var signature = String.new()
+        var note = String.new()
+        if kind.as_str() == "fn" {
+            const (_, sig_end) = range(option(ws[..], "sig=").as_str())
+            signature = src[line_start(src, at)..sig_end].trim().to_string()
+        } else if kind.as_str() == "struct" && ws.len() >= 3 && ws[2].as_str() == "tuple" {
+            signature = src[line_start(src, at)..item_end].trim().to_string()
+        } else if kind.as_str() == "struct" || kind.as_str() == "enum" || kind.as_str() == "trait" {
+            signature = header(src, at, item_end)
+            const hidden = members_of(f, d, mut members)
+            if hidden > 0 {
+                note = "Some fields are private.".to_string()
+            }
+        } else {
+            signature = src[line_start(src, at)..item_end].trim().to_string()
+        }
+        out.push(Entry { anchor: "{prefix}{kind}.{name}", kind: kind.clone(), name, signature, docs: docs_above(src, item_start), members, note })
+    }
+    out
+}
+
+const STYLE: str = "body{{font-family:system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#222}}code,pre{{font-family:ui-monospace,Menlo,monospace}}pre{{background:#f5f5f5;padding:.6rem;overflow-x:auto}}.signature{{background:#eef3fb}}.kind{{color:#666;font-weight:normal;font-size:.9em}}.source{{color:#666;font-size:.9em}}article{{border-top:1px solid #ddd;margin-top:1.2rem}}nav ul{{padding-left:1.2rem}}.members li{{margin-bottom:.4rem}}"
+
+/// The documentation page of the library `name` at `version`, made from
+/// `files`, and how many items it shows.
+pub fn page(name: str, version: str, files: [DocFile]) -> (String, usize) {
+    var count: usize = 0
+    var nav = String.new()
+    var body = String.new()
+    var crate_docs = String.new()
+    for f in files {
+        const module = module_of(f.path.as_str())
+        const entries = entries_of(f)
+        const docs = module_docs(f.source.as_str())
+        if module.is_empty() {
+            crate_docs = render_markdown(docs[..], 2)
+        }
+        if entries.is_empty() && (module.is_empty() || docs.is_empty()) {
+            continue
+        }
+        const id = if module.is_empty() { "root".to_string() } else { "mod.{module}" }
+        nav.push_str("<li><a href=\"#{escape(id.as_str())}\">{escape(f.path.as_str())}</a>")
+        body.push_str("<section id=\"{escape(id.as_str())}\">\n<h2>{escape(f.path.as_str())}</h2>\n")
+        if !module.is_empty() {
+            body.push_str(render_markdown(docs[..], 3).as_str())
+        }
+        if !entries.is_empty() {
+            nav.push_str("\n<ul>\n")
+        }
+        for e in entries {
+            count += 1
+            const shown = e.name.clone()
+            const listed = if e.kind.as_str() == "impl" { "impl {shown}" } else { shown.clone() }
+            nav.push_str("<li><a href=\"#{escape(e.anchor.as_str())}\">{escape(listed.as_str())}</a></li>\n")
+            body.push_str("<article id=\"{escape(e.anchor.as_str())}\">\n<h3><span class=\"kind\">{escape(e.kind.as_str())}</span> <a href=\"#{escape(e.anchor.as_str())}\">{escape(shown.as_str())}</a></h3>\n")
+            body.push_str("<pre class=\"signature\"><code>{escape(e.signature.as_str())}</code></pre>\n")
+            body.push_str(render_markdown(e.docs[..], 4).as_str())
+            if !e.members.is_empty() {
+                body.push_str("<ul class=\"members\">\n")
+                for m in e.members {
+                    body.push_str("<li><code>{escape(m.0.as_str())}</code>\n{render_markdown(m.1[..], 5)}</li>\n")
+                }
+                body.push_str("</ul>\n")
+            }
+            if !e.note.is_empty() {
+                body.push_str("<p class=\"source\">{escape(e.note.as_str())}</p>\n")
+            }
+            body.push_str("</article>\n")
+        }
+        if !entries.is_empty() {
+            nav.push_str("</ul>\n")
+        }
+        nav.push_str("</li>\n")
+        body.push_str("</section>\n")
+    }
+    var html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{escape(name)} {escape(version)}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n"
+    html.push_str("<h1>{escape(name)} <span class=\"kind\">{escape(version)}</span></h1>\n")
+    html.push_str(crate_docs.as_str())
+    html.push_str("<nav>\n<h2>Contents</h2>\n<ul>\n{nav}</ul>\n</nav>\n{body}</body>\n</html>\n")
+    (html, count)
+}
