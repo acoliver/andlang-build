@@ -259,7 +259,9 @@ number of processors. A build takes a slot, an exclusive `flock` on one of
 those files, before it runs the compiler, a C compile or a link, and
 releases it when the tool exits. Every build sharing the store draws from
 the same slots, so at most `N` tools run at once across all of them, as with
-make's jobserver. There is no server, and no token to return: the kernel
+make's jobserver. Cargo draws from them too: a build holds as many slots as
+it can take and gives Cargo `-j` that number, or passes on a parent's
+jobserver (`cargo.md`, "Cargo's working files"). There is no server, and no token to return: the kernel
 releases a dead process's locks. Results found in the store need no slot.
 The 20-worktree check runs 20 divergent builds with `ANDLANG_JOBS=4` and a
 C compiler wrapper that logs each run, and asserts that no more than 4 ran
@@ -443,8 +445,6 @@ them then read as damaged, and the next build remakes them.
   a 1-hour grace period. The compiler's own build stores about 50 MB cold
   and about 4.9 MB per body edit, so the cap holds roughly 2,000 edits of
   it.
-- Offering a jobserver to Cargo when andlang-build runs Cargo for Rust
-  dependencies (#21), so Cargo draws from the same slots.
 
 ## The variant matrix (`tests/variants`)
 
@@ -477,8 +477,9 @@ the same program, with a library dependency, at different depths.
 - **One production per action:** across every build, 23 actions were built
   and no key was built twice.
 - **Not supported yet:** another target, which `build --target` refuses as
-  an unknown option; and generated headers, since there are no generated
-  actions yet.
+  an unknown option, since the compiler builds for the host only; and
+  generated headers, since the compiler cannot import a C header.
+  Generated Andlang packages are covered by `tests/cli` section 12.
 
 Writing this test found that the C tools inherited the environment
 without recording it, so `MACOSX_DEPLOYMENT_TARGET` returned a wrong
