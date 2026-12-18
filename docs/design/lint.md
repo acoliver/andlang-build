@@ -246,9 +246,11 @@ output whether or not it goes to a terminal.
 ### Changed code
 
 `lint --changed` checks only the sources git reports as differing from
-`HEAD`, or new and not ignored. Every shipped rule looks at one file, so
-the findings for those files are the full run's findings. A rule that
-reads other files would need their readers too, and none does yet.
+`HEAD`, or new and not ignored, with the ast-grep rules. Each looks at one
+file, so the findings for those files are the full run's findings. The
+rules over checked facts, below, read a whole program, so they run on
+every selected program with `--changed` too: changing one file can give
+a finding in a file that did not change.
 
 ## Kept results
 
@@ -293,7 +295,55 @@ Three negative controls each fail their check: the rules left out of the
 lint key, findings kept without the second digest, and the file's digest
 left out of the metrics key.
 
+## Rules over checked facts
+
+`pkgs/build/src/semantic.and` holds rules that read the compiler's
+checked facts (`andlang facts DIR`, version 1) instead of the syntax. For
+each definition version 1 gives its kind, name, span and checked type as
+display text, and it answers a type query at one byte offset. It says
+nothing about what a name refers to, how values move or what code does,
+and a type's display text is not its identity. A rule here may use only
+what that states for certain.
+
+| Rule | Finds | Level |
+|---|---|---|
+| `andlang.unit-binding` | a local whose checked type is `()`, such as `const r = log()` where `log` returns nothing | warning |
+
+`()` carries no information however it was inferred, so this rule cannot
+be misled by inference. A rule that looked like a better first choice,
+a cast to the type a value already has, was rejected: in `const v = 1`
+then `v as i64`, the cast makes `v` an `i64`, and removing it would change
+the program. Version 1 does not say which types were inferred.
+
+How it runs:
+
+- **Once per selected program.** `facts` covers every function of a
+  program package except `@test` functions. For a library it covers only
+  what a program reaches, and it labels a dependency's modules `u1`,
+  `u2`, with no package name. So libraries, and programs with a Cargo
+  provider (which `facts` is not given), are not checked, and lint says
+  which: `lint       andlang.unit-binding did not check flib (a library)`.
+  A program that does not type-check is named the same way, with the
+  compiler's first error.
+- **Kept per program.** The key holds andlang-build's identity, the
+  compiler, std and runtime identity, the rule ids, and every package's
+  name, manifest digest and source files with their digests. Any edit in
+  the program or its path dependencies checks it again. The facts text is
+  stored only if the inputs are the same after the compiler read them.
+  stderr says `lint       facts of N programs: K from the store, C checked`.
+- **Levels** in `andlang-lint.toml` apply as to the shipped rules.
+
+`tests/cli` section 20 builds a program of two files. `main.and` binds
+`const r = log()` and `util.and` defines `log`. While `log` returns `i32`
+there is no finding, and a repeat takes the facts from the store.
+Changing only `util.and` so that `log` returns nothing gives
+`src/main.and:4:11: warning[andlang.unit-binding]` in the unchanged
+`main.and`, with `--changed` too. Turning the rule off removes it,
+restoring `util.and` takes the first result from the store, and a library
+is named as not checked.
+
 ## Not yet
 
-- Semantic rules over the compiler's resolved types, moves and effects,
-  as those facts become available to tools.
+- More rules over checked facts, as `facts` gains what a name refers
+  to, moves and effects.
+- Libraries, until `facts` covers a library's own functions.
