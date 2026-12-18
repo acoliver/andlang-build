@@ -747,6 +747,18 @@ struct Messages {
     warnings: String
     /// What it compiled, as stored in `CRATES`.
     units: List[String]
+    /// The units Cargo reported as fresh: reused from its working files in
+    /// this run, not compiled. Not stored, as it depends on the run.
+    reused: List[String]
+}
+
+/// What one run of Cargo did: the units it compiled and the units it
+/// reused from its working files, each as `KIND NAME VERSION SOURCE`.
+/// Recorded in the build's trace, not with the stored library, since
+/// another run with the same key could reuse more or less.
+pub struct CargoRun {
+    pub compiled: List[String]
+    pub reused: List[String]
 }
 
 /// The string member `key` of the JSON object `v`, or the empty string.
@@ -801,7 +813,11 @@ fn read_artifact(mut m: Messages, v: Value) {
     for kind in kinds {
         const k = kind.as_str().unwrap_or("")
         const unit = if k == "custom-build" { "build-script" } else if k == "proc-macro" { "proc-macro" } else { "lib" }
-        push_once(mut m.units, "{unit} {name} {version} {source}".as_str())
+        const described = "{unit} {name} {version} {source}"
+        push_once(mut m.units, described.as_str())
+        if v.get("fresh") is Some(f) && f.as_bool() == Some(true) {
+            push_once(mut m.reused, described.as_str())
+        }
         if k == "staticlib" {
             if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
                 for f in list {
@@ -849,7 +865,7 @@ fn read_diagnostic(mut m: Messages, v: Value) {
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new() }
+    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new(), reused: List.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -868,6 +884,7 @@ fn messages_of(text: str) -> Messages {
     // Cargo reports artifacts in the order they finish.
     m.opaque.sort()
     m.units.sort()
+    m.reused.sort()
     m
 }
 
@@ -1072,6 +1089,8 @@ pub struct Provided {
     pub every_build: List[String]
     /// rustc's warnings from the build that made the library, as rendered.
     pub warnings: String
+    /// What Cargo did, when this build ran it; None for a stored library.
+    pub ran: CargoRun?
 }
 
 fn native_libs_of(step: Step, pins: str) -> Result[List[String], Failure] {
@@ -1101,7 +1120,7 @@ fn stored(label: str, key: str, key_inputs: str, outcome: str, take outputs: Lis
     const step = Step { kind: "cargo".to_string(), label: label.to_string(), key: key.to_string(), outcome: outcome.to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs, inputs: key_inputs.to_string() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build: List.new(), warnings })
+    Ok(Provided { step, native_libs, every_build: List.new(), warnings, ran: None })
 }
 
 fn usage(take message: String) -> Failure {
@@ -1235,11 +1254,11 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
     st.discard(work.as_str())
-    const (outputs, used, every_build) = made?
+    const (outputs, used, every_build, ran) = made?
     const step = Step { kind: "cargo".to_string(), label: pr.alias.clone(), key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build, warnings })
+    Ok(Provided { step, native_libs, every_build, warnings, ran: Some(ran) })
 }
 
 /// One Cargo build: where it runs, and what its result must not depend on.
@@ -1281,7 +1300,7 @@ impl Jobs {
     }
 }
 
-fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String]), Failure] {
+fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String], CargoRun), Failure] {
     const dir = plan.dir.as_str()
     const custom_flags = plan.settings.custom_flags
     match check_host_target(mut st, dir, plan.who.as_str(), plan.settings) {
@@ -1345,6 +1364,13 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     }
     const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
     const m = messages_of(text.as_str())
+    var compiled = List[String].new()
+    for u in m.units {
+        if !m.reused.contains(u) {
+            compiled.push(u.clone())
+        }
+    }
+    const ran = CargoRun { compiled, reused: m.reused.clone() }
     if !exit.success() {
         var message = m.rendered.clone()
         message.push_str(fs.read_to_string(errors.as_str()).unwrap_or(String.new()).as_str())
@@ -1454,7 +1480,7 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         publish_as = Some(key)
     }
     const outputs = store_outputs(mut st, publish_as, files[..], pins)?
-    Ok((outputs, exit, reasons))
+    Ok((outputs, exit, reasons, ran))
 }
 
 // ------------------------------------------------- several, built together
@@ -2027,9 +2053,9 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         .Shared(f) => Jobs.Shared(f.clone()),
     }, key.as_str(), area.as_str(), work.as_str(), pins)
     st.discard(work.as_str())
-    const (outputs, used, every_build) = made?
+    const (outputs, used, every_build, ran) = made?
     const step = Step { kind: "cargo".to_string(), label, key, outcome: "built".to_string(), damaged, asked_ns: asked, begin_ns: begin, end_ns: origin.elapsed_ns(), cpu_ns: used.user_ns + used.system_ns, max_rss_bytes: used.max_rss_bytes, outputs, inputs: key_inputs.clone() }
     const native_libs = native_libs_of(step, pins)?
     const warnings = warnings_of(step, pins)?
-    Ok(Provided { step, native_libs, every_build, warnings })
+    Ok(Provided { step, native_libs, every_build, warnings, ran: Some(ran) })
 }

@@ -1151,7 +1151,7 @@ fn main() {
     // reg_c: glue and memchr from crates.io, the last build a hit.
     clear_log(c)
     const lg = ledger_of(c, reg_c.as_str(), store.as_str(), false)
-    expect(mut failed, rust_tools(c).is_empty() && lg.as_str().contains("rust       glue, m: cargo hit, a ") && lg.as_str().contains("compiled, local: glue 0.1.0\n") && lg.as_str().contains("compiled, from a registry: memchr 2.8.4\n") && lg.as_str().contains("host code: none\n") && lg.as_str().contains("duplicated: none\n") && lg.as_str().contains("generated packages: andlang-providers\n"), "the ledger of a program with a local and a registry Cargo package names each, from the store, without Cargo: {lg}")
+    expect(mut failed, rust_tools(c).is_empty() && lg.as_str().contains("rust       glue, m: cargo hit, a ") && lg.as_str().contains("in the library, local: glue 0.1.0\n") && lg.as_str().contains("in the library, from a registry: memchr 2.8.4\n") && lg.as_str().contains("this build: the library came from the store, so Cargo did not run\n") && lg.as_str().contains("host code: none\n") && lg.as_str().contains("duplicated: none\n") && lg.as_str().contains("generated packages: andlang-providers\n"), "the ledger of a program with a local and a registry Cargo package names each, from the store, without Cargo: {lg}")
     expect(mut failed, lg.as_str().contains("in Cargo's home for these registry crates, outside the store's limit") && !lg.as_str().contains("\n           0 bytes in Cargo's home"), "and counts the bytes Cargo's home holds for them")
     const lj = parse(ledger_of(c, reg_c.as_str(), store.as_str(), true).as_str()).unwrap()
     const lj_rust = lj.get("rust").unwrap()
@@ -1219,6 +1219,30 @@ fn main() {
         expect(mut failed, g1.status == 0 && lib1 != lib0 && minos1 == "12.0" && minos0 != "12.0", "MACOSX_DEPLOYMENT_TARGET=12.0 builds a new Rust library for macOS 12.0 (it was {minos0}, now {minos1})")
         expect(mut failed, g2.status == 0 && lib2 == lib0 && g2.stderr.as_str().contains("cargo      hit"), "without it, the first library again, from the store ({summary(g2)})")
     }
+
+    println("11h. Two programs share the crates Cargo has compiled")
+    // A second program with a different Cargo package that also uses
+    // memchr: its Cargo run reuses memchr from Cargo's working files in the
+    // store. The ledger reports this per build, from the trace; the stored
+    // library does not record it, since another run could reuse more or less.
+    const share_store = "{work}/share-store"
+    const first_app = "{work}/share/first"
+    const second_app = "{work}/share/second"
+    fs.create_dir_all("{work}/share".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), first_app.as_str())
+    copy_tree("{args[2]}/app".as_str(), second_app.as_str())
+    edit("{second_app}/rust/glue/Cargo.toml".as_str(), "name = \"glue\"", "name = \"other\"")
+    edit("{second_app}/rust/glue/Cargo.lock".as_str(), "name = \"glue\"", "name = \"other\"")
+    const first = build(c, first_app.as_str(), share_store.as_str())
+    const first_ledger = ledger_of(c, first_app.as_str(), share_store.as_str(), false)
+    expect(mut failed, first.status == 0 && first.outcomes[at(first, "cargo")] == "built" && first_ledger.as_str().contains("this build: Cargo compiled glue 0.1.0, memchr ") && first_ledger.as_str().contains("; reused from its working files: none\n"), "the first program's Cargo run compiles glue and memchr ({summary(first)})")
+    const second = build(c, second_app.as_str(), share_store.as_str())
+    const second_ledger = ledger_of(c, second_app.as_str(), share_store.as_str(), false)
+    expect(mut failed, second.status == 0 && second.outcomes[at(second, "cargo")] == "built" && second_ledger.as_str().contains("this build: Cargo compiled other 0.1.0; reused from its working files: memchr ") && run(c, second_app.as_str()) == run(c, first_app.as_str()), "the second program's Cargo run compiles only its own package and reuses memchr, and both programs give the same answer ({summary(second)})")
+    const again = build(c, first_app.as_str(), share_store.as_str())
+    const again_ledger = ledger_of(c, first_app.as_str(), share_store.as_str(), false)
+    const again_json = parse(ledger_of(c, first_app.as_str(), share_store.as_str(), true).as_str()).unwrap()
+    expect(mut failed, again.outcomes[at(again, "cargo")] == "hit" && again_ledger.as_str().contains("this build: the library came from the store, so Cargo did not run\n") && again_json.get("rust").unwrap().get("this_build").unwrap().is_null(), "the first program again takes its library from the store, and its ledger says Cargo did not run, in text and in JSON")
 
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"

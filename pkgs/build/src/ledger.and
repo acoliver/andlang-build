@@ -179,6 +179,16 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
         rv.set("label", Value.str(str_of(s, "label").as_str()))
         rv.set("outcome", Value.str(str_of(s, "outcome").as_str()))
         rv.set("cpu_ns", Value.Int(int_of(s, "cpu_ns") as! i64))
+        // What Cargo did in this build, from the trace: null when the
+        // library came from the store and Cargo did not run.
+        var this_build = Value.Null
+        if trace.get("cargo_run") is Some(cr) && !cr.is_null() {
+            var tb = Value.object()
+            tb.set("compiled", shown_units(cr, "compiled"))
+            tb.set("reused", shown_units(cr, "reused"))
+            this_build = tb
+        }
+        rv.set("this_build", take this_build)
         if output_of(s, "provider.a") is Some(a) {
             library_bytes = a.0
         }
@@ -326,6 +336,26 @@ fn seconds(ns: u64) -> String {
     "{ms / 1000}.{pad}{frac}s"
 }
 
+/// The units under `key` of a trace's `cargo_run`, each `KIND NAME
+/// VERSION SOURCE`, as shown: `NAME VERSION` for a library, and `KIND
+/// NAME` for a build script or proc macro.
+fn shown_units(v: Value, key: str) -> Value {
+    var out = Value.array()
+    if v.get(key) is Some(a) && a.as_array() is Some(list) {
+        for x in list {
+            var words = List[str].new()
+            for w in x.as_str().unwrap_or("").split(" ") {
+                words.push(w)
+            }
+            if words.len() != 4 {
+                continue
+            }
+            out.push(Value.str(if words[0] == "lib" { "{words[1]} {words[2]}" } else { "{words[0]} {words[1]}" }.as_str()))
+        }
+    }
+    out
+}
+
 fn listed(v: Value, key: str) -> String {
     var out = List[String].new()
     if v.get(key) is Some(a) && a.as_array() is Some(list) {
@@ -371,10 +401,10 @@ pub fn ledger_text(v: Value, program: str) -> String {
             out.push_str("           which crates: not known, as the result is no longer in the store\n")
         } else {
             const (local, registry, host) = (listed(r, "local"), listed(r, "registry"), listed(r, "host_code"))
-            // What Cargo compiled, including crates that only build scripts
-            // use; a build log cannot tell those apart.
-            out.push_str("           compiled, local: {local}\n".as_str())
-            out.push_str("           compiled, from a registry: {registry}\n".as_str())
+            // What is in the library, including crates that only build
+            // scripts use; a build log cannot tell those apart.
+            out.push_str("           in the library, local: {local}\n".as_str())
+            out.push_str("           in the library, from a registry: {registry}\n".as_str())
             out.push_str("           host code: {host}\n".as_str())
             var dups = List[String].new()
             if r.get("duplicated") is Some(d) && d.as_array() is Some(list) {
@@ -385,6 +415,12 @@ pub fn ledger_text(v: Value, program: str) -> String {
             }
             const shown = if dups.is_empty() { "none".to_string() } else { dups.join(", ") }
             out.push_str("           duplicated: {shown}\n".as_str())
+        }
+        if r.get("this_build") is Some(t) && !t.is_null() {
+            const (compiled, reused) = (listed(t, "compiled"), listed(t, "reused"))
+            out.push_str("           this build: Cargo compiled {compiled}; reused from its working files: {reused}\n".as_str())
+        } else {
+            out.push_str("           this build: the library came from the store, so Cargo did not run\n")
         }
     }
     if !rust_shown {
