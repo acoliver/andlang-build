@@ -13,7 +13,7 @@
 import std.env
 import std.fs
 import std.process
-import sys.fs.{available_space, read_dir, remove_dir_all, remove_file, write_bytes}
+import sys.fs.{available_space, read_dir, remove_dir_all, remove_file, write_bytes, metadata, set_permissions}
 import sys.proc.{Command, Child}
 import sys.time.{sleep_ns}
 
@@ -100,6 +100,38 @@ fn main() {
     fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(41).as_str()).unwrap()
     const a = build(tool, store.as_str(), app, scratch.as_str())
     expect(mut failed, a.ok, "the build succeeded")
+
+    // The store is on the test's volume and the package is not, so the
+    // program cannot be a hard link to its blob: it is a copy the checkout
+    // owns (build-v0.md, Views and traces).
+    println("1b. A view on another volume than the store")
+    // No reserve here: the default 1 GiB is more than this volume holds,
+    // so each build's own collection would evict every result.
+    var no_reserve = List[(String, String)].new()
+    no_reserve.push(("ANDLANG_CACHE_MIN_FREE_BYTES".to_string(), "0".to_string()))
+    const a1 = build_with(tool, store.as_str(), app, scratch.as_str(), no_reserve[..])
+    const view = "{app}/target/andl/debug/app"
+    const v = metadata(view.as_str()).unwrap()
+    const vm = metadata(vol).unwrap()
+    const trace = fs.read_to_string("{app}/target/andl/debug/build.json".as_str()).unwrap()
+    expect(mut failed, a1.ok && a1.stderr.as_str().contains("view       copied ") && v.dev != vm.dev && v.nlink == 1 && trace.as_str().contains("\"view\":\"copied {v.len} bytes\"".as_str()) && trace.as_str().contains("\"views\":{v.len}".as_str()), "the program is a copy of {v.len} bytes on the checkout's volume, with one link, reported and traced as copied")
+    expect(mut failed, run_out("{app}/target/andl/debug/app".as_str(), scratch.as_str()) == "answer 42" && (v.permissions & 0o222) == 0, "the copy runs, and is read-only like the stored blob ({v.permissions:o})")
+    // A tool that makes the copy writable and edits it in place, as
+    // codesign would, leaves the stored program as it was: the next build,
+    // all hits, puts a whole copy back.
+    set_permissions(view.as_str(), 0o755).unwrap()
+    fs.write_file(view.as_str(), "not a program\n").unwrap()
+    const a2 = build_with(tool, store.as_str(), app, scratch.as_str(), no_reserve[..])
+    const a2_said = a2.stderr.as_str()
+    expect(mut failed, a2.ok && a2_said.contains("emit-c     hit") && a2_said.contains("link       hit") && a2_said.contains("view       copied ") && run_out(view.as_str(), scratch.as_str()) == "answer 42", "after the copy is overwritten, a build of hits copies the stored program again, and it runs:\n{a2_said}")
+    const verified = tool_out(tool, ["cache", "verify"][..], store.as_str(), scratch.as_str())
+    expect(mut failed, verified.as_str().contains("0 did not match"), "the store's blobs still match their digests")
+    // The copy's bytes are the checkout's: collection frees the store's
+    // blob entirely, and the program still runs.
+    const gc_out = "{scratch}/gc.stdout"
+    Command.new(tool).arg("cache").arg("gc").arg("--max-bytes").arg("1").arg("--grace-seconds").arg("0").env("ANDLANG_CACHE_DIR", store.as_str()).env("ANDLANG_CACHE_MIN_FREE_BYTES", "0").stdout_to(gc_out.as_str()).stderr_to("/dev/null").status().unwrap()
+    const gc = fs.read_to_string(gc_out.as_str()).unwrap()
+    expect(mut failed, gc.as_str().contains("; 0 more stay allocated through views") && !gc.as_str().contains("could not be freed") && run_out(view.as_str(), scratch.as_str()) == "answer 42", "collection frees every stored byte, none held by the copy, and the program still runs:\n{gc}")
 
     // Leaving different amounts of space moves the failure through the
     // build: the compiler's output, storing blobs, the compile, the link.
@@ -250,6 +282,15 @@ fn main() {
     }
     println("\n{failed} expectations failed")
     process.exit(1)
+}
+
+/// What `program` prints, trimmed.
+fn run_out(program: str, scratch: str) -> String {
+    const out = "{scratch}/run.stdout"
+    match Command.new(program).stdout_to(out.as_str()).stderr_to("/dev/null").status() {
+        Ok(_) => fs.read_to_string(out.as_str()).unwrap().as_str().trim().to_string(),
+        Err(e) => "cannot run {program}: {e}",
+    }
 }
 
 fn path_parent(p: str) -> String {
