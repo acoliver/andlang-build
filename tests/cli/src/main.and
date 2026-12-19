@@ -543,6 +543,12 @@ fn main() {
         expect(mut failed, e8.status == "exit status 0" && x8.out.as_str().contains("  link: built\n") && x8.out.as_str().contains("env MACOSX_DEPLOYMENT_TARGET: added, 12.0") && minos.out.as_str().contains("minos 12.0"), "MACOSX_DEPLOYMENT_TARGET=12.0 links a new program, for macOS 12.0 ({x8.out})")
     }
 
+    // The diagnostics format changes nothing emit-c keeps, so a build
+    // asking for JSON diagnostics uses the C a short build stored.
+    const f1 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, own[..])
+    const f2 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none", "--error-format=json"][..])[..], ex.as_str(), null, own[..])
+    expect(mut failed, f1.status == "exit status 0" && f2.status == "exit status 0" && f2.err.as_str().contains("emit-c     hit"), "a build with --error-format=json takes emit-c from the store, as a short build stored it ({f2.status})")
+
     println("3. Where tools come from")
     const lib = "{prefix}/lib/andlang"
     write("{lib}/andlang-hello".as_str(), TOOL)
