@@ -53,6 +53,21 @@ Known limits:
   different `ld` first on `PATH` relinks under GCC and changes nothing
   under clang, as `tests/cli` checks against a direct `cc` link. Other
   programs found on `PATH`, such as an assembler, are not recorded.
+- **The target** is what `cc -dumpmachine` names, remembered in the store
+  the same way, and recorded in the keys of the actions that run the C
+  compiler: `cc-compile`, `link`, and the C parts of a managed provider and
+  a Cargo shim archive (`target` in the trace). Clang's `--version` names
+  its target already, so for clang it tells nothing new apart, although
+  every such key differs once from those made before. GCC's does not,
+  and a GCC built for another target can print the same `--version` under
+  the same name, so before this the store gave one GCC the objects of the
+  other. `tests/cli` puts such a compiler first on `PATH` and checks that
+  it compiles and links again, then that the first compiler's results are
+  hits. The name is treated as opaque: Apple's clang includes the kernel
+  version in it, as in its `--version`. A C compiler that cannot answer,
+  such as a wrapper that only compiles, records no target, and its
+  identity stands as before. `emit-c` and `check` keys do not include it,
+  because the compiler's C does not depend on the target.
 - **Cargo** gets these too, in its key and in a target directory per set
   of values (`cargo.md`).
 - **A variable not in the list** that a C tool needs is not passed. Such a
