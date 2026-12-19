@@ -12,7 +12,7 @@
 import std.env
 import std.fs
 import std.process
-import sys.proc.{Command, Exit}
+import sys.proc.{Command, Exit, Child}
 import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, File}
 import sys.dirs.{canonical}
 import json.{Value, parse}
@@ -2461,6 +2461,53 @@ fn main() {
         }
     }
     expect(mut failed, searched.status == "exit status 0" && names_rq && !names_missing, "`read` names a missing library directory's nearest existing ancestor, not the directory")
+
+    // Two requests at once for the same keys, each with its own out_dir
+    // and response, and a C compiler that takes two seconds a compile:
+    // each step is built by one of them, and the other waits for it or
+    // finds it stored.
+    request_lib(app.as_str(), 90, "")
+    const slow_cc = "{s}/slow-cc"
+    write(slow_cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ]; then sleep 2; fi\ndone\nexec cc \"$@\"\n")
+    set_permissions(slow_cc.as_str(), 0o755).unwrap()
+    var twins = List[Child].new()
+    for twin in ["twin-a", "twin-b"] {
+        write("{drv}/{twin}.request.json".as_str(), request_text("../app", "app", twin).as_str())
+        const req = "{twin}.request.json"
+        const resp_name = "{twin}.response.json"
+        const log = "{rq}/{twin}.err"
+        twins.push(Command.new(c.andlang.as_str()).arg("action").arg(req.as_str()).arg(resp_name.as_str()).current_dir(drv.as_str())
+            .env("ANDLANG_CACHE_DIR", "{s}/request-store".as_str()).env("CC", slow_cc.as_str())
+            .env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR").env_remove("ANDLANG_COMPILER")
+            .stdin_from(null).stdout_to(log.as_str()).stderr_to(log.as_str()).spawn().unwrap())
+    }
+    var twin_status = String.new()
+    while !twins.is_empty() {
+        var child = twins.remove(0)
+        twin_status.push_str("{child.wait().unwrap()} ")
+    }
+    const ra = response_of("{drv}/twin-a.response.json".as_str())
+    const rb = response_of("{drv}/twin-b.response.json".as_str())
+    const sa = steps_of(ra)
+    const sb = steps_of(rb)
+    var shared_once = sa.len() == 3 && sb.len() == 3
+    var outcomes = String.new()
+    var i26: usize = 0
+    while shared_once && i26 < 3 {
+        const oa = text_of(sa[i26], "outcome")
+        const ob = text_of(sb[i26], "outcome")
+        const kind = text_of(sa[i26], "kind")
+        outcomes.push_str("{kind} {oa}/{ob}; ")
+        const one_built = (oa.as_str() == "built") != (ob.as_str() == "built")
+        const same_key = text_of(sa[i26], "key") == text_of(sb[i26], "key")
+        if !one_built || !same_key {
+            shared_once = false
+        }
+        i26 += 1
+    }
+    const twin_a = run(c, "{drv}/twin-a/app".as_str(), [][..], drv.as_str(), null, [][..])
+    const twin_b = run(c, "{drv}/twin-b/app".as_str(), [][..], drv.as_str(), null, [][..])
+    expect(mut failed, twin_status.as_str() == "exit status 0 exit status 0 " && shared_once && twin_a.out.as_str() == "answer 90\n" && twin_b.out.as_str() == "answer 90\n", "two requests at once for the same keys: each step is built once, and both programs are placed ({twin_status}{outcomes})")
 
     if failed == 0 {
         println("\nall expectations met")
