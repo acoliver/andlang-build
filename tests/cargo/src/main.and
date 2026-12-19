@@ -1191,6 +1191,29 @@ fn main() {
     expect(mut failed, included_home.status == 2 && included_home.stderr.as_str().contains("config.toml uses `include`") && !probes.as_str().contains("cargo metadata") && !probes.as_str().contains("cargo rustc"), "an include in isolated CARGO_HOME config.toml: refused before the cached registry library can be reused ({summary(included_home)})")
     registry_profile(mut failed, c, reg_plain.as_str())
 
+    println("11l. A -sys crate that links the system's own library")
+    // libz-sys without "static" uses the system's zlib when it finds one,
+    // and the program links the shared library. The build script finds it,
+    // so Cargo runs on every build, as for any build script.
+    const sysz = "{work}/sysz/app"
+    fs.create_dir_all("{work}/sysz".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), sysz.as_str())
+    const sysz_manifest = "{sysz}/andlang.toml"
+    write(sysz_manifest.as_str(), "{read(sysz_manifest.as_str())}zlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\" }}\n".as_str())
+    const sysz_main = "{sysz}/src/main.and"
+    edit(sysz_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn crc32(crc: u64, buf: *u8, len: u32) -> u64\n")
+    edit(sysz_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const crc = unsafe {{ crc32(0, text.as_ptr(), text.len() as! u32) }}\n    println(\"{{label()}}: {{n}}, crc {{crc}}\")")
+    const z1 = build(c, sysz.as_str(), store.as_str())
+    // zlib.crc32(b"a,b,,c") in Python.
+    expect(mut failed, z1.status == 0 && run(c, sysz.as_str()) == "commas: 3, crc 1000956953" && z1.stderr.as_str().contains("the build script of libz-sys"), "the program calls the system's zlib through libz-sys ({summary(z1)})")
+    if env.target_os().as_str() == "macos" {
+        // macOS always has zlib in /usr/lib, so it is found and linked shared.
+        const otool_out = "{c.work}/otool.out"
+        const _ = Command.new("otool").arg("-L").arg("{sysz}/target/andl/debug/app".as_str()).env("PATH", c.path.as_str()).stdin_from("/dev/null").stdout_to(otool_out.as_str()).stderr_to("/dev/null").status().unwrap()
+        const linked = read(otool_out.as_str())
+        expect(mut failed, linked.as_str().contains("/usr/lib/libz.1.dylib"), "the program links /usr/lib/libz.1.dylib: {linked}".as_str())
+    }
+
     println("11f. The dependency ledger")
     // reg_c: glue and memchr from crates.io, the last build a hit.
     clear_log(c)
