@@ -445,6 +445,11 @@ fn seconds(ns: u64) -> String {
 }
 
 fn show_step(s: Step) {
+    eprintln(step_line(s))
+}
+
+/// The line `build` shows for step `s`.
+fn step_line(s: Step) -> String {
     var line = "{s.kind}"
     while line.len() < 11 {
         line.push(' ')
@@ -471,15 +476,17 @@ fn show_step(s: Step) {
     if s.damaged is Some(why) {
         line.push_str("  (stored result unusable: {why})")
     }
-    eprintln(line)
+    line
 }
 
 /// One line for many compiles: how many were built, waited for and hit,
-/// and the time from asking for them until the last one finished.
-fn show_compiles(steps: [Step]) {
+/// and the time from asking for them until the last one finished; before
+/// it, a line for each stored result that could not be used.
+fn compile_lines(steps: [Step]) -> List[String] {
+    var out = List[String].new()
     if steps.len() == 1 {
-        show_step(steps[0])
-        return
+        out.push(step_line(steps[0]))
+        return out
     }
     var built = 0
     var waited = 0
@@ -495,10 +502,43 @@ fn show_compiles(steps: [Step]) {
             ns = s.end_ns - s.asked_ns
         }
         if s.damaged is Some(why) {
-            eprintln("cc-compile {s.label}: stored result unusable: {why}")
+            out.push("cc-compile {s.label}: stored result unusable: {why}")
         }
     }
-    eprintln("cc-compile {steps.len()} units: {built} built, {waited} waited, {hit} hit  {seconds(ns)}")
+    out.push("cc-compile {steps.len()} units: {built} built, {waited} waited, {hit} hit  {seconds(ns)}")
+    out
+}
+
+/// What running a program's steps has to say: shown on standard error as
+/// it happens for `build`, or only kept, for `action`, whose standard
+/// error is a driver's.
+struct Said {
+    quiet: bool
+    lines: List[String]
+}
+
+impl Said {
+    fn new(quiet: bool) -> Said {
+        Said { quiet, lines: List.new() }
+    }
+
+    fn say(mut self, line: str) {
+        if !self.quiet {
+            eprintln(line)
+        }
+        self.lines.push(line.to_string())
+    }
+}
+
+/// A program linked from its steps, before anything is placed outside
+/// the store.
+struct Linked {
+    /// The link step, pinned in `pins`.
+    link: Step
+    /// The objects and archive the link read, for the dSYM bundle.
+    objects: List[(String, String)]
+    tokens: Tokens?
+    cargo_run: CargoRun?
 }
 
 fn mib(bytes: u64) -> String {
@@ -728,15 +768,18 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 }
 
 /// The actions and the view.
-fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, writable: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
+/// Runs the program's steps through the store, from its generators to its
+/// link. `build` and `action` both build with this, so that their keys
+/// cannot differ; what it says goes through `said`.
+fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant, locked: bool, offline: bool, mut steps: List[Step], mut said: Said) -> Result[Linked, Failure] {
     var cargo_run: CargoRun? = None
     const generated = run_root_generators(mut st, mut g, pins, origin, mut steps)
     for step in steps {
-        show_step(step)
+        said.say(step_line(step).as_str())
     }
     generated?
     const c = emit_c(mut st, g, tc, p, pins, origin)?
-    show_step(c)
+    said.say(step_line(c).as_str())
     const u = units_of(c, pins)?
     const common = c.output("common.h").unwrap().to_string()
     var compiles = List[Job].new()
@@ -760,7 +803,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
             tokens = Some(Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()))
         },
         Ok(.Unavailable(why)) => {
-            eprintln("note: {why}")
+            said.say("note: {why}".as_str())
             parallel = 1
         },
         Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
@@ -791,16 +834,19 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
             provide_together(mut st, providers[..], p.release, cargo_jobs, pins, origin, program_lock.as_str(), locked, offline)?
         }
         const label = provided.step.label.clone()
-        show_step(provided.step)
+        said.say(step_line(provided.step).as_str())
         // Stored with the library, so a build that reuses it shows them too.
-        eprint(provided.warnings)
+        if !provided.warnings.is_empty() {
+            const warnings = provided.warnings.as_str().trim_end()
+            said.say(warnings)
+        }
         if !provided.every_build.is_empty() {
             const reasons = provided.every_build.join(", ")
             // What the fallback costs: Cargo's time in this build, from the
             // start of its run to its end, and the CPU it used.
             const spent = seconds(provided.step.ns())
             const cpu = seconds(provided.step.cpu_ns)
-            eprintln("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU")
+            said.say("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU".as_str())
         }
         carried_twice(g, provided.andlang_libs[..], label.as_str())?
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
@@ -814,7 +860,9 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
         steps.push(take provided.step)
     }
     const compiled = run_jobs(mut st, compiles[..], tc, parallel, pins, origin, mut tokens)?
-    show_compiles(compiled[..])
+    for line in compile_lines(compiled[..]) {
+        said.say(line.as_str())
+    }
     var objects = List[(String, String)].new()
     for s in compiled {
         objects.push((s.outputs[0].name.clone(), s.outputs[0].digest.clone()))
@@ -833,8 +881,20 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     }
     links.push(link_job(objects[..], ldflags[..], libraries[..], tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
-    const l = linked.pop().unwrap()
-    show_step(l)
+    const link = linked.pop().unwrap()
+    said.say(step_line(link).as_str())
+    Ok(Linked { link, objects, tokens, cargo_run })
+}
+
+/// `build`'s steps: the program's, then its view and, with `dsym`, its
+/// debug information bundle beside it.
+fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, writable: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
+    var said = Said.new(false)
+    var built = run_program(mut st, mut g, tc, p, pins, origin, locked, offline, mut steps, mut said)?
+    const l = take built.link
+    const objects = take built.objects
+    var tokens = take built.tokens
+    const cargo_run = take built.cargo_run
     const program = pinned(pins, l.outputs[0].digest.as_str())
     const made = match if writable { materialize_writable(program.as_str(), exe) } else { materialize(program.as_str(), exe) } {
         Ok(m) => m,
