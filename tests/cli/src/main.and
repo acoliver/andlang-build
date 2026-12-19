@@ -2229,11 +2229,13 @@ fn main() {
     const rm1 = metadata(resp.as_str()).unwrap()
     expect(mut failed, rm1.modified_ns + 1_000_000_000 <= pm1.modified_ns, "the response is dated before the program, so an edit made during the request is newer than it")
     const dep1 = fs.read_to_string("{resp}.d".as_str()).unwrap_or(String.new())
-    // The depfile names the package by its canonical path.
+    // The depfile names the package by its canonical path. Its
+    // prerequisites are sorted, so which comes last depends on where the
+    // system's libraries are; each also has a rule of its own.
     const app_real = canonical(app.as_str()).unwrap()
     const spaced_src = escaped_space("{app_real}/src")
     const spaced_main = escaped_space("{app_real}/src/main.and")
-    expect(mut failed, dep1.as_str().starts_with("app.response.json: \\\n") && dep1.as_str().contains(" {spaced_src} \\\n".as_str()) && dep1.as_str().contains(" {spaced_main}\n".as_str()), "the depfile names the response, the sources and `src`, with spaces escaped")
+    expect(mut failed, dep1.as_str().starts_with("app.response.json: \\\n") && dep1.as_str().contains(" {spaced_src} \\\n".as_str()) && dep1.as_str().contains("\n{spaced_main}:\n".as_str()), "the depfile names the response, the sources and `src`, with spaces escaped")
 
     // The same request again: nothing is touched.
     const again = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
