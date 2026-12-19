@@ -168,6 +168,9 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
     v.set("native", take native)
 
     var library_bytes: u64 = 0
+    // The digests of the Cargo packages this build built together, whose
+    // copies in the Cargo scratch area it used.
+    var members = List[String].new()
     var registry = List[(String, String)].new()
     var generated = List[String].new()
     var rust = Value.Null
@@ -178,6 +181,13 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
         var rv = Value.object()
         rv.set("label", Value.str(str_of(s, "label").as_str()))
         rv.set("outcome", Value.str(str_of(s, "outcome").as_str()))
+        if s.get("inputs") is Some(i) && i.get("members") is Some(ms) && ms.as_array() is Some(list) {
+            for m in list {
+                if m.as_str() is Some(d) {
+                    members.push(d.to_string())
+                }
+            }
+        }
         rv.set("cpu_ns", Value.Int(int_of(s, "cpu_ns") as! i64))
         // What Cargo did in this build, from the trace: null when the
         // library came from the store and Cargo did not run.
@@ -297,14 +307,46 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
             }
         }
     }
+    // Cargo's working files are transient: collection removes them first,
+    // and Cargo remakes what a build needs. Within them, a package built
+    // together with others is copied once per version of its sources, so
+    // copies of versions no longer built stay until collection.
     var scratch: u64 = 0
-    match scan_scratch(st) {
-        Ok(areas) => for a in areas {
-            if a.0.as_str().starts_with("cargo-") {
-                scratch += a.1
-            }
-        },
+    var (target, copies, copy_bytes, unused, unused_bytes) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    const areas = match scan_scratch(st) {
+        Ok(a) => a,
         Err(e) => return Err("{e}"),
+    }
+    for a in areas {
+        if !a.0.as_str().starts_with("cargo-") {
+            continue
+        }
+        scratch += a.1
+        const area = "{st.root()}/scratch/{a.0}"
+        target += bytes_under("{area}/target".as_str())?
+        const src = "{area}/src"
+        const names = match read_dir(src.as_str()) {
+            Ok(n) => n,
+            Err(e) => if e.is_not_found() { List.new() } else { return Err("{e}") },
+        }
+        for name in names {
+            if name.len() != 16 {
+                continue
+            }
+            const bytes = bytes_under("{src}/{name}".as_str())?
+            copies += 1
+            copy_bytes += bytes
+            var used = false
+            for m in members {
+                if m.as_str().starts_with(name.as_str()) {
+                    used = true
+                }
+            }
+            if !used {
+                unused += 1
+                unused_bytes += bytes
+            }
+        }
     }
     var home: u64 = 0
     for r in registry {
@@ -313,9 +355,21 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
     var dv = Value.object()
     dv.set("store_bytes", Value.Int(store_bytes as! i64))
     dv.set("cargo_scratch_bytes", Value.Int(scratch as! i64))
+    dv.set("cargo_target_bytes", Value.Int(target as! i64))
+    dv.set("cargo_copies", Value.Int(copies as! i64))
+    dv.set("cargo_copy_bytes", Value.Int(copy_bytes as! i64))
+    dv.set("cargo_unused_copies", Value.Int(unused as! i64))
+    dv.set("cargo_unused_copy_bytes", Value.Int(unused_bytes as! i64))
     dv.set("cargo_home_bytes", Value.Int(home as! i64))
     v.set("disk", take dv)
     Ok(v)
+}
+
+fn bytes_under(path: str) -> Result[u64, String] {
+    match allocated_under(path) {
+        Ok(n) => Ok(n),
+        Err(e) => Err("{e}"),
+    }
 }
 
 fn fs_read(path: str) -> String? {
@@ -436,8 +490,11 @@ pub fn ledger_text(v: Value, program: str) -> String {
     }
     if v.get("disk") is Some(d) {
         const (store_bytes, scratch, home) = (int_of(d, "store_bytes"), int_of(d, "cargo_scratch_bytes"), int_of(d, "cargo_home_bytes"))
-        out.push_str("disk       {store_bytes} bytes in the store for this build's results\n".as_str())
-        out.push_str("           {scratch} bytes of Cargo working files in the store, shared by every program\n".as_str())
+        const (target, copies, copy_bytes, unused, unused_bytes) = (int_of(d, "cargo_target_bytes"), int_of(d, "cargo_copies"), int_of(d, "cargo_copy_bytes"), int_of(d, "cargo_unused_copies"), int_of(d, "cargo_unused_copy_bytes"))
+        out.push_str("disk       durable: {store_bytes} bytes in the store for this build's results, kept until collection evicts them\n".as_str())
+        out.push_str("           transient: {scratch} bytes of Cargo working files in the store, shared by every program; collection removes them first, and Cargo remakes what a build needs\n".as_str())
+        out.push_str("             {target} bytes in Cargo's target directories\n".as_str())
+        out.push_str("             {copies} copies of Cargo packages built together, {copy_bytes} bytes; {unused} of them, {unused_bytes} bytes, are of sources this build did not use\n".as_str())
         out.push_str("           {home} bytes in Cargo's home for these registry crates, outside the store's limit\n".as_str())
     }
     out

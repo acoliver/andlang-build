@@ -441,8 +441,10 @@ rust       glue, old: cargo built, a 19348424-byte library, CPU 0.672s
            this build: Cargo compiled glue 0.1.0; reused from its working files: libc 0.2.191, build-script libc, memchr 1.0.2, memchr 2.8.4
 glue       no projected adapters, as the boundary is hand-written `extern "C"`; generated packages: andlang-providers
 link       built: a 1594680-byte program from 68960 bytes of objects and a 19348424-byte Rust library, CPU 0.107s
-disk       21097474 bytes in the store for this build's results
-           247939072 bytes of Cargo working files in the store, shared by every program
+disk       durable: 21097474 bytes in the store for this build's results, kept until collection evicts them
+           transient: 247939072 bytes of Cargo working files in the store, shared by every program; collection removes them first, and Cargo remakes what a build needs
+             246013952 bytes in Cargo's target directories
+             0 copies of Cargo packages built together, 0 bytes; 0 of them, 0 bytes, are of sources this build did not use
            101302272 bytes in Cargo's home for these registry crates, outside the store's limit
 ```
 
@@ -451,6 +453,17 @@ disk       21097474 bytes in the store for this build's results
   source, with no paths. It includes crates that only build scripts use,
   which Cargo's messages do not mark. If the result has been evicted since
   the build, the ledger says the crates are not known.
+- **Disk** separates durable bytes from transient ones. The build's
+  results stay in the store until collection evicts them. Cargo's working
+  files are transient: collection removes them first, and Cargo remakes
+  what the next build needs. Within them the ledger shows Cargo's target
+  directories, and the copies of local packages built together. A
+  package is copied once for each version of its sources, so copies of
+  versions no longer built stay until collection; the ledger counts the
+  ones this build did not use, from the member digests in its trace.
+  `tests/cargo` section 11c checks it after an edit and after reverting
+  it. Duplication inside the library, a crate in two versions, is
+  durable and listed under Rust.
 - **This build** says what Cargo did in the last build: the units it
   compiled, and the units it reused from its working files in the store,
   which Cargo marks `fresh`. Two programs whose Cargo packages share a
