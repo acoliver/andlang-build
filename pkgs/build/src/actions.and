@@ -32,7 +32,7 @@ import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
 import self.graph.{Graph, key_input, load, first_change}
-import self.toolchain.{Toolchain, CcFamily, with_cc_environment, tool_digest}
+import self.toolchain.{Toolchain, CcFamily, with_cc_environment, tool_digest, file_identity}
 import sys.dirs.{canonical}
 
 /// Bump when the meaning of a key's inputs changes.
@@ -603,6 +603,9 @@ pub struct Job {
     outputs: List[(String, bool)]
     /// The program to run, if not the C compiler.
     tool: String?
+    /// Files outside the store the tool reads, by path and identity
+    /// (`file_identity`), as the key was made; checked after the tool runs.
+    reads: List[(String, String)]
 }
 
 fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str, libraries: [(String, String)]) -> String {
@@ -696,7 +699,7 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
-    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, key_inputs, inputs, args, link: false, outputs, tool: None }
+    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, key_inputs, inputs, args, link: false, outputs, reads: List.new(), tool: None }
 }
 
 /// Linking the objects, (name, blob) in link order, followed by the
@@ -712,7 +715,7 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
 /// is keyed by its bytes; its directory is not in the key, so checkouts
 /// with the same libraries share links. Digests are remembered by file
 /// identity, as a tool's are.
-pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[List[(String, String)], String] {
+pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[List[Library], String] {
     var words = List[String].new()
     var i: usize = 1
     while i < tc.cc.len() {
@@ -757,18 +760,30 @@ pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result
     for d in tc.library_dirs {
         dirs.push(d.clone())
     }
-    var out = List[(String, String)].new()
+    var out = List[Library].new()
     for d in dirs {
         for n in names {
             for file in candidates(n.as_str(), env.target_os().as_str()) {
                 const path = "{d}/{file}"
                 if metadata(path.as_str()) is Ok(m) && !m.is_dir() {
-                    out.push((file.clone(), tool_digest(mut st, path.as_str())?))
+                    const digest = tool_digest(mut st, path.as_str())?
+                    out.push(Library { name: file.clone(), digest, path, identity: file_identity(m) })
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// A library a link could take, as `link_libraries` found it.
+pub struct Library {
+    /// Its file name, and the digest of its bytes, for the key.
+    pub name: String
+    pub digest: String
+    /// Where it is, and its identity when it was hashed, to check that
+    /// the linker read those bytes.
+    pub path: String
+    pub identity: String
 }
 
 /// The files a linker takes for `-lNAME`, in the order it prefers them
@@ -799,7 +814,7 @@ fn candidates(name: str, os: str) -> List[String] {
     out
 }
 
-pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [(String, String)], tc: Toolchain) -> Job {
+pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [Library], tc: Toolchain) -> Job {
     var inputs = List[(String, String)].new()
     var args = List[String].new()
     for o in objects {
@@ -812,11 +827,17 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [(Str
     for f in ldflags {
         args.push(f.clone())
     }
-    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str(), libraries)
+    var keyed = List[(String, String)].new()
+    var reads = List[(String, String)].new()
+    for l in libraries {
+        keyed.push((l.name.clone(), l.digest.clone()))
+        reads.push((l.path.clone(), l.identity.clone()))
+    }
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str(), keyed[..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((program.to_string(), true))
-    Job { kind: "link".to_string(), label: String.new(), key, key_inputs, inputs, args, link: true, outputs, tool: None }
+    Job { kind: "link".to_string(), label: String.new(), key, key_inputs, inputs, args, link: true, outputs, reads, tool: None }
 }
 
 /// The files of a debug-info bundle that `dsym_job` keeps, relative to
@@ -845,7 +866,7 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))
     outputs.push(("program.dSYM/{DSYM_DWARF}", false))
-    Job { kind: "dsym".to_string(), label: String.new(), key, key_inputs, inputs, args, link: false, outputs, tool: Some("dsymutil".to_string()) }
+    Job { kind: "dsym".to_string(), label: String.new(), key, key_inputs, inputs, args, link: false, outputs, reads: List.new(), tool: Some("dsymutil".to_string()) }
 }
 
 /// A job's C compiler, started in a fresh directory holding its pinned
@@ -1149,6 +1170,18 @@ fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[O
             None => if j.link { "the linker".to_string() } else { "the C compiler on {j.label}" },
         }
         return Err(tool_failure(e, "{work}/stderr".as_str(), what.as_str()))
+    }
+    // A file the key names by its bytes may have been rewritten while the
+    // tool ran, as by a build of the library next to this one. Its output
+    // would then be stored under a key that does not describe it.
+    for r in j.reads {
+        const now = match metadata(r.0.as_str()) {
+            Ok(m) => file_identity(m),
+            Err(_) => String.new(),
+        }
+        if now.as_str() != r.1.as_str() {
+            return Err(fail("`{r.0}` changed while the program was linked, so the program was not stored; build again"))
+        }
     }
     var files = List[Produced].new()
     for o in j.outputs {
