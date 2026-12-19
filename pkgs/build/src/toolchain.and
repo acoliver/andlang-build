@@ -106,6 +106,9 @@ pub struct Toolchain {
     /// The linker the C compiler runs, by path and digest, for link keys:
     /// another `ld` on PATH beside the same `cc` links differently.
     pub ld_identity: String
+    /// The target the C compiler builds for, as `cc -dumpmachine` names
+    /// it, for the keys of the actions it runs; empty if it cannot say.
+    pub target: String
     /// Which C compiler it is, from `--version`, so that its debug
     /// information can be made independent of the directory it ran in.
     pub cc_family: CcFamily
@@ -320,6 +323,37 @@ fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)
     Ok(name)
 }
 
+/// The target the C compiler builds for, as `cc -dumpmachine` names it,
+/// remembered as `linker_name` is. Clang's `--version` names its target,
+/// so the C compiler's identity covers it; GCC's does not, and the same
+/// command and version can build for another target. Empty if the
+/// compiler cannot say, as with a wrapper that only handles compiling;
+/// the C compiler's identity then stands. The name is opaque: Apple's
+/// clang includes the kernel version, which `--version` shows too.
+fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+    const path = env.get("PATH").unwrap_or(String.new())
+    var basis = "cc-target\n{cc_id}\n{path}\n"
+    for kv in keyed {
+        basis.push_str("{kv.0}={kv.1}\n".as_str())
+    }
+    const memo = "{st.root()}/memo/{hex(digest_str(basis.as_str())[..])}"
+    if fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("target:") {
+        return Ok(text.as_str()[7..text.len()].to_string())
+    }
+    var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
+    var i: usize = 1
+    while i < cc.len() {
+        cmd = cmd.arg(cc[i].as_str())
+        i += 1
+    }
+    const ran = cmd.arg("-dumpmachine").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status()
+    const said = fs.read_to_string(scratch).unwrap_or(String.new())
+    const _ = remove_file(scratch)
+    const name = if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
+    publish_memo(mut st, memo.as_str(), "target:{name}".as_str())?
+    Ok(name)
+}
+
 /// The toolchain this process is configured with.
 pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const scratch = st.scratch_path(".cc-version")
@@ -343,9 +377,10 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const cc_env = keyed_environment()
     const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
     const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_family, cc_env[..], scratch.as_str())?
+    const target = cc_target(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, cc_family, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, target, cc_family, timings })
 }
 
 /// `dsymutil`'s identity, for keying the debug-info bundles it makes on

@@ -499,6 +499,38 @@ fn main() {
     }
     expect(mut failed, e9.status == "exit status 0" && !ld_path.is_empty() && relinked == cc_runs_it, "another ld first on PATH: linked again ({relinked}) exactly when cc runs it ({cc_runs_it}); cc names `{cc_names}`, the key has `{key_ld}`")
 
+    // A C compiler first on PATH that says the same in `--version` as the
+    // one before it but builds for another target, as a GCC built for
+    // another target and installed under the same name would. Only its
+    // `-dumpmachine` differs, so only the target tells the two apart.
+    var cc_word = "cc".to_string()
+    if env.get("CC") is Some(v) {
+        for w in v.as_str().split(" ") {
+            if !w.is_empty() {
+                cc_word = w.to_string()
+                break
+            }
+        }
+    }
+    if !cc_word.as_str().contains("/") {
+        const cc_dir = "{s}/other-cc"
+        fs.create_dir_all(cc_dir.as_str()).unwrap()
+        const real_cc = "{s}/real-cc.path"
+        const _ = Command.new("/bin/sh").arg("-c").arg("command -v {cc_word}".as_str()).stdout_to(real_cc.as_str()).stderr_to("/dev/null").status().unwrap()
+        const cc_path = fs.read_to_string(real_cc.as_str()).unwrap().as_str().trim().to_string()
+        write("{cc_dir}/{cc_word}".as_str(), "#!/bin/sh\n[ \"$1\" = -dumpmachine ] && {{ echo other-unknown-target; exit 0; }}\nexec {cc_path} \"$@\"\n".as_str())
+        set_permissions("{cc_dir}/{cc_word}".as_str(), 0o755).unwrap()
+        var other_cc = List[(String, String)].new()
+        other_cc.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+        other_cc.push(("PATH".to_string(), "{cc_dir}:{outer_path}"))
+        const e10 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, other_cc[..])
+        const traced = fs.read_to_string("{ex}/target/andl/debug/build.json".as_str()).unwrap()
+        expect(mut failed, e10.status == "exit status 0" && e10.err.as_str().contains("cc-compile built") && e10.err.as_str().contains("link       built") && traced.as_str().contains("\"target\":\"other-unknown-target\""), "a C compiler naming another target compiles and links again, and the keys name its target ({e10.status})")
+        // Back on the first compiler, its own results are still there.
+        const e11 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, own[..])
+        expect(mut failed, e11.status == "exit status 0" && e11.err.as_str().contains("cc-compile hit") && e11.err.as_str().contains("link       hit"), "and the first compiler's objects and program are hits again ({e11.status})")
+    }
+
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
         // the default macOS as one linked with this set.

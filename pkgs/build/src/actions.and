@@ -605,7 +605,7 @@ pub struct Job {
     tool: String?
 }
 
-fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str) -> String {
+fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str) -> String {
     var iv = Value.array()
     for i in inputs {
         var pair = Value.array()
@@ -642,6 +642,11 @@ fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command
     if !linker.is_empty() {
         v.set("ld", Value.str(linker))
     }
+    // The target the C compiler names, when it names one. Keys made
+    // before it was recorded differ once.
+    if !target.is_empty() {
+        v.set("target", Value.str(target))
+    }
     // Only when set, so that keys made without any are unchanged.
     if !environment.is_empty() {
         var ev = Value.array()
@@ -675,7 +680,7 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     args.push(unit.to_string())
     args.push("-o".to_string())
     args.push(obj.clone())
-    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], "")
+    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], "", tc.target.as_str())
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
@@ -697,7 +702,7 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -
     for f in ldflags {
         args.push(f.clone())
     }
-    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str())
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str())
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((program.to_string(), true))
@@ -725,7 +730,7 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     for a in ["program", "-o", "program.dSYM"] {
         args.push(a.to_string())
     }
-    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "")
+    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "", "")
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))
