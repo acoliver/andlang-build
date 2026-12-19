@@ -374,7 +374,8 @@ fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)],
 /// candidate library in every directory.
 fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[List[String], String] {
     const path = env.get("PATH").unwrap_or(String.new())
-    var basis = "library-dirs\n{cc_id}\n{path}\n"
+    // Version 2: version 1 took GNU ld's banner for a directory.
+    var basis = "library-dirs 2\n{cc_id}\n{path}\n"
     for kv in keyed {
         basis.push_str("{kv.0}={kv.1}\n".as_str())
     }
@@ -422,17 +423,8 @@ fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String
             var ld_words = List[String].new()
             ld_words.push(ld.clone())
             const script = cc_says(ld_words[..], keyed, ["--verbose"][..], scratch)
-            // `SEARCH_DIR("=/usr/lib")`: `=` is the sysroot, here none.
-            for part in script.as_str().split("SEARCH_DIR(\"") {
-                if part.find("\")") is Some(end) {
-                    var d = part[0..end]
-                    if d.starts_with("=") {
-                        d = d[1..d.len()]
-                    }
-                    if !d.is_empty() && !part.starts_with("OUTPUT") {
-                        push_once(mut dirs, d)
-                    }
-                }
+            for d in search_dirs(script.as_str()) {
+                push_once(mut dirs, d.as_str())
             }
         }
     }
@@ -442,6 +434,31 @@ fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String
     }
     publish_memo(mut st, memo.as_str(), text.as_str())?
     Ok(dirs)
+}
+
+/// The directories of the `SEARCH_DIR("=/usr/lib")` commands in the
+/// linker script `ld --verbose` prints; `=` is the sysroot, here none.
+/// What comes before the first command, the linker's banner and the
+/// script's start, is no directory.
+pub fn search_dirs(script: str) -> List[String] {
+    var out = List[String].new()
+    var first = true
+    for part in script.split("SEARCH_DIR(\"") {
+        if first {
+            first = false
+            continue
+        }
+        if part.find("\")") is Some(end) {
+            var d = part[0..end]
+            if d.starts_with("=") {
+                d = d[1..d.len()]
+            }
+            if !d.is_empty() {
+                out.push(d.to_string())
+            }
+        }
+    }
+    out
 }
 
 fn push_once(mut list: List[String], item: str) {
