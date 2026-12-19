@@ -15,7 +15,7 @@ import std.fs
 import std.process
 import std.path
 import sys.fs.{remove_dir_all}
-import build.toolchain.{publish_memo}
+import build.toolchain.{publish_memo, search_dirs}
 import build.jobserver.{parse_flags, Auth}
 import build.request.{parse_request, valid_name, Record, record_text, parse_record, depfile_text, depfile_refusal, overlaps, normalized as normalized_path}
 import sys.dirs.{canonical}
@@ -802,4 +802,14 @@ fn paths_overlap_by_whole_names_without_case() {
     const dotted = "{dir}/not/../yet"
     assert(normalized_path(dotted.as_str()).is_err())
     remove_dir_all(dir.as_str()).unwrap()
+}
+
+@test
+fn search_dirs_skip_the_linker_banner() {
+    // As GNU ld 2.46 on Ubuntu prints it, shortened.
+    const script = "GNU ld (GNU Binutils for Ubuntu) 2.46\n  Supported emulations:\n   elf_x86_64\nusing internal linker script:\n==================================================\nOUTPUT_FORMAT(\"elf64-x86-64\", \"elf64-x86-64\", \"elf64-x86-64\")\nOUTPUT_ARCH(i386:x86-64)\nENTRY(_start)\nSEARCH_DIR(\"=/usr/local/lib/x86_64-linux-gnu\"); SEARCH_DIR(\"=/lib/x86_64-linux-gnu\"); SEARCH_DIR(\"/usr/lib\");\nSECTIONS\n{{\n}}\n"
+    const dirs = search_dirs(script)
+    assert_eq(dirs.len(), 3)
+    assert(dirs[0].as_str() == "/usr/local/lib/x86_64-linux-gnu" && dirs[1].as_str() == "/lib/x86_64-linux-gnu" && dirs[2].as_str() == "/usr/lib")
+    assert(search_dirs("no script here (\"x\")").is_empty())
 }
