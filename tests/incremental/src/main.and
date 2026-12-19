@@ -381,9 +381,9 @@ fn main() {
     expect(mut failed, t2.output.as_str().trim() == "hello w 21 6 3" && metadata(lib.as_str()).unwrap().len == size_before && metadata(lib.as_str()).unwrap().modified_ns == 1_700_000_000_000_000_000, "the sentinel sees it: `hello w 21 6 3` ({t2.output.trim()})")
     table.push("same size and time                {t2.counts()}")
 
-    // An edit while emit-c runs. The build must fail and say so, store
-    // nothing for either text, and the next build must match the oracle
-    // for what the file then holds.
+    // An edit while emit-c runs. The build must say so, store nothing for
+    // the text it hashed, and start again from the text the file then
+    // holds; the next build must match the oracle for it with all hits.
     // A text never built before, so emit-c runs and the wrapper edits.
     write(lib.as_str(), replaced(LIB, "x * 2\n", "x * 4\n").as_str())
     write(race_from.as_str(), replaced(LIB, "x * 2\n", "x * 9\n").as_str())
@@ -391,10 +391,11 @@ fn main() {
     k += 1
     println("{k}. an edit while the compiler runs")
     const raced = build(c, app.as_str(), "{work}/store".as_str())
-    expect(mut failed, raced.status == 2 && raced.diagnostics.as_str().contains("lib/src/lib.and changed while the compiler was running"), "the build fails and names the file (status {raced.status})")
+    expect(mut failed, raced.status == 0 && raced.diagnostics.as_str().contains("lib/src/lib.and changed while the compiler was running") && raced.diagnostics.as_str().contains("building again (2 of 3)") && raced.emits == 2, "the build names the file and starts again, running emit-c twice (status {raced.status}, {raced.emits} emit-c)")
     expect(mut failed, metadata(marker.as_str()).is_err(), "the edit was made during the build")
-    const r1 = step(c, mut failed, mut k, app.as_str(), "the next build, after the edit made during the last", all_units, "built")
-    expect(mut failed, r1.output.as_str().trim() == "hello w 27 6 3", "the sentinel sees the edit made during the build: `hello w 27 6 3` ({r1.output.trim()})")
+    expect(mut failed, raced.output.as_str().trim() == "hello w 27 6 3", "the sentinel sees the edit made during the build: `hello w 27 6 3` ({raced.output.trim()})")
+    const r1 = step(c, mut failed, mut k, app.as_str(), "the next build, after the edit made during the last", 0, "hit")
+    expect(mut failed, r1.output.as_str().trim() == "hello w 27 6 3", "and the next build is all hits, matching a clean build: `hello w 27 6 3` ({r1.output.trim()})")
     table.push("after an edit during a build      {r1.counts()}")
 
     println("\nWhat each edit ran (incremental build, {all_units} units in all)")

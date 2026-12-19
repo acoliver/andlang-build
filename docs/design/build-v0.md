@@ -175,9 +175,13 @@ Cargo suite's section 16 checks an exit 7 and an abort, 134.
 
 `emit-c` reads the sources from the checkout, not from the store, so they
 can change after the build hashed them. When the compiler exits, the build
-reads the packages again. If a source or manifest differs, the build fails,
-names the file and stores nothing, because the C may match neither version.
-`check` has the same guard, with its own test (section 9 of first-result).
+reads the packages again. If a source or manifest differs, the build stores
+nothing, because the C may match neither version, names the file, and
+starts again from the text the files hold now: what finished before is a
+hit. A library the link reads that changed while the program linked
+(below) is handled the same way. After three tries the build fails, saying
+the file kept changing. `check` has the same guard and fails at once, with
+its own test (section 9 of first-result).
 
 Before this check, an edit made while the compiler ran was stored under the
 key of the old sources, and every later build of the old sources was handed

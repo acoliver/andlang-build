@@ -89,10 +89,37 @@ impl Step {
 pub struct Failure {
     pub message: String
     pub status: i32
+    /// What kind of failure, for a caller that acts on it: a build starts
+    /// again after `Changed`.
+    pub reason: Reason
+}
+
+/// Why a build failed, beyond its exit status.
+pub copy enum Reason {
+    /// The compiler reported errors in a package (status 1).
+    Diagnostics,
+    /// The compiler does not yet handle a form a package uses (status 3).
+    NotPorted,
+    /// The compiler failed other than by its diagnostics.
+    CompilerFailed,
+    /// A C tool failed.
+    ToolFailed,
+    /// The store failed.
+    StoreFailed,
+    /// Something a key was made from changed while the action ran, so its
+    /// output was not stored; running again reads the new text.
+    Changed,
+    /// Anything else, with status 2.
+    Other,
 }
 
 pkg fn fail(message: str) -> Failure {
-    Failure { message: message.to_string(), status: 2 }
+    Failure { message: message.to_string(), status: 2, reason: Reason.Other }
+}
+
+/// Something an action's key was made from changed while it ran.
+pkg fn changed(message: str) -> Failure {
+    Failure { message: message.to_string(), status: 2, reason: Reason.Changed }
 }
 
 pkg fn key_of(v: Value) -> String {
@@ -209,7 +236,7 @@ fn link_path_flags(work: str) -> List[String] {
 }
 
 pkg fn store_error(e: Error) -> Failure {
-    fail("build store: {e}")
+    Failure { message: "build store: {e}", status: 2, reason: Reason.StoreFailed }
 }
 
 /// The path of blob `id` pinned for this build.
@@ -319,10 +346,13 @@ fn compiler_failure(exit: Exit, errors: str) -> Failure {
             Err(_) => String.new(),
         }
         if !text.is_empty() {
-            return Failure { message: text, status: c }
+            const reason = if c == 1 { Reason.Diagnostics } else if c == 3 { Reason.NotPorted } else { Reason.CompilerFailed }
+            return Failure { message: text, status: c, reason }
         }
     }
-    tool_failure(exit, errors, "the compiler")
+    var f = tool_failure(exit, errors, "the compiler")
+    f.reason = Reason.CompilerFailed
+    f
 }
 
 /// The failure of a tool that exited with `exit`, its diagnostics in
@@ -336,7 +366,7 @@ fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
         Err(_) => String.new(),
     }
     if !text.is_empty() {
-        return Failure { message: "{what} failed ({exit}):\n{text}", status: 2 }
+        return Failure { message: "{what} failed ({exit}):\n{text}", status: 2, reason: Reason.ToolFailed }
     }
     var message = "{what} failed: {exit}, with no messages"
     // The directory holding `errors`, which exists even if `errors` does not.
@@ -347,7 +377,7 @@ fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
     if available_space(dir) is Ok(free) && free < LOW_SPACE {
         message.push_str("; the build store's filesystem has {free} bytes free (No space left on device), so its messages may have been lost")
     }
-    Failure { message, status: 2 }
+    Failure { message, status: 2, reason: Reason.ToolFailed }
 }
 
 /// Below this many free bytes, a silent tool failure is reported as
@@ -436,10 +466,10 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     // new text, and its C must not be stored under the old key.
     const now = match load(g.packages[0].dir.as_str()) {
         Ok(n) => n,
-        Err(e) => return Err(fail("the packages changed while the compiler was running: {e}; build again")),
+        Err(e) => return Err(changed("the packages changed while the compiler was running: {e}")),
     }
     if first_change(g, now) is Some(file) {
-        return Err(fail("{file} changed while the compiler was running, so its output may match neither version; build again"))
+        return Err(changed("{file} changed while the compiler was running, so its output may match neither version"))
     }
     const list = match fs.read_to_string("{dir}/{UNIT_LIST}".as_str()) {
         Ok(t) => t,
@@ -1186,7 +1216,7 @@ fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[O
             Err(_) => String.new(),
         }
         if now.as_str() != r.1.as_str() {
-            return Err(fail("`{r.0}` changed while the program was linked, so the program was not stored; build again"))
+            return Err(changed("`{r.0}` changed while the program was linked, so the program was not stored"))
         }
     }
     var files = List[Produced].new()

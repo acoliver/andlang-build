@@ -31,7 +31,7 @@ import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, 
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
-import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
+import build.actions.{Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun}
@@ -708,12 +708,12 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
     for b in unit_blobs {
         match fs.read_to_string(pinned(pins, b.as_str()).as_str()) {
             Ok(text) => foreign_names(text.as_str(), mut called),
-            Err(e) => return Err(Failure { message: "build store: cannot read a C unit: {e}", status: 2 }),
+            Err(e) => return Err(Failure { message: "build store: cannot read a C unit: {e}", status: 2, reason: Reason.Other }),
         }
     }
     const twice = match defined_twice(pinned(pins, archive).as_str(), called[..]) {
         Ok(t) => t,
-        Err(e) => return Err(Failure { message: "cannot read the Rust library of `{alias}`: {e}", status: 2 }),
+        Err(e) => return Err(Failure { message: "cannot read the Rust library of `{alias}`: {e}", status: 2, reason: Reason.Other }),
     }
     if twice.is_empty() {
         return Ok(())
@@ -723,7 +723,7 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
         const members = t.1.join(", ")
         message.push_str("`{t.0}`, which this program calls, is defined by {t.1.len()} members of the Rust library of `{alias}` ({members}); the linker would use whichever it finds first. Give each definition its own name\n".as_str())
     }
-    Err(Failure { message, status: 2 })
+    Err(Failure { message, status: 2, reason: Reason.Other })
 }
 
 /// The actions and the view.
@@ -754,7 +754,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
         Ok(.Usable(auth)) => {
             const exe = match current_exe() {
                 Ok(e) => e,
-                Err(e) => return Err(Failure { message: "jobserver: {e}", status: 2 }),
+                Err(e) => return Err(Failure { message: "jobserver: {e}", status: 2, reason: Reason.Other }),
             }
             tokens = Some(Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()))
         },
@@ -762,7 +762,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
             eprintln("note: {why}")
             parallel = 1
         },
-        Err(e) => return Err(Failure { message: e, status: 2 }),
+        Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
     }
     // A Rust dependency (`provider = "cargo"`), from the store or built by
     // Cargo. It comes after emit-c, so an error in the Andlang code is
@@ -774,7 +774,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     var archive: (String, String)? = None
     const providers = match program_providers(g) {
         Ok(p) => p,
-        Err(e) => return Err(Failure { message: e, status: 2 }),
+        Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
     }
     if !providers.is_empty() {
         const cargo_jobs = match tokens {
@@ -828,7 +828,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     var links = List[Job].new()
     const libraries = match link_libraries(mut st, tc, ldflags[..]) {
         Ok(l) => l,
-        Err(e) => return Err(Failure { message: "cannot identify the libraries the link reads: {e}", status: 2 }),
+        Err(e) => return Err(Failure { message: "cannot identify the libraries the link reads: {e}", status: 2, reason: Reason.Other }),
     }
     links.push(link_job(objects[..], ldflags[..], libraries[..], tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
@@ -837,7 +837,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     const program = pinned(pins, l.outputs[0].digest.as_str())
     const made = match if writable { materialize_writable(program.as_str(), exe) } else { materialize(program.as_str(), exe) } {
         Ok(m) => m,
-        Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2 }),
+        Err(e) => return Err(Failure { message: "cannot link {exe}: {e}", status: 2, reason: Reason.Other }),
     }
     if writable {
         eprintln("view       {made}, writable  {exe}")
@@ -847,12 +847,12 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
     var view_bytes = copied_bytes(made)
     const bundle = "{exe}.dSYM"
     if dsym && env.target_os().as_str() != "macos" {
-        return Err(Failure { message: "--dsym is for macOS; elsewhere the linker puts the debug information in the program".to_string(), status: 2 })
+        return Err(Failure { message: "--dsym is for macOS; elsewhere the linker puts the debug information in the program".to_string(), status: 2, reason: Reason.Other })
     }
     if dsym {
         const identity = match dsymutil_identity(mut st) {
             Ok(i) => i,
-            Err(e) => return Err(Failure { message: e, status: 2 }),
+            Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
         }
         var dsyms = List[Job].new()
         dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str(), tc.cc_env[..]))
@@ -866,7 +866,7 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
         for v in views {
             match materialize(pinned(pins, v.0.as_str()).as_str(), v.1.as_str()) {
                 Ok(m) => { view_bytes += copied_bytes(m) },
-                Err(e) => return Err(Failure { message: "cannot write {v.1}: {e}", status: 2 }),
+                Err(e) => return Err(Failure { message: "cannot write {v.1}: {e}", status: 2, reason: Reason.Other }),
             }
         }
         eprintln("view       linked  {bundle}")
@@ -884,6 +884,17 @@ fn refresh_step(st: Store, step: Step) {
         eprintln("store      cannot mark a result as used: {e}")
     }
 }
+
+/// The message of a failure because something read changed while it ran.
+fn changed_message(r: Result[Ran, Failure]) -> String? {
+    match r {
+        Err(f) => if f.reason is Reason.Changed { Some(f.message.clone()) } else { None },
+        Ok(_) => None,
+    }
+}
+
+/// How many times a build runs while what it reads keeps changing.
+const BUILD_TRIES: i32 = 3
 
 /// Builds the package; the path of its program, or the exit status.
 fn build(o: Options) -> Result[String, i32] {
@@ -967,7 +978,33 @@ fn build(o: Options) -> Result[String, i32] {
         },
     }
     var steps = List[Step].new()
-    const ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.writable, o.locked, o.offline, mut steps)
+    var ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.writable, o.locked, o.offline, mut steps)
+    // A source edited while the compiler read it, or a library rebuilt
+    // while the program linked, leaves nothing stored under a key that does
+    // not describe it. Asking again reads the new text; everything finished
+    // before is a hit. A file that keeps changing fails the build.
+    var tries = 1
+    while tries < BUILD_TRIES {
+        const what = match changed_message(ran) {
+            Some(m) => m,
+            None => break,
+        }
+        tries += 1
+        eprintln("note       {what}; building again ({tries} of {BUILD_TRIES})")
+        g = match load(o.package.as_str()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                const _ = remove_dir_all(pins.as_str())
+                return Err(2)
+            },
+        }
+        steps = List.new()
+        ran = pipeline(mut st, mut g, tc, p, exe.as_str(), pins.as_str(), start, o.dsym, o.writable, o.locked, o.offline, mut steps)
+    }
+    if changed_message(ran) is Some(what) {
+        ran = Err(Failure { message: "{what}, in each of {BUILD_TRIES} tries; build again once it stops changing", status: 2, reason: Reason.Changed })
+    }
     // Every result this build used counts as used when it finished, so
     // that eviction does not treat the ones it began with as the oldest
     // (`Store.refresh`). This comes before the pins go: once they are gone
@@ -1020,7 +1057,7 @@ fn build(o: Options) -> Result[String, i32] {
                     Err(e) => eprintln("andlang-build: cannot write {o.doc_failure}: {e}"),
                 }
             }
-            return Err(failed(Failure { message, status: f.status }))
+            return Err(failed(Failure { message, status: f.status, reason: Reason.Other }))
         },
     }
     var step_values = Value.array()
