@@ -1,0 +1,420 @@
+// The recipes of docs/design/actions.md, run with the build systems they
+// are for: Ninja, Make, and CMake with its Ninja and Makefile generators.
+// Each builds a program through `andlang action` and a copy of it made by
+// another rule, then edits, breaks and restores the program's inputs and
+// checks that the copy follows. A tool that is not installed is skipped,
+// and the versions run are reported. Exits 1 if an expectation fails.
+//
+//   drivers PREFIX WORK
+//
+// PREFIX is an installed toolchain (scripts/install.sh); WORK an empty
+// directory whose path has no spaces, as `CC` is split at them.
+// ONLY=KIND runs one of ninja, make, cmake-ninja and cmake-make; with
+// ANDLANG_DRIVERS_REQUIRED=1, a tool that is not installed fails.
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.fs.{metadata, remove_file, set_permissions, Metadata}
+import sys.proc.{Command}
+
+struct Ctx {
+    prefix: String
+    work: String
+    /// PATH with the toolchain's `bin` first.
+    path: String
+    /// A C compiler that edits the library once while it compiles, when
+    /// the marker exists; otherwise `cc`.
+    cc: String
+    marker: String
+    store: String
+}
+
+/// One recipe under test: where it lives and what its build produced.
+struct Driver {
+    kind: String
+    /// The directory holding the package `app`.
+    top: String
+    /// Where the build system runs.
+    build: String
+    /// The program the request places, its response, and the copy.
+    program: String
+    response: String
+    duplicate: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+/// `line` run by the shell in `dir`, with the suite's environment and
+/// `vars`; its exit status and what it printed.
+fn sh(c: Ctx, dir: str, line: str, vars: [(String, String)]) -> (i32, String) {
+    sh_in(c, c.store.as_str(), dir, line, vars)
+}
+
+fn sh_in(c: Ctx, store: str, dir: str, line: str, vars: [(String, String)]) -> (i32, String) {
+    const log = "{c.work}/sh.log"
+    var cmd = Command.new("/bin/sh").arg("-c").arg("{line} > {log} 2>&1").current_dir(dir)
+        .env("PATH", c.path.as_str()).env("CC", c.cc.as_str()).env("ANDLANG_CACHE_DIR", store)
+        .env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("ANDLANG_COMPILER").env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR")
+    for v in vars {
+        cmd = cmd.env(v.0.as_str(), v.1.as_str())
+    }
+    const exit = cmd.stdin_from("/dev/null").status().unwrap()
+    (exit.code.unwrap_or(-1), fs.read_to_string(log.as_str()).unwrap_or(String.new()))
+}
+
+fn lib_text(answer: i32, extra: str) -> String {
+    "{extra}pub fn answer() -> i32 {{\n    {answer}\n}}\n"
+}
+
+/// The package `app` in `top`, printing the answer of its library.
+fn make_app(top: str, answer: i32) {
+    const app = "{top}/app"
+    write("{app}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{app}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{app}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    write("{app}/lib/src/lib.and".as_str(), lib_text(answer, "").as_str())
+}
+
+const REQUEST: str = "{{\"version\": 1, \"programs\": [{{\"package\": \"../app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}\n"
+
+fn ninja_text() -> String {
+    var out = String.new()
+    for line in [
+        "rule describe",
+        "  command = andlang action --describe --output $out",
+        "  restat = 1",
+        "rule andlang",
+        "  command = andlang action --expect toolchain.stamp $in $out",
+        "  deps = gcc",
+        "  depfile = $out.d",
+        "  restat = 1",
+        "rule cp",
+        "  command = mkdir -p copy && cp $in $out",
+        "build always: phony",
+        "build toolchain.stamp: describe | always",
+        "build app.response.json | bin/app: andlang app.request.json | toolchain.stamp",
+        "build copy/app: cp bin/app",
+    ] {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
+fn makefile_text() -> String {
+    var out = String.new()
+    for line in [
+        "all: copy/app",
+        "",
+        ".PHONY: always all",
+        "toolchain.stamp: always",
+        "\tandlang action --describe --output $@",
+        "app.response.json: app.request.json toolchain.stamp",
+        "\t+andlang action --expect toolchain.stamp $< $@",
+        "bin/app: app.response.json always",
+        "\t@test -f $@ || {{ rm -f app.response.json; $(MAKE) app.response.json; }}",
+        "copy/app: bin/app",
+        "\tmkdir -p copy && cp bin/app copy/app",
+        "-include app.response.json.d",
+    ] {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
+/// The CMake recipe, with a copy of the program made by another rule.
+fn cmake_lists() -> String {
+    var out = String.new()
+    for line in [
+        "cmake_minimum_required(VERSION 3.28)",
+        "project(drivers C)",
+        "set(andlang_dir ${{CMAKE_CURRENT_BINARY_DIR}}/andlang/$<CONFIG>)",
+        "set(andlang_stamp ${{CMAKE_CURRENT_BINARY_DIR}}/toolchain.stamp)",
+        "set(andlang_env env CC=${{CMAKE_C_COMPILER}})",
+        "set(andlang_release $<IF:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,true,false>)",
+        "file(GENERATE OUTPUT ${{andlang_dir}}/app.request.json CONTENT",
+        "  \"{{\\\"version\\\": 1, \\\"programs\\\": [{{\\\"package\\\": \\\"${{CMAKE_CURRENT_SOURCE_DIR}}/app\\\", \\\"name\\\": \\\"app\\\", \\\"out_dir\\\": \\\"bin\\\", \\\"profile\\\": {{\\\"release\\\": ${{andlang_release}}, \\\"test\\\": false}}}}]}}\\n\")",
+        "add_custom_target(andlang_toolchain",
+        "  BYPRODUCTS ${{andlang_stamp}}",
+        "  COMMAND ${{andlang_env}} andlang action --describe --output ${{andlang_stamp}}",
+        "  VERBATIM)",
+        "add_custom_command(",
+        "  OUTPUT ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app",
+        "  DEPENDS ${{andlang_dir}}/app.request.json ${{andlang_stamp}}",
+        "  DEPFILE ${{andlang_dir}}/app.response.json.d",
+        "  JOB_SERVER_AWARE TRUE",
+        "  COMMAND ${{andlang_env}} andlang action --expect ${{andlang_stamp}}",
+        "    ${{andlang_dir}}/app.request.json ${{andlang_dir}}/app.response.json",
+        "  VERBATIM)",
+        "add_custom_target(app ALL DEPENDS ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app)",
+        "add_dependencies(app andlang_toolchain)",
+        "add_custom_command(",
+        "  OUTPUT ${{CMAKE_CURRENT_BINARY_DIR}}/copy/app",
+        "  DEPENDS ${{andlang_dir}}/bin/app",
+        "  COMMAND ${{CMAKE_COMMAND}} -E make_directory ${{CMAKE_CURRENT_BINARY_DIR}}/copy",
+        "  COMMAND ${{CMAKE_COMMAND}} -E copy ${{andlang_dir}}/bin/app ${{CMAKE_CURRENT_BINARY_DIR}}/copy/app",
+        "  VERBATIM)",
+        "add_custom_target(copy ALL DEPENDS ${{CMAKE_CURRENT_BINARY_DIR}}/copy/app)",
+        "add_dependencies(copy app)",
+    ] {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
+
+
+/// Sets up `kind` in WORK/kind; `None` when its tools are missing.
+fn setup(c: Ctx, mut failed: u64, kind: str) -> Driver? {
+    const top = "{c.work}/{kind}"
+    make_app(top.as_str(), 1)
+    if kind == "ninja" || kind == "make" {
+        const build = "{top}/build"
+        write("{build}/app.request.json".as_str(), REQUEST)
+        if kind == "ninja" {
+            write("{build}/build.ninja".as_str(), ninja_text().as_str())
+        } else {
+            write("{build}/Makefile".as_str(), makefile_text().as_str())
+        }
+        return Some(Driver { kind: kind.to_string(), top: top.clone(), build: build.clone(), program: "{build}/bin/app", response: "{build}/app.response.json", duplicate: "{build}/copy/app" })
+    }
+    // One generator with each configuration, so that the request's
+    // `release` is generated both ways.
+    const generator = if kind == "cmake-ninja" { "Ninja" } else { "Unix Makefiles" }
+    const config = if kind == "cmake-ninja" { "Release" } else { "Debug" }
+    write("{top}/CMakeLists.txt".as_str(), cmake_lists().as_str())
+    const build = "{top}/build"
+    const configured = sh(c, top.as_str(), "cmake -G '{generator}' -S . -B build -DCMAKE_BUILD_TYPE={config} -DCMAKE_C_COMPILER={c.cc}".as_str(), [][..])
+    expect(mut failed, configured.0 == 0, "{kind}: cmake configures the project")
+    if configured.0 != 0 {
+        println("{configured.1}")
+        return None
+    }
+    const generated = fs.read_to_string("{build}/andlang/{config}/app.request.json".as_str()).unwrap_or(String.new())
+    const release = if config == "Release" { "\"release\": true" } else { "\"release\": false" }
+    expect(mut failed, generated.as_str().contains(release), "{kind}: the {config} configuration's request says `{release}`")
+    Some(Driver { kind: kind.to_string(), top: top.clone(), build: build.clone(), program: "{build}/andlang/{config}/bin/app", response: "{build}/andlang/{config}/app.response.json", duplicate: "{build}/copy/app" })
+}
+
+fn build_line(d: Driver) -> String {
+    match d.kind.as_str() {
+        "ninja" => "ninja".to_string(),
+        "make" => "make".to_string(),
+        _ => "cmake --build .".to_string(),
+    }
+}
+
+/// Runs the build, in the driver's own store, so that what one driver
+/// built is not a hit for the next; its status and output.
+fn build(c: Ctx, d: Driver, vars: [(String, String)]) -> (i32, String) {
+    const store = "{c.store}-{d.kind}"
+    sh_in(c, store.as_str(), d.build.as_str(), build_line(d).as_str(), vars)
+}
+
+/// What the copy prints, or empty.
+fn copy_says(c: Ctx, d: Driver) -> String {
+    const r = sh(c, d.build.as_str(), d.duplicate.as_str(), [][..])
+    if r.0 == 0 { r.1.as_str().trim().to_string() } else { String.new() }
+}
+
+/// The response's inode: a request writes a new file each time it runs.
+fn response_ino(d: Driver) -> u64 {
+    match metadata(d.response.as_str()) {
+        Ok(m) => m.ino,
+        Err(_) => 0,
+    }
+}
+
+fn file_meta(p: str) -> Metadata? {
+    match metadata(p) {
+        Ok(m) => Some(m),
+        Err(_) => None,
+    }
+}
+
+fn settle() {
+    // Make compares whole seconds, and a response is dated two seconds
+    // back: after this long, a build with nothing changed runs nothing.
+    const _ = Command.new("/bin/sleep").arg("3").status()
+}
+
+/// A build after the clock has moved past what the last response's date
+/// can leave newer than it.
+fn quiet(c: Ctx, d: Driver, vars: [(String, String)]) {
+    settle()
+    const _ = build(c, d, vars)
+}
+
+fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
+    const k = d.kind.as_str()
+    const lib = "{d.top}/app/lib/src/lib.and"
+    const nothing = List[(String, String)].new()
+    const none = nothing[..]
+    const b1 = build(c, d, none)
+    expect(mut failed, b1.0 == 0 && copy_says(c, d).as_str() == "answer 1", "{k}: a clean build makes the program and its copy")
+    if b1.0 != 0 {
+        println("{b1.1}")
+        return
+    }
+    settle()
+    const _ = build(c, d, none)
+    const settled = response_ino(d)
+    const b2 = build(c, d, none)
+    expect(mut failed, b2.0 == 0 && response_ino(d) == settled, "{k}: a build with nothing changed runs no request")
+
+    write(lib.as_str(), lib_text(2, "").as_str())
+    const b3 = build(c, d, none)
+    const said3 = copy_says(c, d)
+    expect(mut failed, b3.0 == 0 && said3.as_str() == "answer 2", "{k}: after an edit the copy shows it")
+    if said3.as_str() != "answer 2" {
+        const prog3 = sh(c, d.build.as_str(), d.program.as_str(), [][..])
+        const pm = file_meta(d.program.as_str()).unwrap()
+        const cm = file_meta(d.duplicate.as_str()).unwrap()
+        const rm = file_meta(d.response.as_str()).unwrap()
+        println("    the copy says `{said3}`, the program `{prog3.1.as_str().trim()}`; times: program {pm.modified_ns}, copy {cm.modified_ns}, response {rm.modified_ns}; the build printed:\n{b3.1}")
+        const listing = sh(c, d.build.as_str(), "grep -n 'bin/app' CMakeFiles/copy.dir/build.make CMakeFiles/app.dir/build.make", [][..])
+        println("{listing.1}")
+    }
+
+    if k == "ninja" || k == "cmake-ninja" {
+        settle()
+        const copy_before = file_meta(d.duplicate.as_str()).unwrap()
+        write(lib.as_str(), lib_text(2, "// a comment\n").as_str())
+        const b4 = build(c, d, none)
+        const copy_after = file_meta(d.duplicate.as_str()).unwrap()
+        expect(mut failed, b4.0 == 0 && copy_after.modified_ns == copy_before.modified_ns, "{k}: a comment changes no program, so the copy is not made again")
+    }
+
+    // Each change below comes after a build with nothing changed. A
+    // response is dated two seconds back, so under make the build after
+    // an edit can run the request again, all hits; that build absorbs it,
+    // so what runs the request next is the change.
+    quiet(c, d, none)
+    const before_add = response_ino(d)
+    write("{d.top}/app/lib/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    3\n}}\n")
+    const b5 = build(c, d, none)
+    expect(mut failed, b5.0 == 0 && response_ino(d) != before_add, "{k}: adding a source runs the request")
+    quiet(c, d, none)
+    const before_remove = response_ino(d)
+    remove_file("{d.top}/app/lib/src/extra.and".as_str()).unwrap()
+    const b6 = build(c, d, none)
+    expect(mut failed, b6.0 == 0 && response_ino(d) != before_remove, "{k}: removing a source runs the request")
+
+    quiet(c, d, none)
+    const before_keyed = response_ino(d)
+    var cpath = List[(String, String)].new()
+    cpath.push(("CPATH".to_string(), "/no-such-include".to_string()))
+    const b7 = build(c, d, cpath[..])
+    expect(mut failed, b7.0 == 0 && response_ino(d) != before_keyed, "{k}: a keyed variable's change runs the request")
+    // In the environment of the change, so that only going back changes.
+    quiet(c, d, cpath[..])
+    const before_back = response_ino(d)
+    const b8 = build(c, d, none)
+    expect(mut failed, b8.0 == 0 && response_ino(d) != before_back, "{k}: and so does its change back")
+
+    write(lib.as_str(), "pub fn answer() -> i32 {{\n    nope\n}}\n")
+    const b9 = build(c, d, none)
+    write(lib.as_str(), lib_text(3, "").as_str())
+    const b10 = build(c, d, none)
+    expect(mut failed, b9.0 != 0 && b9.1.as_str().contains("nope") && b10.0 == 0 && copy_says(c, d).as_str() == "answer 3", "{k}: a failed request, then the fix: the copy shows the fix")
+
+    remove_file(d.program.as_str()).unwrap()
+    const b11 = build(c, d, none)
+    expect(mut failed, b11.0 == 0 && metadata(d.program.as_str()).is_ok() && copy_says(c, d).as_str() == "answer 3", "{k}: a deleted program is placed again")
+
+    // The C compiler edits the library once while it runs: the request
+    // finds the edit after linking and builds again.
+    write(lib.as_str(), lib_text(4, "").as_str())
+    write("{c.work}/edit-to".as_str(), lib_text(5, "").as_str())
+    write("{c.work}/edit-into".as_str(), lib.as_str())
+    write(c.marker.as_str(), "")
+    const b12 = build(c, d, none)
+    const said12 = copy_says(c, d)
+    expect(mut failed, b12.0 == 0 && metadata(c.marker.as_str()).is_err() && said12.as_str() == "answer 5", "{k}: a source edited during the request is built by the end of the build")
+    if said12.as_str() != "answer 5" {
+        println("    the copy says `{said12}`; the build printed:\n{b12.1}")
+    }
+    const _ = remove_file(c.marker.as_str())
+}
+
+fn version(c: Ctx, line: str) -> String {
+    const r = sh(c, c.work.as_str(), line, [][..])
+    for l in r.1.lines() {
+        return l.to_string()
+    }
+    String.new()
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 3 {
+        eprintln("usage: drivers PREFIX WORK")
+        process.exit(2)
+    }
+    const prefix = args[1].clone()
+    const work = args[2].clone()
+    const outer = env.get("PATH").unwrap_or("/usr/bin:/bin".to_string())
+    const cc = "{work}/editing-cc"
+    const marker = "{work}/edit-now"
+    // Passes every call through to `cc`; while the marker exists, the
+    // first C compile replaces the file named in edit-into first.
+    write(cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && [ -f {marker} ]; then\n    rm -f {marker}\n    cp {work}/edit-to \"$(cat {work}/edit-into)\"\n  fi\ndone\nexec cc \"$@\"\n".as_str())
+    set_permissions(cc.as_str(), 0o755).unwrap()
+    const c = Ctx { prefix: prefix.clone(), work: work.clone(), path: "{prefix}/bin:{outer}", cc, marker, store: "{work}/store" }
+    var failed: u64 = 0
+    var skipped = List[String].new()
+    const ninja_v = version(c, "ninja --version")
+    const make_v = version(c, "make --version")
+    const cmake_v = version(c, "cmake --version")
+    println("tools: ninja {ninja_v}; {make_v}; {cmake_v}")
+    var k: usize = 0
+    const only = env.get("ONLY").unwrap_or(String.new())
+    for kind in ["ninja", "make", "cmake-ninja", "cmake-make"] {
+        k += 1
+        if !only.is_empty() && only.as_str() != kind {
+            continue
+        }
+        const tool = if kind == "make" || kind == "cmake-make" { "make" } else { "ninja" }
+        const needs_cmake = kind.starts_with("cmake")
+        const have = sh(c, work.as_str(), "command -v {tool}".as_str(), [][..]).0 == 0 && (!needs_cmake || sh(c, work.as_str(), "command -v cmake", [][..]).0 == 0)
+        println("{k}. {kind}")
+        if !have {
+            println("  skip  {kind}: not installed")
+            skipped.push(kind.to_string())
+            continue
+        }
+        match setup(c, mut failed, kind) {
+            Some(d) => run_driver(c, mut failed, d),
+            None => {},
+        }
+    }
+    if !skipped.is_empty() {
+        const listed = skipped.join(", ")
+        println("\nskipped: {listed}")
+        // CI installs the tools; there a skip means one went missing.
+        if env.get("ANDLANG_DRIVERS_REQUIRED").unwrap_or(String.new()).as_str() == "1" {
+            println("ANDLANG_DRIVERS_REQUIRED is set, so a skipped tool is a failure")
+            failed += 1
+        }
+    }
+    if failed > 0 {
+        println("\n{failed} expectations failed")
+        process.exit(1)
+    }
+    println("\nall expectations met")
+}
