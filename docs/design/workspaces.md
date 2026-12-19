@@ -170,6 +170,12 @@ dependencies = { "base" = "shared/base", "u" = "util" }
 - **`--locked`, `--frozen`:** refuse to change the lock. Each lists the
   difference, or the parse error for an unreadable lock, and exits 2.
   `--frozen` will also mean offline once there is anything to fetch.
+- **`lock [DIR]`:** brings the lock up to date as a build would, without
+  building, and prints the change; `lock --check` only checks it, failing
+  as `--locked` does. Given a member's directory, it writes the whole
+  workspace's lock at the root. It is for drivers that never write the
+  lock themselves, such as another build system asking for single
+  actions, and for checking the lock in CI without building.
 
 Git dependencies (§9.5, full profile) will add `source = "git+URL"`,
 `rev` and `hash` once the compiler reads them.

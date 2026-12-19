@@ -19,7 +19,7 @@
 //                                           no file, in or below a directory
 //                                           with andlang.toml: that package
 //                                           or workspace, through the store
-//   andlang metadata|tree|why ...           the workspace and its graph
+//   andlang metadata|tree|why|lock ...      the workspace and its graph
 //   andlang new|init|clean ...            packages and their local outputs
 //   andlang add|remove ...                one dependency, edited in place
 //   andlang cache SUBCOMMAND ...            the shared store
@@ -53,7 +53,7 @@ const COMPILER_COMMANDS: [str; 15] = [
 ]
 
 /// Commands this program handles itself.
-const OWN_COMMANDS: [str; 21] = ["bench", "cache", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics", "lint", "doc", "cargo-shim", "cargo"]
+const OWN_COMMANDS: [str; 22] = ["bench", "cache", "lock", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics", "lint", "doc", "cargo-shim", "cargo"]
 
 /// Options that take the next argument as their value: the compiler's
 /// and the build tool's.

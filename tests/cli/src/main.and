@@ -779,6 +779,17 @@ fn main() {
     expect(mut failed, bad.status == "exit status 2" && bad.err.as_str().contains("it cannot be read: line 1"), "an unreadable lock is reported with where it fails to parse")
     const fixed = via(c, strs(["build"][..])[..], ws.as_str(), null)
     expect(mut failed, fixed.status == "exit status 0" && fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK, "and build rewrites it")
+    // `lock` does the same without building, and `lock --check` only checks.
+    write(lock.as_str(), "nonsense [\n")
+    const checked = via(c, strs(["lock", "--check"][..])[..], ws.as_str(), null)
+    expect(mut failed, checked.status == "exit status 2" && checked.err.as_str().contains("it cannot be read: line 1") && checked.err.as_str().contains("--check forbids updating it") && fs.read_to_string(lock.as_str()).unwrap().as_str() == "nonsense [\n", "lock --check refuses an unreadable lock and leaves it")
+    const locked = via(c, strs(["lock"][..])[..], ws.as_str(), null)
+    expect(mut failed, locked.status == "exit status 0" && locked.err.as_str().contains("lock       updated andlang.lock: it cannot be read") && !locked.err.as_str().contains("emit-c") && fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK, "lock rewrites it without building")
+    const _ = fs.remove_file(lock.as_str())
+    const fresh = via(c, strs(["lock", "tools/fmt"][..])[..], ws.as_str(), null)
+    expect(mut failed, fresh.status == "exit status 0" && fs.read_to_string(lock.as_str()).unwrap().as_str() == LOCK, "lock from a member's directory writes the whole workspace's lock at its root")
+    const current = via(c, strs(["lock", "--check"][..])[..], ws.as_str(), null)
+    expect(mut failed, current.status == "exit status 0" && current.err.is_empty(), "lock --check passes a current lock and says nothing ({current.err})")
 
     println("6. new, init and clean")
     const made = "{s}/made"

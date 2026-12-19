@@ -61,7 +61,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build lock [DIR] [--check]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]"
 
 struct Options {
     command: String
@@ -1795,10 +1795,10 @@ fn selection(o: Options) -> Result[(Workspace, List[usize]), i32] {
     }
 }
 
-/// Brings andlang.lock up to date with the whole workspace's graph, or
-/// with `--locked` requires that it already is. The exit status after
-/// reporting why not.
-fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
+/// Brings andlang.lock up to date with the whole workspace's graph, or,
+/// when `forbid` names the option that forbids it (`--locked`, `--check`),
+/// requires that it already is. The exit status after reporting why not.
+fn update_lock(ws: Workspace, forbid: str?) -> Result[(), i32] {
     const at = match ws.root {
         Some(r) => r.clone(),
         None => ws.members[0].dir.clone(),
@@ -1840,8 +1840,8 @@ fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
             reason = "it does not exist".to_string()
         },
     }
-    if o.locked {
-        eprintln("andlang-build: {path} does not match the package graph ({reason}), and --locked forbids updating it")
+    if forbid is Some(flag) {
+        eprintln("andlang-build: {path} does not match the package graph ({reason}), and {flag} forbids updating it")
         return Err(2)
     }
     const temp = "{path}.tmp{process.id()}"
@@ -1854,6 +1854,25 @@ fn update_lock(ws: Workspace, o: Options) -> Result[(), i32] {
             eprintln("andlang-build: cannot write {path}: {e}")
             Err(2)
         },
+    }
+}
+
+/// `lock`: andlang.lock brought up to date with the workspace's graph
+/// without building, as `build` would leave it; `lock --check` (or
+/// `--locked`) only checks it. A driver that builds through the action
+/// protocol, which never writes the lock, makes it this way.
+fn lock_command(o: Options) -> i32 {
+    const ws = match discover(o.package.as_str()) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const forbid = if o.twice { Some("--check") } else if o.locked { Some("--locked") } else { None }
+    match update_lock(ws, forbid) {
+        Ok(()) => 0,
+        Err(s) => s,
     }
 }
 
@@ -1956,7 +1975,7 @@ fn each(o: Options) -> i32 {
         Ok(s) => s,
         Err(status) => return status,
     }
-    match update_lock(ws, o) {
+    match update_lock(ws, if o.locked { Some("--locked") } else { None }) {
         Ok(()) => {},
         Err(s) => return s,
     }
@@ -2010,7 +2029,7 @@ fn one(o: Options) -> i32 {
         Err(status) => return status,
     }
     if o.command.as_str() == "run" {
-        match update_lock(ws, o) {
+        match update_lock(ws, if o.locked { Some("--locked") } else { None }) {
             Ok(()) => {},
             Err(s) => return s,
         }
@@ -2674,7 +2693,7 @@ fn show_usage(u: Usage) {
 
 /// Commands that write nothing to the store and start no tool that does,
 /// so ANDLANG_CACHE_STRICT does not stop them.
-const READS_ONLY: [str; 13] = ["metadata", "tree", "why", "new", "init", "add", "remove", "fmt", "explain", "ledger", "uninstall", "clean", "cache"]
+const READS_ONLY: [str; 14] = ["lock", "metadata", "tree", "why", "new", "init", "add", "remove", "fmt", "explain", "ledger", "uninstall", "clean", "cache"]
 
 /// Why strict mode is refused for anything but `cache gc` (#20).
 const STRICT_REFUSED: str = "strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building: the store's byte and entry caps are restored by collection after a build, not checked while it writes, and Cargo, rustup, build scripts, generators and the C tools write outside it. `cache status` lists the limits and these writers. To fail when the store cannot be brought within its limits after a build, run `cache gc --strict` after it"
@@ -2875,7 +2894,7 @@ fn install_command(o: Options) -> i32 {
         Ok(s) => s,
         Err(status) => return status,
     }
-    match update_lock(ws, o) {
+    match update_lock(ws, if o.locked { Some("--locked") } else { None }) {
         Ok(()) => {},
         Err(s) => return s,
     }
@@ -5302,6 +5321,7 @@ fn main() {
         "build" | "test" | "check" => each(o),
         "run" | "explain" | "ledger" => one(o),
         "metadata" => metadata(o),
+        "lock" => lock_command(o),
         "tree" => tree_command(o),
         "new" | "init" => scaffold_command(o),
         "add" | "remove" => edit_command(o),
