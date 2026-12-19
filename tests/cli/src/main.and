@@ -2243,12 +2243,18 @@ fn main() {
     const r2 = response_of(resp.as_str())
     expect(mut failed, again.status == "exit status 0" && placed_flag(r2, "unchanged") && pm2.ino == pm1.ino && pm2.modified_ns == pm1.modified_ns, "the same request again leaves the program's inode and time alone")
 
-    // An edit to the code: the program shows it, and is newer.
+    // An edit to the code: the program shows it, and is newer, in a later
+    // whole second than anything made before the request ran, as make
+    // 3.81 compares whole seconds.
     request_lib(app.as_str(), 43, "")
+    const before_edit = "{rq}/before-edit"
+    write(before_edit.as_str(), "")
+    const before_s = metadata(before_edit.as_str()).unwrap().modified_ns / 1_000_000_000
     const edited = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
     const pm3 = metadata(program.as_str()).unwrap()
     const ran3 = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
     expect(mut failed, edited.status == "exit status 0" && ran3.out.as_str() == "answer 43\n" && pm3.modified_ns > pm2.modified_ns && !placed_flag(response_of(resp.as_str()), "unchanged"), "after an edit the program is of the new text, and newer")
+    expect(mut failed, pm3.modified_ns / 1_000_000_000 > before_s, "a replaced program is dated in a later whole second than files made before the request")
     // A comment: the compiler runs, its C is the same, and the program is
     // left alone.
     request_lib(app.as_str(), 43, "// a comment\n")
