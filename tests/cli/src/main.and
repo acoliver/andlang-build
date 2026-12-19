@@ -13,7 +13,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified}
 import json.{Value, parse}
 
 struct Ran {
@@ -2125,10 +2125,75 @@ fn main() {
     const f2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, abort_env[..])
     expect(mut failed, f2.status == "exit status 2" && f2.err.as_str().contains(" failed (signal 6):\ncc: cannot create a temporary file\n"), "a C compiler killed by SIGABRT: the build exits 2 and says signal 6")
 
+    println("25. action --describe")
+    // What a driver's stamp records about the toolchain: the same target a
+    // build keys, and a digest that changes with a keyed variable.
+    var plain_env = List[(String, String)].new()
+    plain_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/describe-store"))
+    const plain_build = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, plain_env[..])
+    var traced_target = String.new()
+    if fs.read_to_string("{ex}/target/andl/debug/build.json".as_str()) is Ok(text) && parse(text.as_str()) is Ok(trace) {
+        const steps = trace.get("steps").unwrap()
+        for step in steps.as_array().unwrap() {
+            if text_of(step, "kind").as_str() == "link" {
+                const inputs = step.get("inputs").unwrap()
+                traced_target = text_of(inputs, "target")
+            }
+        }
+    }
+    const described = run(c, c.andlang.as_str(), strs(["action", "--describe"][..])[..], ex.as_str(), null, plain_env[..])
+    const dv = parse(described.out.as_str()).unwrap_or(Value.Null)
+    const toolchain = text_of(dv, "toolchain")
+    var hex_digest = toolchain.len() == 64
+    for b in toolchain.bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            hex_digest = false
+        }
+    }
+    const versions = match dv.get("action_versions") {
+        Some(v) => v.to_json(),
+        None => String.new(),
+    }
+    const format = match dv.get("format") {
+        Some(f) => f.as_i64().unwrap_or(0),
+        None => 0,
+    }
+    expect(mut failed, plain_build.status == "exit status 0" && described.status == "exit status 0" && format == 1 && versions.as_str() == "[1]" && hex_digest, "`andlang action --describe` prints the format, the request versions and a toolchain digest ({described.status}: {described.err.as_str().trim()})")
+    expect(mut failed, !traced_target.is_empty() && text_of(dv, "target") == traced_target, "and the target a build keys ({traced_target})")
+    expect(mut failed, !text_of(dv, "store").is_empty() && text_of(dv, "store_from").as_str() == "environment", "and the store, chosen by the environment")
+    const stamp = "{s}/toolchain.stamp"
+    const stamped = run(c, c.andlang.as_str(), strs(["action", "--describe", "--output", stamp.as_str()][..])[..], ex.as_str(), null, plain_env[..])
+    const sv = parse(fs.read_to_string(stamp.as_str()).unwrap_or(String.new()).as_str()).unwrap_or(Value.Null)
+    expect(mut failed, stamped.status == "exit status 0" && text_of(sv, "toolchain") == toolchain && sv.get("store") is None && sv.get("store_from") is None, "--output writes the stamp: the same toolchain, without the store, which changes no output")
+    set_modified(stamp.as_str(), 1_600_000_000).unwrap()
+    const restamped = run(c, c.andlang.as_str(), strs(["action", "--describe", "--output", stamp.as_str()][..])[..], ex.as_str(), null, plain_env[..])
+    expect(mut failed, restamped.status == "exit status 0" && metadata(stamp.as_str()).unwrap().modified_ns == 1_600_000_000_000_000_000, "an unchanged stamp keeps its time, so a driver does not rerun its requests")
+    var cpath_env = List[(String, String)].new()
+    cpath_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/describe-store"))
+    cpath_env.push(("CPATH".to_string(), "/opt/no-such-include".to_string()))
+    const with_cpath = run(c, c.andlang.as_str(), strs(["action", "--describe"][..])[..], ex.as_str(), null, cpath_env[..])
+    const cv = parse(with_cpath.out.as_str()).unwrap_or(Value.Null)
+    var keyed_cpath = String.new()
+    if cv.get("keyed_environment") is Some(k) {
+        keyed_cpath = text_of(k, "CPATH")
+    }
+    expect(mut failed, with_cpath.status == "exit status 0" && keyed_cpath.as_str() == "/opt/no-such-include" && text_of(cv, "toolchain") != toolchain, "a keyed variable is recorded and changes the toolchain digest")
+    const bare = run(c, c.andlang.as_str(), strs(["action"][..])[..], ex.as_str(), null, plain_env[..])
+    const unknown = run(c, c.andlang.as_str(), strs(["action", "--describe", "--no-such-flag"][..])[..], ex.as_str(), null, plain_env[..])
+    expect(mut failed, bare.status == "exit status 2" && unknown.status == "exit status 2" && unknown.err.as_str().contains("unknown argument `--no-such-flag`"), "a request, not yet implemented, and an unknown flag exit 2")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)
     }
     println("\n{failed} expectations failed")
     process.exit(1)
+}
+
+/// The string member `key` of `v`, or empty.
+fn text_of(v: Value, key: str) -> String {
+    match v.get(key) {
+        Some(m) => m.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
 }

@@ -28,22 +28,25 @@ pub struct Setting {
 pub struct Choice {
     pub root: String
     pub from: String
+    /// What chose it, in one word: `option`, `environment`, `config` or
+    /// `default`.
+    pub kind: String
 }
 
 /// The store root from the candidates, in precedence order. Empty values
 /// count as unset. `Err` explains what to set when nothing applies.
 pub fn choose_root(flag: String?, env_value: String?, setting: Setting?, user_cache: String?, cwd: str) -> Result[Choice, String] {
     if chosen(flag, cwd) is Some(p) {
-        return Ok(Choice { root: p, from: "--cache-dir".to_string() })
+        return Ok(Choice { root: p, from: "--cache-dir".to_string(), kind: "option".to_string() })
     }
     if chosen(env_value, cwd) is Some(p) {
-        return Ok(Choice { root: p, from: "ANDLANG_CACHE_DIR".to_string() })
+        return Ok(Choice { root: p, from: "ANDLANG_CACHE_DIR".to_string(), kind: "environment".to_string() })
     }
     if setting is Some(s) {
-        return Ok(Choice { root: s.dir.clone(), from: "`dir` in the [store] table of {s.file}" })
+        return Ok(Choice { root: s.dir.clone(), from: "`dir` in the [store] table of {s.file}", kind: "config".to_string() })
     }
     match user_cache {
-        Some(dir) => Ok(Choice { root: "{dir}/andlang", from: "the default for this user".to_string() }),
+        Some(dir) => Ok(Choice { root: "{dir}/andlang", from: "the default for this user".to_string(), kind: "default".to_string() }),
         None => Err("no build store location: pass --cache-dir, set ANDLANG_CACHE_DIR, or set HOME".to_string()),
     }
 }
