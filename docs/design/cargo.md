@@ -372,11 +372,38 @@ builds a different archive. Restoring 1 reuses the original action and
 archive without running `cargo rustc`.
 
 Refused, because Cargo would ignore the setting without a word once the
-package is no longer the one it builds: a `.cargo/config` in or above one of
-the packages, and a `[profile]` or `[replace]` section in one of their
-manifests. Each message says to move the setting or link one Cargo package.
-A Cargo configuration file above the store is refused too, since it would
-apply without being part of the key.
+package is no longer the one it builds: a `[profile]` or `[replace]` section
+in one of their manifests. Each message says to move the setting or link
+one Cargo package. A Cargo configuration file above the store is refused
+too, since it would apply without being part of the key.
+
+A Cargo configuration file is carried over. Cargo reads configuration from
+the directory it runs in and those above it, which for packages built
+together is the generated package in the store. So the configuration each
+package would read alone, besides Cargo's home, is written to the generated
+package's `.cargo/config.toml`, and each package gets what it would get
+alone. That is only possible when they agree, so these are refused, each
+naming the packages and files:
+
+- a package that reads two configuration files, its own and one above it,
+  or two above it, since Cargo merges them and only one can be carried
+  over;
+- two packages reading configurations with different contents, or one
+  reading one and another none;
+- a setting Cargo reads as a path relative to the file's directory, which
+  in the store would name something else: `build.target-dir`,
+  `build.dep-info-basedir`, `paths`, `install.root`, a source's
+  `directory` or `local-registry`, a patch's `path`, a build script
+  override's `rustc-link-search`, an `[env]` entry with `relative = true`,
+  and a program (`build.rustc`, `build.rustc-wrapper`, `build.rustdoc`,
+  a target's `linker` or `runner`) named with a relative path. A bare
+  program name is looked up on PATH, as it would be anyway.
+
+The file is part of each package's key already, as its own file or as a
+configuration above it. Its `build.target` and rustflags are checked as a
+single package's are. `tests/cargo` section 11m puts one configuration
+above `glue` and `extra`, whose `[env]` setting `extra` reads at compile
+time, and checks the three refusals.
 
 A `[patch]` section is carried over instead. Cargo takes it only from the
 package it builds, so each package's `[patch.SOURCE]` entries are lifted

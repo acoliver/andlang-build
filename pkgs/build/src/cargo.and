@@ -446,6 +446,12 @@ fn cargo_settings(dir: str, together: bool) -> Result[Settings, Failure] {
         const file = entry.0.as_str()
         const home = entry.1
         if together && !home {
+            // The generated package's own configuration is the packages'
+            // shared one, which `together_settings` reads.
+            const own = "{dir}/.cargo/"
+            if file.starts_with(own.as_str()) {
+                continue
+            }
             return Err(usage("a Cargo configuration file in a directory above the build store ({file}) would apply to the Cargo packages built together, without being part of their key; move it, or the store"))
         }
         const text = match fs.read_to_string(file) {
@@ -1633,6 +1639,9 @@ struct Member {
     /// The digest of its features and inputs: its key within the build, and
     /// the name of its copy.
     digest: String
+    /// The Cargo configuration file it reads besides Cargo's home, and its
+    /// text, which `inputs` and so `digest` already cover.
+    config: (String, String)?
 }
 
 fn member_digest(pr: Provider, inputs: Inputs) -> String {
@@ -1838,21 +1847,223 @@ fn leaves(p: str) -> bool {
     false
 }
 
+/// The Cargo configuration file, besides Cargo's home, that Cargo reads
+/// for `pr` built alone: its own, or the nearest above it. Built together
+/// with others, Cargo reads only the generated package's, so at most one
+/// can be carried over.
+fn member_config(pr: Provider) -> Result[(String, String)?, String] {
+    var files = List[String].new()
+    for entry in config_files(pr.dir.as_str()) {
+        if !entry.1 {
+            files.push(entry.0.clone())
+        }
+    }
+    if files.is_empty() {
+        return Ok(None)
+    }
+    if files.len() > 1 {
+        const named = files.join(", ")
+        return Err("the Cargo package {pr.dir} (`{pr.alias}`) has {files.len()} Cargo configuration files: {named}. Several Cargo packages in this program are built together as one, and only one configuration can be carried over to them. Merge them into one, or link one Cargo package")
+    }
+    const text = match fs.read_to_string(files[0].as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {files[0]}: {e}"),
+    }
+    Ok(Some((files[0].clone(), text)))
+}
+
+/// The configuration the packages built together share, to be written to
+/// the generated package. Each package gets the configuration it would
+/// get alone, so they must all have the same one, or none.
+fn shared_config(members: [Member]) -> Result[String?, String] {
+    var seen = false
+    var first_who = String.new()
+    var first_file = String.new()
+    var first_text = String.new()
+    var first_has = false
+    for m in members {
+        const who = "the Cargo package {m.pr.dir} (`{m.pr.alias}`)"
+        var file = String.new()
+        var text = String.new()
+        var has = false
+        if m.config is Some(c) {
+            file = c.0.clone()
+            text = c.1.clone()
+            has = true
+        }
+        if !seen {
+            seen = true
+            first_who = who
+            first_file = file
+            first_text = text
+            first_has = has
+            continue
+        }
+        if first_has && has && first_text != text {
+            return Err("{first_who} reads the Cargo configuration {first_file}, and {who} reads {file}, which differs. Several Cargo packages in this program are built together as one, under one configuration. Make them the same, or link one Cargo package")
+        }
+        if first_has != has {
+            const (with, with_file, without) = if first_has { (first_who.clone(), first_file.clone(), who.clone()) } else { (who.clone(), file.clone(), first_who.clone()) }
+            return Err("{with} reads the Cargo configuration {with_file}, and {without} reads none. Several Cargo packages in this program are built together as one, so both would get it. Give both the same configuration, or link one Cargo package")
+        }
+    }
+    if !first_has {
+        return Ok(None)
+    }
+    const v = match parse_toml(first_text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{first_file}:{e.line}:{e.column}: {e.message}"),
+    }
+    if relative_setting(v) is Some(key) {
+        return Err("the Cargo configuration {first_file} sets `{key}` to a path relative to its own directory. Several Cargo packages in this program are built together as one, in the build store, where that path would name something else. Make the path absolute, or link one Cargo package")
+    }
+    Ok(Some(first_text))
+}
+
+/// The first setting in `v` whose value Cargo reads as a path relative to
+/// the configuration file's directory: a program named with a directory
+/// in it, or a file or directory not given absolutely.
+fn relative_setting(v: Value) -> String? {
+    if v.get("build") is Some(build) {
+        for k in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustdoc"] {
+            if build.get(k) is Some(p) && relative_program(p) {
+                return Some("build.{k}")
+            }
+        }
+        for k in ["target-dir", "dep-info-basedir"] {
+            if build.get(k) is Some(p) && relative_path(p) {
+                return Some("build.{k}")
+            }
+        }
+    }
+    for table in ["target", "host"] {
+        const t = match v.get(table) {
+            Some(t) => t,
+            None => continue,
+        }
+        if t.get("linker") is Some(p) && relative_program(p) {
+            return Some("{table}.linker")
+        }
+        const entries = match t.as_object() {
+            Some(e) => e,
+            None => continue,
+        }
+        for e in entries {
+            for k in ["linker", "runner"] {
+                if e.value.get(k) is Some(p) && relative_program(p) {
+                    return Some("{table}.{e.key}.{k}")
+                }
+            }
+            // A build script override, `[target.TRIPLE.LINKS]`.
+            const overrides = match e.value.as_object() {
+                Some(o) => o,
+                None => continue,
+            }
+            for o in overrides {
+                if o.value.get("rustc-link-search") is Some(p) && relative_path(p) {
+                    return Some("{table}.{e.key}.{o.key}.rustc-link-search")
+                }
+            }
+        }
+    }
+    if v.get("env") is Some(envs) && envs.as_object() is Some(entries) {
+        for e in entries {
+            if e.value.get("relative") is Some(r) && r.as_bool() == Some(true) {
+                return Some("env.{e.key}")
+            }
+        }
+    }
+    if v.get("paths") is Some(p) && relative_path(p) {
+        return Some("paths".to_string())
+    }
+    if v.get("install") is Some(install) && install.get("root") is Some(p) && relative_path(p) {
+        return Some("install.root".to_string())
+    }
+    if v.get("source") is Some(sources) && sources.as_object() is Some(entries) {
+        for e in entries {
+            for k in ["directory", "local-registry"] {
+                if e.value.get(k) is Some(p) && relative_path(p) {
+                    return Some("source.{e.key}.{k}")
+                }
+            }
+        }
+    }
+    if v.get("patch") is Some(patches) && patches.as_object() is Some(sources) {
+        for s in sources {
+            if s.value.as_object() is Some(crates) {
+                for c in crates {
+                    if c.value.get("path") is Some(p) && relative_path(p) {
+                        return Some("patch.{s.key}.{c.key}.path")
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether `v`, a path or a list of them, names one relatively.
+fn relative_path(v: Value) -> bool {
+    if v.as_str() is Some(s) {
+        return !is_absolute(s)
+    }
+    if v.as_array() is Some(items) {
+        for item in items {
+            if relative_path(item) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `v`, a program or a program with its arguments, names the
+/// program with a relative path. A bare name is looked up on PATH.
+fn relative_program(v: Value) -> bool {
+    const program = if v.as_array() is Some(items) && !items.is_empty() {
+        items[0].as_str()
+    } else {
+        v.as_str()
+    }
+    match program {
+        Some(p) => !is_absolute(p) && (p.contains("/") || p.contains("\\")),
+        None => false,
+    }
+}
+
+/// The together build's settings: from Cargo's home, and from the shared
+/// configuration, which is nearer and wins. The generated package's own
+/// `.cargo` is that configuration, so it is not read back.
+fn together_settings(dir: str, shared: String?) -> Result[Settings, Failure] {
+    var settings = cargo_settings(dir, true)?
+    if shared is Some(text) {
+        const v = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err(usage("the shared Cargo configuration:{e.line}:{e.column}: {e.message}")),
+        }
+        settings.custom_flags = settings.custom_flags || sets_rustflags(v)
+        if v.get("build") is Some(build) && build.get("target") is Some(target) {
+            var targets = List[String].new()
+            if target.as_str() is Some(t) {
+                targets.push(t.to_string())
+            } else if target.as_array() is Some(list) {
+                for t in list {
+                    targets.push(t.as_str().unwrap_or("").to_string())
+                }
+            }
+            settings.selected = Some((take targets, "the Cargo configuration shared by the packages built together".to_string()))
+        }
+    }
+    Ok(take settings)
+}
+
 /// What a package built together with others must not rely on: Cargo
 /// applies configuration and these manifest sections only where it runs,
 /// so they would be ignored without a word.
 fn combinable(pr: Provider, inputs: Inputs) -> Result[(), String] {
     const whose = "the Cargo package {pr.dir} (`{pr.alias}`)"
     const together = "this program links several Cargo packages, which are built together as one, in the build store"
-    for a in inputs.above {
-        if a.as_str().starts_with("config ") {
-            return Err("{whose} has a Cargo configuration file in a directory above it; {together}, where that file does not apply. Move the setting into Cargo's home, or link one Cargo package")
-        }
-    }
     for f in inputs.files {
-        if f.0.as_str() == ".cargo/config.toml" || f.0.as_str() == ".cargo/config" {
-            return Err("{whose} has its own {f.0}; {together}, where Cargo reads only the configuration above the package it builds. Move the setting into Cargo's home, or link one Cargo package")
-        }
         if f.0.as_str() == "rust-toolchain.toml" || f.0.as_str() == "rust-toolchain" {
             return Err("{whose} has its own {f.0}; {together}, where rustup does not see it. Select the toolchain with RUSTUP_TOOLCHAIN or rustup's default, or link one Cargo package")
         }
@@ -1989,7 +2200,7 @@ fn registry_pins(entries: [String]) -> List[String] {
 /// before rustc can remap them. Exclude the copies from workspace
 /// membership so their dev dependencies do not enter the generated lock.
 /// Return the sorted registry entries of the resolved Cargo.lock.
-fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], label: str, offline: bool) -> Result[List[String], String] {
+fn prepare_together(mut st: Store, src: str, members: [Member], names: [String], registry: [Provider], program_lock: [String], label: str, offline: bool, config: String?) -> Result[List[String], String] {
     var excluded = List[String].new()
     var deps = String.new()
     var lib = String.new()
@@ -2071,6 +2282,27 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
             Ok(()) => {},
             Err(e) => return Err("write {src}/{name}: {e}"),
         }
+    }
+    // The packages' shared configuration, or none: the area is shared by
+    // every program built with this toolchain.
+    const own_config = "{src}/.cargo/config.toml"
+    match config {
+        Some(text) => {
+            match fs.create_dir_all("{src}/.cargo".as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("create {src}/.cargo: {e}"),
+            }
+            match fs.write_file(own_config.as_str(), text.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("write {own_config}: {e}"),
+            }
+        },
+        None => match remove_file(own_config.as_str()) {
+            Ok(()) => {},
+            Err(e) => if !e.is_not_found() {
+                return Err("remove {own_config}: {e}")
+            },
+        },
     }
     // Resolve from the union: Cargo keeps every pinned crate it can. Not
     // offline unless asked, because it reads the manifest of every crate in
@@ -2199,6 +2431,10 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             Err(e) => return Err(usage(take e)),
         }
         const d = member_digest(pr, inputs)
+        const config = match member_config(pr) {
+            Ok(c) => c,
+            Err(e) => return Err(usage(take e)),
+        }
         // Two directories with the same files and features are the same
         // crate: built once, and serving both aliases.
         var known = false
@@ -2208,7 +2444,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             }
         }
         if !known {
-            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new(), generate: false }, inputs, digest: d })
+            members.push(Member { pr: Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: String.new(), version: String.new(), generate: false }, inputs, digest: d, config })
         }
     }
     if members.len() == 1 && registry.is_empty() {
@@ -2224,6 +2460,10 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             j -= 1
         }
         i += 1
+    }
+    const shared = match shared_config(members[..]) {
+        Ok(c) => c,
+        Err(e) => return Err(usage(take e)),
     }
     var r: usize = 1
     while r < registry.len() {
@@ -2266,7 +2506,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(d) => d,
         Err(e) => return Err(fail("{e}")),
     }
-    var settings = cargo_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), true)?
+    var settings = together_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), shared)?
     var key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..], settings)
     var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
@@ -2283,7 +2523,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }
     if asked_toolchain.as_str() != toolchain.as_str() {
         toolchain = asked_toolchain
-        settings = cargo_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), true)?
+        settings = together_settings("{scratch}/{area_for(toolchain.as_str())}/src".as_str(), shared)?
         key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], pinned[..], settings)
         key = key_of_text(key_inputs.as_str())
         damaged = None
@@ -2326,7 +2566,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(()) => {},
         Err(e) => return Err(fail("create {src}: {e}")),
     }
-    const resolved = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], label.as_str(), offline) {
+    const resolved = match prepare_together(mut st, src.as_str(), members[..], names[..], registry[..], pinned[..], label.as_str(), offline, shared) {
         Ok(d) => d,
         Err(e) => return Err(usage(take e)),
     }
