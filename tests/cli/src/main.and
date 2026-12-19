@@ -531,6 +531,34 @@ fn main() {
         expect(mut failed, e11.status == "exit status 0" && e11.err.as_str().contains("cc-compile hit") && e11.err.as_str().contains("link       hit"), "and the first compiler's objects and program are hits again ({e11.status})")
     }
 
+    // A static library named by `@link`, found on LIBRARY_PATH, is keyed by
+    // its bytes: rebuilt in place, or shadowed by a new one earlier in the
+    // search, the program links again.
+    const native = "{s}/native"
+    fs.create_dir_all("{native}/app/src".as_str()).unwrap()
+    fs.create_dir_all("{native}/first".as_str()).unwrap()
+    fs.create_dir_all("{native}/second".as_str()).unwrap()
+    write("{native}/app/andlang.toml".as_str(), "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{native}/app/src/main.and".as_str(), "@link(\"answer\")\nextern \"C\" {{\n    @safe fn answer() -> i32\n}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    var native_env = List[(String, String)].new()
+    native_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    native_env.push(("LIBRARY_PATH".to_string(), "{native}/first:{native}/second"))
+    const native_exe = "{native}/app/target/andl/debug/native"
+    var answers = List[String].new()
+    var relinked = List[bool].new()
+    for step in [("second", 1), ("second", 2), ("first", 3)] {
+        const dir = "{native}/{step.0}"
+        write("{dir}/answer.c".as_str(), "int answer(void) {{ return {step.1}; }}\n".as_str())
+        const cc_ok = Command.new("/bin/sh").arg("-c").arg("cd '{dir}' && rm -f libanswer.a && cc -c answer.c -o answer.o && ar rcs libanswer.a answer.o".as_str()).status().unwrap().success()
+        const b = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, native_env[..])
+        const r = run(c, native_exe.as_str(), [][..], "{native}/app".as_str(), null, [][..])
+        answers.push(if cc_ok && b.status == "exit status 0" { r.out.as_str().trim().to_string() } else { "{b.status}: {b.err}" })
+        relinked.push(b.err.as_str().contains("link       built"))
+    }
+    const native_again = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, native_env[..])
+    expect(mut failed, answers[1].as_str() == "answer 2" && relinked[1], "a static library rebuilt in place on LIBRARY_PATH links the program again ({answers[1]})")
+    expect(mut failed, answers[2].as_str() == "answer 3" && relinked[2] && native_again.err.as_str().contains("link       hit"), "a library of the same name added earlier in the search links it again, and then hits ({answers[2]})")
+
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
         // the default macOS as one linked with this set.

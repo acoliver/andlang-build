@@ -23,7 +23,7 @@
 
 import std.fs
 import std.env
-import sys.fs.{remove_dir_all, hard_link, available_space}
+import sys.fs.{remove_dir_all, hard_link, available_space, metadata}
 import sys.proc.{Command, Child, Exit}
 import self.jobserver.{Tokens}
 import sys.time.{Instant, wall_ns, sleep_ns}
@@ -32,7 +32,7 @@ import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
 import self.graph.{Graph, key_input, load, first_change}
-import self.toolchain.{Toolchain, CcFamily, with_cc_environment}
+import self.toolchain.{Toolchain, CcFamily, with_cc_environment, tool_digest}
 import sys.dirs.{canonical}
 
 /// Bump when the meaning of a key's inputs changes.
@@ -604,7 +604,7 @@ pub struct Job {
     tool: String?
 }
 
-fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str) -> String {
+fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str, libraries: [(String, String)]) -> String {
     var iv = Value.array()
     for i in inputs {
         var pair = Value.array()
@@ -646,6 +646,18 @@ fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command
     if !target.is_empty() {
         v.set("target", Value.str(target))
     }
+    // For links: every library the linker could take for each `-l` name,
+    // by file name and digest, in search order (`link_libraries`).
+    if !libraries.is_empty() {
+        var lv = Value.array()
+        for l in libraries {
+            var pair = Value.array()
+            pair.push(Value.str(l.0.as_str()))
+            pair.push(Value.str(l.1.as_str()))
+            lv.push(take pair)
+        }
+        v.set("libraries", take lv)
+    }
     // Only when set, so that keys made without any are unchanged.
     if !environment.is_empty() {
         var ev = Value.array()
@@ -679,7 +691,7 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     args.push(unit.to_string())
     args.push("-o".to_string())
     args.push(obj.clone())
-    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], "", tc.target.as_str())
+    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], "", tc.target.as_str(), [][..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
@@ -688,7 +700,105 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
 
 /// Linking the objects, (name, blob) in link order, followed by the
 /// compiler's linker arguments.
-pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -> Job {
+/// What a link with `ldflags` could read for its `-l` names: each file the
+/// linker could take for each name, in each directory it searches, as
+/// (file name, digest) in search order. The directories are the `-L`
+/// arguments of the C compiler command and of `ldflags`, then
+/// `LIBRARY_PATH`, then the linker's own (`Toolchain.library_dirs`).
+/// Every candidate counts, not only the one the linker takes, so a library
+/// rebuilt in place, or a new one earlier in the search, links again. A
+/// library named by path, the system's own and the C compiler's included,
+/// is keyed by its bytes; its directory is not in the key, so checkouts
+/// with the same libraries share links. Digests are remembered by file
+/// identity, as a tool's are.
+pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[List[(String, String)], String] {
+    var words = List[String].new()
+    var i: usize = 1
+    while i < tc.cc.len() {
+        words.push(tc.cc[i].clone())
+        i += 1
+    }
+    for f in ldflags {
+        words.push(f.clone())
+    }
+    var dirs = List[String].new()
+    var names = List[String].new()
+    var k: usize = 0
+    while k < words.len() {
+        const w = words[k].as_str()
+        if (w == "-L" || w == "-l") && k + 1 < words.len() {
+            if w == "-L" {
+                dirs.push(words[k + 1].clone())
+            } else {
+                names.push(words[k + 1].clone())
+            }
+            k += 2
+            continue
+        }
+        if w.starts_with("-L") {
+            dirs.push(w[2..w.len()].to_string())
+        } else if w.starts_with("-l") {
+            names.push(w[2..w.len()].to_string())
+        }
+        k += 1
+    }
+    if names.is_empty() {
+        return Ok(List.new())
+    }
+    const windows = env.target_os().as_str() == "windows"
+    if env.get("LIBRARY_PATH") is Some(lp) {
+        for d in lp.as_str().split(if windows { ";" } else { ":" }) {
+            if !d.is_empty() {
+                dirs.push(d.to_string())
+            }
+        }
+    }
+    for d in tc.library_dirs {
+        dirs.push(d.clone())
+    }
+    var out = List[(String, String)].new()
+    for d in dirs {
+        for n in names {
+            for file in candidates(n.as_str(), env.target_os().as_str()) {
+                const path = "{d}/{file}"
+                if metadata(path.as_str()) is Ok(m) && !m.is_dir() {
+                    out.push((file.clone(), tool_digest(mut st, path.as_str())?))
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The files a linker takes for `-lNAME`, in the order it prefers them
+/// within a directory; `-l:FILE` names the file itself (GNU ld).
+fn candidates(name: str, os: str) -> List[String] {
+    var out = List[String].new()
+    if name.starts_with(":") {
+        out.push(name[1..name.len()].to_string())
+        return out
+    }
+    if os == "macos" {
+        out.push("lib{name}.tbd")
+        out.push("lib{name}.dylib")
+        out.push("lib{name}.so")
+        out.push("lib{name}.a")
+    } else if os == "windows" {
+        out.push("lib{name}.dll.a")
+        out.push("{name}.dll.a")
+        out.push("lib{name}.a")
+        out.push("{name}.lib")
+        out.push("lib{name}.lib")
+        out.push("lib{name}.dll")
+        out.push("{name}.dll")
+    } else {
+        out.push("lib{name}.so")
+        out.push("lib{name}.a")
+    }
+    out
+}
+
+pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [(String, String)], tc: Toolchain) -> Job {
     var inputs = List[(String, String)].new()
     var args = List[String].new()
     for o in objects {
@@ -701,7 +811,7 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], tc: Toolchain) -
     for f in ldflags {
         args.push(f.clone())
     }
-    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str())
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str(), libraries)
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((program.to_string(), true))
@@ -729,7 +839,7 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     for a in ["program", "-o", "program.dSYM"] {
         args.push(a.to_string())
     }
-    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "", "")
+    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "", "", [][..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))

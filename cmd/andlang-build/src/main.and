@@ -31,7 +31,7 @@ import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, 
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
-import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
+import build.actions.{Profile, Step, Failure, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun}
@@ -826,7 +826,11 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
         objects.push((a.0.clone(), a.1.clone()))
     }
     var links = List[Job].new()
-    links.push(link_job(objects[..], ldflags[..], tc))
+    const libraries = match link_libraries(mut st, tc, ldflags[..]) {
+        Ok(l) => l,
+        Err(e) => return Err(Failure { message: "cannot identify the libraries the link reads: {e}", status: 2 }),
+    }
+    links.push(link_job(objects[..], ldflags[..], libraries[..], tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const l = linked.pop().unwrap()
     show_step(l)

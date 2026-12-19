@@ -15,7 +15,7 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 |---|---|---|
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
 | `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
-| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; the C tools' environment, when any of it is set | `program`, stored executable |
+| `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; every file the linker could take for each `-l` name, by file name and digest; the C tools' environment, when any of it is set | `program`, stored executable |
 | `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
 
 ### The C tools' environment
@@ -68,6 +68,23 @@ Known limits:
   such as a wrapper that only compiles, records no target, and its
   identity stands as before. `emit-c` and `check` keys do not include it,
   because the compiler's C does not depend on the target.
+- **Libraries** named by `-l`, from `@link` and from a Rust provider, are
+  keyed by their bytes. For each name, the link key records every file the
+  linker could take for it (`libNAME.tbd`, `.dylib`, `.so` and `.a` on
+  macOS; `.so` and `.a` on Linux; the import libraries, archives and DLLs
+  GNU ld takes on Windows) in each directory it searches, by file name and
+  digest: the `-L` directories of `CC` and the link, then `LIBRARY_PATH`,
+  then the linker's own. Apple's linker lists its own with `-v`; elsewhere
+  they are GCC's `-print-search-dirs` and GNU ld's `SEARCH_DIR`s. The list
+  is remembered in the store per C compiler, and each file's digest by its
+  identity, as a tool's is. Before this, a static library rebuilt in place
+  gave a hit and the old program. `tests/cli` rebuilds one on
+  `LIBRARY_PATH`, then puts one of the same name earlier in the search, and
+  checks that each links again. Every candidate counts, not only the one the
+  linker takes, so a change to any of them links again, once. Directories
+  are not in the key, so checkouts with the same libraries share programs.
+  A framework (`-framework`) and a library a linker script names are not
+  covered.
 - **Cargo** gets these too, in its key and in a target directory per set
   of values (`cargo.md`).
 - **A variable not in the list** that a C tool needs is not passed. Such a

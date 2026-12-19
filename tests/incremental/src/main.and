@@ -148,8 +148,9 @@ fn diagnostics_of(stderr: str) -> String {
 }
 
 /// How many emit-c runs, C compiles and links the log `text` records.
-/// A cc process with `-c` compiles; one with `-o` and no `-c` links; the
-/// others ask the C compiler what it is.
+/// A cc process with `-c` compiles; one with `-o` and no `-c` links,
+/// except `-Wl,-v`, which asks the linker where it looks for libraries;
+/// the others ask the C compiler what it is.
 fn processes(text: str) -> (usize, usize, usize) {
     var (emits, compiles, links) = (0usize, 0usize, 0usize)
     for line in text.lines() {
@@ -159,7 +160,7 @@ fn processes(text: str) -> (usize, usize, usize) {
             const words = " {line} "
             if words.as_str().contains(" -c ") {
                 compiles += 1
-            } else if words.as_str().contains(" -o ") {
+            } else if words.as_str().contains(" -o ") && !words.as_str().contains(" -Wl,-v ") {
                 links += 1
             }
         }

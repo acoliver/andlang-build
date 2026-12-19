@@ -109,6 +109,9 @@ pub struct Toolchain {
     /// The target the C compiler builds for, as `cc -dumpmachine` names
     /// it, for the keys of the actions it runs; empty if it cannot say.
     pub target: String
+    /// The directories the linker searches for `-l` libraries after any
+    /// `-L`, as it reports them (`library_dirs`), for link keys.
+    pub library_dirs: List[String]
     /// Which C compiler it is, from `--version`, so that its debug
     /// information can be made independent of the directory it ran in.
     pub cc_family: CcFamily
@@ -354,6 +357,124 @@ fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)],
     Ok(name)
 }
 
+/// The directories the linker searches for a `-l` library, other than
+/// those the link's own `-L` arguments add, remembered as `linker_name`
+/// is. Apple's linker lists them when run with `-v`, including those from
+/// `LIBRARY_PATH`. Elsewhere, GCC lists its own, including those from
+/// `LIBRARY_PATH`, with `-print-search-dirs`, and GNU ld adds the
+/// `SEARCH_DIR`s of its built-in script. Empty if the compiler cannot
+/// say, as with a wrapper that only compiles; `LIBRARY_PATH` is then all
+/// the link keys see. Order does not matter to a key, which names every
+/// candidate library in every directory.
+fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[List[String], String] {
+    const path = env.get("PATH").unwrap_or(String.new())
+    var basis = "library-dirs\n{cc_id}\n{path}\n"
+    for kv in keyed {
+        basis.push_str("{kv.0}={kv.1}\n".as_str())
+    }
+    const memo = "{st.root()}/memo/{hex(digest_str(basis.as_str())[..])}"
+    if fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("dirs:\n") {
+        var dirs = List[String].new()
+        var first = true
+        for line in text.as_str().lines() {
+            if first {
+                first = false
+            } else {
+                dirs.push(line.to_string())
+            }
+        }
+        return Ok(dirs)
+    }
+    var dirs = List[String].new()
+    if env.target_os().as_str() == "macos" {
+        // The linker fails for want of `main`, after listing its paths.
+        const said = cc_says(cc, keyed, ["-Wl,-v", "-x", "c", "/dev/null", "-o", "/dev/null"][..], scratch)
+        var within = false
+        for line in said.as_str().lines() {
+            if line == "Library search paths:" {
+                within = true
+            } else if within {
+                if line.starts_with("\t") || line.starts_with(" ") {
+                    push_once(mut dirs, line.trim())
+                } else {
+                    within = false
+                }
+            }
+        }
+    } else {
+        const sep = if env.target_os().as_str() == "windows" { ";" } else { ":" }
+        const said = cc_says(cc, keyed, ["-print-search-dirs"][..], scratch)
+        for line in said.as_str().lines() {
+            if line.starts_with("libraries: =") {
+                for d in line[12..line.len()].split(sep) {
+                    push_once(mut dirs, d)
+                }
+            }
+        }
+        const ld = linker_name(mut st, cc, cc_id, keyed, scratch)?
+        if !ld.is_empty() {
+            var ld_words = List[String].new()
+            ld_words.push(ld.clone())
+            const script = cc_says(ld_words[..], keyed, ["--verbose"][..], scratch)
+            // `SEARCH_DIR("=/usr/lib")`: `=` is the sysroot, here none.
+            for part in script.as_str().split("SEARCH_DIR(\"") {
+                if part.find("\")") is Some(end) {
+                    var d = part[0..end]
+                    if d.starts_with("=") {
+                        d = d[1..d.len()]
+                    }
+                    if !d.is_empty() && !part.starts_with("OUTPUT") {
+                        push_once(mut dirs, d)
+                    }
+                }
+            }
+        }
+    }
+    var text = "dirs:\n".to_string()
+    for d in dirs {
+        text.push_str("{d}\n".as_str())
+    }
+    publish_memo(mut st, memo.as_str(), text.as_str())?
+    Ok(dirs)
+}
+
+fn push_once(mut list: List[String], item: str) {
+    var t = item
+    while t.len() > 1 && t.ends_with("/") {
+        t = t[0..t.len() - 1]
+    }
+    if t.is_empty() {
+        return
+    }
+    for x in list {
+        if x.as_str() == t {
+            return
+        }
+    }
+    list.push(t.to_string())
+}
+
+/// What `cc` with `args` prints on standard output and standard error
+/// together, whatever its status; empty if it cannot be run.
+fn cc_says(cc: [String], keyed: [(String, String)], args: [str], scratch: str) -> String {
+    var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
+    var i: usize = 1
+    while i < cc.len() {
+        cmd = cmd.arg(cc[i].as_str())
+        i += 1
+    }
+    for a in args {
+        cmd = cmd.arg(a)
+    }
+    const errors = "{scratch}.err"
+    const _ = cmd.stdin_from("/dev/null").stdout_to(scratch).stderr_to(errors.as_str()).status()
+    var said = fs.read_to_string(scratch).unwrap_or(String.new())
+    said.push_str(fs.read_to_string(errors.as_str()).unwrap_or(String.new()).as_str())
+    const _ = remove_file(scratch)
+    const _ = remove_file(errors.as_str())
+    said
+}
+
 /// The toolchain this process is configured with.
 pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const scratch = st.scratch_path(".cc-version")
@@ -378,9 +499,10 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
     const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_family, cc_env[..], scratch.as_str())?
     const target = cc_target(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
+    const library_dirs = library_dirs(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, target, cc_family, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, target, library_dirs, cc_family, timings })
 }
 
 /// `dsymutil`'s identity, for keying the debug-info bundles it makes on
