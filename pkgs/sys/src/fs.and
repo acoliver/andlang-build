@@ -743,7 +743,7 @@ extern "C" {
     fn LockFileEx(h: usize, flags: u32, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
     fn UnlockFileEx(h: usize, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
     fn GetLastError() -> u32
-    fn _utime64(path: *u8, times: usize) -> i32
+    fn _utime64(path: *u8, times: *i64) -> i32
 }
 
 @cfg(target_os = "windows")
@@ -824,7 +824,17 @@ pub fn rename_file(from: str, to: str) -> Result[(), Error] {
 @cfg(target_os = "windows")
 pub fn touch(path: str) -> Result[(), Error] {
     const p = cpath(path, "touch")?
-    if unsafe { _utime64(p.as_ptr(), 0) } != 0 { return Err(last_error("touch {path}")) }
+    if unsafe { _utime64(p.as_ptr(), std.ptr.null[i64]()) } != 0 { return Err(last_error("touch {path}")) }
+    Ok(())
+}
+
+/// Sets the access and modification times of `path` to `seconds` since
+/// the Unix epoch (a `__utimbuf64`: access, then modification).
+@cfg(target_os = "windows")
+pub fn set_modified(path: str, seconds: u64) -> Result[(), Error] {
+    const p = cpath(path, "utime")?
+    var times = [seconds as! i64, seconds as! i64]
+    if unsafe { _utime64(p.as_ptr(), times.as_ptr()) } != 0 { return Err(last_error("utime {path}")) }
     Ok(())
 }
 @cfg(target_os = "windows")
