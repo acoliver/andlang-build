@@ -558,6 +558,21 @@ fn main() {
     const native_again = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, native_env[..])
     expect(mut failed, answers[1].as_str() == "answer 2" && relinked[1], "a static library rebuilt in place on LIBRARY_PATH links the program again ({answers[1]})")
     expect(mut failed, answers[2].as_str() == "answer 3" && relinked[2] && native_again.err.as_str().contains("link       hit"), "a library of the same name added earlier in the search links it again, and then hits ({answers[2]})")
+    // A library rewritten while the program links, as by a build of it
+    // next to this one: the program is not stored under a key naming the
+    // bytes hashed before, and the next build links the new library.
+    const rewriting = "{native}/cc-rewriting"
+    write(rewriting.as_str(), "#!/bin/sh\ncase \" $* \" in *\" -o program \"*) (cd '{native}/first' && printf 'int answer(void) {{ return 4; }}\\n' > answer.c && cc -c answer.c -o answer.o && rm -f libanswer.a && ar rcs libanswer.a answer.o) ;; esac\nexec cc \"$@\"\n".as_str())
+    set_permissions(rewriting.as_str(), 0o755).unwrap()
+    write("{native}/app/src/main.and".as_str(), "@link(\"answer\")\nextern \"C\" {{\n    @safe fn answer() -> i32\n}}\n\nfn main() {{\n    println(\"answer: {{answer()}}\")\n}}\n")
+    var racing_env = List[(String, String)].new()
+    racing_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    racing_env.push(("LIBRARY_PATH".to_string(), "{native}/first:{native}/second"))
+    racing_env.push(("CC".to_string(), rewriting.clone()))
+    const raced = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, racing_env[..])
+    const after = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, native_env[..])
+    const now_says = run(c, native_exe.as_str(), [][..], "{native}/app".as_str(), null, [][..])
+    expect(mut failed, raced.status == "exit status 2" && raced.err.as_str().contains("libanswer.a` changed while the program was linked") && after.status == "exit status 0" && now_says.out.as_str().trim() == "answer: 4", "a library rewritten while the program links fails the build without storing the program, and the next build links the new one ({raced.status}; {now_says.out.as_str().trim()})")
 
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for

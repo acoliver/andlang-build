@@ -9,7 +9,7 @@
 
 import std.env
 import std.fs
-import sys.fs.{read_dir, read_bytes, remove_file, metadata, create_atomic_str}
+import sys.fs.{read_dir, read_bytes, remove_file, metadata, create_atomic_str, Metadata}
 import store.{Store}
 import sys.proc.{Command}
 import sha256.{Sha256, digest, digest_str, hex}
@@ -144,7 +144,7 @@ pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
         Ok(m) => m,
         Err(e) => return Err("{e}"),
     }
-    const id = hex(digest_str("{path}\n{m.dev}\n{m.ino}\n{m.len}\n{m.modified_ns}".as_str())[..])
+    const id = hex(digest_str("{path}\n{file_identity(m)}".as_str())[..])
     const memo = "{st.root()}/memo/{id}"
     if fs.read_to_string(memo.as_str()) is Ok(d) {
         if d.len() == 64 {
@@ -154,6 +154,12 @@ pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
     const d = digest_of(path)?
     publish_memo(mut st, memo.as_str(), d.as_str())?
     Ok(d)
+}
+
+/// A file's identity: device, inode, size and modification time, which
+/// change when the file is replaced or rewritten.
+pub fn file_identity(m: Metadata) -> String {
+    "{m.dev}\n{m.ino}\n{m.len}\n{m.modified_ns}"
 }
 
 /// Writes the memo at `memo`, a file under the store's `memo` directory
