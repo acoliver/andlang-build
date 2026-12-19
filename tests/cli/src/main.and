@@ -13,7 +13,8 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, File}
+import sys.dirs.{canonical}
 import json.{Value, parse}
 
 struct Ran {
@@ -2182,6 +2183,283 @@ fn main() {
     const unknown = run(c, c.andlang.as_str(), strs(["action", "--describe", "--no-such-flag"][..])[..], ex.as_str(), null, plain_env[..])
     expect(mut failed, bare.status == "exit status 2" && unknown.status == "exit status 2" && unknown.err.as_str().contains("unknown argument `--no-such-flag`"), "a request, not yet implemented, and an unknown flag exit 2")
 
+    println("26. action requests")
+    // A driver's directory and a package beside it, under a path with a
+    // space and a non-ASCII letter, as a driver's build tree can be.
+    const rq = "{odd}/requests"
+    const app = "{rq}/app"
+    const drv = "{rq}/drv"
+    request_app(app.as_str(), "app", 42)
+    fs.create_dir_all(drv.as_str()).unwrap()
+    var rq_env = List[(String, String)].new()
+    rq_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    const built26 = run(c, c.andlang.as_str(), strs(["build"][..])[..], app.as_str(), null, rq_env[..])
+    var trace_keys = List[String].new()
+    if fs.read_to_string("{app}/target/andl/debug/build.json".as_str()) is Ok(text) && parse(text.as_str()) is Ok(trace) {
+        const steps = trace.get("steps").unwrap()
+        for step in steps.as_array().unwrap() {
+            trace_keys.push(text_of(step, "key"))
+        }
+    }
+    const stamp26 = "{drv}/toolchain.stamp"
+    const stamped26 = run(c, c.andlang.as_str(), strs(["action", "--describe", "--output", stamp26.as_str()][..])[..], drv.as_str(), null, rq_env[..])
+    write("{drv}/app.request.json".as_str(), request_text("../app", "app", "../app/bin").as_str())
+    const resp = "{drv}/app.response.json"
+    const req_args = strs(["action", "--expect", "toolchain.stamp", "app.request.json", "app.response.json"][..])
+    // Without the stamp, for runs whose toolchain differs on purpose.
+    const req_plain = strs(["action", "app.request.json", "app.response.json"][..])
+    const first = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    const r1 = response_of(resp.as_str())
+    const program = "{app}/bin/app"
+    const ran1 = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
+    var hit_keys = List[String].new()
+    var all_hit = true
+    for st in steps_of(r1) {
+        hit_keys.push(text_of(st, "key"))
+        if text_of(st, "outcome").as_str() != "hit" {
+            all_hit = false
+        }
+    }
+    trace_keys.sort()
+    hit_keys.sort()
+    expect(mut failed, built26.status == "exit status 0" && stamped26.status == "exit status 0" && first.status == "exit status 0" && first.out.is_empty() && first.err.is_empty(), "a request after a build exits 0 and prints nothing ({first.status}: {first.err.as_str().trim()})")
+    expect(mut failed, all_hit && !hit_keys.is_empty() && hit_keys == trace_keys, "every step is a hit, with the keys the build's trace records")
+    const pm1 = metadata(program.as_str()).unwrap()
+    expect(mut failed, ran1.out.as_str() == "answer 42\n" && pm1.nlink == 1 && (pm1.permissions & 0o200) != 0, "the program runs, is writable, and has one link: a copy, not the store's blob")
+    const rm1 = metadata(resp.as_str()).unwrap()
+    expect(mut failed, rm1.modified_ns + 1_000_000_000 <= pm1.modified_ns, "the response is dated before the program, so an edit made during the request is newer than it")
+    const dep1 = fs.read_to_string("{resp}.d".as_str()).unwrap_or(String.new())
+    // The depfile names the package by its canonical path.
+    const app_real = canonical(app.as_str()).unwrap()
+    const spaced_src = escaped_space("{app_real}/src")
+    const spaced_main = escaped_space("{app_real}/src/main.and")
+    expect(mut failed, dep1.as_str().starts_with("app.response.json: \\\n") && dep1.as_str().contains(" {spaced_src} \\\n".as_str()) && dep1.as_str().contains(" {spaced_main}\n".as_str()), "the depfile names the response, the sources and `src`, with spaces escaped")
+
+    // The same request again: nothing is touched.
+    const again = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    const pm2 = metadata(program.as_str()).unwrap()
+    const r2 = response_of(resp.as_str())
+    expect(mut failed, again.status == "exit status 0" && placed_flag(r2, "unchanged") && pm2.ino == pm1.ino && pm2.modified_ns == pm1.modified_ns, "the same request again leaves the program's inode and time alone")
+
+    // An edit to the code: the program shows it, and is newer.
+    request_lib(app.as_str(), 43, "")
+    const edited = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    const pm3 = metadata(program.as_str()).unwrap()
+    const ran3 = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
+    expect(mut failed, edited.status == "exit status 0" && ran3.out.as_str() == "answer 43\n" && pm3.modified_ns > pm2.modified_ns && !placed_flag(response_of(resp.as_str()), "unchanged"), "after an edit the program is of the new text, and newer")
+    // A comment: the compiler runs, its C is the same, and the program is
+    // left alone.
+    request_lib(app.as_str(), 43, "// a comment\n")
+    const commented = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    const pm4 = metadata(program.as_str()).unwrap()
+    expect(mut failed, commented.status == "exit status 0" && placed_flag(response_of(resp.as_str()), "unchanged") && pm4.modified_ns == pm3.modified_ns, "a comment changes no program: it is left alone")
+
+    // Refusals: each names its reason, places nothing, and writes the
+    // failure response.
+    const failed_resp = "{resp}.failed"
+    var refusals = List[(String, String, String)].new()
+    refusals.push(("an out_dir in the sources".to_string(), request_text("../app", "app", "../app/src"), "bad-request".to_string()))
+    refusals.push(("an out_dir through `..` where nothing exists".to_string(), request_text("../app", "app", "../app/new/../src"), "bad-request".to_string()))
+    refusals.push(("an out_dir in target/andl".to_string(), request_text("../app", "app", "../app/target/andl/x"), "bad-request".to_string()))
+    refusals.push(("a name of `..`".to_string(), request_text("../app", "..", "bin"), "bad-request".to_string()))
+    refusals.push(("a name of `app.exe`".to_string(), request_text("../app", "app.exe", "bin"), "bad-request".to_string()))
+    refusals.push(("an unknown field".to_string(), "{{\"version\": 1, \"programs\": [], \"extra\": true}}".to_string(), "bad-request".to_string()))
+    refusals.push(("two programs".to_string(), "{{\"version\": 1, \"programs\": [{{}}, {{}}]}}".to_string(), "bad-request".to_string()))
+    for r in refusals {
+        write("{drv}/bad.request.json".as_str(), r.1.as_str())
+        const out = run(c, c.andlang.as_str(), strs(["action", "bad.request.json", "app.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+        const fr = response_of(failed_resp.as_str())
+        const reason = text_of(fr, "reason")
+        // A refusal before the checks pass leaves the driver's files alone.
+        expect(mut failed, out.status == "exit status 2" && reason == r.2 && metadata(program.as_str()).unwrap().modified_ns == pm4.modified_ns, "refused, {r.0}: {reason}")
+    }
+    const same = run(c, c.andlang.as_str(), strs(["action", "app.request.json", "app.request.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, same.status == "exit status 2" && same.err.as_str().contains("are the same or one holds the other"), "a response at the request's path is refused before anything is written")
+    write("{drv}/record.request.json".as_str(), request_text("../app", "app", "../app/bin").as_str())
+    const at_record = run(c, c.andlang.as_str(), strs(["action", "record.request.json", "../app/bin/.app.andlang"][..])[..], drv.as_str(), null, rq_env[..])
+    const record_still = fs.read_to_string("{app}/bin/.app.andlang".as_str()).unwrap_or(String.new())
+    expect(mut failed, at_record.status == "exit status 2" && record_still.as_str().starts_with("{{\"version\":1,\"name\":\"app\""), "a response at the record's name is refused, and the record is left alone")
+    // Files andlang-build did not place.
+    fs.create_dir_all("{drv}/user".as_str()).unwrap()
+    write("{drv}/user/app".as_str(), "the user's\n")
+    write("{drv}/user.request.json".as_str(), request_text("../app", "app", "user").as_str())
+    const users = run(c, c.andlang.as_str(), strs(["action", "user.request.json", "user.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, users.status == "exit status 2" && text_of(response_of("{drv}/user.response.json.failed".as_str()), "reason").as_str() == "place" && fs.read_to_string("{drv}/user/app".as_str()).unwrap() == "the user's\n", "a file of the user's at the program's name is refused with `place` and left alone")
+    write("{drv}/user/.app.andlang".as_str(), "{{\"version\": 1, \"name\": \"zzz\", \"sha256\": \"{ZEROS}\", \"size\": 1, \"dev\": 1, \"ino\": 1}}\n".as_str())
+    const others = run(c, c.andlang.as_str(), strs(["action", "user.request.json", "user.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, others.status == "exit status 2" && others.err.as_str().contains("names the program `zzz`"), "a record naming another program is refused")
+    // A program replaced by another file after it was placed.
+    fs.create_dir_all("{drv}/moved".as_str()).unwrap()
+    write("{drv}/moved.request.json".as_str(), request_text("../app", "app", "moved").as_str())
+    const placed_m = run(c, c.andlang.as_str(), strs(["action", "moved.request.json", "moved.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    fs.copy_file("{drv}/moved/app".as_str(), "{drv}/moved/app.copy".as_str()).unwrap()
+    fs.rename("{drv}/moved/app.copy".as_str(), "{drv}/moved/app".as_str()).unwrap()
+    const moved = run(c, c.andlang.as_str(), strs(["action", "moved.request.json", "moved.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, placed_m.status == "exit status 0" && moved.status == "exit status 2" && moved.err.as_str().contains("is not the file andlang-build placed there"), "a program replaced after it was placed is not replaced again")
+    // Toolchain stamps.
+    var other_cc = List[(String, String)].new()
+    other_cc.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    other_cc.push(("CC".to_string(), "/usr/bin/cc".to_string()))
+    const other_stamp = "{drv}/other.stamp"
+    const _ = run(c, c.andlang.as_str(), strs(["action", "--describe", "--output", other_stamp.as_str()][..])[..], drv.as_str(), null, other_cc[..])
+    const stale = run(c, c.andlang.as_str(), strs(["action", "--expect", "other.stamp", "app.request.json", "app.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, stale.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "toolchain" && stale.err.as_str().contains("components.cc_command"), "a stamp from another CC is refused, naming the C compiler")
+    write("{drv}/format.stamp".as_str(), "{{\"format\": 2}}\n")
+    const formatted = run(c, c.andlang.as_str(), strs(["action", "--expect", "format.stamp", "app.request.json", "app.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, formatted.status == "exit status 2" && formatted.err.as_str().contains("of format 2"), "a stamp of another format is refused")
+    // What version 1 does not build.
+    var foreign = List[(String, String)].new()
+    foreign.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    foreign.push(("CC".to_string(), "cc --target=x86_64-unknown-linux-gnu".to_string()))
+    const crossed = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, foreign[..])
+    expect(mut failed, crossed.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "unsupported", "a CC for another target is refused as unsupported")
+    const rusty = "{rq}/rusty"
+    request_app(rusty.as_str(), "rusty", 1)
+    write("{rusty}/andlang.toml".as_str(), "[package]\nname = \"rusty\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\nglue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n")
+    fs.create_dir_all("{rusty}/rust/glue/src".as_str()).unwrap()
+    write("{rusty}/rust/glue/Cargo.toml".as_str(), "[package]\nname = \"glue\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"staticlib\"]\n")
+    write("{rusty}/rust/glue/src/lib.rs".as_str(), "")
+    write("{drv}/rusty.request.json".as_str(), request_text("../rusty", "rusty", "rbin").as_str())
+    const rust_req = run(c, c.andlang.as_str(), strs(["action", "rusty.request.json", "rusty.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, rust_req.status == "exit status 2" && text_of(response_of("{drv}/rusty.response.json.failed".as_str()), "reason").as_str() == "unsupported" && rust_req.err.as_str().contains("`glue` (cargo)"), "a package with a Rust provider is refused as unsupported, naming it")
+    fs.create_dir_all("{app}/src/x=y".as_str()).unwrap()
+    const equals = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, equals.status == "exit status 2" && equals.err.as_str().contains("a depfile cannot name"), "a source directory a depfile cannot name is refused")
+    const no_dep = run(c, c.andlang.as_str(), strs(["action", "--no-depfile", "app.request.json", "app.response.json"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, no_dep.status == "exit status 0" && metadata("{resp}.d".as_str()).is_err(), "and --no-depfile lifts that, writing no depfile")
+    remove_dir_all("{app}/src/x=y".as_str()).unwrap()
+
+    // Direct runs, with a compiler that edits a source while it runs.
+    var direct26 = List[(String, String)].new()
+    direct26.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    direct26.push(("ANDLANG_STD_DIR".to_string(), "{prefix}/lib/andlang/std"))
+    direct26.push(("ANDLANG_RUNTIME_DIR".to_string(), "{prefix}/lib/andlang/runtime"))
+    const tool26 = "{prefix}/lib/andlang/andlang-build"
+    const once_marker = "{rq}/edit-once"
+    const edit_to = "{rq}/lib-77.and"
+    write(edit_to.as_str(), answer_lib(77, "").as_str())
+    const editing = "{rq}/editing-compiler"
+    write(editing.as_str(), "#!/bin/sh\nif [ -f '{once_marker}' ] && [ \"$1\" = emit-c ]; then\n  rm '{once_marker}'\n  cp '{edit_to}' '{app}/lib/src/lib.and'\nfi\nexec '{c.compiler}' \"$@\"\n".as_str())
+    set_permissions(editing.as_str(), 0o755).unwrap()
+    var editing_env = direct26.clone()
+    editing_env.push(("ANDLANG_COMPILER".to_string(), editing.clone()))
+    request_lib(app.as_str(), 50, "")
+    write(once_marker.as_str(), "")
+    const raced = run(c, tool26.as_str(), req_plain[..], drv.as_str(), null, editing_env[..])
+    const raced_out = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
+    const raced_notes = notes_of(response_of(resp.as_str()))
+    expect(mut failed, raced.status == "exit status 0" && raced_out.out.as_str() == "answer 77\n" && raced_notes.as_str().contains("running the request again (2 of 3)"), "a source edited while the compiler runs: the request starts again and builds the new text ({raced.status}: {raced.err.as_str().trim()})")
+    // An edit while the C compiler runs comes after emit-c's own check;
+    // only the request's check of what it read finds it.
+    const cc_marker = "{rq}/edit-during-cc"
+    const cc_text = "{rq}/lib-79.and"
+    write(cc_text.as_str(), answer_lib(79, "").as_str())
+    // CC is split at spaces, so the wrapper's own path has none.
+    const editing_cc = "{s}/editing-cc"
+    write(editing_cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && [ -f '{cc_marker}' ]; then rm '{cc_marker}'; cp '{cc_text}' '{app}/lib/src/lib.and'; fi\ndone\nexec cc \"$@\"\n".as_str())
+    set_permissions(editing_cc.as_str(), 0o755).unwrap()
+    var cc_edit_env = List[(String, String)].new()
+    cc_edit_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    cc_edit_env.push(("CC".to_string(), editing_cc.clone()))
+    request_lib(app.as_str(), 53, "")
+    write(cc_marker.as_str(), "")
+    const cc_raced = run(c, c.andlang.as_str(), req_plain[..], drv.as_str(), null, cc_edit_env[..])
+    const cc_raced_out = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
+    expect(mut failed, cc_raced.status == "exit status 0" && metadata(cc_marker.as_str()).is_err() && cc_raced_out.out.as_str() == "answer 79\n" && notes_of(response_of(resp.as_str())).as_str().contains("changed while the request ran; running the request again (2 of 3)"), "a source edited while the C compiler runs: the request finds it after the link, starts again, and builds the new text ({cc_raced.status}: {cc_raced.err.as_str().trim()}; {cc_raced_out.out.as_str().trim()}; {notes_of(response_of(resp.as_str()))})")
+    // Each try hashes a text never built, so the compiler runs every time.
+    const always = "{rq}/always-compiler"
+    const forty = "{rq}/lib-41.and"
+    const seventy = "{rq}/lib-78.and"
+    const flip = "{rq}/flip"
+    write(forty.as_str(), answer_lib(41, "").as_str())
+    write(seventy.as_str(), answer_lib(78, "").as_str())
+    write(always.as_str(), "#!/bin/sh\nif [ \"$1\" = emit-c ]; then\n  if [ -f '{flip}' ]; then rm '{flip}'; cp '{seventy}' '{app}/lib/src/lib.and'; else touch '{flip}'; cp '{forty}' '{app}/lib/src/lib.and'; fi\nfi\nexec '{c.compiler}' \"$@\"\n".as_str())
+    set_permissions(always.as_str(), 0o755).unwrap()
+    var always_env = direct26.clone()
+    always_env.push(("ANDLANG_COMPILER".to_string(), always.clone()))
+    request_lib(app.as_str(), 51, "")
+    const kept = run(c, tool26.as_str(), req_plain[..], drv.as_str(), null, always_env[..])
+    expect(mut failed, kept.status == "exit status 2" && text_of(program_of(response_of(failed_resp.as_str())), "reason").as_str() == "changed" && kept.err.as_str().contains("in each of 3 tries") && metadata(resp.as_str()).is_err(), "a source edited on every try fails the request with `changed` after three, writing no response")
+    const _ = fs.remove_file(flip.as_str())
+    request_lib(app.as_str(), 52, "")
+
+    // Killed while placing, then run again.
+    var plain_direct = direct26.clone()
+    plain_direct.push(("ANDLANG_COMPILER".to_string(), c.compiler.clone()))
+    for stop in ["temporary", "record"] {
+        var stop_env = plain_direct.clone()
+        stop_env.push(("ANDLANG_TEST_PLACE_STOP".to_string(), stop.to_string()))
+        request_lib(app.as_str(), if stop == "temporary" { 60 } else { 61 }, "")
+        const killed = run(c, tool26.as_str(), req_plain[..], drv.as_str(), null, stop_env[..])
+        const recovered = run(c, tool26.as_str(), req_plain[..], drv.as_str(), null, plain_direct[..])
+        const now = run(c, program.as_str(), [][..], drv.as_str(), null, [][..])
+        const expected = if stop == "temporary" { "answer 60\n" } else { "answer 61\n" }
+        var record_ok = false
+        if fs.read_to_string("{app}/bin/.app.andlang".as_str()) is Ok(t) && parse(t.as_str()) is Ok(rv) {
+            const pm = metadata(program.as_str()).unwrap()
+            const ino = match rv.get("ino") {
+                Some(v) => v.as_i64().unwrap_or(0),
+                None => 0,
+            }
+            record_ok = ino == pm.ino as! i64
+        }
+        var leftovers = 0
+        for n in read_dir("{app}/bin".as_str()).unwrap() {
+            if n.as_str().starts_with(".app.andlang-tmp-") {
+                leftovers += 1
+            }
+        }
+        expect(mut failed, killed.status == "exit status 9" && recovered.status == "exit status 0" && now.out.as_str() == expected && record_ok && leftovers == 0, "killed while placing ({stop}), the next request places the program, its record names it, and no temporary file is left")
+    }
+
+    // Failures of the program's steps.
+    write("{app}/lib/src/lib.and".as_str(), "pub fn answer() -> i32 {{\n    nope\n}}\n")
+    const broken = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    const bp = program_of(response_of(failed_resp.as_str()))
+    expect(mut failed, broken.status == "exit status 1" && text_of(bp, "reason").as_str() == "diagnostics" && broken.err.as_str().contains("nope") && metadata(resp.as_str()).is_err(), "a compile error: status 1, the diagnostics on standard error and in the failure response, no response")
+    var failing_env = List[(String, String)].new()
+    failing_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    failing_env.push(("CC".to_string(), failing_cc.clone()))
+    request_lib(app.as_str(), 63, "")
+    const cc_failed = run(c, c.andlang.as_str(), strs(["action", "app.request.json", "app.response.json"][..])[..], drv.as_str(), null, failing_env[..])
+    expect(mut failed, cc_failed.status == "exit status 2" && text_of(program_of(response_of(failed_resp.as_str())), "reason").as_str() == "tool-failed", "a C compiler that fails: status 2, `tool-failed`")
+    // Another request placing the same program.
+    var held = File.append("{app}/bin/.app.andlang-lock".as_str()).unwrap()
+    const locked = held.try_lock_exclusive().unwrap()
+    const blocked = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    held.unlock().unwrap()
+    expect(mut failed, locked && blocked.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "place", "while another request places the program, a second fails at once with `place`")
+    // The program removed, its record kept, as `ninja -t clean` leaves it.
+    fs.remove_file(program.as_str()).unwrap()
+    const restored = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, restored.status == "exit status 0" && run(c, program.as_str(), [][..], drv.as_str(), null, [][..]).out.as_str() == "answer 63\n", "a program removed while its record stays is placed again")
+    // A second link to the program is not trusted as unchanged.
+    hard_link(program.as_str(), "{rq}/second-link".as_str()).unwrap()
+    const linked_again = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, linked_again.status == "exit status 0" && !placed_flag(response_of(resp.as_str()), "unchanged") && metadata(program.as_str()).unwrap().nlink == 1, "a program hard-linked by hand is replaced, not trusted")
+    // A missing library directory is named by its nearest existing
+    // ancestor, whose time changes when it is made.
+    var missing_dir = List[(String, String)].new()
+    missing_dir.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    missing_dir.push(("LIBRARY_PATH".to_string(), "{rq}/nolib/deeper"))
+    const searched = run(c, c.andlang.as_str(), req_plain[..], drv.as_str(), null, missing_dir[..])
+    const rq_real = canonical(rq.as_str()).unwrap()
+    var names_rq = false
+    var names_missing = false
+    const searched_response = response_of(resp.as_str())
+    if searched_response.get("read") is Some(read) {
+        for r in read.as_array().unwrap() {
+            const p = r.as_str().unwrap_or("")
+            if p == rq_real.as_str() {
+                names_rq = true
+            }
+            if p.contains("nolib") {
+                names_missing = true
+            }
+        }
+    }
+    expect(mut failed, searched.status == "exit status 0" && names_rq && !names_missing, "`read` names a missing library directory's nearest existing ancestor, not the directory")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)
@@ -2196,4 +2474,89 @@ fn text_of(v: Value, key: str) -> String {
         Some(m) => m.as_str().unwrap_or("").to_string(),
         None => String.new(),
     }
+}
+
+const ZEROS: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// A program `name` that prints the answer of library `lib` beside it.
+fn request_app(dir: str, name: str, answer: i32) {
+    fs.create_dir_all("{dir}/src".as_str()).unwrap()
+    fs.create_dir_all("{dir}/lib/src".as_str()).unwrap()
+    write("{dir}/andlang.toml".as_str(), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n".as_str())
+    write("{dir}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{dir}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    request_lib(dir, answer, "")
+}
+
+fn answer_lib(answer: i32, comment: str) -> String {
+    "{comment}pub fn answer() -> i32 {{\n    {answer}\n}}\n"
+}
+
+fn request_lib(dir: str, answer: i32, comment: str) {
+    write("{dir}/lib/src/lib.and".as_str(), answer_lib(answer, comment).as_str())
+}
+
+/// A request for one debug program.
+fn request_text(package: str, name: str, out_dir: str) -> String {
+    "{{\"version\": 1, \"programs\": [{{\"package\": \"{package}\", \"name\": \"{name}\", \"out_dir\": \"{out_dir}\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}\n"
+}
+
+/// The response or failure response at `p`, or null.
+fn response_of(p: str) -> Value {
+    match fs.read_to_string(p) {
+        Ok(t) => parse(t.as_str()).unwrap_or(Value.Null),
+        Err(_) => Value.Null,
+    }
+}
+
+/// The first program's entry of a response, or null.
+fn program_of(v: Value) -> Value {
+    if v.get("programs") is Some(ps) && ps.as_array() is Some(list) && !list.is_empty() {
+        return parse(list[0].to_json().as_str()).unwrap()
+    }
+    Value.Null
+}
+
+fn steps_of(v: Value) -> List[Value] {
+    var out = List[Value].new()
+    const p = program_of(v)
+    if p.get("steps") is Some(steps) && steps.as_array() is Some(list) {
+        for st in list {
+            out.push(parse(st.to_json().as_str()).unwrap())
+        }
+    }
+    out
+}
+
+/// A boolean of the first program's `placed`.
+fn placed_flag(v: Value, key: str) -> bool {
+    const p = program_of(v)
+    if p.get("placed") is Some(pl) && pl.get(key) is Some(b) {
+        return b.as_bool().unwrap_or(false)
+    }
+    false
+}
+
+fn notes_of(v: Value) -> String {
+    match v.get("notes") {
+        Some(n) => n.to_json(),
+        None => String.new(),
+    }
+}
+
+/// `p` with each space written `\ `, as a depfile names it.
+fn escaped_space(p: str) -> String {
+    var out = String.new()
+    var start: usize = 0
+    var i: usize = 0
+    while i < p.len() {
+        if p.byte_at(i) == 32 {
+            out.push_str(p[start..i])
+            out.push_str("\\ ")
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push_str(p[start..p.len()])
+    out
 }
