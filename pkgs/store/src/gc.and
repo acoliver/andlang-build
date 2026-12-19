@@ -7,6 +7,7 @@
 // belong to a producer that has stored outputs but not yet published.
 
 import std.fs
+import std.env
 import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, remove_file, remove_dir_all, available_space, touch}
 import sys.os.{Error, ENOENT, EILSEQ}
 import sys.proc.{is_alive}
@@ -249,13 +250,17 @@ fn has_inode(sorted: [u64], ino: u64) -> bool {
 /// them, and a tool such as Cargo hard-links its own outputs within its
 /// target directory.
 fn own_under(path: str, blob_inos: [u64], mut seen: List[u64]) -> Result[u64, Error] {
-    const m = match present(symlink_metadata(path))? {
+    const m = match staged(symlink_metadata(path))? {
         Some(m) => m,
         None => return Ok(0),
     }
     if m.is_dir() {
         var total = m.allocated_bytes()
-        for name in listing(path)? {
+        const names = match staged(read_dir(path))? {
+            Some(n) => n,
+            None => return Ok(total),
+        }
+        for name in names {
             total += own_under("{path}/{name}".as_str(), blob_inos, mut seen)?
         }
         return Ok(total)
@@ -269,16 +274,29 @@ fn own_under(path: str, blob_inos: [u64], mut seen: List[u64]) -> Result[u64, Er
     Ok(m.allocated_bytes())
 }
 
+/// `r`, or `None` if what it reads was removed while staging was scanned.
+/// On Windows a file or directory removed while another process has it
+/// open stays listed, pending deletion, until that process closes it, and
+/// opening it meanwhile is refused as access denied. Staging is written
+/// only by andlang-build, as this user, in a store no one else can write
+/// (`private`), so there that refusal is the removal and nothing else.
+fn staged[T](take r: Result[T, Error]) -> Result[T?, Error] {
+    match take r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => if e.is_not_found() || (env.target_os().as_str() == "windows" && e.is_denied()) { Ok(None) } else { Err(e) },
+    }
+}
+
 // Staging holds files and, for actions whose tools leave more than their
 // output, whole directories. Builds create and remove them without the GC
-// lock, so an entry can vanish while it is scanned; it is then skipped.
-// Each entry's bytes are those no blob holds (`own_under`).
+// lock, so an entry can vanish while it is scanned; it is then skipped
+// (`staged`). Each entry's bytes are those no blob holds (`own_under`).
 fn scan_staging(s: Store, blob_inos: [u64]) -> Result[List[(String, u64, i64)], Error] {
     var out = List[(String, u64, i64)].new()
     const root = "{s.dir}/tmp"
     for name in listing(root.as_str())? {
         const path = "{root}/{name}"
-        const m = match present(symlink_metadata(path.as_str()))? {
+        const m = match staged(symlink_metadata(path.as_str()))? {
             Some(m) => m,
             None => continue,
         }
