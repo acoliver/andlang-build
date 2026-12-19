@@ -1416,6 +1416,41 @@ fn main() {
     const p4 = build(c, pt.as_str(), store.as_str())
     expect(mut failed, p4.status == 2 && p4.stderr.as_str().contains("Cargo did not use the patch of `memchr`, patched by the Cargo package") && p4.stderr.as_str().contains("rust/glue"), "a patch Cargo leaves unused in the combined graph: refused, naming it ({summary(p4)})")
 
+    println("11m. A Cargo configuration shared by packages built together")
+    // One configuration above both packages, as in a repository with its
+    // Rust code in several directories: it is carried over to the
+    // generated package, and extra sees its `[env]`.
+    const cf = "{work}/config/app"
+    fs.create_dir_all("{work}/config".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), cf.as_str())
+    copy_tree("{args[2]}/extra".as_str(), "{cf}/rust/extra".as_str())
+    const cf_manifest = "{cf}/andlang.toml"
+    write(cf_manifest.as_str(), "{read(cf_manifest.as_str())}extra = {{ provider = \"cargo\", path = \"rust/extra\" }}\n".as_str())
+    const cf_main = "{cf}/src/main.and"
+    edit(cf_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn extra_last(data: *u8, len: usize, needle: u8) -> usize\n")
+    edit(cf_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const last = unsafe {{ extra_last(text.as_ptr(), text.len(), 0x2c) }}\n    println(\"{{label()}}: {{n}}, last at {{last}}\")")
+    edit("{cf}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 0;", "const OFFSET: usize = if option_env!(\"EXTRA_OFFSET\").is_some() {{ 50 }} else {{ 0 }};")
+    const cf_config = "{cf}/rust/.cargo/config.toml"
+    fs.create_dir_all("{cf}/rust/.cargo".as_str()).unwrap()
+    write(cf_config.as_str(), "[env]\nEXTRA_OFFSET = \"on\"\n")
+    const k1 = build(c, cf.as_str(), store.as_str())
+    expect(mut failed, k1.status == 0 && run(c, cf.as_str()) == "commas: 3, last at 55", "a configuration above both packages applies to them built together ({summary(k1)})".as_str())
+    // A path Cargo would read relative to the configuration's directory.
+    write(cf_config.as_str(), "[env]\nEXTRA_OFFSET = {{ value = \"on\", relative = true }}\n")
+    const k2 = build(c, cf.as_str(), store.as_str())
+    expect(mut failed, k2.status == 2 && k2.stderr.as_str().contains("sets `env.EXTRA_OFFSET` to a path relative to its own directory"), "a relative path in it is refused ({summary(k2)})")
+    // glue's own configuration besides the one above: two files, and
+    // only one can be carried over.
+    write(cf_config.as_str(), "[env]\nEXTRA_OFFSET = \"on\"\n")
+    fs.create_dir_all("{cf}/rust/glue/.cargo".as_str()).unwrap()
+    write("{cf}/rust/glue/.cargo/config.toml".as_str(), "[env]\nEXTRA_OFFSET = \"on\"\n")
+    const k3 = build(c, cf.as_str(), store.as_str())
+    expect(mut failed, k3.status == 2 && k3.stderr.as_str().contains("rust/glue (`glue`) has 2 Cargo configuration files"), "a package reading two configuration files is refused ({summary(k3)})")
+    // Only glue has one: built together, extra would get it too.
+    remove_dir_all("{cf}/rust/.cargo".as_str()).unwrap()
+    const k4 = build(c, cf.as_str(), store.as_str())
+    expect(mut failed, k4.status == 2 && k4.stderr.as_str().contains("rust/glue/.cargo/config.toml, and the Cargo package") && k4.stderr.as_str().contains("(`extra`) reads none"), "one package with a configuration and one without is refused, naming both ({summary(k4)})")
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()
