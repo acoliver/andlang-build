@@ -1,0 +1,77 @@
+// The action protocol (docs/design/actions.md): a versioned request and
+// response through which another build system, such as Make, Ninja or
+// CMake, has andlang-build build a program through the shared store.
+//
+// This module holds `action --describe`: what a driver's stamp records
+// about the toolchain, so that a request made in another environment is
+// refused rather than built with a toolchain the driver did not expect.
+
+import json.{Value}
+import sha256.{digest_str, hex}
+import std.env
+import self.toolchain.{Toolchain, CC_KEYED}
+
+/// The format of what `--describe` writes.
+pub const DESCRIBE_FORMAT: i64 = 1
+
+/// The request versions this andlang-build accepts.
+pub const ACTION_VERSIONS: [i64; 1] = [1]
+
+/// The parts of the toolchain the keys depend on, plus andlang-build itself,
+/// which decides how keys are made. `toolchain` in a stamp is their digest.
+fn basis(tc: Toolchain, andlang_build: str) -> Value {
+    var components = Value.object()
+    components.set("andlang_build", Value.str(andlang_build))
+    components.set("compiler", Value.str(tc.compiler_identity.as_str()))
+    var words = Value.array()
+    for w in tc.cc {
+        words.push(Value.str(w.as_str()))
+    }
+    components.set("cc_command", take words)
+    components.set("cc", Value.str(tc.cc_identity.as_str()))
+    components.set("ld", Value.str(tc.ld_identity.as_str()))
+    var dirs = Value.array()
+    for d in tc.library_dirs {
+        dirs.push(Value.str(d.as_str()))
+    }
+    components.set("library_dirs", take dirs)
+    var out = Value.object()
+    out.set("components", take components)
+    out.set("target", if tc.target.is_empty() { Value.Null } else { Value.str(tc.target.as_str()) })
+    var keyed = Value.object()
+    for name in CC_KEYED {
+        var value = Value.Null
+        for pair in tc.cc_env {
+            if pair.0.as_str() == name {
+                value = Value.str(pair.1.as_str())
+            }
+        }
+        keyed.set(name, take value)
+    }
+    out.set("keyed_environment", take keyed)
+    out.set("split_functions", match env.get("ANDLANG_SPLIT_FUNCTIONS") {
+        Some(v) => Value.str(v.as_str()),
+        None => Value.Null,
+    })
+    out
+}
+
+/// What a stamp holds: the format, the request versions, the toolchain's
+/// digest and the parts it is the digest of. `andlang_build` is the digest
+/// of andlang-build's own executable.
+pub fn describe(tc: Toolchain, andlang_build: str) -> Value {
+    const toolchain = hex(digest_str(basis(tc, andlang_build).to_json().as_str())[..])
+    var out = Value.object()
+    out.set("format", Value.Int(DESCRIBE_FORMAT))
+    var versions = Value.array()
+    for v in ACTION_VERSIONS {
+        versions.push(Value.Int(v))
+    }
+    out.set("action_versions", take versions)
+    out.set("toolchain", Value.str(toolchain.as_str()))
+    var parts = basis(tc, andlang_build)
+    for name in ["components", "target", "keyed_environment", "split_functions"] {
+        out.set(name, parts.take_member(name).unwrap())
+    }
+    out
+}

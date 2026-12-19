@@ -30,6 +30,7 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS, MEMO_AGE_NS}
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
+import build.action.{describe}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
@@ -61,7 +62,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build lock [DIR] [--check]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build lock [DIR] [--check]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]\n       andlang-build action --describe [--output FILE]"
 
 struct Options {
     command: String
@@ -3744,6 +3745,87 @@ fn newest_first(a: (i64, String), b: (i64, String)) -> Ordering {
 
 /// `andlang cargo run|test`: the managed edit loop
 /// (docs/design/cargo-andlang.md).
+/// `action --describe [--output FILE]`: the toolchain a request would use,
+/// as JSON on standard output; with `--output`, also the stamp a driver's
+/// requests depend on, written only when it changes, so that its time says
+/// when the toolchain last changed (docs/design/actions.md).
+fn action_command(args: [String]) -> i32 {
+    var describing = false
+    var output: String? = None
+    var i: usize = 0
+    while i < args.len() {
+        const a = args[i].as_str()
+        if a == "--describe" {
+            describing = true
+        } else if a == "--output" && i + 1 < args.len() {
+            output = Some(args[i + 1].clone())
+            i += 1
+        } else {
+            eprintln("andlang-build: action: unknown argument `{a}`\n\n{USAGE}")
+            return 2
+        }
+        i += 1
+    }
+    if !describing {
+        eprintln("andlang-build: action: only `action --describe` is implemented yet")
+        return 2
+    }
+    const choice = match default_root(None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    var st = match Store.open(choice.root.as_str()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("andlang-build: build store: {e}")
+            return 2
+        },
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    const me = match self_identity(mut st) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    var described = describe(tc, me.as_str())
+    if output is Some(path) {
+        const stamp = "{described.to_json()}\n"
+        const now = fs.read_to_string(path.as_str()).unwrap_or(String.new())
+        if now != stamp {
+            const temp = "{path}.andlang-tmp-{process.id()}"
+            match write_atomic_str(path.as_str(), temp.as_str(), stamp.as_str()) {
+                Ok(()) => {},
+                Err(e) => {
+                    eprintln("andlang-build: cannot write {path}: {e}")
+                    return 2
+                },
+            }
+        }
+    }
+    const store_root = match canonical(choice.root.as_str()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    described.set("store", Value.str(store_root.as_str()))
+    described.set("store_from", Value.str(choice.kind.as_str()))
+    println(described.to_json())
+    0
+}
+
 fn cargo_command(args: [String]) -> i32 {
     const ca = match parse_cargo_args(args) {
         Ok(a) => a,
@@ -5281,6 +5363,10 @@ fn main() {
     const args = env.args()
     if args.len() >= 2 && args[1].as_str() == "__jobserver-take" {
         process.exit(take_one(args[2..args.len()]))
+    }
+    // The action protocol takes its own arguments (docs/design/actions.md).
+    if args.len() >= 2 && args[1].as_str() == "action" {
+        process.exit(action_command(args[2..args.len()]))
     }
     // `andlang cargo run|test` takes its own arguments, and passes what
     // follows `--` to the program.

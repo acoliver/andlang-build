@@ -28,6 +28,7 @@ from the toolchain side until the compiler finds std itself.
 | `andlang build`, `run`, `test` or `check` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
 | `andlang metadata`, `lock`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate`, `install`, `uninstall` | `andlang-build`, the same command |
 | `andlang cache ...` | `andlang-build cache ...` |
+| `andlang action ...` | `andlang-build action ...`, the action protocol for other build systems ([actions.md](actions.md)) |
 | `andlang --version`, `andlang version` | the dispatcher: its version and tool protocol, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
 

@@ -6,6 +6,7 @@
 //   build.graph      packages, path dependencies and source digests
 //   build.toolchain  the compiler, std, runtime and C compiler identities
 //   build.actions    the emit-c, cc-compile and link actions
+//   build.action     the action protocol for other build systems
 //   build.view       outputs linked into the worktree
 //   build.tests      running a test program as `andlang test` does
 //   build.workspace  workspaces and package selection
