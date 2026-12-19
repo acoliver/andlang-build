@@ -746,6 +746,13 @@ fn main() {
     const edited = via(c, strs(["build", "--locked"][..])[..], ws.as_str(), null)
     expect(mut failed, edited.status == "exit status 0", "a source edit does not change the lock: --locked passes")
     write(lib.as_str(), lib_text.as_str())
+    // An editor's lock file beside a source, such as Emacs's `.#lib.and`,
+    // a symbolic link to nothing, is not a source.
+    const editor_lock = "{ws}/util/src/.#lib.and"
+    const linked = Command.new("/bin/ln").arg("-s").arg("me@host.1:1700000000").arg(editor_lock.as_str()).status().unwrap()
+    const beside = via(c, strs(["build"][..])[..], ws.as_str(), null)
+    const _ = fs.remove_file(editor_lock.as_str())
+    expect(mut failed, linked.success() && beside.status == "exit status 0" && !beside.err.as_str().contains(" built "), "an editor's lock file in src, a symbolic link to nothing, is not a source: every result is a hit ({beside.status}: {beside.err.as_str().trim()})")
     // Relocated: the same workspace under another directory.
     const moved = "{s}/moved ws"
     const cp = Command.new("/bin/cp").arg("-R").arg(ws.as_str()).arg(moved.as_str()).status().unwrap()
