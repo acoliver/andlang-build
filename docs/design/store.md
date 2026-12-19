@@ -480,6 +480,16 @@ within its caps while a build writes. Commands that write nothing to the
 store (`tree`, `why`, `metadata`, `cache status` and the like) ignore the
 variable; `--strict` on them is a usage error.
 
+A strict build is not offered, by decision. It could only collect before
+the build, as the reserve already makes it, and collect after it and fail
+if the store were still short. A script gets that today from
+`andlang build && andlang cache gc --strict`, which says what it checks.
+Under the name of a strict build, the same check would claim more than
+the tool holds to: the build's own writes, the C compilers' temporary
+files and everything Cargo writes would still go unchecked while it ran.
+Strict building becomes worth offering if writes can be checked as they
+happen, which needs reservations.
+
 ## When live work does not fit
 
 Some of the store cannot be freed yet:
