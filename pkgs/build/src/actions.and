@@ -140,11 +140,10 @@ pub fn emit_c_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     v.set("contracts", Value.Int(p.contracts as i64))
     v.set("test", Value.Bool(p.test))
     v.set("packages", key_input(g))
-    // The format of the diagnostics stored with the result. Recorded only
-    // for JSON, so keys for the default format are unchanged.
-    if p.json_errors {
-        v.set("error_format", Value.str("json"))
-    }
+    // Not the diagnostics format: a failed emit-c stores nothing, and a
+    // successful one stores no diagnostics, so the format changes nothing
+    // that is kept. `check_inputs` records it, as its result is the
+    // diagnostics.
     // The one environment variable the compiler reads that changes its C:
     // where programs are split into units. Recorded only when set, so
     // keys without it are unchanged.
