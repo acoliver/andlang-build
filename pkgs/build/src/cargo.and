@@ -1688,6 +1688,156 @@ fn together_inputs(toolchain: str, release: bool, members: [Member], registry: [
     v.to_json()
 }
 
+/// One `[patch.SOURCE]` entry lifted from a package built together with
+/// others: the source, the crate, and the entry as an inline table.
+struct Patch {
+    source: String
+    krate: String
+    entry: String
+    /// The package it came from, for messages.
+    whose: String
+}
+
+/// The `[patch]` entries of `manifest`, a package copied to `copy_dir` under the
+/// generated package. Cargo takes `[patch]` only from the package it builds,
+/// so they are lifted into the generated manifest, with a `path` rewritten
+/// to the same place in the copy. A path that leaves the package would name
+/// files the key does not cover, so it is refused, as for a package built
+/// alone.
+fn lifted_patches(manifest: str, copy_dir: str, whose: str) -> Result[List[Patch], String] {
+    var out = List[Patch].new()
+    if !manifest.contains("[patch") {
+        return Ok(out)
+    }
+    const v = match parse_toml(manifest) {
+        Ok(v) => v,
+        Err(e) => return Err("cannot read the `[patch]` sections of {whose}: Cargo.toml {e}"),
+    }
+    const patch = match v.get("patch") {
+        Some(p) => p,
+        None => return Ok(out),
+    }
+    const sources = match patch.as_object() {
+        Some(s) => s,
+        None => return Err("{whose} has a `patch` key that is not a table"),
+    }
+    for s in sources {
+        const crates = match s.value.as_object() {
+            Some(c) => c,
+            None => return Err("{whose} has a `[patch.{s.key}]` that is not a table"),
+        }
+        for c in crates {
+            const fields = match c.value.as_object() {
+                Some(f) => f,
+                None => return Err("{whose} patches `{c.key}` in `[patch.{s.key}]` with something other than a table"),
+            }
+            var entry = String.new()
+            for (i, f) in fields.enumerate() {
+                entry.push_str(if i == 0 { "{{ " } else { ", " })
+                entry.push_str(quote(f.key.as_str()).as_str())
+                entry.push_str(" = ")
+                if f.key.as_str() == "path" {
+                    const p = match f.value.as_str() {
+                        Some(p) => p,
+                        None => return Err("{whose} patches `{c.key}` with a `path` that is not a string"),
+                    }
+                    if is_absolute(p) || leaves(p) {
+                        return Err("{whose} patches `{c.key}` with `path = {quote(p)}`, outside the package, which the build cannot key. Copy the patched crate into the package, or link one Cargo package")
+                    }
+                    const moved = "{copy_dir}/{p}"
+                    entry.push_str(quote(moved.as_str()).as_str())
+                    continue
+                }
+                const text = inline_value(f.value, whose, c.key.as_str())?
+                entry.push_str(text.as_str())
+            }
+            entry.push_str(" }}")
+            out.push(Patch { source: s.key.clone(), krate: c.key.clone(), entry, whose: whose.to_string() })
+        }
+    }
+    Ok(out)
+}
+
+/// A patch entry's value as TOML: a string, boolean, integer or array of
+/// those.
+fn inline_value(v: Value, whose: str, krate: str) -> Result[String, String] {
+    if v.as_str() is Some(s) {
+        return Ok(quote(s))
+    }
+    if v.as_bool() is Some(b) {
+        return Ok(if b { "true".to_string() } else { "false".to_string() })
+    }
+    if v.as_i64() is Some(n) {
+        return Ok("{n}")
+    }
+    if v.as_array() is Some(items) {
+        var out = "[".to_string()
+        for (i, item) in items.enumerate() {
+            if i > 0 {
+                out.push_str(", ")
+            }
+            const text = inline_value(item, whose, krate)?
+            out.push_str(text.as_str())
+        }
+        out.push_str("]")
+        return Ok(out)
+    }
+    Err("{whose} patches `{krate}` with a value the build cannot carry over: {v.to_json()}")
+}
+
+/// The `[patch]` sections for the generated manifest: each source's entries
+/// in the order first seen. Two packages patching one crate of one source
+/// differently cannot both hold, so that is refused, naming both.
+fn patch_sections(patches: [Patch]) -> Result[String, String] {
+    var sources = List[String].new()
+    for (i, p) in patches.enumerate() {
+        for q in patches[0..i] {
+            if q.source == p.source && q.krate == p.krate && q.entry != p.entry {
+                return Err("{q.whose} and {p.whose} both patch `{p.krate}` in `[patch.{p.source}]`, differently; built together as one, the program can have only one. Make the patches the same, or link one Cargo package")
+            }
+        }
+        push_once(mut sources, p.source.as_str())
+    }
+    var out = String.new()
+    for s in sources {
+        out.push_str("\n[patch.{quote(s.as_str())}]\n".as_str())
+        // Identical entries from several packages are written once.
+        var written = List[String].new()
+        for p in patches {
+            if p.source == s {
+                const before = written.len()
+                push_once(mut written, p.krate.as_str())
+                if written.len() > before {
+                    out.push_str("{quote(p.krate.as_str())} = {p.entry}\n".as_str())
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether lock entry `entry` is of a crate one of `patches` replaces.
+fn is_patched(patches: [Patch], entry: str) -> bool {
+    for p in patches {
+        const named = "\nname = {quote(p.krate.as_str())}\n"
+        const first = "name = {quote(p.krate.as_str())}\n"
+        if entry.contains(named.as_str()) || entry.starts_with(first.as_str()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether relative path `p` names anything outside its directory.
+fn leaves(p: str) -> bool {
+    for part in p.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
 /// What a package built together with others must not rely on: Cargo
 /// applies configuration and these manifest sections only where it runs,
 /// so they would be ignored without a word.
@@ -1713,9 +1863,9 @@ fn combinable(pr: Provider, inputs: Inputs) -> Result[(), String] {
     }
     for line in manifest.as_str().lines() {
         const t = line.trim()
-        for section in ["[profile", "[patch", "[replace"] {
+        for section in ["[profile", "[replace"] {
             if t.starts_with(section) {
-                return Err("{whose} has a `{t}` section; {together}, and Cargo takes `[profile]`, `[patch]` and `[replace]` only from the package it builds. Move it, or link one Cargo package")
+                return Err("{whose} has a `{t}` section; {together}, and Cargo takes `[profile]` and `[replace]` only from the package it builds. Move it, or link one Cargo package")
             }
         }
     }
@@ -1845,6 +1995,7 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
     var lib = String.new()
     var header = String.new()
     var pinned_entries = List[String].new()
+    var patches = List[Patch].new()
     for (k, r) in registry.enumerate() {
         var features = String.new()
         for (i, f) in r.features.enumerate() {
@@ -1859,6 +2010,15 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         excluded.push(quote(name))
         const copied = "{src}/{name}"
         place_copy(m, copied.as_str())?
+        const own = match fs.read_to_string("{copied}/Cargo.toml".as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read the Cargo.toml of `{m.pr.alias}`: {e}"),
+        }
+        const whose = "the Cargo package {m.pr.dir} (`{m.pr.alias}`)"
+        const lifted = lifted_patches(own.as_str(), name, whose.as_str())?
+        for p in lifted {
+            patches.push(Patch { source: p.source.clone(), krate: p.krate.clone(), entry: p.entry.clone(), whose: p.whose.clone() })
+        }
         var features = String.new()
         for (i, f) in m.pr.features.enumerate() {
             features.push_str(if i == 0 { "" } else { ", " })
@@ -1879,16 +2039,23 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
         }
     }
     const exclude = excluded.join(", ")
-    const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}\n[workspace]\nexclude = [{exclude}]\n"
+    const patch_text = patch_sections(patches[..])?
+    const manifest = "[package]\nname = \"andlang-providers\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\npath = \"lib.rs\"\n\n[dependencies]\n{deps}{patch_text}\n[workspace]\nexclude = [{exclude}]\n"
     // The program's own pins seed the lock too, but only the local
     // packages' pins must be kept: the program's lock is rewritten to
     // whatever Cargo resolves, unless --locked forbids it.
+    // A crate a package patches is left out, so that Cargo resolves it
+    // again and takes the patch rather than a version a lock pinned.
     var seeds = List[String].new()
     for e in pinned_entries {
-        seeds.push(e.clone())
+        if !is_patched(patches[..], e.as_str()) {
+            seeds.push(e.clone())
+        }
     }
     for e in program_lock {
-        push_once(mut seeds, e.as_str())
+        if !is_patched(patches[..], e.as_str()) {
+            push_once(mut seeds, e.as_str())
+        }
     }
     if header.is_empty() {
         header = "version = 4".to_string()
@@ -1921,12 +2088,38 @@ fn prepare_together(mut st: Store, src: str, members: [Member], names: [String],
     if said is Err(e) {
         return Err("Cargo cannot resolve {label} as one Cargo graph, which is how several Cargo packages in one program are built:\n{e}")
     }
+    // Cargo only warns about a patch it did not use. The package that
+    // declared it would get the patch built alone, so the program would get
+    // something else without a word.
+    if resolved.as_str().contains("[[patch.unused]]") {
+        var unused = List[String].new()
+        for p in patches {
+            const named = "[[patch.unused]]\nname = {quote(p.krate.as_str())}"
+            if resolved.as_str().contains(named.as_str()) {
+                push_once(mut unused, "`{p.krate}`, patched by {p.whose}".as_str())
+            }
+        }
+        const which = unused.join("; ")
+        return Err("Cargo did not use the patch of {which}, when {label} are built together as one Cargo graph. Make the patched version match what every package asks for, or link one Cargo package")
+    }
     // Every crate a local package locked must still be there. Registry
     // packages named directly add crates of their own, which is expected.
     const wanted = registry_pins(pinned_entries[..])
     const got = registry_pins(lock_entries(resolved.as_str()).1[..])
     var dropped = List[String].new()
     for w in wanted {
+        // A crate one of the packages patches is replaced for all of them,
+        // as it would be in a workspace with that patch at its root.
+        var patched = false
+        for p in patches {
+            const named = "{p.krate} "
+            if w.as_str().starts_with(named.as_str()) {
+                patched = true
+            }
+        }
+        if patched {
+            continue
+        }
         var kept = false
         for g in got {
             if g == w {

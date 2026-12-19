@@ -1373,6 +1373,49 @@ fn main() {
     }
     expect(mut failed, br.err.as_str().contains("glue_parse was asked to panic"), "the caught panic still reports its message on stderr")
 
+    println("11k. A [patch] in a Cargo package built together with another")
+    // glue patches memchr with a stand-in inside its own directory. Built
+    // together with extra, the patch is lifted into the generated package,
+    // so both use the stand-in, as they would in a workspace.
+    const pt = "{work}/patch/app"
+    fs.create_dir_all("{work}/patch".as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), pt.as_str())
+    copy_tree("{args[2]}/extra".as_str(), "{pt}/rust/extra".as_str())
+    fs.create_dir_all("{pt}/rust/glue/vendor".as_str()).unwrap()
+    copy_tree("{args[2]}/patched-memchr".as_str(), "{pt}/rust/glue/vendor/memchr".as_str())
+    const pt_manifest = "{pt}/andlang.toml"
+    write(pt_manifest.as_str(), "{read(pt_manifest.as_str())}extra = {{ provider = \"cargo\", path = \"rust/extra\" }}\n".as_str())
+    const pt_main = "{pt}/src/main.and"
+    edit(pt_main.as_str(), "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n", "    fn glue_count(data: *u8, len: usize, needle: u8) -> usize\n    fn extra_last(data: *u8, len: usize, needle: u8) -> usize\n")
+    edit(pt_main.as_str(), "    println(\"{{label()}}: {{n}}\")", "    const last = unsafe {{ extra_last(text.as_ptr(), text.len(), 0x2c) }}\n    println(\"{{label()}}: {{n}}, last at {{last}}\")")
+    const pt_glue = "{pt}/rust/glue/Cargo.toml"
+    const pt_glue_text = read(pt_glue.as_str())
+    write(pt_glue.as_str(), "{pt_glue_text}\n[patch.crates-io]\nmemchr = {{ path = \"vendor/memchr\" }}\n".as_str())
+    const relocked = Command.new("cargo").arg("generate-lockfile").arg("--offline").current_dir("{pt}/rust/glue".as_str())
+        .env("PATH", c.path.as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to("/dev/null").status().unwrap()
+    const p1 = build(c, pt.as_str(), store.as_str())
+    expect(mut failed, relocked.success() && p1.status == 0 && run(c, pt.as_str()) == "commas: 103, last at 1005", "the patch applies to both packages ({summary(p1)})".as_str())
+    // A patch whose path leaves the package names files the key does not
+    // cover.
+    write(pt_glue.as_str(), "{pt_glue_text}\n[patch.crates-io]\nmemchr = {{ path = \"../elsewhere\" }}\n".as_str())
+    const p2 = build(c, pt.as_str(), store.as_str())
+    expect(mut failed, p2.status == 2 && p2.stderr.as_str().contains("patches `memchr` with `path = \"../elsewhere\"`, outside the package"), "a patch outside the package is refused ({summary(p2)})")
+    // Two packages patching one crate differently cannot both hold.
+    write(pt_glue.as_str(), "{pt_glue_text}\n[patch.crates-io]\nmemchr = {{ path = \"vendor/memchr\" }}\n".as_str())
+    fs.create_dir_all("{pt}/rust/extra/vendor".as_str()).unwrap()
+    copy_tree("{args[2]}/patched-memchr".as_str(), "{pt}/rust/extra/vendor/memchr".as_str())
+    const pt_extra = "{pt}/rust/extra/Cargo.toml"
+    write(pt_extra.as_str(), "{read(pt_extra.as_str())}\n[patch.crates-io]\nmemchr = {{ path = \"vendor/memchr\" }}\n".as_str())
+    const p3 = build(c, pt.as_str(), store.as_str())
+    expect(mut failed, p3.status == 2 && p3.stderr.as_str().contains("both patch `memchr` in `[patch.crates-io]`, differently") && p3.stderr.as_str().contains("rust/glue") && p3.stderr.as_str().contains("rust/extra"), "two packages patching one crate differently: refused, naming both ({summary(p3)})")
+    // A patch Cargo cannot use once the packages are one graph: extra asks
+    // for exactly the registry version, so glue's stand-in would apply to
+    // glue built alone, and to nothing here. Cargo only warns.
+    write(pt_extra.as_str(), read("{args[2]}/extra/Cargo.toml".as_str()).as_str())
+    edit(pt_extra.as_str(), "memchr = \"2\"", "memchr = \"=2.8.4\"")
+    const p4 = build(c, pt.as_str(), store.as_str())
+    expect(mut failed, p4.status == 2 && p4.stderr.as_str().contains("Cargo did not use the patch of `memchr`, patched by the Cargo package") && p4.stderr.as_str().contains("rust/glue"), "a patch Cargo leaves unused in the combined graph: refused, naming it ({summary(p4)})")
+
     println("12. A program with no Rust dependency")
     const plain = "{work}/plain"
     fs.create_dir_all("{plain}/src".as_str()).unwrap()

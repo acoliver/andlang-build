@@ -1,0 +1,4 @@
+[package]
+name = "memchr"
+version = "2.99.0"
+edition = "2021"
