@@ -573,6 +573,13 @@ fn main() {
     const after = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, native_env[..])
     const now_says = run(c, native_exe.as_str(), [][..], "{native}/app".as_str(), null, [][..])
     expect(mut failed, raced.status == "exit status 2" && raced.err.as_str().contains("libanswer.a` changed while the program was linked") && after.status == "exit status 0" && now_says.out.as_str().trim() == "answer: 4", "a library rewritten while the program links fails the build without storing the program, and the next build links the new one ({raced.status}; {now_says.out.as_str().trim()})")
+    // A relative library directory names something else where the linker
+    // runs, a directory of the store, so it is refused before the link.
+    var relative_env = List[(String, String)].new()
+    relative_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+    relative_env.push(("LIBRARY_PATH".to_string(), "../first".to_string()))
+    const relative = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{native}/app".as_str(), null, relative_env[..])
+    expect(mut failed, relative.status == "exit status 2" && relative.err.as_str().contains("the library directory `../first`, from `-L` in CC or from LIBRARY_PATH, is relative") && !relative.err.as_str().contains("the linker failed"), "a relative LIBRARY_PATH entry is refused before linking, naming it ({relative.status})")
 
     if env.target_os().as_str() == "macos" {
         // The case that was wrong: the store returned a program linked for
