@@ -65,7 +65,7 @@ import sys.dirs.{absolute, canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
-import self.actions.{Step, Failure, Produced, fail, key_of, key_of_text, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
+import self.actions.{Step, Failure, Reason, Produced, fail, key_of, key_of_text, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
 
 /// Bump when the meaning of the cargo key's inputs or Cargo's command line
 /// changes.
@@ -1242,7 +1242,7 @@ fn stored(label: str, key: str, key_inputs: str, outcome: str, take outputs: Lis
 }
 
 fn usage(take message: String) -> Failure {
-    Failure { message, status: 2 }
+    Failure { message, status: 2, reason: Reason.Other }
 }
 
 /// The package must be the root of its own Cargo workspace. One that is a
@@ -1503,7 +1503,7 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
             message = "`cargo rustc` failed in {dir}: {exit}, with no messages"
         }
         // A Rust compile error is the program's, like an Andlang one.
-        return Err(Failure { message, status: if m.rendered.is_empty() { 2 } else { 1 } })
+        return Err(Failure { message, status: if m.rendered.is_empty() { 2 } else { 1 }, reason: Reason.Other })
     }
     const archive = match m.archive {
         Some(a) => a.clone(),

@@ -16,7 +16,7 @@ import json.{Value}
 import toml.{parse}
 import store.{Store, Output, Lookup}
 import self.graph.{Graph, Generated, valid_generate_name}
-import self.actions.{Step, Failure, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
+import self.actions.{Step, Failure, Reason, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
 import self.toolchain.{find_on_path, tool_digest}
 import self.view.{materialize}
 
@@ -543,7 +543,7 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
     }
     if !exit.success() {
         const said = fs.read_to_string(errors.as_str()).unwrap_or(String.new())
-        return Err(Failure { message: "the generator in {g.dir} failed ({exit}):\n{said}", status: 2 })
+        return Err(Failure { message: "the generator in {g.dir} failed ({exit}):\n{said}", status: 2, reason: Reason.Other })
     }
     const out = "{work}/out"
     const files = match validate_output(out.as_str(), g.package.as_str()) {

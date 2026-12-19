@@ -254,16 +254,28 @@ fn main() {
     set_permissions(wrapper.as_str(), 0o755).unwrap()
     write(marker.as_str(), "")
     const (raced, raced_err) = build_with(c, r.as_str(), race_store.as_str(), wrapper.as_str())
-    expect(mut failed, raced == 2 && raced_err.as_str().contains("lib/src/lib.and changed while the compiler was running"), "the build fails and names the file, instead of storing C that matches neither version")
-    if raced != 2 {
+    expect(mut failed, raced == 0 && raced_err.as_str().contains("lib/src/lib.and changed while the compiler was running") && raced_err.as_str().contains("building again (2 of 3)"), "the build names the file and starts again, instead of storing C that matches neither text")
+    expect(mut failed, raced == 0 && run(c, r.as_str()) == "answer 100", "and the program is of the text the file holds now: answer 100")
+    if raced != 0 {
         println("    exit {raced}: {raced_err}")
     }
-    // The source is back as it was hashed. Nothing may be stored under
-    // that key from the build that raced.
+    // The source is back as it was first hashed. Nothing may be stored
+    // under that key from the try that raced.
     write("{r}/lib/src/lib.and".as_str(), lib_source(41).as_str())
     const (again, again_err) = build_with(c, r.as_str(), race_store.as_str(), wrapper.as_str())
     expect(mut failed, again == 0 && again_err.as_str().contains("emit-c     built"), "with the source back as it was, the compiler runs: the failed build stored no result")
     expect(mut failed, again == 0 && run(c, r.as_str()) == "answer 42", "and the program is of that source: answer 42")
+    // A file that changes every time the compiler runs fails the build
+    // after three tries, storing nothing.
+    const flip = "{work}/flip"
+    const forty_one = "{work}/lib-41.and"
+    write(forty_one.as_str(), lib_source(41).as_str())
+    const flipping = "{work}/flipping-wrapper"
+    write(flipping.as_str(), "#!/bin/sh\nif [ -f {flip} ]; then\n  rm {flip}\n  cp {edited} {r}/lib/src/lib.and\nelse\n  touch {flip}\n  cp {forty_one} {r}/lib/src/lib.and\nfi\nexec {real} \"$@\"\n".as_str())
+    set_permissions(flipping.as_str(), 0o755).unwrap()
+    write("{r}/lib/src/lib.and".as_str(), lib_source(7).as_str())
+    const (kept, kept_err) = build_with(c, r.as_str(), race_store.as_str(), flipping.as_str())
+    expect(mut failed, kept == 2 && kept_err.as_str().contains("building again (3 of 3)") && kept_err.as_str().contains("in each of 3 tries; build again once it stops changing"), "a file that changes on every try fails the build after three tries (exit {kept})")
 
     println("9. A source changes while the compiler checks")
     // The same wrapper and the same edit. The new text is valid, so the
