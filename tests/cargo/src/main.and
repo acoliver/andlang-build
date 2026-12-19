@@ -1048,9 +1048,23 @@ fn main() {
     }
     expect(mut failed, t3.status == 0 && t3.outcomes[at(t3, "cargo")].as_str() == "built" && run(c, two_b.as_str()) == "commas: 3, last at 15" && run(c, two_a.as_str()) == "commas: 3, last at 5", "a private edit in extra rebuilds the library, and only that checkout's program changes ({summary(t3)})")
     expect(mut failed, copies_after.len() == copies_before.len() + 1 && kept == copies_before.len(), "the store gains one copy, of the edited package; the unchanged one keeps its copy ({copies_before.len()} before, {copies_after.len()} after)")
+    // The copies are transient, and the ledger tells the two this build
+    // used, glue and the edited extra, from the rest: extra's sources
+    // before the edit, and any an earlier section left.
+    const others = copies_after.len() as! i64 - 2
+    const edited = parse(ledger_of(c, two_b.as_str(), store.as_str(), true).as_str()).unwrap()
+    const ed = edited.get("disk").unwrap()
+    const ed_copies = ed.get("cargo_copies").unwrap().as_i64().unwrap()
+    const ed_unused = ed.get("cargo_unused_copies").unwrap().as_i64().unwrap()
+    expect(mut failed, ed_copies == copies_after.len() as! i64 && ed_unused == others && others >= 1 && ed.get("cargo_unused_copy_bytes").unwrap().as_i64().unwrap() > 0 && ed.get("cargo_target_bytes").unwrap().as_i64().unwrap() > 0, "the ledger counts {ed_copies} package copies as transient, {ed_unused} of them of sources this build did not use")
     edit("{two_b}/rust/extra/src/lib.rs".as_str(), "const OFFSET: usize = 10;", "const OFFSET: usize = 0;")
     const t4 = build(c, two_b.as_str(), store.as_str())
     expect(mut failed, t4.status == 0 && t4.outcomes[at(t4, "cargo")].as_str() == "hit" && run(c, two_b.as_str()) == "commas: 3, last at 5", "reverting the edit is a hit on the first library ({summary(t4)})")
+    // After the revert, a hit, the copy of the edited sources is among the
+    // ones this build did not use, and the first copy of extra is used.
+    const reverted = ledger_of(c, two_b.as_str(), store.as_str(), false)
+    const unused_text = "; {others} of them, "
+    expect(mut failed, reverted.as_str().contains("disk       durable: ") && reverted.as_str().contains("           transient: ") && reverted.as_str().contains(" copies of Cargo packages built together, ") && reverted.as_str().contains(unused_text.as_str()), "after the revert, the ledger names {others} copies this build did not use: {reverted}")
     // A package whose Cargo.lock pins another version of a crate glue
     // locks: Cargo keeps one, so the program would not get the crate one
     // of them locked.
