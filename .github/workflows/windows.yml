@@ -65,6 +65,56 @@ jobs:
           ./stage2.exe emit-c compiler -o ref.c
           ./compiler/target/andl/release/andlang.exe emit-c compiler -o rebuilt.c
           if ((Get-FileHash ref.c).Hash -ne (Get-FileHash rebuilt.c).Hash) { throw 'compiler mismatch' }
+      - name: Collection while a staging file is pending deletion
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-pending"
+          New-Item -ItemType Directory -Force -Path 'pending app/src' | Out-Null
+          Set-Content 'pending app/andlang.toml' "[package]`nname = `"pending`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content 'pending app/src/main.and' 'fn main() { println("pending") }'
+          & $tool build 'pending app'
+          # A build removes its pins while another process has one open, as
+          # a collection or a virus scanner may. Windows keeps the name,
+          # pending deletion, until that process closes it, and refuses to
+          # open it meanwhile as access denied. The removal is made through
+          # a second handle, as a delete without POSIX semantics makes it.
+          Add-Type @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+          using Microsoft.Win32.SafeHandles;
+          public static class Pending {
+              [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+              static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, ref byte delete, uint size);
+              public static void Remove(string path) {
+                  using (var h = CreateFileW(path, 0x10000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                      if (h.IsInvalid) throw new Win32Exception();
+                      byte delete = 1;
+                      if (!SetFileInformationByHandle(h, 4, ref delete, 1)) throw new Win32Exception();
+                  }
+              }
+          }
+          '@
+          $pins = "$env:ANDLANG_CACHE_DIR/v1/tmp/$PID-1-1.pins"
+          New-Item -ItemType Directory -Force -Path $pins | Out-Null
+          $file = "$pins/held"
+          Set-Content $file 'held'
+          $held = [System.IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete')
+          [Pending]::Remove($file)
+          $refused = $false
+          try { ([System.IO.File]::Open($file, 'Open', 'Read', 'ReadWrite, Delete')).Close() } catch [System.UnauthorizedAccessException] { $refused = $true }
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $tool cache gc --dry-run *> pending.log
+          $status = $LASTEXITCODE
+          $held.Close()
+          Get-Content pending.log
+          Remove-Item -Recurse -Force $env:ANDLANG_CACHE_DIR, 'pending app'
+          if (!$refused) { throw 'the removed file could still be opened, so it was not pending deletion and this step tests nothing' }
+          if ($status -ne 0) { throw "cache gc failed on a staging file pending deletion (status $status)" }
       - name: A Cargo provider, with the GNU Rust toolchain
         shell: pwsh
         run: |
