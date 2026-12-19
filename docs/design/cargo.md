@@ -373,10 +373,28 @@ archive without running `cargo rustc`.
 
 Refused, because Cargo would ignore the setting without a word once the
 package is no longer the one it builds: a `.cargo/config` in or above one of
-the packages, and a `[profile]`, `[patch]` or `[replace]` section in one of
-their manifests. Each message says to move the setting or link one Cargo
-package. A Cargo configuration file above the store is refused too, since it
-would apply without being part of the key.
+the packages, and a `[profile]` or `[replace]` section in one of their
+manifests. Each message says to move the setting or link one Cargo package.
+A Cargo configuration file above the store is refused too, since it would
+apply without being part of the key.
+
+A `[patch]` section is carried over instead. Cargo takes it only from the
+package it builds, so each package's `[patch.SOURCE]` entries are lifted
+into the generated package's manifest, and a `path` is rewritten to the
+same place in the package's copy. The patch then applies to every package
+in the program, as it would in a workspace with the patch at its root, and
+a crate a patch replaces is exempt from the rule that every crate a
+package locked must survive resolution. Refused:
+
+- a `path` that leaves the package, since the files it names are outside
+  the key, as they are for a package built alone;
+- two packages patching one crate of one source differently, since the
+  program can hold only one, naming both packages.
+
+The patch is in the package's `Cargo.toml`, so it is in the package's
+digest and in the key. `tests/cargo` section 11k patches `memchr` with a
+stand-in inside `glue` and builds it together with `extra`. The program
+shows both packages calling the stand-in, and the two refusals.
 
 `tests/cargo` section 11c covers this case. It builds `glue` and `extra`,
 both using `memchr`, into one program and checks its output. A second
