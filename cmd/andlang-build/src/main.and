@@ -18,8 +18,9 @@
 import std.env
 import std.fs
 import std.process
+import std.path
 import sys.proc.{Command, Exit, environment}
-import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file}
+import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
@@ -30,9 +31,14 @@ import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS, MEMO_AGE_NS}
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
-import build.action.{describe}
+import build.action.{describe, DESCRIBE_FORMAT}
+import sys.fs.{metadata as file_metadata}
+import build.view.{copy_writable}
+import build.graph.{first_change}
+import build.toolchain.{file_identity}
+import build.request.{parse_request, Record, record_text, parse_record, depfile_text, depfile_refusal, overlaps, normalized, REQUEST_LIMIT, RECORD_LIMIT}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
-import build.actions.{Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
+import build.actions.{Library, library_search, Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun}
@@ -515,11 +521,13 @@ fn compile_lines(steps: [Step]) -> List[String] {
 struct Said {
     quiet: bool
     lines: List[String]
+    /// The lines that report no step: notes and warnings.
+    notes: List[String]
 }
 
 impl Said {
     fn new(quiet: bool) -> Said {
-        Said { quiet, lines: List.new() }
+        Said { quiet, lines: List.new(), notes: List.new() }
     }
 
     fn say(mut self, line: str) {
@@ -527,6 +535,11 @@ impl Said {
             eprintln(line)
         }
         self.lines.push(line.to_string())
+    }
+
+    fn note(mut self, line: str) {
+        self.say(line)
+        self.notes.push(line.to_string())
     }
 }
 
@@ -539,6 +552,9 @@ struct Linked {
     objects: List[(String, String)]
     tokens: Tokens?
     cargo_run: CargoRun?
+    /// The libraries the link could read, and its flags.
+    libraries: List[Library]
+    ldflags: List[String]
 }
 
 fn mib(bytes: u64) -> String {
@@ -803,7 +819,7 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
             tokens = Some(Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()))
         },
         Ok(.Unavailable(why)) => {
-            said.say("note: {why}".as_str())
+            said.note("note: {why}".as_str())
             parallel = 1
         },
         Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
@@ -838,7 +854,7 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
         // Stored with the library, so a build that reuses it shows them too.
         if !provided.warnings.is_empty() {
             const warnings = provided.warnings.as_str().trim_end()
-            said.say(warnings)
+            said.note(warnings)
         }
         if !provided.every_build.is_empty() {
             const reasons = provided.every_build.join(", ")
@@ -846,7 +862,7 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
             // start of its run to its end, and the CPU it used.
             const spent = seconds(provided.step.ns())
             const cpu = seconds(provided.step.cpu_ns)
-            said.say("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU".as_str())
+            said.note("note: Cargo runs on every build of `{label}`, because its library is not safe to keep for reuse: {reasons}. This build spent {spent} in Cargo, {cpu} of CPU".as_str())
         }
         carried_twice(g, provided.andlang_libs[..], label.as_str())?
         archive = Some((ARCHIVE.to_string(), provided.step.output(ARCHIVE).unwrap().to_string()))
@@ -883,7 +899,7 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const link = linked.pop().unwrap()
     said.say(step_line(link).as_str())
-    Ok(Linked { link, objects, tokens, cargo_run })
+    Ok(Linked { link, objects, tokens, cargo_run, libraries, ldflags })
 }
 
 /// `build`'s steps: the program's, then its view and, with `dsym`, its
@@ -3812,14 +3828,38 @@ fn newest_first(a: (i64, String), b: (i64, String)) -> Ordering {
 fn action_command(args: [String]) -> i32 {
     var describing = false
     var output: String? = None
+    var expect: String? = None
+    var jobs: String? = None
+    var diagnostics_json = false
+    var depfile = true
+    var files = List[String].new()
     var i: usize = 0
     while i < args.len() {
         const a = args[i].as_str()
+        const has_value = i + 1 < args.len()
         if a == "--describe" {
             describing = true
-        } else if a == "--output" && i + 1 < args.len() {
+        } else if a == "--output" && has_value {
             output = Some(args[i + 1].clone())
             i += 1
+        } else if a == "--expect" && has_value {
+            expect = Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--jobs" && has_value {
+            jobs = Some(args[i + 1].clone())
+            i += 1
+        } else if a == "--diagnostics" && has_value {
+            const d = args[i + 1].as_str()
+            if d != "short" && d != "json" {
+                eprintln("andlang-build: action: `--diagnostics` is `short` or `json`, not `{d}`")
+                return 2
+            }
+            diagnostics_json = d == "json"
+            i += 1
+        } else if a == "--no-depfile" {
+            depfile = false
+        } else if !a.starts_with("-") {
+            files.push(a.to_string())
         } else {
             eprintln("andlang-build: action: unknown argument `{a}`\n\n{USAGE}")
             return 2
@@ -3827,7 +3867,28 @@ fn action_command(args: [String]) -> i32 {
         i += 1
     }
     if !describing {
-        eprintln("andlang-build: action: only `action --describe` is implemented yet")
+        if output is Some(_) {
+            eprintln("andlang-build: action: `--output` applies to --describe")
+            return 2
+        }
+        if files.len() != 2 {
+            eprintln("andlang-build: action: a request takes REQUEST.json and RESPONSE.json\n\n{USAGE}")
+            return 2
+        }
+        if jobs is Some(j) {
+            if set_env("ANDLANG_JOBS", j.as_str()) is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
+            }
+            if jobs_setting() is Err(_) {
+                eprintln("andlang-build: action: `--jobs` must be a positive number, not `{j}`")
+                return 2
+            }
+        }
+        return action_request(files[0].as_str(), files[1].as_str(), take expect, diagnostics_json, depfile)
+    }
+    if expect is Some(_) || jobs is Some(_) || !files.is_empty() || !depfile || diagnostics_json {
+        eprintln("andlang-build: action: --describe takes only --output")
         return 2
     }
     const choice = match default_root(None) {
@@ -3884,6 +3945,853 @@ fn action_command(args: [String]) -> i32 {
     described.set("store_from", Value.str(choice.kind.as_str()))
     println(described.to_json())
     0
+}
+
+/// How many times a request runs while what it reads keeps changing.
+const REQUEST_TRIES: i32 = 3
+
+/// Why a request failed, as its response says: a reason from the
+/// protocol's table, the message, and the exit status.
+struct Refused {
+    reason: String
+    message: String
+    status: i32
+    /// The program's entry, when it ran: its steps, and the compiler's
+    /// diagnostics for reason `diagnostics`.
+    program: Value?
+}
+
+fn refused(reason: str, message: str) -> Refused {
+    Refused { reason: reason.to_string(), message: message.to_string(), status: 2, program: None }
+}
+
+fn reason_word(r: Reason) -> str {
+    match r {
+        .Diagnostics => "diagnostics",
+        .NotPorted => "not-ported",
+        .CompilerFailed => "compiler-failed",
+        .ToolFailed => "tool-failed",
+        .StoreFailed => "store-failed",
+        .Changed => "changed",
+        .Other => "failed",
+    }
+}
+
+/// A request that succeeded: its response, what it read, and the time the
+/// response gets.
+struct Answered {
+    response: Value
+    read: List[String]
+    dated_s: u64
+}
+
+/// The driver's own files: where they are once made, for the checks
+/// against one another and against what a request must not write.
+struct Own {
+    request: String
+    response: String
+    failed: String
+    depfile: String?
+    stamp: String?
+}
+
+fn step_value(s: Step) -> Value {
+    var v = Value.object()
+    v.set("kind", Value.str(s.kind.as_str()))
+    v.set("label", Value.str(s.label.as_str()))
+    v.set("key", Value.str(s.key.as_str()))
+    v.set("outcome", Value.str(s.outcome.as_str()))
+    if s.damaged is Some(why) {
+        v.set("damaged", Value.str(why.as_str()))
+    }
+    var t = Value.object()
+    t.set("wait_ns", Value.Int((s.begin_ns - s.asked_ns) as! i64))
+    t.set("tool_ns", Value.Int(s.ns() as! i64))
+    t.set("cpu_ns", Value.Int(s.cpu_ns as! i64))
+    t.set("max_rss_bytes", Value.Int(s.max_rss_bytes as! i64))
+    v.set("timings", take t)
+    v
+}
+
+fn steps_value(steps: [Step]) -> Value {
+    var a = Value.array()
+    for s in steps {
+        a.push(step_value(s))
+    }
+    a
+}
+
+fn strings_value(items: [String]) -> Value {
+    var a = Value.array()
+    for s in items {
+        a.push(Value.str(s.as_str()))
+    }
+    a
+}
+
+/// Why this toolchain cannot serve a request in version 1, or `None`: the
+/// compiler decides `@cfg` for the host, and the emit-c key names no
+/// target, so a C compiler for another one would be given C for this one.
+fn foreign_target(tc: Toolchain) -> String? {
+    const os = env.target_os()
+    if os.as_str() != "macos" && os.as_str() != "linux" {
+        return Some("version 1 of the action protocol runs on macOS and Linux, not {os}")
+    }
+    for w in tc.cc {
+        if w.as_str() == "-arch" || w.as_str() == "--target" || w.as_str().starts_with("--target=") || w.as_str() == "-target" {
+            return Some("CC passes `{w}`; version 1 of the action protocol builds for the host only")
+        }
+    }
+    if tc.target.is_empty() {
+        return None
+    }
+    var arch = String.new()
+    for part in tc.target.as_str().split("-") {
+        arch = part.to_string()
+        break
+    }
+    if arch.as_str() == "arm64" {
+        arch = "aarch64".to_string()
+    }
+    const host_arch = if env.target_arch().as_str() == "arm64" { "aarch64".to_string() } else { env.target_arch() }
+    const os_matches = if os.as_str() == "macos" { tc.target.as_str().contains("darwin") || tc.target.as_str().contains("apple") } else { tc.target.as_str().contains("linux") }
+    if arch != host_arch || !os_matches {
+        return Some("the C compiler builds for `{tc.target}`, not for this host; version 1 of the action protocol builds for the host only")
+    }
+    None
+}
+
+/// The members of `a` and `b`, two `--describe` objects, that differ.
+fn differing_parts(a: Value, b: Value) -> List[String] {
+    var out = List[String].new()
+    for top in ["components", "keyed_environment"] {
+        const ga = a.get(top)
+        const gb = b.get(top)
+        if ga is Some(oa) && gb is Some(ob) && oa.as_object() is Some(ma) {
+            for m in ma {
+                const other = match ob.get(m.key.as_str()) {
+                    Some(x) => x.to_json(),
+                    None => String.new(),
+                }
+                if m.value.to_json() != other {
+                    out.push("{top}.{m.key}")
+                }
+            }
+        }
+    }
+    for leaf in ["target", "split_functions"] {
+        const la = match a.get(leaf) {
+            Some(x) => x.to_json(),
+            None => String.new(),
+        }
+        const lb = match b.get(leaf) {
+            Some(x) => x.to_json(),
+            None => String.new(),
+        }
+        if la != lb {
+            out.push(leaf.to_string())
+        }
+    }
+    out
+}
+
+fn sha256_file(p: str) -> Result[String, String] {
+    match read_bytes(p) {
+        Ok(b) => Ok(sha256_hex(b[..])),
+        Err(e) => Err("{e}"),
+    }
+}
+
+fn file_text_digest(p: str) -> String {
+    match read_bytes(p) {
+        Ok(b) => sha256_hex(b[..]),
+        Err(_) => String.new(),
+    }
+}
+
+/// What placing a program did.
+struct Placed {
+    path: String
+    sha256: String
+    size: u64
+    copied_bytes: u64
+    unchanged: bool
+}
+
+/// Places the program at `pinned` as `dir/name`, with its record beside
+/// it (docs/design/actions.md, "Placing a program").
+fn place_program(pinned_program: str, dir: str, name: str) -> Result[Placed, String] {
+    match fs.create_dir_all(dir) {
+        Ok(()) => {},
+        Err(e) => return Err("create {dir}: {e}"),
+    }
+    const program = "{dir}/{name}"
+    const record = "{dir}/.{name}.andlang"
+    const lock_path = "{dir}/.{name}.andlang-lock"
+    const tmp_prefix = ".{name}.andlang-tmp-"
+    for p in [record.clone(), lock_path.clone()] {
+        if symlink_metadata(p.as_str()) is Ok(m) && m.is_symlink() {
+            return Err("{p} is a symbolic link; andlang-build does not write through one")
+        }
+    }
+    var lock = match File.append(lock_path.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err("cannot open {lock_path}: {e}"),
+    }
+    match lock.try_lock_exclusive() {
+        Ok(true) => {},
+        Ok(false) => return Err("another request is placing {program} (it holds {lock_path}); a driver must not run two requests for one program at once"),
+        Err(e) => return Err("cannot lock {lock_path}: {e}; the file system must support locks"),
+    }
+    const placed = place_locked(pinned_program, dir, name, program.as_str(), record.as_str(), tmp_prefix.as_str())
+    const _ = lock.close()
+    placed
+}
+
+fn place_locked(pinned_program: str, dir: str, name: str, program: str, record: str, tmp_prefix: str) -> Result[Placed, String] {
+    // Files a killed request left. Holding the lock, this request is the
+    // only writer; a record naming one of them was written just before a
+    // kill stopped its program's rename.
+    var left = List[(u64, u64)].new()
+    const names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for n in names {
+        if n.as_str().starts_with(tmp_prefix) {
+            const p = "{dir}/{n}"
+            if symlink_metadata(p.as_str()) is Ok(m) {
+                left.push((m.dev, m.ino))
+            }
+            match remove_file(p.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err("cannot remove {p}: {e}"),
+            }
+        }
+    }
+    var recorded: Record? = None
+    match symlink_metadata(record) {
+        Ok(m) => {
+            if m.len > RECORD_LIMIT {
+                return Err("{record} is {m.len} bytes, more than a record holds; remove it and {program}")
+            }
+            const text = match fs.read_to_string(record) {
+                Ok(t) => t,
+                Err(e) => return Err("cannot read {record}: {e}"),
+            }
+            match parse_record(text.as_str(), name) {
+                Ok(r) => { recorded = Some(r) },
+                Err(e) => return Err("{record}: {e}; remove it and {program}"),
+            }
+        },
+        Err(_) => {},
+    }
+    const new_sha = sha256_file(pinned_program)?
+    const size = match file_metadata(pinned_program) {
+        Ok(m) => m.len,
+        Err(e) => return Err("{e}"),
+    }
+    if symlink_metadata(program) is Ok(m) {
+        const r = match take recorded {
+            Some(r) => r,
+            None => return Err("{program} is not a program andlang-build placed: there is no {record}; remove it, or choose another out_dir"),
+        }
+        var ours = r.dev == m.dev && r.ino == m.ino
+        for l in left {
+            if l.0 == r.dev && l.1 == r.ino {
+                ours = true
+            }
+        }
+        if !ours {
+            return Err("{program} is not the file andlang-build placed there, as {record} names it; a driver must not change the program in place. Remove it and {record}")
+        }
+        if r.dev == m.dev && r.ino == m.ino && m.nlink == 1 && (m.permissions & 0o111) != 0 && m.len == r.size && r.sha256 == new_sha {
+            if sha256_file(program)? == new_sha {
+                return Ok(Placed { path: program.to_string(), sha256: new_sha, size, copied_bytes: 0, unchanged: true })
+            }
+        }
+    }
+    const tmp = "{dir}/{tmp_prefix}{process.id()}"
+    const made = copy_writable(pinned_program, tmp.as_str())?
+    // For tests only: stop as a kill would, so that the next request's
+    // recovery can be checked.
+    const stop = env.get("ANDLANG_TEST_PLACE_STOP").unwrap_or(String.new())
+    if stop.as_str() == "temporary" {
+        process.exit(9)
+    }
+    const t = match file_metadata(tmp.as_str()) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    // The record first: a kill between the two renames leaves a record
+    // ahead of its program, which the next request replaces.
+    const text = record_text(Record { name: name.to_string(), sha256: new_sha.clone(), size, dev: t.dev, ino: t.ino })
+    const record_tmp = "{dir}/{tmp_prefix}{process.id()}-record"
+    match write_atomic_str(record, record_tmp.as_str(), text.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot write {record}: {e}"),
+    }
+    if stop.as_str() == "record" {
+        process.exit(9)
+    }
+    match rename_file(tmp.as_str(), program) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot place {program}: {e}"),
+    }
+    Ok(Placed { path: program.to_string(), sha256: new_sha, size, copied_bytes: copied_bytes(made), unchanged: false })
+}
+
+/// The directories under `dir`, and the `.and` files, that a build reads
+/// or whose change it must see, skipping names beginning with `.` as the
+/// package's sources do.
+fn read_under(dir: str, mut out: List[String]) {
+    out.push(dir.to_string())
+    const names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(_) => return,
+    }
+    for n in names {
+        if n.as_str().starts_with(".") {
+            continue
+        }
+        const p = "{dir}/{n}"
+        match file_metadata(p.as_str()) {
+            Ok(m) => if m.is_dir() {
+                read_under(p.as_str(), mut out)
+            } else if n.as_str().ends_with(".and") {
+                out.push(take p)
+            },
+            Err(_) => {},
+        }
+    }
+}
+
+/// What a request read, for the response and the depfile: the packages'
+/// manifests and sources, the link's libraries, and, for each library
+/// directory searched that does not exist, its nearest existing ancestor,
+/// whose time changes when it is made.
+fn read_list(g: Graph, linked: Linked, tc: Toolchain) -> List[String] {
+    var out = List[String].new()
+    for pk in g.packages {
+        out.push("{pk.dir}/andlang.toml")
+        const src = "{pk.dir}/src"
+        read_under(src.as_str(), mut out)
+    }
+    for l in linked.libraries {
+        out.push(l.path.clone())
+    }
+    const (dirs, _) = library_search(tc, linked.ldflags[..])
+    for d in dirs {
+        var at = d.clone()
+        while file_metadata(at.as_str()) is Err(_) {
+            match path.parent(at.as_str()) {
+                Some(p) => { at = if p.is_empty() { "/".to_string() } else { p.to_string() } },
+                None => break,
+            }
+        }
+        if at != d {
+            out.push(canonical(at.as_str()).unwrap_or(take at))
+        }
+    }
+    out.sort()
+    var unique = List[String].new()
+    for p in out {
+        if unique.is_empty() || unique[unique.len() - 1] != p {
+            unique.push(p.clone())
+        }
+    }
+    unique
+}
+
+/// The compiler's diagnostics with the root package's `src/...` paths
+/// made absolute, so that a driver run elsewhere can find them.
+fn absolute_diagnostics(text: str, root: str) -> String {
+    var out = String.new()
+    for line in text.lines() {
+        if line.starts_with("src/") {
+            out.push_str(root)
+            out.push_str("/")
+        }
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
+
+/// One run of a request, steps 1 to 8 of docs/design/actions.md.
+fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Result[Answered, Refused] {
+    // 1. The request.
+    const req_meta = match file_metadata(own.request.as_str()) {
+        Ok(m) => m,
+        Err(e) => return Err(refused("bad-request", "cannot read the request: {e}".as_str())),
+    }
+    if req_meta.len > REQUEST_LIMIT {
+        return Err(refused("bad-request", "the request is {req_meta.len} bytes, more than {REQUEST_LIMIT}".as_str()))
+    }
+    const req_text = match fs.read_to_string(own.request.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err(refused("bad-request", "cannot read the request: {e}".as_str())),
+    }
+    const req_digest = sha256_hex(read_bytes(own.request.as_str()).unwrap_or(List.new())[..])
+    const req = match parse_request(req_text.as_str()) {
+        Ok(r) => r,
+        Err(e) => return Err(refused("bad-request", e.as_str())),
+    }
+    const base = match path.parent(own.request.as_str()) {
+        Some(p) => p.to_string(),
+        None => "/".to_string(),
+    }
+    // 2. The package's graph.
+    const package_dir = absolute(req.package.as_str(), base.as_str())
+    var g = match load(package_dir.as_str()) {
+        Ok(g) => g,
+        Err(e) => return Err(refused("bad-request", e.as_str())),
+    }
+    var providers = List[String].new()
+    for pk in g.packages {
+        for pr in pk.providers {
+            const kind = if pr.is_generate() { "generate" } else { "cargo" }
+            providers.push("`{pr.alias}` ({kind}) in {pk.dir}")
+        }
+    }
+    if !providers.is_empty() {
+        const listed = providers.join(", ")
+        return Err(refused("unsupported", "version 1 of the action protocol builds programs without providers; this one has {listed}".as_str()))
+    }
+    // 3. The store and the toolchain.
+    const choice = match default_root(None) {
+        Ok(c) => c,
+        Err(e) => return Err(refused("store-failed", e.as_str())),
+    }
+    var st = match Store.open(choice.root.as_str()) {
+        Ok(s) => s,
+        Err(e) => return Err(refused("store-failed", "build store: {e}".as_str())),
+    }
+    // As before a build: a store short of its reserve is collected first.
+    const policy = default_policy(None, None, None)
+    if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
+        match collect(st, policy, false, wall_ns()) {
+            Ok(r) => notes.push("gc: {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results"),
+            Err(e) => notes.push("gc: {free} bytes free, under the reserve; collection failed: {e}"),
+        }
+    }
+    const tc = match detect(mut st) {
+        Ok(t) => t,
+        Err(e) => return Err(refused("toolchain", e.as_str())),
+    }
+    if foreign_target(tc) is Some(why) {
+        return Err(refused("unsupported", why.as_str()))
+    }
+    const me = match self_identity(mut st) {
+        Ok(d) => d,
+        Err(e) => return Err(refused("toolchain", e.as_str())),
+    }
+    const described = describe(tc, me.as_str())
+    const toolchain = match described.get("toolchain") {
+        Some(t) => t.as_str().unwrap_or("").to_string(),
+        None => String.new(),
+    }
+    var stamp_text = String.new()
+    if own.stamp is Some(stamp) {
+        stamp_text = match fs.read_to_string(stamp.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err(refused("toolchain", "cannot read the stamp {stamp}: {e}".as_str())),
+        }
+        const expected = match parse(stamp_text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err(refused("toolchain", "the stamp {stamp} is not JSON: {e}; write it again with `action --describe --output`".as_str())),
+        }
+        const format = match expected.get("format") {
+            Some(f) => f.as_i64().unwrap_or(0),
+            None => 0,
+        }
+        if format != DESCRIBE_FORMAT {
+            return Err(refused("toolchain", "the stamp {stamp} is of format {format}, and this andlang-build writes {DESCRIBE_FORMAT}; write it again with `action --describe --output`".as_str()))
+        }
+        const named = match expected.get("toolchain") {
+            Some(t) => t.as_str().unwrap_or("").to_string(),
+            None => String.new(),
+        }
+        if named != toolchain {
+            const parts = differing_parts(expected, described).join(", ")
+            return Err(refused("toolchain", "the toolchain is not the one the stamp {stamp} names; these differ: {parts}. Run `action --describe --output` again, and the requests that depend on it".as_str()))
+        }
+    }
+    // 4. Paths.
+    const out_dir = match normalized(absolute(req.out_dir.as_str(), base.as_str()).as_str()) {
+        Ok(p) => p,
+        Err(e) => return Err(refused("bad-request", e.as_str())),
+    }
+    const program_path = "{out_dir}/{req.name}"
+    const record_path = "{out_dir}/.{req.name}.andlang"
+    const lock_path = "{out_dir}/.{req.name}.andlang-lock"
+    var mine = List[(String, String)].new()
+    mine.push(("the request".to_string(), own.request.clone()))
+    mine.push(("the response".to_string(), own.response.clone()))
+    mine.push(("the failure response".to_string(), own.failed.clone()))
+    if own.depfile is Some(d) {
+        mine.push(("the depfile".to_string(), d.clone()))
+    }
+    if own.stamp is Some(s) {
+        mine.push(("the stamp".to_string(), s.clone()))
+    }
+    mine.push(("the program".to_string(), program_path.clone()))
+    mine.push(("its record".to_string(), record_path.clone()))
+    mine.push(("its lock".to_string(), lock_path.clone()))
+    var guarded = List[(String, String)].new()
+    for pk in g.packages {
+        guarded.push(("the sources of `{pk.name}`", "{pk.dir}/src"))
+        guarded.push(("the manifest of `{pk.name}`", "{pk.dir}/andlang.toml"))
+        guarded.push(("the build directory of `{pk.name}`", "{pk.dir}/target/andl"))
+    }
+    if canonical(st.root()) is Ok(r) {
+        guarded.push(("the build store".to_string(), r))
+    }
+    if canonical(tc.std_dir.as_str()) is Ok(r) {
+        guarded.push(("the standard library".to_string(), r))
+    }
+    if canonical(tc.runtime_dir.as_str()) is Ok(r) {
+        guarded.push(("the runtime".to_string(), r))
+    }
+    var i: usize = 0
+    while i < mine.len() {
+        var j = i + 1
+        while j < mine.len() {
+            if overlaps(mine[i].1.as_str(), mine[j].1.as_str()) {
+                return Err(refused("bad-request", "{mine[i].0}, {mine[i].1}, and {mine[j].0}, {mine[j].1}, are the same or one holds the other".as_str()))
+            }
+            j += 1
+        }
+        for gp in guarded {
+            if overlaps(mine[i].1.as_str(), gp.1.as_str()) {
+                return Err(refused("bad-request", "{mine[i].0}, {mine[i].1}, overlaps {gp.0}, {gp.1}; a request writes nothing there".as_str()))
+            }
+        }
+        i += 1
+    }
+    // 5. What an earlier request left.
+    var stale = List[String].new()
+    stale.push(own.response.clone())
+    stale.push(own.failed.clone())
+    if own.depfile is Some(d) {
+        stale.push(d.clone())
+    }
+    for p in stale {
+        match remove_file(p.as_str()) {
+            Ok(()) => {},
+            Err(e) => if !e.is_not_found() {
+                return Err(refused("bad-request", "cannot remove {p}: {e}".as_str()))
+            },
+        }
+    }
+    // 6. The program's steps, and placing it.
+    const contracts = if req.contracts >= 0 { req.contracts } else if req.release { 1 } else { 2 }
+    const p = Profile { release: req.release, test: req.test, contracts, json_errors: diagnostics_json }
+    const pins = st.scratch_path(".pins")
+    match fs.create_dir_all(pins.as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err(refused("store-failed", "build store: create {pins}: {e}".as_str())),
+    }
+    var steps = List[Step].new()
+    var said = Said.new(true)
+    const ran = run_program(mut st, mut g, tc, p, pins.as_str(), Instant.now(), false, true, mut steps, mut said)
+    for n in said.notes {
+        notes.push(n.clone())
+    }
+    var linked = match take ran {
+        Ok(l) => l,
+        Err(f) => {
+            const _ = remove_dir_all(pins.as_str())
+            var entry = Value.object()
+            entry.set("name", Value.str(req.name.as_str()))
+            entry.set("status", Value.str("failed"))
+            entry.set("reason", Value.str(reason_word(f.reason)))
+            entry.set("message", Value.str(f.message.as_str()))
+            if f.reason is Reason.Diagnostics {
+                entry.set("diagnostics", Value.str(absolute_diagnostics(f.message.as_str(), g.packages[0].dir.as_str()).as_str()))
+            }
+            entry.set("steps", steps_value(steps[..]))
+            return Err(Refused { reason: reason_word(f.reason).to_string(), message: f.message.clone(), status: f.status, program: Some(take entry) })
+        },
+    }
+    const read = read_list(g, linked, tc)
+    if own.depfile is Some(_) {
+        for r in read {
+            if depfile_refusal(r.as_str()) is Some(why) {
+                const _ = remove_dir_all(pins.as_str())
+                return Err(refused("bad-request", why.as_str()))
+            }
+        }
+    }
+    const program_blob = pinned(pins.as_str(), linked.link.outputs[0].digest.as_str())
+    const placed = match place_program(program_blob.as_str(), out_dir.as_str(), req.name.as_str()) {
+        Ok(pl) => pl,
+        Err(e) => {
+            const _ = remove_dir_all(pins.as_str())
+            return Err(refused("place", e.as_str()))
+        },
+    }
+    steps.push(take linked.link)
+    // 7. What was read, read again. A driver that dates an edge by its
+    // newest output would otherwise never see an edit made while the
+    // program was built.
+    const probe = "{own.response}.andlang-time-{process.id()}"
+    var dated_s: u64 = 0
+    match fs.write_file(probe.as_str(), "") {
+        Ok(()) => {},
+        Err(e) => {
+            const _ = remove_dir_all(pins.as_str())
+            return Err(refused("bad-request", "cannot write beside the response, {probe}: {e}".as_str()))
+        },
+    }
+    if file_metadata(probe.as_str()) is Ok(m) {
+        const s = m.modified_ns / 1_000_000_000
+        dated_s = if s > 2 { (s - 2) as! u64 } else { 0 }
+        const skew = wall_ns() / 1_000_000_000 - s
+        if skew > 2 || skew < -2 {
+            notes.push("note: the file system's clock differs from this computer's by {skew} seconds; an edit made during the request may not be seen by a driver comparing times")
+        }
+    }
+    const _ = remove_file(probe.as_str())
+    var changed_what: String? = None
+    match load(package_dir.as_str()) {
+        Ok(now) => if first_change(g, now) is Some(file) {
+            changed_what = Some("{file} changed while the request ran")
+        },
+        Err(e) => { changed_what = Some("the packages changed while the request ran: {e}") },
+    }
+    for l in linked.libraries {
+        const now = match file_metadata(l.path.as_str()) {
+            Ok(m) => file_identity(m),
+            Err(_) => String.new(),
+        }
+        if now != l.identity && changed_what.is_none() {
+            changed_what = Some("`{l.path}` changed while the request ran")
+        }
+    }
+    if changed_what.is_none() {
+        if file_text_digest(own.request.as_str()) != req_digest {
+            changed_what = Some("the request changed while it ran".to_string())
+        } else if own.stamp is Some(stamp) && fs.read_to_string(stamp.as_str()).unwrap_or(String.new()) != stamp_text {
+            changed_what = Some("the stamp {stamp} changed while the request ran")
+        } else {
+            var again = match Store.open(choice.root.as_str()) {
+                Ok(s) => s,
+                Err(e) => return Err(refused("store-failed", "build store: {e}".as_str())),
+            }
+            const now_tc = detect(mut again)
+            const now_me = self_identity(mut again)
+            if now_tc is Ok(t) && now_me is Ok(m) {
+                const d = describe(t, m.as_str())
+                const now_toolchain = match d.get("toolchain") {
+                    Some(x) => x.as_str().unwrap_or("").to_string(),
+                    None => String.new(),
+                }
+                if now_toolchain != toolchain {
+                    changed_what = Some("the toolchain changed while the request ran".to_string())
+                }
+            } else {
+                changed_what = Some("the toolchain could not be identified again after the request ran".to_string())
+            }
+        }
+    }
+    for step in steps {
+        refresh_step(st, step)
+    }
+    const _ = remove_dir_all(pins.as_str())
+    if changed_what is Some(what) {
+        return Err(refused("changed", what.as_str()))
+    }
+    // 8. Collection, as after a build.
+    match collect_if_due(st, default_policy(None, None, None), AUTO_INTERVAL_NS, wall_ns()) {
+        Ok(Some(r)) => {
+            if r.freed_bytes > 0 || r.removed_staging > 0 {
+                notes.push("gc: freed {r.freed_bytes} bytes, {r.evicted_results} results, {r.removed_staging} staging entries")
+            }
+            for line in shortfall(r) {
+                notes.push("gc: {line}")
+            }
+        },
+        Ok(None) => {},
+        Err(e) => notes.push("gc: skipped: {e}"),
+    }
+    var pv = Value.object()
+    pv.set("path", Value.str(placed.path.as_str()))
+    pv.set("sha256", Value.str(placed.sha256.as_str()))
+    pv.set("size", Value.Int(placed.size as! i64))
+    pv.set("copied_bytes", Value.Int(placed.copied_bytes as! i64))
+    pv.set("unchanged", Value.Bool(placed.unchanged))
+    var entry = Value.object()
+    entry.set("name", Value.str(req.name.as_str()))
+    entry.set("status", Value.str("ok"))
+    entry.set("placed", take pv)
+    entry.set("steps", steps_value(steps[..]))
+    var programs = Value.array()
+    programs.push(take entry)
+    var response = Value.object()
+    response.set("version", Value.Int(1))
+    response.set("status", Value.Int(0))
+    response.set("toolchain", Value.str(toolchain.as_str()))
+    response.set("read", strings_value(read[..]))
+    response.set("programs", take programs)
+    Ok(Answered { response, read, dated_s })
+}
+
+/// Writes `text` at `dest` by a temporary file beside it and a rename,
+/// dated `dated_s` when that is not 0.
+fn write_dated(dest: str, text: str, dated_s: u64) -> Result[(), String] {
+    if path.parent(dest) is Some(dir) && !dir.is_empty() {
+        match fs.create_dir_all(dir) {
+            Ok(()) => {},
+            Err(e) => return Err("create {dir}: {e}"),
+        }
+    }
+    const tmp = "{dest}.andlang-tmp-{process.id()}"
+    const _ = remove_file(tmp.as_str())
+    match fs.write_file(tmp.as_str(), text) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot write {tmp}: {e}"),
+    }
+    if dated_s > 0 {
+        match set_modified(tmp.as_str(), dated_s) {
+            Ok(()) => {},
+            Err(e) => {
+                const _ = remove_file(tmp.as_str())
+                return Err("cannot date {tmp}: {e}")
+            },
+        }
+    }
+    match rename_file(tmp.as_str(), dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            const _ = remove_file(tmp.as_str())
+            Err("cannot write {dest}: {e}")
+        },
+    }
+}
+
+/// `action REQUEST RESPONSE`: builds the program a request names and
+/// places it, then writes the response and depfile (docs/design/actions.md).
+fn action_request(request_arg: str, response_arg: str, expect: String?, diagnostics_json: bool, depfile: bool) -> i32 {
+    const cwd = match current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    var given = List[(String, String)].new()
+    given.push(("the request".to_string(), absolute(request_arg, cwd.as_str())))
+    given.push(("the response".to_string(), absolute(response_arg, cwd.as_str())))
+    given.push(("the failure response".to_string(), "{absolute(response_arg, cwd.as_str())}.failed"))
+    if depfile {
+        given.push(("the depfile".to_string(), "{absolute(response_arg, cwd.as_str())}.d"))
+    }
+    if expect is Some(e) {
+        given.push(("the stamp".to_string(), absolute(e.as_str(), cwd.as_str())))
+    }
+    var paths = List[String].new()
+    for g in given {
+        match normalized(g.1.as_str()) {
+            Ok(p) => paths.push(take p),
+            Err(e) => {
+                eprintln("andlang-build: action: {g.0}: {e}")
+                return 2
+            },
+        }
+    }
+    // The driver's own files must be distinct before any of them is
+    // written, even the failure response.
+    var i: usize = 0
+    while i < paths.len() {
+        var j = i + 1
+        while j < paths.len() {
+            if overlaps(paths[i].as_str(), paths[j].as_str()) {
+                eprintln("andlang-build: action: {given[i].0}, {paths[i]}, and {given[j].0}, {paths[j]}, are the same or one holds the other")
+                return 2
+            }
+            j += 1
+        }
+        i += 1
+    }
+    const own = Own {
+        request: paths[0].clone(),
+        response: paths[1].clone(),
+        failed: paths[2].clone(),
+        depfile: if depfile { Some(paths[3].clone()) } else { None },
+        stamp: if expect is Some(_) { Some(paths[paths.len() - 1].clone()) } else { None },
+    }
+    var notes = List[String].new()
+    var tries = 0
+    while true {
+        tries += 1
+        var outcome = request_once(own, diagnostics_json, mut notes)
+        match take outcome {
+            Ok(a) => {
+                var response = take a.response
+                response.set("notes", strings_value(notes[..]))
+                if own.depfile is Some(d) {
+                    match write_dated(d.as_str(), depfile_text(response_arg, a.read[..]).as_str(), 0) {
+                        Ok(()) => {},
+                        Err(e) => {
+                            eprintln("andlang-build: action: {e}")
+                            return 2
+                        },
+                    }
+                }
+                match write_dated(own.response.as_str(), "{response.to_json()}\n".as_str(), a.dated_s) {
+                    Ok(()) => return 0,
+                    Err(e) => {
+                        eprintln("andlang-build: action: {e}")
+                        return 2
+                    },
+                }
+            },
+            Err(r) => {
+                if r.reason.as_str() == "changed" && tries < REQUEST_TRIES {
+                    notes.push("note: {r.message}; running the request again ({tries + 1} of {REQUEST_TRIES})")
+                    continue
+                }
+                var message = r.message.clone()
+                if r.reason.as_str() == "changed" {
+                    message = "{r.message}, in each of {REQUEST_TRIES} tries; run the request again once it stops changing"
+                }
+                var response = Value.object()
+                response.set("version", Value.Int(1))
+                response.set("status", Value.Int(r.status as i64))
+                var programs = Value.array()
+                match take r.program {
+                    Some(entry) => {
+                        var e = take entry
+                        if r.reason.as_str() == "changed" {
+                            e.put("message", Value.str(message.as_str()))
+                        }
+                        programs.push(take e)
+                    },
+                    None => {
+                        response.set("reason", Value.str(r.reason.as_str()))
+                        response.set("message", Value.str(message.as_str()))
+                    },
+                }
+                response.set("programs", take programs)
+                response.set("notes", strings_value(notes[..]))
+                if !(r.reason.as_str() == "diagnostics") {
+                    eprintln("andlang-build: action: {message}")
+                } else {
+                    eprint(message)
+                }
+                match write_dated(own.failed.as_str(), "{response.to_json()}\n".as_str(), 0) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        eprintln("andlang-build: action: {e}")
+                        return 2
+                    },
+                }
+                return r.status
+            },
+        }
+    }
+    2
 }
 
 fn cargo_command(args: [String]) -> i32 {

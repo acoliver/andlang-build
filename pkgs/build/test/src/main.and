@@ -17,6 +17,8 @@ import std.path
 import sys.fs.{remove_dir_all}
 import build.toolchain.{publish_memo}
 import build.jobserver.{parse_flags, Auth}
+import build.request.{parse_request, valid_name, Record, record_text, parse_record, depfile_text, depfile_refusal, overlaps, normalized as normalized_path}
+import sys.dirs.{canonical}
 import store.{Store}
 
 fn main() {}
@@ -731,4 +733,73 @@ fn a_cargo_lock_with_crlf_line_ends_has_the_same_entries() {
     assert_eq(e2.len(), 2)
     assert(e2[1].as_str() == e1[1].as_str())
     assert(e2[1].as_str().starts_with("[[package]]\nname = \"memchr\""))
+}
+
+const GOOD_REQUEST: str = "{{\"version\": 1, \"programs\": [{{\"package\": \"../app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {{\"release\": true, \"test\": false, \"contracts\": \"safety\"}}}}]}}"
+
+fn refused(text: str, says: str) {
+    match parse_request(text) {
+        Ok(_) => panic("accepted: {text}"),
+        Err(e) => if !e.as_str().contains(says) {
+            panic("expected `{says}` from {text}, got: {e}")
+        },
+    }
+}
+
+@test
+fn a_request_is_read_strictly() {
+    const r = parse_request(GOOD_REQUEST).unwrap()
+    assert(r.package.as_str() == "../app" && r.name.as_str() == "app" && r.out_dir.as_str() == "bin")
+    assert(r.release && !r.test && r.contracts == 1)
+    const no_contracts = "{{\"version\": 1, \"programs\": [{{\"package\": \"a\", \"name\": \"a\", \"out_dir\": \"b\", \"profile\": {{\"release\": false, \"test\": true}}}}]}}"
+    assert_eq(parse_request(no_contracts).unwrap().contracts, -1)
+    refused("{{\"version\": 2, \"programs\": []}}", "version 2")
+    refused("{{\"version\": 1, \"programs\": [], \"extra\": 1}}", "unknown field `extra`")
+    refused("{{\"version\": 1, \"version\": 1, \"programs\": []}}", "duplicate key `version`")
+    refused("{{\"version\": 1, \"programs\": []}}", "exactly one program")
+    refused("{{\"version\": 1}}", "no `programs`")
+    refused("{{\"version\": 1, \"programs\": [{{\"package\": \"a\", \"name\": \"-a\", \"out_dir\": \"b\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}", "a program's name")
+    refused("{{\"version\": 1, \"programs\": [{{\"package\": \"a\", \"name\": \"a\", \"out_dir\": \"\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}", "`out_dir` is empty")
+    refused("{{\"version\": 1, \"programs\": [{{\"package\": \"a\", \"name\": \"a\", \"out_dir\": \"b\", \"profile\": {{\"release\": 1, \"test\": false}}}}]}}", "true or false")
+    refused("{{\"version\": 1, \"programs\": [{{\"package\": \"a\", \"name\": \"a\", \"out_dir\": \"b\", \"profile\": {{\"release\": false, \"test\": false, \"contracts\": \"some\"}}}}]}}", "`none`, `safety` or `all`")
+    refused("not json", "not JSON")
+    assert(valid_name("a_b-1") && !valid_name("") && !valid_name("a.b") && !valid_name("a/b"))
+}
+
+@test
+fn a_record_names_its_program() {
+    const digest = "abababababababababababababababababababababababababababababababab".to_string()
+    const r = Record { name: "app".to_string(), sha256: digest.clone(), size: 41784, dev: 16777234, ino: 123456789 }
+    const text = record_text(r)
+    const back = parse_record(text.as_str(), "app").unwrap()
+    assert(back.sha256 == digest && back.size == 41784 && back.dev == 16777234 && back.ino == 123456789)
+    assert(parse_record(text.as_str(), "other").is_err())
+    assert(parse_record("{{\"version\": 2}}", "app").is_err())
+}
+
+@test
+fn a_depfile_escapes_spaces_and_refuses_syntax() {
+    var paths = List[String].new()
+    paths.push("/a b/src".to_string())
+    paths.push("/a b/src/main.and".to_string())
+    const text = depfile_text("out/app.response.json", paths[..])
+    assert_eq(text.as_str(), "out/app.response.json: \\\n  /a\\ b/src \\\n  /a\\ b/src/main.and\n\n/a\\ b/src:\n\n/a\\ b/src/main.and:\n")
+    assert(depfile_refusal("/a b/é+,@~-_.x").is_none())
+    for bad in ["/a:b", "/a=b", "/a;b", "/a|b", "/a%b", "/a(b", "/a#b", "/a*b", "/a$b", "/a\tb"] {
+        assert(depfile_refusal(bad).is_some())
+    }
+}
+
+@test
+fn paths_overlap_by_whole_names_without_case() {
+    assert(overlaps("/a/b", "/a/b/c") && overlaps("/a/b/c", "/A/B") && overlaps("/x", "/x"))
+    assert(!overlaps("/a/b", "/a/bc") && !overlaps("/a/b", "/a/c"))
+    const dir = scratch_dir("normalized")
+    const real = canonical(dir.as_str()).unwrap()
+    const yet = "{dir}/not/yet"
+    const expected = "{real}/not/yet"
+    assert(normalized_path(yet.as_str()).unwrap() == expected)
+    const dotted = "{dir}/not/../yet"
+    assert(normalized_path(dotted.as_str()).is_err())
+    remove_dir_all(dir.as_str()).unwrap()
 }

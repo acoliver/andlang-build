@@ -1,0 +1,377 @@
+// Requests of the action protocol (docs/design/actions.md): reading and
+// checking a request, the record beside a placed program, the depfile,
+// and the checks on the paths a request names. Running a request is in
+// andlang-build itself, which shares the program's steps with `build`.
+
+import json.{Value, parse}
+import std.path
+import sys.fs.{symlink_metadata}
+import sys.dirs.{canonical}
+
+/// The largest request read, in bytes.
+pub const REQUEST_LIMIT: u64 = 1048576
+
+/// The largest record read beside a program, in bytes.
+pub const RECORD_LIMIT: u64 = 4096
+
+pub const RECORD_VERSION: i64 = 1
+
+/// One program to build, as a request names it. Paths are as written,
+/// relative to the request file's directory unless absolute.
+pub struct Request {
+    pub version: i64
+    pub package: String
+    pub name: String
+    pub out_dir: String
+    pub release: bool
+    pub test: bool
+    /// 0 none, 1 safety, 2 all; -1 when the request does not say.
+    pub contracts: i32
+}
+
+fn listed(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuses an object that is not one, has a key not in `allowed` or a key
+/// twice, or lacks one of `required`. Readers of what andlang-build writes
+/// ignore unknown fields; a request does not, so that a field a later
+/// version adds is not silently dropped by this one.
+fn fields(v: Value, what: str, allowed: [str], required: [str]) -> Result[(), String] {
+    const ms = match v.as_object() {
+        Some(m) => m,
+        None => return Err("{what} must be a JSON object"),
+    }
+    var seen = List[String].new()
+    for m in ms {
+        if !listed(allowed, m.key.as_str()) {
+            return Err("{what} has an unknown field `{m.key}`")
+        }
+        for s in seen {
+            if s.as_str() == m.key.as_str() {
+                return Err("{what} has the field `{m.key}` twice")
+            }
+        }
+        seen.push(m.key.clone())
+    }
+    for r in required {
+        var found = false
+        for s in seen {
+            if s.as_str() == r {
+                found = true
+            }
+        }
+        if !found {
+            return Err("{what} has no `{r}`")
+        }
+    }
+    Ok(())
+}
+
+fn text_field(v: Value, key: str, what: str) -> Result[String, String] {
+    if v.get(key) is Some(x) && x.as_str() is Some(t) {
+        return Ok(t.to_string())
+    }
+    Err("`{key}` in {what} must be a string")
+}
+
+fn bool_field(v: Value, key: str, what: str) -> Result[bool, String] {
+    const f = v.get(key)
+    const b = match f {
+        Some(x) => x.as_bool(),
+        None => None,
+    }
+    match b {
+        Some(t) => Ok(t),
+        None => Err("`{key}` in {what} must be true or false"),
+    }
+}
+
+fn int_field(v: Value, key: str, what: str) -> Result[i64, String] {
+    const f = v.get(key)
+    const n = match f {
+        Some(x) => x.as_i64(),
+        None => None,
+    }
+    match n {
+        Some(i) => if i >= 0 { Ok(i) } else { Err("`{key}` in {what} must not be negative") },
+        None => Err("`{key}` in {what} must be a whole number"),
+    }
+}
+
+/// A path a request may name: not empty, and without NUL or a newline,
+/// which no depfile or response could carry.
+fn path_text(p: str, key: str) -> Result[(), String] {
+    if p.is_empty() {
+        return Err("`{key}` is empty")
+    }
+    for b in p.bytes() {
+        if b == 0 || b == 10 || b == 13 {
+            return Err("`{key}` holds a NUL or a line break")
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` can name a program: `[A-Za-z0-9_][A-Za-z0-9_-]*`, at
+/// most 64 bytes.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    var first = true
+    for b in name.bytes() {
+        const word = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !word && (first || b != 45) {
+            return false
+        }
+        first = false
+    }
+    true
+}
+
+/// The request in `text`, checked as far as it can be without the files
+/// it names.
+pub fn parse_request(text: str) -> Result[Request, String] {
+    const v = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("the request is not JSON: {e}"),
+    }
+    const top = "the request"
+    fields(v, top, ["version", "programs"][..], ["version", "programs"][..])?
+    const version = int_field(v, "version", top)?
+    if version != 1 {
+        return Err("the request is of version {version}, and this andlang-build takes version 1 (`action --describe` lists the versions it takes)")
+    }
+    const programs = v.get("programs").unwrap()
+    const list = match programs.as_array() {
+        Some(l) => l,
+        None => return Err("`programs` must be a list".to_string()),
+    }
+    if list.len() != 1 {
+        return Err("`programs` must hold exactly one program in version 1, not {list.len()}; run one request for each program")
+    }
+    ref one = list[0]
+    const what = "the program"
+    fields(one, what, ["package", "name", "out_dir", "profile"][..], ["package", "name", "out_dir", "profile"][..])?
+    const package = text_field(one, "package", what)?
+    path_text(package.as_str(), "package")?
+    const name = text_field(one, "name", what)?
+    if !valid_name(name.as_str()) {
+        return Err("`name` is `{name}`; a program's name is letters, digits, `_` and `-`, not starting with `-`, at most 64 of them")
+    }
+    const out_dir = text_field(one, "out_dir", what)?
+    path_text(out_dir.as_str(), "out_dir")?
+    const profile = one.get("profile").unwrap()
+    const pw = "`profile`"
+    fields(profile, pw, ["release", "test", "contracts"][..], ["release", "test"][..])?
+    const release = bool_field(profile, "release", pw)?
+    const test = bool_field(profile, "test", pw)?
+    var contracts: i32 = -1
+    if profile.get("contracts") is Some(_) {
+        const c = text_field(profile, "contracts", pw)?
+        contracts = match c.as_str() {
+            "none" => 0,
+            "safety" => 1,
+            "all" => 2,
+            _ => return Err("`contracts` is `{c}`; it is `none`, `safety` or `all`"),
+        }
+    }
+    Ok(Request { version, package, name, out_dir, release, test, contracts })
+}
+
+/// What andlang-build records beside a program it placed: whose it is, its
+/// bytes, and the file it placed, so that it never replaces a file it did
+/// not place.
+pub struct Record {
+    pub name: String
+    pub sha256: String
+    pub size: u64
+    pub dev: u64
+    pub ino: u64
+}
+
+pub fn record_text(r: Record) -> String {
+    var v = Value.object()
+    v.set("version", Value.Int(RECORD_VERSION))
+    v.set("name", Value.str(r.name.as_str()))
+    v.set("sha256", Value.str(r.sha256.as_str()))
+    v.set("size", Value.Int(r.size as! i64))
+    v.set("dev", Value.Int(r.dev as! i64))
+    v.set("ino", Value.Int(r.ino as! i64))
+    "{v.to_json()}\n"
+}
+
+fn is_hex_digest(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for b in s.bytes() {
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The record in `text`, which must be of program `name`. A record is read
+/// from a directory a driver owns, so it is checked as strictly as a
+/// request.
+pub fn parse_record(text: str, name: str) -> Result[Record, String] {
+    const v = match parse(text) {
+        Ok(v) => v,
+        Err(e) => return Err("it is not JSON: {e}"),
+    }
+    const what = "the record"
+    const all = ["version", "name", "sha256", "size", "dev", "ino"]
+    fields(v, what, all[..], all[..])?
+    const version = int_field(v, "version", what)?
+    if version != RECORD_VERSION {
+        return Err("it is of version {version}, not {RECORD_VERSION}")
+    }
+    const named = text_field(v, "name", what)?
+    if named.as_str() != name {
+        return Err("it names the program `{named}`, not `{name}`")
+    }
+    const sha256 = text_field(v, "sha256", what)?
+    if !is_hex_digest(sha256.as_str()) {
+        return Err("its `sha256` is not a SHA-256 digest".to_string())
+    }
+    const size = int_field(v, "size", what)? as! u64
+    const dev = int_field(v, "dev", what)? as! u64
+    const ino = int_field(v, "ino", what)? as! u64
+    Ok(Record { name: named, sha256, size, dev, ino })
+}
+
+/// Whether a depfile can name a path holding byte `b`. Make reads `=`,
+/// `;`, `|`, `%`, `(`, `#` and `:` as syntax, and Ninja splits a path at
+/// `|`, `;`, `*`, `<`, `>`, `^`, a backquote and a tab; a space is
+/// escaped.
+fn depfile_byte(b: u8) -> bool {
+    b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || b == 46 || b == 95 || b == 47 || b == 43 || b == 44 || b == 64 || b == 126 || b == 45 || b == 32
+}
+
+/// Why a depfile cannot name `p`, or `None`.
+pub fn depfile_refusal(p: str) -> String? {
+    for b in p.bytes() {
+        if !depfile_byte(b) {
+            return Some("`{p}` holds a character a depfile cannot name for both make and Ninja; rename it, or pass --no-depfile")
+        }
+    }
+    None
+}
+
+fn escaped(p: str) -> String {
+    var out = String.new()
+    var start: usize = 0
+    var i: usize = 0
+    while i < p.len() {
+        if p.byte_at(i) == 32 {
+            out.push_str(p[start..i])
+            out.push_str("\\ ")
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push_str(p[start..p.len()])
+    out
+}
+
+/// A depfile that make, Ninja and CMake read alike: one rule for `target`,
+/// and an empty rule for each prerequisite, as `gcc -MP` writes, so that
+/// one removed does not stop make. Every path must pass
+/// `depfile_refusal`.
+pub fn depfile_text(target: str, prerequisites: [String]) -> String {
+    var out = "{escaped(target)}:"
+    for p in prerequisites {
+        out.push_str(" \\\n  ")
+        out.push_str(escaped(p.as_str()).as_str())
+    }
+    out.push_str("\n")
+    for p in prerequisites {
+        out.push_str("\n")
+        out.push_str(escaped(p.as_str()).as_str())
+        out.push_str(":\n")
+    }
+    out
+}
+
+/// The last name in `p`, which has no trailing `/`.
+fn last_name(p: str) -> str {
+    var i = p.len()
+    while i > 0 && p.byte_at(i - 1) != 47 {
+        i -= 1
+    }
+    p[i..p.len()]
+}
+
+/// Absolute path `p` as the canonical path of its nearest existing
+/// ancestor followed by the names after it, which must not be `.` or `..`:
+/// what it will be once made, with links resolved as far as they exist.
+pub fn normalized(p: str) -> Result[String, String] {
+    var at = p.to_string()
+    while at.len() > 1 && at.as_str().ends_with("/") {
+        at = at.as_str()[0..at.len() - 1].to_string()
+    }
+    var rest = List[String].new()
+    while symlink_metadata(at.as_str()) is Err(_) {
+        const name = last_name(at.as_str()).to_string()
+        if name.as_str() == "." || name.as_str() == ".." {
+            return Err("`{p}` passes through `{name}` where nothing exists yet; name it without `.` or `..`")
+        }
+        const up = match path.parent(at.as_str()) {
+            Some(d) => if d.is_empty() { "/".to_string() } else { d.to_string() },
+            None => return Err("`{p}` has no existing ancestor"),
+        }
+        rest.push(take name)
+        at = up
+    }
+    var out = match canonical(at.as_str()) {
+        Ok(c) => c,
+        Err(e) => return Err("{e}"),
+    }
+    var i = rest.len()
+    while i > 0 {
+        i -= 1
+        if !out.as_str().ends_with("/") {
+            out.push_str("/")
+        }
+        out.push_str(rest[i].as_str())
+    }
+    Ok(out)
+}
+
+fn fold(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Whether `a` is `b` or one of its ancestors, by whole names, without
+/// regard to ASCII case: macOS volumes are usually case-insensitive.
+fn covers(a: str, b: str) -> bool {
+    if a == "/" {
+        return true
+    }
+    if b.len() < a.len() {
+        return false
+    }
+    var i: usize = 0
+    while i < a.len() {
+        if fold(a.byte_at(i)) != fold(b.byte_at(i)) {
+            return false
+        }
+        i += 1
+    }
+    b.len() == a.len() || b.byte_at(a.len()) == 47
+}
+
+/// Whether normalized paths `a` and `b` are the same, or one holds the
+/// other.
+pub fn overlaps(a: str, b: str) -> bool {
+    covers(a, b) || covers(b, a)
+}

@@ -5,9 +5,10 @@ filesystem-and-manifest action protocol usable by CMake/Bazel or another
 driver") and D022 section 4 of the compiler repository's
 `docs/design/build-architecture.md`.
 
-Status: `action --describe` is implemented (`tests/cli` section 25).
-Requests are designed here and not implemented yet; `action` with a
-request exits 2.
+Status: `action --describe` and requests are implemented (`tests/cli`
+sections 25 and 26). Not yet done: `tests/drivers`, which runs the
+recipes below with Ninja, Make and CMake, and the tests of two requests
+at once and of an edit while the C compiler runs.
 
 ## The gap
 
@@ -196,7 +197,11 @@ everything already built is a hit. A fourth fails it with reason
 
 A failure in steps 1 to 4 is reason `bad-request` (or `toolchain`,
 `unsupported`) and leaves the driver's files as they were, except that
-`RESPONSE.json.failed` is written if its own path passed step 4.
+`RESPONSE.json.failed` is written if its own path passed step 4. The
+driver's own paths (the request, the response, the failure response, the
+depfile and the stamp) are checked against one another before anything
+else; if they overlap, nothing is written and the reason goes to standard
+error.
 
 ### Placing a program
 
@@ -210,8 +215,10 @@ and must not change the program in place.
   waiting, and holds it while placing, never while holding a job slot or
   a producer lock. If another request holds it, the request fails with
   `place`: two requests placing one program at once is a driver error.
-  `out_dir` and its parents are created if missing. `out_dir`, the lock
-  and the record must not be symbolic links. A file system without locks
+  `out_dir` and its parents are created if missing. `out_dir` is taken
+  with its symbolic links resolved, so the checks above apply to where
+  the program really goes; the lock and the record must not be symbolic
+  links. A file system without locks
   fails the request with `place`, naming it.
 - A record is external input: at most 4 KiB, parsed strictly, of a known
   version, naming exactly this `name`. A bad one is refused with `place`.
@@ -323,6 +330,7 @@ one response at once is a driver error.
 | 2 | the program could not be placed | `place` |
 | 2 | the store failed | `store-failed` |
 | 3 | the compiler does not yet handle a form a package uses | `not-ported` |
+| 2 | anything else, such as a relative library directory | `failed` |
 
 These are a build's statuses. A panic (101) or a signal writes no
 response. When the response cannot be written, the status is 2 and the
@@ -490,8 +498,9 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
    text. A wrapper that edits it every time: reason `changed` after three
    tries, no `RESPONSE.json`.
 7. A request killed while placing, once after creating its temporary file
-   and once between the record's rename and the program's (a test-only
-   variable makes andlang-build pause there), then again: the program is
+   and once between the record's rename and the program's (the test-only
+   variable `ANDLANG_TEST_PLACE_STOP`, `temporary` or `record`, makes
+   andlang-build exit there as a kill would), then again: the program is
    placed and its record matches it.
 8. A compile error: status 1, the diagnostics on standard error and in
    `RESPONSE.json.failed` with the root package's paths absolute, nothing

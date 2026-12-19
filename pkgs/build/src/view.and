@@ -104,6 +104,21 @@ fn place(pinned: str, dest: str, writable: bool) -> Result[Made, String] {
     }
 }
 
+/// A writable clone or copy of `blob` at `tmp`, which must not exist,
+/// dated now: never a hard link, so that nothing done to it reaches the
+/// store.
+pub fn copy_writable(blob: str, tmp: str) -> Result[Made, String] {
+    const b = match metadata(blob) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    const made = copy_across(blob, tmp, b.permissions | 0o200, b.len)?
+    match touch(tmp) {
+        Ok(()) => Ok(made),
+        Err(e) => Err("{e}"),
+    }
+}
+
 fn copy_across(blob: str, tmp: str, permissions: u32, len: u64) -> Result[Made, String] {
     match clone_file(blob, tmp) {
         Ok(()) => return match set_permissions(tmp, permissions) {

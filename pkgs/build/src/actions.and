@@ -747,6 +747,34 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
 /// with the same libraries share links. Digests are remembered by file
 /// identity, as a tool's are.
 pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[List[Library], String] {
+    const (dirs, names) = library_search(tc, ldflags)
+    if names.is_empty() {
+        return Ok(List.new())
+    }
+    for d in dirs {
+        if !is_absolute(d.as_str()) {
+            return Err("the library directory `{d}`, from `-L` in CC or from LIBRARY_PATH, is relative; the linker runs in a directory of the store, so name it by an absolute path")
+        }
+    }
+    var out = List[Library].new()
+    for d in dirs {
+        for n in names {
+            for file in candidates(n.as_str(), env.target_os().as_str()) {
+                const path = "{d}/{file}"
+                if metadata(path.as_str()) is Ok(m) && !m.is_dir() {
+                    const digest = tool_digest(mut st, path.as_str())?
+                    out.push(Library { name: file.clone(), digest, path, identity: file_identity(m) })
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The directories a link searches for `-l` libraries, in order, and the
+/// names it looks for: `-L` in CC and in the flags, then LIBRARY_PATH,
+/// then the linker's own. No directories when it looks for no names.
+pub fn library_search(tc: Toolchain, ldflags: [String]) -> (List[String], List[String]) {
     var words = List[String].new()
     var i: usize = 1
     while i < tc.cc.len() {
@@ -778,7 +806,7 @@ pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result
         k += 1
     }
     if names.is_empty() {
-        return Ok(List.new())
+        return (List.new(), names)
     }
     const windows = env.target_os().as_str() == "windows"
     if env.get("LIBRARY_PATH") is Some(lp) {
@@ -788,27 +816,10 @@ pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result
             }
         }
     }
-    for d in dirs {
-        if !is_absolute(d.as_str()) {
-            return Err("the library directory `{d}`, from `-L` in CC or from LIBRARY_PATH, is relative; the linker runs in a directory of the store, so name it by an absolute path")
-        }
-    }
     for d in tc.library_dirs {
         dirs.push(d.clone())
     }
-    var out = List[Library].new()
-    for d in dirs {
-        for n in names {
-            for file in candidates(n.as_str(), env.target_os().as_str()) {
-                const path = "{d}/{file}"
-                if metadata(path.as_str()) is Ok(m) && !m.is_dir() {
-                    const digest = tool_digest(mut st, path.as_str())?
-                    out.push(Library { name: file.clone(), digest, path, identity: file_identity(m) })
-                }
-            }
-        }
-    }
-    Ok(out)
+    (dirs, names)
 }
 
 /// A library a link could take, as `link_libraries` found it.
