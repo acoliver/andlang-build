@@ -36,6 +36,12 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/worktrees.sh 20
       - run: env PATH=/usr/bin:/bin scripts/diskfull.sh
       - run: env PATH=/usr/bin:/bin scripts/cli.sh
+      # The action protocol's recipes with the build systems they are for,
+      # found on the runner's own PATH. Ninja is installed if missing.
+      - name: drivers (Ninja, Make, CMake)
+        run: |
+          command -v ninja || { if command -v brew; then brew install ninja; else sudo apt-get install -y ninja-build; fi; }
+          env ANDLANG_DRIVERS_REQUIRED=1 scripts/drivers.sh
       - run: env PATH=/usr/bin:/bin scripts/conformance.sh
 
   # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
