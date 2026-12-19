@@ -6,9 +6,8 @@ driver") and D022 section 4 of the compiler repository's
 `docs/design/build-architecture.md`.
 
 Status: `action --describe` and requests are implemented (`tests/cli`
-sections 25 and 26). Not yet done: `tests/drivers`, which runs the
-recipes below with Ninja, Make and CMake, and the tests of two requests
-at once and of an edit while the C compiler runs.
+sections 25 and 26, including two requests at once). Not yet done:
+`tests/drivers`, which runs the recipes below with Ninja, Make and CMake.
 
 ## The gap
 
