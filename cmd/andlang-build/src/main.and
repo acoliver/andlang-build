@@ -396,6 +396,16 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     Ok(o)
 }
 
+/// The store volume's free space after a collection, as reported: what
+/// was freed is the results' sizes, which the volume may not get back
+/// at once, or at all while another file links the same data.
+fn free_now(st: Store) -> String {
+    match available_space(st.root()) {
+        Ok(n) => "{n} bytes",
+        Err(e) => "unknown ({e})",
+    }
+}
+
 fn parse_u64(s: str) -> Result[u64, String] {
     var v: u64 = 0
     if s.is_empty() {
@@ -999,7 +1009,8 @@ fn build(o: Options) -> Result[String, i32] {
     if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
         match collect(st, policy, false, wall_ns()) {
             Ok(r) => {
-                eprintln("gc         {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results")
+                const now = free_now(st)
+                eprintln("gc         {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results; {now} free now")
                 for line in shortfall(r) {
                     eprintln("gc         {line}")
                 }
@@ -4379,7 +4390,10 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     const policy = default_policy(None, None, None)
     if available_space(st.root()) is Ok(free) && free < policy.min_free_bytes {
         match collect(st, policy, false, wall_ns()) {
-            Ok(r) => notes.push("gc: {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results"),
+            Ok(r) => {
+                const now = free_now(st)
+                notes.push("gc: {free} bytes free, under the {policy.min_free_bytes}-byte reserve: freed {r.freed_bytes} bytes, {r.evicted_results} results; {now} free now")
+            },
             Err(e) => notes.push("gc: {free} bytes free, under the reserve; collection failed: {e}"),
         }
     }

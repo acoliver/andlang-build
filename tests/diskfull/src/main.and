@@ -60,6 +60,23 @@ fn lib_source(secret: i64) -> String {
     "fn secret() -> i64 {{ {secret} }}\n\npub fn answer() -> i64 {{\n    secret() + 1\n}}\n"
 }
 
+/// The space the files under `dir` take on disk, as `du -sk` counts it;
+/// its output goes to `scratch`, off the full volume.
+fn du_bytes(dir: str, scratch: str) -> u64 {
+    const out = "{scratch}/du.out"
+    const _ = Command.new("/usr/bin/du").arg("-sk").arg(dir).stdout_to(out.as_str()).stderr_to("/dev/null").status()
+    const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
+    const _ = remove_file(out.as_str())
+    var k: u64 = 0
+    for b in text.as_str().bytes() {
+        if b < 0x30 || b > 0x39 {
+            break
+        }
+        k = k * 10 + (b - 0x30) as u64
+    }
+    k * 1024
+}
+
 /// Writes filler files until the volume has less than `leave` bytes free.
 fn fill(dir: str, leave: u64) -> u64 {
     fs.create_dir_all(dir).unwrap()
@@ -184,6 +201,12 @@ fn main() {
     println("{step}. Fill the volume to 16 KiB free with old results in the store, reserve 1 MiB")
     fill(filler.as_str(), 16 * 1024)
     fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str()).unwrap()
+    // This section has failed now and then in CI with ENOSPC right after
+    // collecting; the free space and the store's size around the build
+    // tell a build needing more than the reserve from freed space that
+    // could not be used yet.
+    const free_before = available_space(vol).unwrap()
+    const store_before = du_bytes(store.as_str(), scratch.as_str())
     var vars = List[(String, String)].new()
     vars.push(("ANDLANG_CACHE_MIN_FREE_BYTES".to_string(), "1048576".to_string()))
     vars.push(("ANDLANG_CACHE_GRACE_SECONDS".to_string(), "0".to_string()))
@@ -195,6 +218,9 @@ fn main() {
         }
     }
     println("  {gc_line}")
+    const free_after = available_space(vol).unwrap()
+    const store_after = du_bytes(store.as_str(), scratch.as_str())
+    println("  free {free_before} bytes before the build, {free_after} after; the store held {store_before} bytes before, {store_after} after")
     if !d.ok {
         println("  the build failed ({d.exit}):\n{d.stderr}")
     }
