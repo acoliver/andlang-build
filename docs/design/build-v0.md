@@ -165,7 +165,10 @@ edits its input in place, such as `codesign`, must be given
 `build --writable` (or `run --writable`). The program is then always a
 clone or copy with the owner's write permission, made anew each build,
 reported and traced as `cloned, writable` or `copied N bytes, writable`.
-Without it, `cache verify` finds such an edit as a blob that no longer
+The copy is dated when it is made. A clone or copy otherwise keeps the
+blob's time, when it was first stored, which can be older than the
+sources, so make or Ninja would rebuild it every time; `tests/cli`
+section 9b checks the date. Without it, `cache verify` finds such an edit as a blob that no longer
 matches its digest, and the next build that pins it makes it again.
 `tests/cli` section 9b edits a writable program in place and checks
 that every blob still matches. Its control, linking as before, leaves

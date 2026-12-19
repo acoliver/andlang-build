@@ -16,7 +16,7 @@
 import std.fs
 import std.path
 import std.process
-import sys.fs.{metadata, hard_link, clone_file, rename_file, remove_file, set_permissions}
+import sys.fs.{metadata, hard_link, clone_file, rename_file, remove_file, set_permissions, touch}
 
 /// How a view was made.
 pub enum Made {
@@ -74,6 +74,16 @@ fn place(pinned: str, dest: str, writable: bool) -> Result[Made, String] {
     var made = Made.Linked
     if writable {
         made = copy_across(blob, tmp.as_str(), b.permissions | 0o200, b.len)?
+        // A clone or copy keeps the blob's time, when it was first stored,
+        // which can be older than the sources: make and Ninja would then
+        // rebuild the file every time. The copy is new, so it gets now.
+        match touch(tmp.as_str()) {
+            Ok(()) => {},
+            Err(e) => {
+                const _ = remove_file(tmp.as_str())
+                return Err("{e}")
+            },
+        }
     } else {
         match hard_link(blob, tmp.as_str()) {
             Ok(()) => {},
