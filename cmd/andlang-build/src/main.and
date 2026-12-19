@@ -24,7 +24,7 @@ import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metada
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
-import sys.time.{Instant, wall_ns}
+import sys.time.{Instant, wall_ns, sleep_ns}
 import json.{Value, parse}
 import store.{Store, Output, Manifest}
 import store.location.{default_root}
@@ -32,7 +32,7 @@ import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, 
 import build.graph.{load}
 import build.toolchain.{detect, tool_digest, find_on_path}
 import build.action.{describe, DESCRIBE_FORMAT}
-import sys.fs.{metadata as file_metadata}
+import sys.fs.{metadata as file_metadata, touch as sys_touch}
 import build.view.{copy_writable}
 import build.graph.{first_change}
 import build.toolchain.{file_identity}
@@ -4129,6 +4129,36 @@ struct Placed {
     unchanged: bool
 }
 
+/// Dates `p` in a whole second later than the one it was made in. Make
+/// 3.81, as macOS ships it, compares whole seconds: a program replaced in
+/// the second that what was made from the one before it was made would
+/// not look newer, and that would not be made again. Waits for the file
+/// system's clock to pass that second, at most a second when the clocks
+/// agree.
+fn date_in_next_second(p: str) -> Result[(), String] {
+    const first = match file_metadata(p) {
+        Ok(m) => m.modified_ns / 1_000_000_000,
+        Err(e) => return Err("{e}"),
+    }
+    var tries = 0
+    while tries < 50 {
+        const wait = (first + 1) * 1_000_000_000 - wall_ns()
+        if wait > 0 {
+            sleep_ns(wait as! u64)
+        }
+        match sys_touch(p) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+        if file_metadata(p) is Ok(m) && m.modified_ns / 1_000_000_000 > first {
+            return Ok(())
+        }
+        sleep_ns(100_000_000)
+        tries += 1
+    }
+    Err("the file system's clock did not pass second {first} within five seconds of placing {p}")
+}
+
 /// Places the program at `pinned` as `dir/name`, with its record beside
 /// it (docs/design/actions.md, "Placing a program").
 fn place_program(pinned_program: str, dir: str, name: str) -> Result[Placed, String] {
@@ -4202,6 +4232,7 @@ fn place_locked(pinned_program: str, dir: str, name: str, program: str, record: 
         Ok(m) => m.len,
         Err(e) => return Err("{e}"),
     }
+    const replacing = recorded is Some(_)
     if symlink_metadata(program) is Ok(m) {
         const r = match take recorded {
             Some(r) => r,
@@ -4224,6 +4255,9 @@ fn place_locked(pinned_program: str, dir: str, name: str, program: str, record: 
     }
     const tmp = "{dir}/{tmp_prefix}{process.id()}"
     const made = copy_writable(pinned_program, tmp.as_str())?
+    if replacing {
+        date_in_next_second(tmp.as_str())?
+    }
     // For tests only: stop as a kill would, so that the next request's
     // recovery can be checked.
     const stop = env.get("ANDLANG_TEST_PLACE_STOP").unwrap_or(String.new())

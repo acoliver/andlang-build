@@ -6,8 +6,8 @@ driver") and D022 section 4 of the compiler repository's
 `docs/design/build-architecture.md`.
 
 Status: `action --describe` and requests are implemented (`tests/cli`
-sections 25 and 26, including two requests at once). Not yet done:
-`tests/drivers`, which runs the recipes below with Ninja, Make and CMake.
+sections 25 and 26, including two requests at once), and the recipes
+below run with Ninja, Make and CMake (`tests/drivers`).
 
 ## The gap
 
@@ -265,9 +265,16 @@ moment, so any later edit is newer than the response, on file systems
 with two-second times and with makes that compare whole seconds. A source
 on a file system whose clock differs from the response's by more than
 two seconds can defeat this. The depfile's time is never compared and is
-not set. The program keeps the time it was written, so whatever is built
-from it is rebuilt after it changes. The cost: make may run a request up
-to two more times after a build, each one all hits.
+not set. The program is dated when it is written, so whatever is built
+from it is rebuilt after it changes. A program that replaces one
+andlang-build placed is dated in a later whole second than the one it was
+written in, the request waiting for the file system's clock to pass it:
+make 3.81, as macOS ships it, compares whole seconds, and a copy of the
+old program made in the same second as the new one is placed would
+otherwise look up to date. `tests/drivers` found this with CMake's
+Makefile generator, in 2 of 12 quick edits. The costs: make may run a
+request up to two more times after a build, each one all hits, and a
+request that replaces a program takes up to a second longer.
 
 ### The response
 
@@ -406,10 +413,8 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   set(andlang_stamp ${CMAKE_CURRENT_BINARY_DIR}/toolchain.stamp)
   set(andlang_env env CC=${CMAKE_C_COMPILER})
   set(andlang_release $<IF:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,true,false>)
-  string(JSON andlang_request SET [=[{"version": 1, "programs": [{"name": "app", "out_dir": "bin", "profile": {"test": false}}]}]=]
-    programs 0 package "\"${CMAKE_CURRENT_SOURCE_DIR}/app\"")
   file(GENERATE OUTPUT ${andlang_dir}/app.request.json CONTENT
-    "$<JOIN:$<LIST:TRANSFORM,${andlang_request},REPLACE,\"test\",\"release\": ${andlang_release}, \"test\">,>")
+    "{\"version\": 1, \"programs\": [{\"package\": \"${CMAKE_CURRENT_SOURCE_DIR}/app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {\"release\": ${andlang_release}, \"test\": false}}]}\n")
   add_custom_target(andlang_toolchain
     BYPRODUCTS ${andlang_stamp}
     COMMAND ${andlang_env} andlang action --describe --output ${andlang_stamp}
@@ -431,8 +436,10 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   `add_dependencies(that app)`. The command runs `env`, not `cmake -E
   env`, which on macOS closes make's jobserver pipe. `SDKROOT` and
   `MACOSX_DEPLOYMENT_TARGET` from `CMAKE_OSX_SYSROOT` and
-  `CMAKE_OSX_DEPLOYMENT_TARGET` go in `andlang_env`. The exact request
-  generation is to be settled by the drivers test.
+  `CMAKE_OSX_DEPLOYMENT_TARGET` go in `andlang_env`. The request is
+  written by `file(GENERATE)`, which evaluates `andlang_release` for each
+  configuration; a source directory whose path holds `"` or `\` would
+  need escaping, which this does not do.
 
 ## Behaviour shared with builds
 
