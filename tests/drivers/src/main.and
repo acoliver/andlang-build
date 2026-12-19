@@ -232,12 +232,15 @@ fn copy_says(c: Ctx, d: Driver) -> String {
     if r.0 == 0 { r.1.as_str().trim().to_string() } else { String.new() }
 }
 
-/// The response's inode: a request writes a new file each time it runs.
-fn response_ino(d: Driver) -> u64 {
-    match metadata(d.response.as_str()) {
-        Ok(m) => m.ino,
-        Err(_) => 0,
+/// How many requests have run: `andlang` on the drivers' PATH is a
+/// wrapper that logs each `action` other than `--describe`. A response's
+/// inode would not do, as Linux reuses a freed inode number at once.
+fn requests(c: Ctx) -> u64 {
+    var n: u64 = 0
+    for _ in fs.read_to_string("{c.work}/requests.log".as_str()).unwrap_or(String.new()).as_str().lines() {
+        n += 1
     }
+    n
 }
 
 fn file_meta(p: str) -> Metadata? {
@@ -273,9 +276,9 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     }
     settle()
     const _ = build(c, d, none)
-    const settled = response_ino(d)
+    const settled = requests(c)
     const b2 = build(c, d, none)
-    expect(mut failed, b2.0 == 0 && response_ino(d) == settled, "{k}: a build with nothing changed runs no request")
+    expect(mut failed, b2.0 == 0 && requests(c) == settled, "{k}: a build with nothing changed runs no request")
 
     write(lib.as_str(), lib_text(2, "").as_str())
     const b3 = build(c, d, none)
@@ -305,27 +308,27 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     // an edit can run the request again, all hits; that build absorbs it,
     // so what runs the request next is the change.
     quiet(c, d, none)
-    const before_add = response_ino(d)
+    const before_add = requests(c)
     write("{d.top}/app/lib/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    3\n}}\n")
     const b5 = build(c, d, none)
-    expect(mut failed, b5.0 == 0 && response_ino(d) != before_add, "{k}: adding a source runs the request")
+    expect(mut failed, b5.0 == 0 && requests(c) != before_add, "{k}: adding a source runs the request")
     quiet(c, d, none)
-    const before_remove = response_ino(d)
+    const before_remove = requests(c)
     remove_file("{d.top}/app/lib/src/extra.and".as_str()).unwrap()
     const b6 = build(c, d, none)
-    expect(mut failed, b6.0 == 0 && response_ino(d) != before_remove, "{k}: removing a source runs the request")
+    expect(mut failed, b6.0 == 0 && requests(c) != before_remove, "{k}: removing a source runs the request")
 
     quiet(c, d, none)
-    const before_keyed = response_ino(d)
+    const before_keyed = requests(c)
     var cpath = List[(String, String)].new()
     cpath.push(("CPATH".to_string(), "/no-such-include".to_string()))
     const b7 = build(c, d, cpath[..])
-    expect(mut failed, b7.0 == 0 && response_ino(d) != before_keyed, "{k}: a keyed variable's change runs the request")
+    expect(mut failed, b7.0 == 0 && requests(c) != before_keyed, "{k}: a keyed variable's change runs the request")
     // In the environment of the change, so that only going back changes.
     quiet(c, d, cpath[..])
-    const before_back = response_ino(d)
+    const before_back = requests(c)
     const b8 = build(c, d, none)
-    expect(mut failed, b8.0 == 0 && response_ino(d) != before_back, "{k}: and so does its change back")
+    expect(mut failed, b8.0 == 0 && requests(c) != before_back, "{k}: and so does its change back")
 
     write(lib.as_str(), "pub fn answer() -> i32 {{\n    nope\n}}\n")
     const b9 = build(c, d, none)
@@ -375,7 +378,11 @@ fn main() {
     // first C compile replaces the file named in edit-into first.
     write(cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && [ -f {marker} ]; then\n    rm -f {marker}\n    cp {work}/edit-to \"$(cat {work}/edit-into)\"\n  fi\ndone\nexec cc \"$@\"\n".as_str())
     set_permissions(cc.as_str(), 0o755).unwrap()
-    const c = Ctx { prefix: prefix.clone(), work: work.clone(), path: "{prefix}/bin:{outer}", cc, marker, store: "{work}/store" }
+    // Logs each request, then runs the installed dispatcher.
+    const wrap = "{work}/wrap"
+    write("{wrap}/andlang".as_str(), "#!/bin/sh\ncase \" $* \" in\n  *' --describe '*) ;;\n  ' action '*) echo \"$*\" >> {work}/requests.log ;;\nesac\nexec {prefix}/bin/andlang \"$@\"\n".as_str())
+    set_permissions("{wrap}/andlang".as_str(), 0o755).unwrap()
+    const c = Ctx { prefix: prefix.clone(), work: work.clone(), path: "{wrap}:{prefix}/bin:{outer}", cc, marker, store: "{work}/store" }
     var failed: u64 = 0
     var skipped = List[String].new()
     const ninja_v = version(c, "ninja --version")
