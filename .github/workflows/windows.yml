@@ -570,7 +570,19 @@ jobs:
             if ("$out" -ne $want) { throw "after builds under collection, wt $i printed $out, not $want" }
           }
           if ($runs -lt 1) { throw 'cache gc never ran during the builds' }
-          if (Select-String '^status [^0]' $gcLog) { throw 'cache gc failed during the builds' }
+          # Each failed run's own output, which ends at its status line.
+          $failedRuns = Select-String '^status [^0]' $gcLog
+          if ($failedRuns) {
+            $lines = Get-Content $gcLog
+            $ends = Select-String '^status ' $gcLog | ForEach-Object { $_.LineNumber }
+            foreach ($f in $failedRuns) {
+              $prev = ($ends | Where-Object { $_ -lt $f.LineNumber } | Measure-Object -Maximum).Maximum
+              if ($null -eq $prev) { $prev = 0 }
+              Write-Output "== cache gc failed, lines $($prev + 1) to $($f.LineNumber) of its log:"
+              $lines[$prev..($f.LineNumber - 1)] | ForEach-Object { Write-Output "  $_" }
+            }
+            throw 'cache gc failed during the builds'
+          }
           Remove-Item Env:ANDLANG_CACHE_DIR
           exit 0
       - name: What a Rust package reads that the key cannot cover
