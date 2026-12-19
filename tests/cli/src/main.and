@@ -371,7 +371,7 @@ fn main() {
     var strict_env = List[(String, String)].new()
     strict_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/strict-store"))
     const strict_flag = run(c, c.andlang.as_str(), strs(["build", "--strict"][..])[..], strict_pkg.as_str(), null, strict_env[..])
-    expect(mut failed, strict_flag.status == "exit status 2" && strict_flag.err.as_str().contains("strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building") && !strict_flag.err.as_str().contains("emit-c") && !fs.exists("{s}/strict-store".as_str()).unwrap(), "build --strict is refused before the store is opened")
+    expect(mut failed, strict_flag.status == "exit status 2" && strict_flag.err.as_str().contains("strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building") && strict_flag.err.as_str().contains("run `cache gc --strict` after it") && !strict_flag.err.as_str().contains("emit-c") && !fs.exists("{s}/strict-store".as_str()).unwrap(), "build --strict is refused before the store is opened")
     var strict_on = strict_env.clone()
     strict_on.push(("ANDLANG_CACHE_STRICT".to_string(), "1".to_string()))
     const strict_var = run(c, c.andlang.as_str(), strs(["build"][..])[..], strict_pkg.as_str(), null, strict_on[..])

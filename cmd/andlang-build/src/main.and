@@ -2677,7 +2677,7 @@ fn show_usage(u: Usage) {
 const READS_ONLY: [str; 13] = ["metadata", "tree", "why", "new", "init", "add", "remove", "fmt", "explain", "ledger", "uninstall", "clean", "cache"]
 
 /// Why strict mode is refused for anything but `cache gc` (#20).
-const STRICT_REFUSED: str = "strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building: the store's byte and entry caps are restored by collection after a build, not checked while it writes, and Cargo, rustup, build scripts, generators and the C tools write outside it. `cache status` lists the limits and these writers. `cache gc --strict` fails if the store cannot be brought within its limits"
+const STRICT_REFUSED: str = "strict mode (`--strict` or ANDLANG_CACHE_STRICT=1) is not supported for building: the store's byte and entry caps are restored by collection after a build, not checked while it writes, and Cargo, rustup, build scripts, generators and the C tools write outside it. `cache status` lists the limits and these writers. To fail when the store cannot be brought within its limits after a build, run `cache gc --strict` after it"
 
 /// ANDLANG_CACHE_STRICT: `1` or `0`; anything else is an error rather than
 /// silently ignored.
