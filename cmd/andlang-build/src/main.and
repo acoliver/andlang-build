@@ -21,7 +21,7 @@ import std.process
 import std.path
 import sys.proc.{Command, Exit, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, File, set_modified}
-import sys.dirs.{current_dir, absolute, canonical, current_exe}
+import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns}
@@ -4280,8 +4280,16 @@ fn read_list(g: Graph, linked: Linked, tc: Toolchain) -> List[String] {
     for l in linked.libraries {
         out.push(l.path.clone())
     }
-    const (dirs, _) = library_search(tc, linked.ldflags[..])
+    var (dirs, _) = library_search(tc, linked.ldflags[..])
+    for d in tc.library_dirs {
+        dirs.push(d.clone())
+    }
     for d in dirs {
+        // Only a path can be searched; the user's are checked to be
+        // absolute when the link's libraries are found.
+        if !is_absolute(d.as_str()) {
+            continue
+        }
         var at = d.clone()
         while file_metadata(at.as_str()) is Err(_) {
             match path.parent(at.as_str()) {
