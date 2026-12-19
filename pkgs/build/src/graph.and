@@ -112,7 +112,10 @@ fn file_digest(path: str) -> Result[String, String] {
 }
 
 /// The `.and` files under `dir`, as paths relative to `base`, in sorted
-/// order.
+/// order. A name beginning with `.` is skipped, file or directory: no
+/// module can have it, since the compiler finds modules only by the names
+/// imports give, and an editor keeps such files beside the one it edits.
+/// Emacs's lock file `.#main.and` is a symbolic link to nothing.
 fn sources(base: str, rel: str, mut out: List[SourceFile]) -> Result[(), String] {
     const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
     const names = match read_dir(dir.as_str()) {
@@ -120,6 +123,9 @@ fn sources(base: str, rel: str, mut out: List[SourceFile]) -> Result[(), String]
         Err(e) => return Err("{e}"),
     }
     for name in names {
+        if name.as_str().starts_with(".") {
+            continue
+        }
         const child_rel = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
         const child = "{base}/{child_rel}"
         const m = match metadata(child.as_str()) {
