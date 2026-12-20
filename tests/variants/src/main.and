@@ -375,12 +375,16 @@ fn main() {
     const cpu_flag = if arch.as_str() == "x86_64" { "-march=native" } else { "-mcpu=native" }
     const default_cc = if env.target_os().as_str() == "windows" { "gcc" } else { "cc" }
     const cpu_cc = "{default_cc} {cpu_flag}"
+    // Keys name the C command unless it is `cc`, so that keys made with
+    // that default stay as they were; Windows's default, gcc, is named.
+    const cc_change = if default_cc == "cc" { "cc_command: added, {cpu_cc}" } else { "cc_command: was {default_cc}, now {cpu_cc}" }
     var cpu = List[(str, str)].new()
     cpu.push(("CC", cpu_cc.as_str()))
     const p1 = build(c, mut produced, a.as_str(), "build", [][..], cpu[..], "debug")
     const xp1 = explain(c, a.as_str(), [][..])
-    expect(mut failed, p1.status == 0 && p1.outcome_of("emit-c").as_str() == "hit" && all_explained(xp1.as_str()) && xp1.as_str().contains("cc_command: added, {cpu_cc}".as_str()), "CC=\"{cpu_cc}\" on {arch}: C rebuilt, emit-c a hit, explained:\n{xp1}")
-    row(mut table, "CC={cpu_cc}", p1.built(), "cc_command: added")
+    expect(mut failed, p1.status == 0 && p1.outcome_of("emit-c").as_str() == "hit" && all_explained(xp1.as_str()) && xp1.as_str().contains(cc_change.as_str()), "CC=\"{cpu_cc}\" on {arch}: C rebuilt, emit-c a hit, explained:\n{xp1}")
+    const cc_row = if default_cc == "cc" { "cc_command: added" } else { "cc_command: changed" }
+    row(mut table, "CC={cpu_cc}", p1.built(), cc_row)
     const p2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
     expect(mut failed, p2.all("hit"), "back to {default_cc}: all hits ({p2.summary()})")
 
