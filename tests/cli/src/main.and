@@ -2515,6 +2515,86 @@ fn main() {
     const twin_b = run(c, "{drv}/twin-b/app".as_str(), [][..], drv.as_str(), null, [][..])
     expect(mut failed, twin_status.as_str() == "exit status 0 exit status 0 " && shared_once && twin_a.out.as_str() == "answer 90\n" && twin_b.out.as_str() == "answer 90\n", "two requests at once for the same keys: each step is built once, and both programs are placed ({twin_status}{outcomes})")
 
+    // A program with a generated package: the request runs the
+    // generator, lists what it depends on, leaves the package's own
+    // directory alone, and checks the generator's inputs again at the end.
+    const gq = "{rq}/genreq"
+    fs.create_dir_all("{gq}/src".as_str()).unwrap()
+    fs.create_dir_all("{gq}/gen/data".as_str()).unwrap()
+    write("{gq}/andlang.toml".as_str(), "[package]\nname = \"genreq\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ntables = {{ provider = \"generate\", path = \"gen\" }}\n")
+    write("{gq}/src/main.and".as_str(), "import tables.{{answer}}\n\nfn main() {{\n    println(\"gen {{answer()}}\")\n}}\n")
+    write("{gq}/gen/gen.sh".as_str(), "out=$1\nmkdir -p \"$out/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$out/andlang.toml\"\nprintf 'pub fn answer() -> i32 {{ %s }}\\n' \"$(cat data/a.csv)\" > \"$out/src/lib.and\"\n")
+    write("{gq}/gen/data/a.csv".as_str(), "5")
+    write("{gq}/gen/README".as_str(), "notes\n")
+    const gen_plain = "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.csv\"]\n\n[outputs]\npackage = \"tables\"\n"
+    write("{gq}/gen/generate.toml".as_str(), gen_plain)
+    write("{drv}/genreq.request.json".as_str(), request_text("../genreq", "genreq", "gbin").as_str())
+    const gen_args = strs(["action", "genreq.request.json", "genreq.response.json"][..])
+    const gen_resp = "{drv}/genreq.response.json"
+    const gen_dep = "{drv}/genreq.response.json.d"
+    const gen_prog = "{drv}/gbin/genreq"
+    const gq1 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, rq_env[..])
+    const gr1 = response_of(gen_resp.as_str())
+    const gread = match gr1.get("read") {
+        Some(r) => r.to_json(),
+        None => String.new(),
+    }
+    const gkinds = steps_of(gr1)
+    const gen_first = if gkinds.is_empty() { String.new() } else { text_of(gkinds[0], "kind") }
+    const gen_always1 = match gr1.get("always_run") {
+        Some(a) => a.to_json(),
+        None => String.new(),
+    }
+    expect(mut failed, gq1.status == "exit status 0" && run(c, gen_prog.as_str(), [][..], drv.as_str(), null, [][..]).out.as_str() == "gen 5\n" && gen_first.as_str() == "generate", "a request for a program with a generated package runs the generator first, and the program has its output ({gq1.status} {gq1.err})")
+    const g_names = ["generate.toml", "gen.sh", "data/a.csv", "data"]
+    var lists_all = true
+    for n in g_names {
+        const quoted = "\"{gq}/gen/{n}\""
+        if !gread.as_str().contains(quoted.as_str()) {
+            lists_all = false
+        }
+    }
+    const gen_readme = "{gq}/gen/README"
+    expect(mut failed, lists_all && !gread.as_str().contains(gen_readme.as_str()) && gen_always1.as_str() == "[]", "`read` lists the declaration, the generator's script, its declared input and the directories a glob looks in, not an undeclared file; `always_run` is empty")
+    expect(mut failed, metadata("{gq}/target/andl/gen".as_str()).is_err(), "the request does not lay out the generated package under the package's target directory")
+    write("{gq}/gen/data/a.csv".as_str(), "6")
+    const gq2 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, rq_env[..])
+    const g2steps = steps_of(response_of(gen_resp.as_str()))
+    const g2first = if g2steps.is_empty() { String.new() } else { text_of(g2steps[0], "outcome") }
+    expect(mut failed, gq2.status == "exit status 0" && g2first.as_str() == "built" && run(c, gen_prog.as_str(), [][..], drv.as_str(), null, [][..]).out.as_str() == "gen 6\n", "after a declared input changes, the generator runs again and the program shows it")
+    // The C compiler edits the generator's input once while it runs.
+    const gen_marker = "{s}/gen-edit-now"
+    const gen_cc = "{s}/gen-editing-cc"
+    write(gen_cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && [ -f '{gen_marker}' ]; then rm '{gen_marker}'; printf 8 > '{gq}/gen/data/a.csv'; fi\ndone\nexec cc \"$@\"\n".as_str())
+    set_permissions(gen_cc.as_str(), 0o755).unwrap()
+    var gen_cc_env = rq_env.clone()
+    gen_cc_env.push(("CC".to_string(), gen_cc.clone()))
+    write("{gq}/gen/data/a.csv".as_str(), "7")
+    write(gen_marker.as_str(), "")
+    const gq3 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, gen_cc_env[..])
+    expect(mut failed, gq3.status == "exit status 0" && metadata(gen_marker.as_str()).is_err() && run(c, gen_prog.as_str(), [][..], drv.as_str(), null, [][..]).out.as_str() == "gen 8\n" && notes_of(response_of(gen_resp.as_str())).as_str().contains("the inputs of the generator of `tables` changed while the request ran"), "a generator input edited while the C compiler runs makes the request start again and build the new input")
+    // A generator reading a variable, or one with undeclared inputs, makes
+    // the request run on every build: the depfile names a file never made.
+    const always_name = escaped_space("{drv}/genreq.response.json.always".as_str())
+    const dep_plain = fs.read_to_string(gen_dep.as_str()).unwrap_or(String.new())
+    const gen_env = "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.csv\"]\nenv = [\"GEN_MODE\"]\n\n[outputs]\npackage = \"tables\"\n"
+    write("{gq}/gen/generate.toml".as_str(), gen_env)
+    const gq4 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, rq_env[..])
+    const gen_always4 = match response_of(gen_resp.as_str()).get("always_run") {
+        Some(a) => a.to_json(),
+        None => String.new(),
+    }
+    const dep_env = fs.read_to_string(gen_dep.as_str()).unwrap_or(String.new())
+    expect(mut failed, gq4.status == "exit status 0" && gen_always4.as_str().contains("reads GEN_MODE, which a depfile cannot name") && dep_env.as_str().contains(always_name.as_str()) && !dep_plain.as_str().contains(always_name.as_str()) && metadata("{drv}/genreq.response.json.always".as_str()).is_err(), "a generator that reads a variable: `always_run` says why, and the depfile names a file that is never made")
+    const gen_uncached = "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\ncache = false\n\n[inputs]\nfiles = [\"gen.sh\", \"data/*.csv\"]\n\n[outputs]\npackage = \"tables\"\n"
+    write("{gq}/gen/generate.toml".as_str(), gen_uncached)
+    const gq5 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, rq_env[..])
+    const gen_always5 = match response_of(gen_resp.as_str()).get("always_run") {
+        Some(a) => a.to_json(),
+        None => String.new(),
+    }
+    expect(mut failed, gq5.status == "exit status 0" && gen_always5.as_str().contains("sets `cache = false`"), "so does a generator with `cache = false`")
+
     if failed == 0 {
         println("\nall expectations met")
         process.exit(0)

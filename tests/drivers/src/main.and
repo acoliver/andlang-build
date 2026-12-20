@@ -83,11 +83,17 @@ fn lib_text(answer: i32, extra: str) -> String {
 }
 
 /// The package `app` in `top`, printing the answer of its library.
+/// The package `app` in `top`, printing the answer of its library plus
+/// the bonus of a generated package, made from `gen/bonus.csv` (0).
 fn make_app(top: str, answer: i32) {
     const app = "{top}/app"
-    write("{app}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\n")
+    write("{app}/andlang.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\ntables = {{ provider = \"generate\", path = \"gen\" }}\n")
     write("{app}/lib/andlang.toml".as_str(), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
-    write("{app}/src/main.and".as_str(), "import lib.{{answer}}\n\nfn main() {{\n    println(\"answer {{answer()}}\")\n}}\n")
+    write("{app}/src/main.and".as_str(), "import lib.{{answer}}\nimport tables.{{bonus}}\n\nfn main() {{\n    println(\"answer {{answer() + bonus()}}\")\n}}\n")
+    write("{app}/gen/generate.toml".as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"*.csv\"]\n\n[outputs]\npackage = \"tables\"\n")
+    write("{app}/gen/gen.sh".as_str(), "out=$1\nmkdir -p \"$out/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$out/andlang.toml\"\nprintf 'pub fn bonus() -> i32 {{ %s }}\\n' \"$(cat bonus.csv)\" > \"$out/src/lib.and\"\n")
+    write("{app}/gen/bonus.csv".as_str(), "0")
+    write("{app}/gen/README".as_str(), "notes\n")
     write("{app}/lib/src/lib.and".as_str(), lib_text(answer, "").as_str())
 }
 
@@ -339,6 +345,32 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     remove_file(d.program.as_str()).unwrap()
     const b11 = build(c, d, none)
     expect(mut failed, b11.0 == 0 && metadata(d.program.as_str()).is_ok() && copy_says(c, d).as_str() == "answer 3", "{k}: a deleted program is placed again")
+
+    // The generated package: its declared input is followed, an
+    // undeclared file in its directory is not.
+    write("{d.top}/app/gen/bonus.csv".as_str(), "100")
+    const b13 = build(c, d, none)
+    expect(mut failed, b13.0 == 0 && copy_says(c, d).as_str() == "answer 103", "{k}: after a generator's declared input changes, the copy shows it")
+    quiet(c, d, none)
+    const before_readme = requests(c)
+    write("{d.top}/app/gen/README".as_str(), "more notes\n")
+    const b14 = build(c, d, none)
+    expect(mut failed, b14.0 == 0 && requests(c) == before_readme, "{k}: editing a file the generator does not declare runs no request")
+    write("{d.top}/app/gen/bonus.csv".as_str(), "0")
+    const b15 = build(c, d, none)
+    expect(mut failed, b15.0 == 0 && copy_says(c, d).as_str() == "answer 3", "{k}: and back")
+    // A generator that reads a variable: no depfile can name it, so every
+    // build runs the request, all hits, and the copy is not made again.
+    const gen_toml = "{d.top}/app/gen/generate.toml"
+    const plain_toml = fs.read_to_string(gen_toml.as_str()).unwrap()
+    write(gen_toml.as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"*.csv\"]\nenv = [\"BONUS_MODE\"]\n\n[outputs]\npackage = \"tables\"\n")
+    quiet(c, d, none)
+    const before_always = requests(c)
+    const _ = build(c, d, none)
+    const _ = build(c, d, none)
+    expect(mut failed, requests(c) == before_always + 2, "{k}: a generator that reads a variable makes every build run the request ({before_always} then {requests(c)})")
+    write(gen_toml.as_str(), plain_toml.as_str())
+    quiet(c, d, none)
 
     // The C compiler edits the library once while it runs: the request
     // finds the edit after linking and builds again.

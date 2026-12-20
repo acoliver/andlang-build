@@ -569,31 +569,83 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
 /// Read all root declarations before invoking any generator. Run them in
 /// alias order, and give the compiler private snapshots of the pinned
 /// results: another build can update the worktree view while we compile.
-pub fn run_root_generators(mut st: Store, mut g: Graph, pins: str, origin: Instant, mut steps: List[Step]) -> Result[(), Failure] {
-    const root = g.packages[0].dir.as_str()
+/// The generators the root package declares, in alias order.
+pub fn root_generators(g: Graph) -> Result[List[Generator], String] {
     var wanted = List[Generator].new()
     for pr in g.packages[0].providers {
         if !pr.is_generate() {
             continue
         }
-        const decl = match declaration(pr.dir.as_str()) {
-            Ok(d) => d,
-            Err(e) => return Err(fail(e.as_str())),
-        }
+        const decl = declaration(pr.dir.as_str())?
         if decl.package.as_str() != pr.alias.as_str() {
-            return Err(fail("{pr.dir}/generate.toml: the package it declares is named `{decl.package}`; the dependency is imported as `{pr.alias}`"))
+            return Err("{pr.dir}/generate.toml: the package it declares is named `{decl.package}`; the dependency is imported as `{pr.alias}`")
         }
         wanted.push(take decl)
     }
     wanted.sort_by(by_package)
+    Ok(wanted)
+}
+
+/// The key a generator's action has now, from its declaration, tool and
+/// inputs as they are: what `generate` would look up.
+pub fn generator_key(mut st: Store, g: Generator) -> Result[String, String] {
+    const program = program_path(g)?
+    const tool = match tool_digest(mut st, program.as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err("cannot read the generator {program}: {e}"),
+    }
+    const inputs = inputs_of(g)?
+    Ok(key_of_text(generate_inputs(g, tool.as_str(), inputs[..]).as_str()))
+}
+
+/// What a generator's action depends on, as paths: its declaration, its
+/// program, its input files, and every directory under its own (but
+/// `target`), whose time changes when a file a glob could match is added
+/// or removed.
+pub fn generator_reads(g: Generator) -> Result[List[String], String] {
+    var out = List[String].new()
+    out.push("{g.dir}/generate.toml")
+    out.push(program_path(g)?)
+    for i in inputs_of(g)? {
+        out.push("{g.dir}/{i.0}")
+    }
+    out.push(g.dir.clone())
+    dirs_under(g.dir.as_str(), "", mut out)?
+    Ok(out)
+}
+
+fn dirs_under(base: str, rel: str, mut out: List[String]) -> Result[(), String] {
+    const dir = if rel.is_empty() { base.to_string() } else { "{base}/{rel}" }
+    const names = match read_dir(dir.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        const r = if rel.is_empty() { name.clone() } else { "{rel}/{name}" }
+        if r.as_str() == "target" {
+            continue
+        }
+        if symlink_metadata("{base}/{r}".as_str()) is Ok(m) && m.is_dir() {
+            out.push("{base}/{r}")
+            dirs_under(base, r.as_str(), mut out)?
+        }
+    }
+    Ok(())
+}
+
+/// Runs the root package's generators and records their packages in
+/// `g`. With `views`, each package is also laid out under the root's
+/// `target/andl/gen`, as a build does; a request leaves the package's
+/// directory alone.
+pub fn run_root_generators(mut st: Store, mut g: Graph, pins: str, origin: Instant, views: bool, mut steps: List[Step]) -> Result[(), Failure] {
+    const root = g.packages[0].dir.as_str()
+    const wanted = match root_generators(g) {
+        Ok(w) => w,
+        Err(e) => return Err(fail(e.as_str())),
+    }
     var done = List[Generated].new()
     for decl in wanted {
         const alias = decl.package.as_str()
-        const relative = "target/andl/gen/{alias}"
-        const dest = match view_dir(root, relative.as_str()) {
-            Ok(d) => d,
-            Err(e) => return Err(fail(e.as_str())),
-        }
         const step = generate(mut st, decl, alias, pins, origin)?
         var outputs = List[(String, String)].new()
         for o in step.outputs {
@@ -607,8 +659,17 @@ pub fn run_root_generators(mut st: Store, mut g: Graph, pins: str, origin: Insta
             Err(e) => return Err(fail(e.as_str())),
         }
         ref generated = steps[steps.len() - 1]
-        for to in [snapshot.as_str(), dest.as_str()] {
-            if materialize_package(generated, pins, to) is Err(e) {
+        var places = List[String].new()
+        places.push(snapshot.clone())
+        if views {
+            const relative = "target/andl/gen/{alias}"
+            places.push(match view_dir(root, relative.as_str()) {
+                Ok(d) => d,
+                Err(e) => return Err(fail(e.as_str())),
+            })
+        }
+        for to in places {
+            if materialize_package(generated, pins, to.as_str()) is Err(e) {
                 return Err(fail("cannot lay out the generated package `{alias}` at {to}: {e}"))
             }
         }
