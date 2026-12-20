@@ -7,6 +7,7 @@ import std.fs
 import sys.fs.{metadata, symlink_metadata, read_dir}
 import toml.{parse}
 import json.{Value, parse as parse_json}
+import self.targets.{targets_in}
 
 /// One node of the dump.
 pub struct Node {
@@ -589,6 +590,45 @@ pub fn sources_under(dir: str) -> Result[List[String], String] {
     walk(dir, "src", mut out)?
     out.sort()
     Ok(out)
+}
+
+/// The `.and` files of every program and library a package holds, as
+/// paths from `dir`, sorted: `src/`, and the examples, integration tests
+/// and benchmarks, each `SUB/NAME.and` or everything under `SUB/NAME/`, as
+/// `targets_in` finds them. What `fmt`, `metrics` and `lint` cover, as
+/// `cargo fmt` covers every target. Doc tests and docs read `src/` only.
+pub fn code_under(dir: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    walk(dir, "src", mut out)?
+    for sub in ["examples", "tests", "benches"] {
+        for name in targets_in(dir, sub)? {
+            const one = "{sub}/{name}.and"
+            if metadata("{dir}/{one}".as_str()) is Ok(m) && !m.is_dir() {
+                out.push(take one)
+            } else {
+                walk(dir, "{sub}/{name}".as_str(), mut out)?
+            }
+        }
+    }
+    out.sort()
+    Ok(out)
+}
+
+/// Whether `rel`, a path from a package's directory, is one of the files
+/// `code_under` lists, as far as its name says.
+pub fn is_code(rel: str) -> bool {
+    if !rel.ends_with(".and") {
+        return false
+    }
+    if rel.starts_with("src/") {
+        return true
+    }
+    for sub in ["examples/", "tests/", "benches/"] {
+        if rel.starts_with(sub) {
+            return true
+        }
+    }
+    false
 }
 
 fn walk(dir: str, rel: str, mut out: List[String]) -> Result[(), String] {

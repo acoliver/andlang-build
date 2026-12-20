@@ -20,12 +20,18 @@ andlang lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--chan
 andlang lint --test | --update-snapshots
 ```
 
+- **The files** of a selected package are its code: `src/**/*.and`, and
+  each example, integration test and benchmark, `SUB/NAME.and` or
+  everything under `SUB/NAME/` in `examples/`, `tests/` and `benches/`,
+  as `cargo fmt` and `cargo clippy --all-targets` cover every target.
+  `fmt`, `metrics`, `lint` and `lint --changed` all use this list.
+  `doc` and the doc tests read `src/` only, since only a library's
+  public items are documented.
 - **`fmt`** with no file, in a package, runs the compiler's own formatter
-  on every `src/**/*.and` of the selected packages; `--check` lists the
-  files it would change and exits 1. With files named it is the
-  compiler's `fmt`, unchanged.
-- **`metrics`** measures every function of the selected packages and
-  compares the results with the budgets in `andlang-lint.toml`.
+  on those files; `--check` lists the files it would change and exits 1.
+  With files named it is the compiler's `fmt`, unchanged.
+- **`metrics`** measures every function in those files and compares the
+  results with the budgets in `andlang-lint.toml`.
 
 ## Complexity: the route
 
