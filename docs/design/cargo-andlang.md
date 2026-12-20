@@ -91,7 +91,10 @@ so a body edit leaves both files byte for byte the same.
    provider file is ever written twice or changed in place.
 3. **Decide whether Cargo has anything to do.** The driver hashes everything
    Cargo reads that it can name:
-   - every file of each local Cargo package, except `target/` and `.git/`;
+   - the workspace's `Cargo.toml` and `Cargo.lock`, even when the root
+     has no package of its own;
+   - every file of each local Cargo package, except `target/` and `.git/`.
+     For a link to a file the digest includes the resolved path and bytes;
    - the Rust side of each managed crate (`Cargo.toml`, `build.rs`,
      `src/lib.rs`, `andlang-interface.json`), and not its Andlang sources;
    - `.cargo/config*` and `rust-toolchain*` in the program's directory and
@@ -111,7 +114,11 @@ so a body edit leaves both files byte for byte the same.
    before Cargo runs, so an edit made during the build is seen next time.
    On the very first run the driver asks `cargo metadata` for the local
    packages before taking the digest, so the second run can already skip
-   Cargo. `--cargo` runs Cargo regardless.
+   Cargo. Older records without the workspace root require a new metadata
+   query. If metadata is unavailable, a package tree cannot be read, or
+   it contains a directory link, the driver leaves the freshness decision
+   to Cargo. It never descends into directory links, which can loop.
+   `--cargo` runs Cargo regardless.
 4. **Publish.** After all of that succeeds, `target/andl/managed/current.launch`
    is replaced in one rename. A failed build publishes nothing and launches
    nothing; there is no falling back to the last good build.

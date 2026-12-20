@@ -611,7 +611,8 @@ fn cargo_messages_give_the_programs_it_built() {
     const tests = executables(lines, true)
     assert(bins.len() == 1 && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
     assert(tests.len() == 1 && tests[0].path.as_str() == "/t/debug/deps/app-1")
-    const roots = local_roots("{{\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
+    const (workspace, roots) = local_roots("{{\"workspace_root\":\"/w\",\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
+    assert(workspace.as_str() == "/w")
     assert(roots.len() == 2 && roots[0].as_str() == "/w/app" && roots[1].as_str() == "/w/geom")
 }
 
@@ -621,8 +622,8 @@ fn the_driver_state_round_trips_with_stamps_and_spaces() {
     built.push(Built { name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), stamp: "1-2-3".to_string() })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
-    const back = read_state(state_text(State { inputs: "abc".to_string(), roots, built }).as_str())
-    assert(back.inputs.as_str() == "abc" && back.roots.len() == 1 && back.built.len() == 1)
+    const back = read_state(state_text(State { inputs: "abc".to_string(), workspace: "/w".to_string(), roots, built }).as_str())
+    assert(back.inputs.as_str() == "abc" && back.workspace.as_str() == "/w" && back.roots.len() == 1 && back.built.len() == 1)
     assert(back.built[0].path.as_str() == "/w/my app/target/debug/app" && back.built[0].stamp.as_str() == "1-2-3")
 }
 

@@ -4,7 +4,8 @@
 
 import std.env
 import std.path
-import sys.fs.{symlink_metadata, read_dir, read_bytes}
+import sys.dirs.{canonical}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes}
 import json.{Value, parse as parse_json}
 import toml.{parse as parse_toml}
 import self.package.{sha256_hex}
@@ -266,12 +267,16 @@ fn forward_slashes(p: str) -> String {
     out
 }
 
-/// The directories of the local packages in `cargo metadata`'s output: the
-/// ones with no source, which Cargo reads from disk.
-pub fn local_roots(metadata: str) -> Result[List[String], String] {
+/// A virtual workspace has no package of its own. Keep its root apart
+/// from the package trees: only its manifest and lockfile belong here.
+pub fn local_roots(metadata: str) -> Result[(String, List[String]), String] {
     const v = match parse_json(metadata) {
         Ok(v) => v,
         Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const workspace = match v.get("workspace_root") {
+        Some(w) if w.as_str() is Some(dir) => forward_slashes(dir),
+        _ => return Err("`cargo metadata` did not name a workspace root".to_string()),
     }
     var out = List[String].new()
     match v.get("packages") {
@@ -300,7 +305,7 @@ pub fn local_roots(metadata: str) -> Result[List[String], String] {
         None => {},
     }
     out.sort()
-    Ok(out)
+    Ok((workspace, take out))
 }
 
 fn contains(list: [String], s: str) -> bool {
@@ -332,8 +337,19 @@ fn hash_tree(dir: str, skip: [String], mut out: List[String]) -> Result[(), Stri
         if m.is_dir() {
             hash_tree(p.as_str(), skip, mut out)?
         } else if m.is_symlink() {
-            // Recorded, not followed: a link to a directory could loop.
-            out.push("{p} link")
+            // A linked module can change without the link changing. Do
+            // not descend into linked directories: they can loop.
+            const target = match canonical(p.as_str()) {
+                Ok(t) => t,
+                Err(e) => return Err("{e}"),
+            }
+            if !(metadata(target.as_str()) is Ok(info) && info.is_file()) {
+                return Err("cannot track a link to a non-file: {p}")
+            }
+            match read_bytes(target.as_str()) {
+                Ok(b) => out.push("{p} link {target} {sha256_hex(b[..])}"),
+                Err(e) => return Err("{e}"),
+            }
         } else {
             match read_bytes(p.as_str()) {
                 Ok(b) => out.push("{p} {sha256_hex(b[..])}"),
@@ -353,8 +369,20 @@ pub const CRATE_RUST_FILES: [str; 4] = ["Cargo.toml", "build.rs", "src/lib.rs", 
 /// crates `crates`, the Cargo and toolchain settings in `program` and
 /// above, and `vars`. `skip` are directories under the roots that Cargo
 /// does not read, such as Andlang packages.
-pub fn cargo_inputs(program: str, roots: [String], crates: [String], skip: [String], vars: [(String, String)]) -> Result[String, String] {
+pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [String], skip: [String], vars: [(String, String)]) -> Result[String, String] {
+    if workspace.is_empty() || roots.is_empty() {
+        return Err("Cargo did not identify the local packages and workspace".to_string())
+    }
     var lines = List[String].new()
+    if !contains(roots, workspace) {
+        for f in ["Cargo.toml", "Cargo.lock"] {
+            const p = "{workspace}/{f}"
+            match read_bytes(p.as_str()) {
+                Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
+                Err(e) => return Err("{e}"),
+            }
+        }
+    }
     for root in roots {
         if contains(crates, root.as_str()) {
             continue
@@ -403,6 +431,7 @@ pub fn cargo_var(name: str) -> bool {
 /// executables.
 pub struct State {
     pub inputs: String
+    pub workspace: String
     pub roots: List[String]
     pub built: List[Built]
 }
@@ -418,6 +447,9 @@ pub fn copy_built(bs: [Built]) -> List[Built] {
 
 pub fn state_text(s: State) -> String {
     var out = "inputs {s.inputs}\n".to_string()
+    if !s.workspace.is_empty() {
+        out.push_str("workspace {s.workspace}\n")
+    }
     for r in s.roots {
         out.push_str("root {r}\n")
     }
@@ -428,10 +460,12 @@ pub fn state_text(s: State) -> String {
 }
 
 pub fn read_state(text: str) -> State {
-    var s = State { inputs: String.new(), roots: List.new(), built: List.new() }
+    var s = State { inputs: String.new(), workspace: String.new(), roots: List.new(), built: List.new() }
     for line in text.lines() {
         if line.starts_with("inputs ") {
             s.inputs = line[7..line.len()].to_string()
+        } else if line.starts_with("workspace ") {
+            s.workspace = line[10..line.len()].to_string()
         } else if line.starts_with("root ") {
             s.roots.push(line[5..line.len()].to_string())
         } else if line.starts_with("exe ") {
