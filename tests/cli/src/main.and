@@ -15,6 +15,7 @@ import std.process
 import sys.proc.{Command, Exit, Child}
 import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, File}
 import sys.dirs.{canonical}
+import sys.time.{Instant, sleep_ns}
 import json.{Value, parse}
 
 struct Ran {
@@ -1561,6 +1562,47 @@ fn main() {
     crash_env.push(("ANDLANG_COMPILER".to_string(), crashing.clone()))
     const fc = run(c, tool17.as_str(), strs(["fmt", "--check"][..])[..], ex.as_str(), null, crash_env[..])
     expect(mut failed, fc.status == "exit status 2" && fc.err.as_str().contains("the compiler's fmt failed (signal 11)"), "fmt in a package: a compiler killed by SIGSEGV is a tool failure, status 2, saying so ({fc.status})")
+    // A nested invocation: a generator that runs `andlang build` on another
+    // package in the same store, under one job. The outer build holds the
+    // only slot while its generator runs, so the inner build takes the
+    // slot it is lent; without that it would wait forever.
+    const nest = "{s}/nested"
+    const nest_store = "{s}/nested-store"
+    for d in ["inner/src", "outer/src", "outer/gen"] {
+        fs.create_dir_all("{nest}/{d}".as_str()).unwrap()
+    }
+    write("{nest}/inner/andlang.toml".as_str(), "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{nest}/inner/src/main.and".as_str(), "fn main() {{\n    println(\"inner 5\")\n}}\n")
+    write("{nest}/outer/andlang.toml".as_str(), "[package]\nname = \"outer\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ntables = {{ provider = \"generate\", path = \"gen\" }}\n")
+    write("{nest}/outer/src/main.and".as_str(), "import tables.{{answer}}\n\nfn main() {{\n    println(\"outer {{answer()}}\")\n}}\n")
+    write("{nest}/outer/gen/generate.toml".as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\"]\n\n[outputs]\npackage = \"tables\"\n")
+    // The generator's environment is cleared, so it names the store.
+    write("{nest}/outer/gen/gen.sh".as_str(), "set -e\n(cd \"{nest}/inner\" && ANDLANG_CACHE_DIR=\"{nest_store}\" ANDLANG_JOBS=1 \"{c.andlang}\" build) > \"{nest}/inner.log\" 2>&1\nn=$(\"{nest}/inner/target/andl/debug/inner\" | cut -d' ' -f2)\nmkdir -p \"$1/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$1/andlang.toml\"\nprintf 'pub fn answer() -> i32 {{\\n    %s\\n}}\\n' \"$n\" > \"$1/src/lib.and\"\n".as_str())
+    // Killed after a deadline, so that a hang fails rather than stalls.
+    const nest_out = "{s}/nested.log"
+    var nested = Command.new(c.andlang.as_str()).arg("build").current_dir("{nest}/outer".as_str())
+        .env("ANDLANG_CACHE_DIR", nest_store.as_str()).env("ANDLANG_JOBS", "1")
+        .env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR").env_remove("ANDLANG_COMPILER")
+        .stdin_from(null).stdout_to(nest_out.as_str()).stderr_to(nest_out.as_str()).spawn().unwrap()
+    const nest_began = Instant.now()
+    var nest_exit: Exit? = None
+    while nest_exit is None && nest_began.elapsed_ns() < 300_000_000_000 {
+        nest_exit = nested.try_wait().unwrap()
+        if nest_exit is None {
+            sleep_ns(100_000_000)
+        }
+    }
+    if nest_exit is None {
+        const _ = nested.kill(9)
+        const _ = nested.wait()
+    }
+    const nest_program = "{nest}/outer/target/andl/debug/outer"
+    const nest_answer = if metadata(nest_program.as_str()).is_ok() { run(c, nest_program.as_str(), [][..], s.as_str(), null, [][..]).out } else { String.new() }
+    const nest_said = match nest_exit {
+        Some(e) => "{e}",
+        None => "still running after 300 seconds, so killed".to_string(),
+    }
+    expect(mut failed, nest_exit is Some(e) && e.success() && nest_answer.as_str() == "outer 5\n", "a generator that runs `andlang build` in the same store under one job finishes, with the inner program's answer ({nest_said})")
 
     println("18. package")
     const pks = "{s}/packaging"

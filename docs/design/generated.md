@@ -92,7 +92,9 @@ Running it:
    the digest in the key, and create an empty `out`. Copies rather than
    links, so an edit made while the tool runs cannot reach it.
 3. **Run the tool** there with the declared environment and `{out}`
-   replaced by the path of `out`, taking a job slot like any compile.
+   replaced by the path of `out`, taking a job slot like any compile. A
+   generator that runs `andlang build` in the same store is lent that
+   slot (`store.md`, "A build inside a build").
 4. **Validate the whole output before storing anything.** `out` must hold
    `andlang.toml` naming the declared package, `src/**/*.and` and nothing
    else, with no links and no files outside `src` except the manifest. The

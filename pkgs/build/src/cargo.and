@@ -1401,6 +1401,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     const plan = Plan {
         dir: pr.dir.clone(), label: pr.alias.clone(), who: "the Cargo package {pr.dir} (`{pr.alias}`)", features: pr.features.clone(),
         rustflags: String.new(), root_args, needle: pr.dir.clone(), read_root: pr.dir.clone(), recheck: Some(inputs), settings, offline,
+        lent: slots[0].lent(),
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),
@@ -1437,6 +1438,9 @@ struct Plan {
     /// `--offline`: Cargo uses only what its home already holds.
     offline: bool
     settings: Settings
+    /// The slot lent to an `andlang build` a build script runs in the
+    /// same store (`Slot.lent`).
+    lent: String
 }
 
 /// How many jobs Cargo may run: its own pool of `-j N`, or the tokens of the
@@ -1486,6 +1490,8 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     if plan.offline {
         cmd = cmd.arg("--offline")
     }
+    // Not a key input: it changes no output.
+    cmd = cmd.env("ANDLANG_JOB_SLOT", plan.lent.as_str())
     match jobs {
         .Own(n) => { cmd = cmd.arg("-j").arg("{n}".as_str()) },
         // Cargo takes its jobs from an inherited jobserver and ignores -j.
@@ -2648,6 +2654,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     const plan = Plan {
         dir: src.clone(), label: label.clone(), who: "the Cargo packages {label}, built together,", features: List.new(),
         rustflags: "--remap-path-prefix={src}=/andlang-src", root_args: List.new(), needle: src.clone(), read_root: src.clone(), recheck: None, settings, offline,
+        lent: slots[0].lent(),
     }
     const made = run_cargo(mut st, plan, release, match jobs {
         .Own(_) => Jobs.Own(slots.len()),

@@ -5,6 +5,9 @@
 
 import std.fs
 import std.process
+import std.env
+import std.path
+import sys.dirs.{canonical}
 import sys.fs.{File, metadata, symlink_metadata, read_dir, remove_dir_all, hard_link, remove_file, rename_file, set_permissions, create_atomic_str, touch}
 import sys.os.{Error, EILSEQ}
 import sys.time.{wall_ns}
@@ -102,6 +105,19 @@ fn copy_hashing(path: str, tmp: str) -> Result[(String, u64), Error] {
 pub struct Slot {
     file: File
     pub index: usize
+    /// The lock file held, so that a tool run under this slot can be lent
+    /// it (`lent`).
+    pub path: String
+}
+
+impl Slot {
+    /// What a build started by a tool this slot's job runs may take as its
+    /// own first slot, in `ANDLANG_JOB_SLOT`: a lock beside this one that
+    /// nothing else takes. The job waits for the tool, so the two never
+    /// run at once, as a make job's child runs on its implicit token.
+    pub fn lent(self) -> String {
+        "{self.path}.lent"
+    }
 }
 
 pkg fn bucket(name: str) -> str {
@@ -461,13 +477,23 @@ impl Store {
     pub fn try_slot(self, count: usize) -> Result[Slot?, Error] {
         const d = "{self.dir}/slots"
         mkdirs(d.as_str())?
+        // A build that a tool of another build in this store started, while
+        // that build waits for it, takes the slot it was lent first. Without
+        // it, a generator or a Cargo build script that runs `andlang build`
+        // would wait for a slot its own parent holds.
+        if env.get("ANDLANG_JOB_SLOT") is Some(lent) && same_dir(path.parent(lent.as_str()).unwrap_or(""), d.as_str()) {
+            var f = File.append(lent.as_str())?
+            if f.try_lock_exclusive()? {
+                return Ok(Some(Slot { file: f, index: count, path: lent.clone() }))
+            }
+        }
         const first = process.id() as usize % count
         var k: usize = 0
         while k < count {
             const i = (first + k) % count
             var f = File.append("{d}/{i}".as_str())?
             if f.try_lock_exclusive()? {
-                return Ok(Some(Slot { file: f, index: i }))
+                return Ok(Some(Slot { file: f, index: i, path: "{d}/{i}" }))
             }
             k += 1
         }
@@ -482,6 +508,14 @@ impl Store {
         assert(is_digest(key))
         mkdirs("{self.dir}/locks/{bucket(key)}".as_str())?
         File.append(self.lock_path(key).as_str())
+    }
+}
+
+/// Whether `a` and `b` are one directory, however each is spelled.
+fn same_dir(a: str, b: str) -> bool {
+    match (canonical(a), canonical(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
