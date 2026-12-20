@@ -1621,7 +1621,11 @@ fn main() {
     // Producer lock files are removed while builds wait on them; each build
     // still printed its own result above, with one Cargo at a time below.
     const locks_removed = summed_before(collected.as_str(), " lock files")
-    expect(mut failed, evicted > 0 && scratch_removed > 0 && locks_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch and {locks_removed} unheld producer lock files removed".as_str())
+    // Cargo's target directory is among the most recently used things in
+    // the store all through this round, so collection takes older results
+    // first and removes it only when they are not enough; section 13
+    // covers its removal and the build after it.
+    expect(mut failed, evicted > 0 && locks_removed > 0, "collection ran meanwhile: {evicted} results evicted, {scratch_removed} bytes of Cargo scratch and {locks_removed} unheld producer lock files removed".as_str())
     expect(mut failed, !rust_tools(c).as_str().contains("cargo overlap"), "no two Cargo builds ran at once")
     const after = build(c, dirs[0].as_str(), many_store.as_str())
     expect(mut failed, after.status == 0 && after.outcomes[at(after, "emit-c")] == "hit" && !compiled_native(after) && run(c, dirs[0].as_str()) == "commas: 203", "the native results outlived the eviction: a build after it compiles no Andlang or C ({summary(after)})".as_str())

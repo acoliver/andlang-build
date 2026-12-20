@@ -6,7 +6,7 @@ import std.fs
 import std.process
 import std.path
 import store.{Store, Manifest, Output, Lookup, ProducerLock}
-import store.gc.{Policy, usage, collect, verify, collect_if_due, MEMO_AGE_NS}
+import store.gc.{Policy, Report, usage, collect, verify, collect_if_due, MEMO_AGE_NS}
 import store.location.{choose_root, setting_in, Setting, Choice}
 import sys.dirs.{config_dir_for, canonical}
 import sys.time.{wall_ns, sleep_ns}
@@ -512,6 +512,26 @@ fn gc_spares_young_blobs_and_counts_shared_ones() {
 }
 
 @test
+fn unnamed_blobs_go_before_any_result() {
+    const root = scratch("gc-unnamed")
+    var st = Store.open(root.as_str()).unwrap()
+    // A result, then a larger blob no result names, as a Cargo build whose
+    // result is not kept leaves its archive.
+    const kept = publish_blob(mut st, "kept", 40000)
+    pause()
+    const unnamed = st.put_bytes(filler(200000)[..]).unwrap()
+    const u = usage(st).unwrap()
+    // One byte over, down to half: the unnamed blob is enough, and the
+    // older result stays.
+    const r = collect(st, policy(u.blob_bytes - 1), false, wall_ns()).unwrap()
+    assert(!st.has_blob(unnamed.as_str()))
+    assert_eq(r.evicted_results, 0)
+    assert(st.lookup(key("kept").as_str()).unwrap() is .Hit(_))
+    assert(st.has_blob(kept.as_str()))
+    remove_dir_all(root.as_str()).unwrap()
+}
+
+@test
 fn gc_removes_damaged_results() {
     const root = scratch("gc-damaged")
     var st = Store.open(root.as_str()).unwrap()
@@ -654,41 +674,77 @@ fn collect_holding(st: Store, name: str, max_bytes: u64) -> u64 {
     r.removed_scratch_bytes
 }
 
+/// A collection's report, run while this process holds scratch area `name`.
+fn report_holding(st: Store, name: str, max_bytes: u64) -> Report {
+    const held = st.lock_area(name).unwrap()
+    collect(st, policy(max_bytes), false, wall_ns()).unwrap()
+}
+
+/// Takes scratch area `name` and lets it go, as a tool's run does.
+fn use_area(st: Store, name: str) {
+    const held = st.lock_area(name).unwrap()
+}
+
+/// Long enough for the next file's time to differ on any file system.
+fn pause() {
+    sleep_ns(1_100_000_000)
+}
+
 @test
-fn scratch_areas_are_counted_and_collected_before_results() {
+fn scratch_areas_and_results_are_collected_by_last_use() {
     const root = scratch("scratch-areas")
     var st = Store.open(root.as_str()).unwrap()
-    const kept = publish_blob(mut st, "kept", 40000)
+    // In order of use: result `old`, area tool-a, result `new`, area tool-b.
+    const old = publish_blob(mut st, "old", 40000)
+    pause()
     const a = st.scratch_area("tool-a").unwrap()
     fs.create_dir_all("{a}/deep".as_str()).unwrap()
     write_bytes("{a}/deep/big".as_str(), filler(300000)[..]).unwrap()
+    use_area(st, "tool-a")
+    pause()
+    const new = publish_blob(mut st, "new", 40000)
+    pause()
     const b = st.scratch_area("tool-b").unwrap()
     write_bytes("{b}/small".as_str(), filler(50000)[..]).unwrap()
+    use_area(st, "tool-b")
     const u = usage(st).unwrap()
     assert(u.scratch_bytes >= 350000)
-    assert_eq(u.results, 1)
+    assert_eq(u.results, 2)
 
     // Within the cap, counting scratch with the blobs: nothing goes.
     const quiet = collect(st, policy(u.blob_bytes + u.scratch_bytes), false, wall_ns()).unwrap()
     assert_eq(quiet.removed_scratch_bytes, 0)
     assert_eq(quiet.evicted_results, 0)
 
-    // One byte over: the first area is enough, so the result survives.
+    // One byte over, down to half: the result used first, then the area
+    // used next, and then enough is free. What was used later stays.
     const first = collect(st, policy(u.blob_bytes + u.scratch_bytes - 1), false, wall_ns()).unwrap()
+    assert_eq(first.evicted_results, 1)
     assert(first.removed_scratch_bytes >= 300000)
-    assert_eq(first.evicted_results, 0)
+    assert(st.lookup(key("old").as_str()).unwrap() is .Miss)
     assert(metadata(a.as_str()) is Err(_))
+    assert(st.lookup(key("new").as_str()).unwrap() is .Hit(_))
     assert(metadata("{b}/small".as_str()) is Ok(_))
-    assert(st.lookup(key("kept").as_str()).unwrap() is .Hit(_))
 
-    // An area in use is left alone, however far over the cap the store is.
-    assert_eq(collect_holding(st, "tool-b", 1), 0)
+    // An area in use is left alone, however far over the cap the store
+    // is, and named; the result goes.
+    const busy = report_holding(st, "tool-b", 1)
+    assert_eq(busy.removed_scratch_bytes, 0)
+    assert_eq(busy.evicted_results, 1)
     assert(metadata("{b}/small".as_str()) is Ok(_))
+    var named = false
+    for h in busy.holders {
+        if h.what.as_str().starts_with("scratch area tool-b, in use by") {
+            named = true
+        }
+    }
+    assert(named)
     // Once it is free, it goes.
     const last = collect(st, policy(1), false, wall_ns()).unwrap()
     assert(last.removed_scratch_bytes >= 50000)
     assert(metadata(b.as_str()) is Err(_))
     assert_eq(usage(st).unwrap().scratch_bytes, 0)
+    remove_dir_all(root.as_str()).unwrap()
 }
 
 @test

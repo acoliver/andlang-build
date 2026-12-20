@@ -311,6 +311,28 @@ fn scan_staging(s: Store, blob_inos: [u64]) -> Result[List[(String, u64, i64)], 
 /// them are not areas.
 pub fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
     var out = List[(String, u64)].new()
+    for a in scan_areas(s)? {
+        out.push((a.name.clone(), a.bytes))
+    }
+    Ok(out)
+}
+
+/// A scratch area as collection sees it.
+struct Area {
+    name: String
+    bytes: u64
+    /// When its tool last took it: the time of `NAME.holder`, which
+    /// `lock_area` rewrites each time, or of the directory without one.
+    used_ns: i64
+}
+
+fn area_by_use(a: Area, b: Area) -> Ordering {
+    if a.used_ns < b.used_ns { Ordering.Less } else if a.used_ns > b.used_ns { Ordering.Greater } else { compare_str(a.name.as_str(), b.name.as_str()) }
+}
+
+/// The scratch areas, least recently used first.
+fn scan_areas(s: Store) -> Result[List[Area], Error] {
+    var out = List[Area].new()
     const root = "{s.dir}/scratch"
     for name in listing(root.as_str())? {
         const path = "{root}/{name}"
@@ -319,10 +341,37 @@ pub fn scan_scratch(s: Store) -> Result[List[(String, u64)], Error] {
             None => continue,
         }
         if m.is_dir() {
-            out.push((name.clone(), allocated_under(path.as_str())?))
+            const used_ns = match present(metadata("{root}/{name}.holder".as_str()))? {
+                Some(h) => h.modified_ns,
+                None => m.modified_ns,
+            }
+            out.push(Area { name: name.clone(), bytes: allocated_under(path.as_str())?, used_ns })
         }
     }
+    out.sort_by(area_by_use)
     Ok(out)
+}
+
+/// Removes scratch area `a` whole, unless its tool holds it, which is
+/// then named as a holder.
+fn remove_area(s: Store, a: Area, mut report: Report, mut holders: List[Holder], dry_run: bool) -> Result[(), Error] {
+    var lock = File.append("{s.dir}/scratch/{a.name}.lock".as_str())?
+    if !lock.try_lock_exclusive()? {
+        holders.push(Holder { bytes: a.bytes, what: "scratch area {a.name}, in use by {area_holder(s, a.name.as_str())}" })
+        return Ok(())
+    }
+    report.removed_scratch_bytes += a.bytes
+    report.freed_bytes += a.bytes
+    if !dry_run {
+        match remove_dir_all("{s.dir}/scratch/{a.name}".as_str()) {
+            Ok(()) => {},
+            Err(e) => if !e.is_not_found() {
+                return Err(e)
+            },
+        }
+    }
+    lock.unlock()?
+    Ok(())
 }
 
 /// Who holds scratch area `name`: the process `lock_area` recorded, if it
@@ -560,7 +609,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
     var results = scan_results(s)?
     var blobs = scan_blobs(s)?
     const staging = scan_staging(s, blob_inodes(blobs[..])[..])?
-    const scratch = scan_scratch(s)?
+    const areas = scan_areas(s)?
+    var scratch = List[(String, u64)].new()
+    for a in areas {
+        scratch.push((a.name.clone(), a.bytes))
+    }
     const before = usage_of(results[..], blobs[..], staging[..], scratch[..])
     var report = Report {
         before, evicted_results: 0, removed_blobs: 0, freed_bytes: 0, still_linked_bytes: 0,
@@ -628,35 +681,33 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
         }
     }
 
-    // Scratch goes next, whole: its tool can make it again, where an
-    // evicted result costs a rebuild of something that was finished. An
-    // area in use is left alone.
-    for a in scratch {
-        if report.freed_bytes >= need {
-            break
+    // Blobs no result names, once older than the grace period, go before
+    // anything a build could reuse: nothing can use them. A Cargo graph
+    // whose result is never kept leaves one archive like this per change
+    // to its Rust code (534 MB for GPUI's, in debug).
+    var u: usize = 0
+    while u < blobs.len() {
+        if !blobs[u].removed && blobs[u].refs == 0 && now_ns - blobs[u].modified_ns >= policy.grace_ns {
+            remove_blob(mut report, blobs[u], dry_run)?
+            blobs[u].removed = true
         }
-        var lock = File.append("{s.dir}/scratch/{a.0}.lock".as_str())?
-        if !lock.try_lock_exclusive()? {
-            holders.push(Holder { bytes: a.1, what: "scratch area {a.0}, in use by {area_holder(s, a.0.as_str())}" })
-            continue
-        }
-        report.removed_scratch_bytes += a.1
-        report.freed_bytes += a.1
-        if !dry_run {
-            match remove_dir_all("{s.dir}/scratch/{a.0}".as_str()) {
-                Ok(()) => {},
-                Err(e) => if !e.is_not_found() {
-                    return Err(e)
-                },
-            }
-        }
-        lock.unlock()?
+        u += 1
     }
 
-    // Results are in order of last use, oldest first. Past the entry cap a
-    // result goes even if it frees no bytes, since the cap is on entries.
+    // Results and scratch areas are in order of last use, oldest first, and
+    // go in that order together. An area is not cheaper to lose than a
+    // result: where Cargo's result cannot be kept (a build script anywhere
+    // in its graph), its target directory is all the next build can reuse,
+    // and remaking GPUI's took 12 to 20 minutes. An area in use is left
+    // alone. Past the entry cap a result goes even if it frees no bytes,
+    // since the cap is on entries; areas are not entries.
+    var next_area: usize = 0
     var k: usize = 0
     while k < results.len() {
+        while next_area < areas.len() && areas[next_area].used_ns <= results[k].used_ns && report.freed_bytes < need {
+            remove_area(s, areas[next_area], mut report, mut holders, dry_run)?
+            next_area += 1
+        }
         const evict = results[k].damaged || (report.freed_bytes < need && frees_space(results[k], blobs[..])) || report.evicted_results < excess
         if evict {
             if results[k].damaged {
@@ -678,6 +729,11 @@ fn collect_locked(s: Store, policy: Policy, dry_run: bool, now_ns: i64) -> Resul
             }
         }
         k += 1
+    }
+    // Areas used more recently than every result.
+    while next_area < areas.len() && report.freed_bytes < need {
+        remove_area(s, areas[next_area], mut report, mut holders, dry_run)?
+        next_area += 1
     }
     // What the eviction could not reach: results whose every blob is
     // linked outside the store, by a running build's pins or by a view. A

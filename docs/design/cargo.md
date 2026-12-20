@@ -557,9 +557,9 @@ Under ordinary policy Cargo's target directory is a scratch area of the store,
   at a time, though the store had free slots. Before this, Cargo got `-j 1`
   under a parent's jobserver.
 - **Counted and collected:** `cache status` reports scratch bytes. They
-  count toward the store's limit, and collection removes scratch areas
-  before it evicts any result, since Cargo can make them again. An area in
-  use is left alone, so while Cargo runs its target directory (about 40 MB
+  count toward the store's limit, and collection removes a scratch area in
+  its turn among the results, by last use (`store.md`, Eviction). An area
+  in use is left alone, so while Cargo runs its target directory (about 40 MB
   for the test fixture) takes its share of the cap and results are evicted
   to make room. A cap not much larger than that leaves room for little
   else.
