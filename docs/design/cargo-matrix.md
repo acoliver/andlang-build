@@ -59,7 +59,7 @@ every command the records run must be cited by a row that names it.
 | `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6; conformance | Removes the worktree's views only. The shared store and other checkouts stay usable |
 | Shared cache across projects (sccache) | built in | done | worktrees; first-result | |
 | `CARGO_TARGET_DIR` | `--cache-dir`, `ANDLANG_CACHE_DIR`, the user setting | done | cli 2 | Selects the store. Views always go under `target/andl` |
-| `build.rs`, code generation | `andlang generate DIR`, `generate.toml` | partial | cli 12 | Declared tools, inputs and outputs only. `build` does not run generators yet (acoliver/andlang#112) (`generated.md`) |
+| `build.rs`, code generation | `andlang generate DIR`, `generate.toml`, `provider = "generate"` | partial | cli 12, 26; generated | Declared tools, inputs and outputs only. `build`, `check`, `test` and `andlang action` run the root package's generators. Not yet: native outputs, an Andlang program as the tool, another target (`generated.md`) |
 | `cargo build` of Rust dependencies | `provider = "cargo"` dependencies | done | cargo | Static libraries through `extern "C"`, host target only (`cargo.md`) |
 | Split debug info (`split-debuginfo`) | `--dsym` on macOS | done | cli 9 | |
 | A program a tool may edit in place | `--writable` | done | cli 9b | Cargo's `target/` holds copies; Andlang's views are links to the store unless asked |
@@ -82,10 +82,10 @@ every command the records run must be cited by a row that names it.
 |---|---|---|---|---|
 | Path dependencies, renamed dependencies | `ALIAS = { path = "..." }`: the key is the name it is imported by | done | cli 4 | Cargo renames with `package = "..."`; here any key may name any package |
 | Git dependencies | none | not yet | | Waits on the compiler reading them (#19 C) |
-| Registry dependencies, version ranges | none | by design for now | | Deferred until needed (#19 C) |
+| Registry dependencies, version ranges | none | by design for now | | Deferred until needed (#19 C); the eventual work and the solvers to evaluate are recorded in `registry.md` |
 | Features | none | by design | | §9.5 restricts native features. Cargo features belong to Cargo providers |
 | `[patch]`, `[replace]` | none | not yet | | With path dependencies only, a dependency is changed by editing its path. Needed once Git or registry dependencies exist (#19 C) |
-| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4; conformance | Packages are named by directory, so two packages with one name are told apart |
+| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4; conformance | Packages are named by directory, so two packages with one name are told apart. A cycle is reported as the path that closes it, each package by name and directory |
 | Why a package is in the graph | `andlang why NAME` | done | cli 4; conformance | Lists every path from each member to it. A workspace member outside the selection, and a name in no graph, are told apart. Cargo has no direct equivalent; `cargo tree -i` is the closest |
 | `cargo metadata` | `andlang metadata` | done | cli 4; conformance | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
@@ -100,7 +100,7 @@ every command the records run must be cited by a row that names it.
 |---|---|---|---|---|
 | Installing the toolchain (rustup) | `scripts/install.sh PREFIX` | done | cli (every run installs into a fresh prefix) | Built from the C seed with only a C compiler |
 | `cargo install --path`, `uninstall`, `install --list`, `--root`, `--force`, `--debug` | `andlang install`, `andlang uninstall` | done | cli 16; conformance | Root from `--root`, `ANDLANG_INSTALL_ROOT`, then `~/.andlang`. A file andlang did not write, or that changed since, is not replaced without `--force` and never removed by uninstall (`install.md`). Installing from Git or a registry waits on those dependencies |
-| External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang` and `PATH`; never the working directory; built-ins cannot be shadowed |
+| External subcommands `cargo-NAME` | `andlang-NAME` | done | cli 3 | Only from the installation's `lib/andlang`, never from `PATH` or the working directory; built-ins cannot be shadowed (`dispatcher.md`) |
 | `cargo --version` | `andlang --version` | done | cli 2, 17 | Names the compiler and build tool, and the tool protocol. A tool from another installation refuses to run, naming both protocols (`dispatcher.md`) |
 | `cargo fmt`, `--check`, `-p`, `--all` | `andlang fmt [--check]`, with files or for the selected packages | done | cli 1, 19 | The compiler's own formatter |
 | Complexity budgets (clippy's `cognitive_complexity`, `too_many_arguments`, `too_many_lines`) | `andlang metrics` | done | cli 19 | Five metrics per function from the compiler's own parse, budgets in `andlang-lint.toml` with explained suppressions, `--json` and `--against` (`lint.md`) |
@@ -114,8 +114,7 @@ The rows above that are not done, by what they wait on:
 
 - **On the compiler:** `[dev-dependencies]`, human-readable
   diagnostics, semantic lint rules, a benchmark attribute, more than one program per
-  package (`--bin`), `@repr(C)` enums for the Cargo export (E0200), and
-  running generators from `build` (acoliver/andlang#112).
+  package (`--bin`), and `@repr(C)` enums for the Cargo export (E0200).
 - **On both:** workspace inheritance, in v0.3 with D022, and custom
   profiles, after Gate 3. The compiler's manifest reader and
   andlang-build's would each have to accept them alike.

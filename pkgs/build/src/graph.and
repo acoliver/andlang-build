@@ -325,10 +325,12 @@ pub fn load(dir: str) -> Result[Graph, String] {
 }
 
 fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, String] {
-    for s in stack {
-        if s.as_str() == dir {
-            return Err("package cycle through {dir}")
+    var at: usize = 0
+    while at < stack.len() {
+        if stack[at].as_str() == dir {
+            return Err(cycle_text(g, stack[at..], dir))
         }
+        at += 1
     }
     var i: usize = 0
     while i < g.packages.len() {
@@ -357,6 +359,27 @@ fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, Strin
     }
     const _ = stack.pop()
     Ok(index)
+}
+
+/// A cycle as the dependency path that closes it: each package by name
+/// and directory, from `dir` back to `dir`.
+fn cycle_text(g: Graph, path: [String], dir: str) -> String {
+    var out = "package cycle: ".to_string()
+    for d in path {
+        out.push_str(named(g, d.as_str()).as_str())
+        out.push_str(" -> ")
+    }
+    out.push_str(named(g, dir).as_str())
+    out
+}
+
+fn named(g: Graph, dir: str) -> String {
+    for p in g.packages {
+        if p.dir.as_str() == dir {
+            return "`{p.name}` ({dir})"
+        }
+    }
+    dir.to_string()
 }
 
 /// The graph's contribution to an action key: everything the compiler

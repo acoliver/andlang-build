@@ -639,6 +639,20 @@ fn main() {
     fs.remove_file("{lib}/andlang-hello".as_str()).unwrap()
 
     println("4. Workspaces and package selection")
+    // A cycle of three packages, entered from outside it: the error is
+    // the path that closes it, each package by name and directory.
+    const cy = "{s}/cycle"
+    for pair in [("top", "a"), ("a", "b"), ("b", "c"), ("c", "a")] {
+        fs.create_dir_all("{cy}/{pair.0}/src".as_str()).unwrap()
+        write("{cy}/{pair.0}/andlang.toml".as_str(), "[package]\nname = \"{pair.0}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\n{pair.1} = {{ path = \"../{pair.1}\" }}\n".as_str())
+        write("{cy}/{pair.0}/src/lib.and".as_str(), "pub fn one() -> i32 {{ 1 }}\n")
+    }
+    const cycled = via(c, strs(["tree"][..])[..], "{cy}/top".as_str(), null)
+    const cycle_path = "package cycle: `a` ({cy}/a) -> `b` ({cy}/b) -> `c` ({cy}/c) -> `a` ({cy}/a)"
+    expect(mut failed, cycled.status == "exit status 2" && cycled.err.as_str().contains(cycle_path.as_str()), "a package cycle is reported as the path that closes it, by name and directory")
+    if !cycled.err.as_str().contains(cycle_path.as_str()) {
+        println("    got {cycled.status}: {cycled.err}")
+    }
     const ws = "{s}/ws"
     const members = "[{{\"name\":\"app\",\"dir\":\"{ws}/app\",\"kind\":\"bin\"}},{{\"name\":\"util\",\"dir\":\"{ws}/util\",\"kind\":\"lib\"}},{{\"name\":\"fmt\",\"dir\":\"{ws}/tools/fmt\",\"kind\":\"bin\"}},{{\"name\":\"legacy\",\"dir\":\"{ws}/legacy\",\"kind\":\"lib\"}}]"
     const meta = via(c, strs(["metadata"][..])[..], ws.as_str(), null)
