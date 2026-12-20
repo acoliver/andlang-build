@@ -932,7 +932,11 @@ fn start_job(mut st: Store, j: Job, tc: Toolchain, pins: str) -> Result[(Child, 
 }
 
 fn spawn_in(work: str, j: Job, tc: Toolchain, pins: str) -> Result[Child, Failure] {
-    // The tools record the directory's physical path, so map that one.
+    // The tools record the directory they run in, so they run in its
+    // canonical path and the flags map that one. On macOS the tools find
+    // the physical path themselves (/private/var for /var); on Windows
+    // they record the directory as given, which may hold an 8.3 short name
+    // (`RUNNER~1` from TEMP) or another spelling of the same place.
     const real = match canonical(work) {
         Ok(r) => r,
         Err(e) => return Err(store_error(e)),
@@ -948,7 +952,7 @@ fn spawn_in(work: str, j: Job, tc: Toolchain, pins: str) -> Result[Child, Failur
     var cmd = with_cc_environment(Command.new(match j.tool {
         Some(t) => t.as_str(),
         None => tc.cc[0].as_str(),
-    }), tc.cc_env[..]).current_dir(work)
+    }), tc.cc_env[..]).current_dir(real.as_str())
     if j.tool is None {
         var k: usize = 1
         while k < tc.cc.len() {
