@@ -468,8 +468,49 @@ Each cap is collected down to 80% of itself. The entry cap counts results,
 not bytes: many small results each cost an index entry and the files they
 name, which the byte cap does not see. Past it, the least recently used
 results are evicted even if their blobs are linked by a view and free no
-bytes. The defaults for both caps are proposals until measurements of real
-workloads choose them.
+bytes. Collection after a build runs at most every 5 minutes.
+
+### Why these defaults
+
+The defaults were proposed from the measurements below and accepted in
+acoliver/andlang#20 ([proposal](https://github.com/acoliver/andlang/issues/20#issuecomment-7850221275),
+[decision](https://github.com/acoliver/andlang/issues/20#issuecomment-7893012900)).
+One fresh store, on a macOS arm64 machine with 16 cores that was also
+running other work (load average 18 to 19 throughout), with the toolchain installed from
+andlang-build's main and the compiler pinned at `827bcbf6`. Each line is
+`cache status` after the step:
+
+| Step | Results | Blob bytes | Added by the step |
+|---|---:|---:|---|
+| compiler, debug, cold (42 s) | 189 | 56,389,632 | 189 results, 56.4 MB |
+| compiler, release, cold (39 s) | 378 | 91,594,752 | 189 results, 35.2 MB |
+| 5 body edits in `main.and`, debug | 393 | 118,280,192 | 3 results and 5.34 MB each |
+| 5 body edits in `check_body.and`, debug | 408 | 146,358,272 | 3 results and 5.62 MB each |
+| andlang-build, debug, cold (7 s) | 476 | 171,388,928 | 68 results, 25.0 MB |
+| Cargo fixture (glue and memchr), cold | 480 | 192,221,184 | 4 results, 20.8 MB, plus 41 MB of Cargo scratch |
+
+A body edit adds three results: emit-c, the one changed C unit and the
+link, and almost all of its bytes are the new program.
+
+| Setting | Why |
+|---|---|
+| Byte cap, 10 GiB | About 1,900 debug edits of the compiler at 5.4 MB each, or about 180 cold debug builds of it: at 100 edits a day, two to three weeks of history |
+| Entry cap, 50,000 | About 16,000 edits at 3 results each. For these workloads the byte cap binds first, at about 26,000 results of the measured average size (400 KB); the entry cap is for stores of many small results |
+| Free-space reserve, 1 GiB | About 10 times the largest single build measured, the compiler's cold debug build plus the Cargo fixture with its scratch |
+| Grace period, 1 hour | It protects only blobs stored but not yet published, which go in at the end of an action; the longest action measured took under a minute |
+| Collection after a build, every 5 minutes at most | A collection scans the whole store, which is cheap at these sizes |
+
+These are single runs on a working machine, not reference-protocol
+measurements. Not measured, and able to change them:
+
+- a large Rust graph's Cargo scratch. GPUI's target directory is the next
+  measurement, and the byte cap is to be looked at again when it exists,
+  as it could argue for a larger cap or a separate cap for scratch;
+- stores shared by many worktrees over weeks;
+- check-only stores, for the entry cap;
+- Linux and Windows.
+
+A cap relative to the volume's size was considered and is not needed now.
 
 ## Hard limits, restored limits and outside writers
 
@@ -556,6 +597,24 @@ A finishing build marks the results it used before it releases its pins
 (#28). Before that change, a result it had just used looked unpinned and
 old for a moment: under a cap, the first thing to evict.
 
+### Reservations
+
+#20 asks to "use reservations, protect active work and report owners when
+live work cannot fit". The free-space reserve, which collection restores
+before every build, is the reservation; when a write still fails, the
+build says the disk is full and collection names what holds the space, as
+above. Decided in acoliver/andlang#20
+([question](https://github.com/acoliver/andlang/issues/20#issuecomment-7640802147),
+[decision](https://github.com/acoliver/andlang/issues/20#issuecomment-7893012900)).
+
+The other way considered was to reserve, before each action, the size the
+same action's outputs had last time, from the trace, and to fail early
+with the holders named. It was not taken. An action whose shape changes,
+a first build or a program split into more C units, would reserve the
+wrong amount, and a write that failed anyway would still need the
+handling above. If a real workload starts failing builds midway, this is
+to be reopened with that workload's numbers.
+
 ## Verification (`cache verify`)
 
 A lookup checks that a result's blobs exist and have the recorded sizes. It
@@ -566,11 +625,10 @@ them then read as damaged, and the next build remakes them.
 
 ## Still to design
 
-- Numeric defaults for the policy, chosen from measurements of real
-  workloads. The current cap is 10 GiB with a 1 GiB free-space reserve and
-  a 1-hour grace period. The compiler's own build stores about 50 MB cold
-  and about 4.9 MB per body edit, so the cap holds roughly 2,000 edits of
-  it.
+- The byte cap again, once GPUI's Cargo scratch is measured ("Why these
+  defaults").
+- Reservations made before each action, if a real workload's builds start
+  failing midway ("Reservations").
 
 ## The variant matrix (`tests/variants`)
 
