@@ -12,7 +12,12 @@ vol="$work/vol"
 mkdir -p "$vol"
 case "$(uname -s)" in
 Darwin)
-    hdiutil create -quiet -size 32m -fs HFS+ -volname andl-diskfull -o "$work/vol.dmg"
+    # A catalog clump of 256 blocks (1 MiB): newfs_hfs sizes the catalog
+    # from it, so the catalog never grows during the test. A catalog that
+    # must grow on a nearly full volume cannot use the small, scattered
+    # pieces collection frees, and then every new file fails with ENOSPC
+    # while megabytes are free (docs/design/store.md, "A full disk").
+    hdiutil create -quiet -size 32m -fs HFS+ -fsargs "-c c=256" -volname andl-diskfull -o "$work/vol.dmg"
     # -owners on: the store refuses a volume that ignores ownership.
     hdiutil attach -quiet -nobrowse -owners on -mountpoint "$vol" "$work/vol.dmg"
     cleanup() { hdiutil detach -quiet "$vol" || hdiutil detach -quiet -force "$vol"; rm -rf "$work"; }

@@ -414,6 +414,23 @@ and leave no staging files. The first run found that a blob whose copy
 into the store failed left its partial staging file behind; `put_file`
 and `put_bytes` now remove it.
 
+**HFS+ can refuse new files with space free.** The section below failed
+twice in CI on macOS, each time with ENOSPC right after collecting. The
+second run recorded the free space: 200,704 bytes before, 905,216
+freed, 1,146,880 after collecting, and still 1,146,880 after the build
+failed creating its first work directory, so it had written nothing.
+A shell reproduction on the same kind of image explains it: fill a fresh 32 MiB
+HFS+ image to 16 KiB free over many small files, delete a third of them,
+and `mkdir`, `touch` and new files fail after about 1,000 new
+directories with 1,636 KiB still free. Deleting whole directories, which
+frees catalog records, lets them succeed again. The catalog B-tree had
+to grow and could not use the scattered pieces freed. The reserve counts
+bytes, so on HFS+ it cannot promise that a new file fits; the build then
+fails saying the disk is full. The test
+volume is made with a 1 MiB catalog clump, so its catalog never grows
+and the test measures data space; with that, the same reproduction made
+2,000 directories without a failure.
+
 ## Collection before a build
 
 If the store's filesystem has less free space than the reserve when a

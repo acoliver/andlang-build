@@ -201,10 +201,10 @@ fn main() {
     println("{step}. Fill the volume to 16 KiB free with old results in the store, reserve 1 MiB")
     fill(filler.as_str(), 16 * 1024)
     fs.write_file("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str()).unwrap()
-    // This section has failed now and then in CI with ENOSPC right after
-    // collecting; the free space and the store's size around the build
-    // tell a build needing more than the reserve from freed space that
-    // could not be used yet.
+    // The free space and the store's size around the build are printed,
+    // as this section once failed with ENOSPC right after collecting: the
+    // HFS+ catalog could not grow into the freed space, which
+    // scripts/diskfull.sh now sizes so that it never has to.
     const free_before = available_space(vol).unwrap()
     const store_before = du_bytes(store.as_str(), scratch.as_str())
     var vars = List[(String, String)].new()
