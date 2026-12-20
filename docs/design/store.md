@@ -547,7 +547,10 @@ them then read as damaged, and the next build remakes them.
 
 Acceptance test 1 of #20, run in CI on macOS and Ubuntu
 (`scripts/variants.sh`), and on Windows with MinGW-w64 gcc, the default
-C compiler there, where the SDK rows are left out. One store serves two git repositories that hold
+C compiler there, where the SDK rows are left out. A key names the C
+command unless it is `cc`, so the CPU variant is explained as
+`cc_command: added` where the default is `cc`, and as `was gcc, now gcc
+-march=native` on Windows. One store serves two git repositories that hold
 the same program, with a library dependency, at different depths.
 
 - **Two repositories:** the second build is all hits with the same keys,
