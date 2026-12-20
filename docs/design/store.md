@@ -230,11 +230,16 @@ The disk-full suite now mounts its image with `-owners on`.
   objects looked up after Cargo survived (`tests/cargo` section 14d).
 - **Scratch areas.** A tool that keeps working files between builds gets a
   directory under `scratch/`, used by one process at a time under its lock.
-  Its bytes count toward the cap with the blobs. Collection removes whole
-  scratch areas first, before it evicts any result, because the tool can
-  make them again and an evicted result is finished work lost. An area in
-  use is left alone. Cargo's target directory is the one user so far
-  ([cargo.md](cargo.md)).
+  Its bytes count toward the cap with the blobs. Collection removes a whole
+  area in its turn among the results, by last use: an area's last use is
+  when its tool last took it (`NAME.holder`, which `lock_area` rewrites).
+  An area in use is left alone. Cargo's target directory is the one user so
+  far ([cargo.md](cargo.md)). Areas used to go first, before any result,
+  on the reasoning that the tool can make them again. GPUI showed the cost
+  of that: its Cargo graph has build scripts, so its result is never kept
+  and the target directory is all a build can reuse. With the store 0.46 GB
+  over a 6 GB cap, collection removed that 4.9 GB directory and no
+  result, and the next build ran Cargo from cold ("Why these defaults").
 - **Policy.** A byte cap on allocated blob bytes, a target percentage to
   evict down to once over the cap (so a store at its limit is not collected
   on every build), a free-space reserve for the filesystem, and a grace
@@ -251,8 +256,11 @@ The disk-full suite now mounts its image with `-owners on`.
   20 checkouts queued behind one Cargo, each build's Andlang result was
   otherwise the oldest in the store and was evicted while every build was
   still using it (`tests/cargo` section 14d). Once the last link is gone,
-  such a result is evicted like any other. Blobs no result names (left by a producer that died
-  before publishing) go once older than the grace period. Staging left by a
+  such a result is evicted like any other. Blobs no result names go first,
+  before any result or scratch area, once older than the grace period:
+  nothing can use them. A producer that died before publishing leaves
+  them, and so does a Cargo graph whose result is never kept, one archive
+  per change to its Rust code. Staging left by a
   process that has ended goes first, before scratch and results, once older
   than the grace period.
 - **Safety.** Collection holds `gc.lock` exclusively. A build holds it
@@ -512,6 +520,36 @@ measurements. Not measured, and able to change them:
 
 A cap relative to the volume's size was considered and is not needed now.
 
+**GPUI.** An Andlang program whose Cargo package depends on GPUI
+`c67328ab` with `test-support`, locked by personal-agent `183601b` (676
+packages), built through `andlang build` in a fresh store on the same
+machine (load average 27 to 46), with Rust 1.99.1:
+
+| Step | Cargo | Stored | Cargo's target directory after |
+|---|---:|---|---:|
+| debug, cold | 757 s | archive 534 MB, program 124 MB | 3.54 GB |
+| a private edit to the Rust function | 4 s | a new archive, 534 MB, and program, 124 MB | 3.53 GB |
+| release, cold | 1,233 s | archive 71 MB, program 28 MB | 4.91 GB |
+| an edit to the Andlang side, debug | 4 s | program, 124 MB | 4.91 GB |
+
+The graph has 54 build scripts and 37 proc macros, so the Cargo result is
+never kept (`cargo.md`, "Ordinary fallback"): Cargo runs on every build
+and its target directory is the only thing reused. Each Andlang edit
+stores the whole debug program again, 124 MB, and an edit to the Rust side
+also a new archive, which no result names and which collection takes
+before anything else once older than the grace period. So a 10 GiB store holding this program's debug and
+release target directories has room for about 45 debug programs, a
+fortieth of the compiler's history. That is enough to work in, provided
+collection takes old programs before the target directory, which is why
+areas are now collected by last use. Whether 10 GiB stays the default is
+on #20.
+
+On this store, at 5.03 GB (1.55 GB of blobs, 3.48 GB of Cargo's target
+directory), a collection to a 5 GB cap removed the target directory and
+1.15 GB of unnamed archives before these changes. The next debug build
+then spent 805 s rebuilding it. With them, the same collection removes the
+unnamed archives alone, which are enough, and evicts nothing.
+
 ## Hard limits, restored limits and outside writers
 
 acoliver/andlang#20 asks to distinguish enforceable hard limits from
@@ -625,8 +663,8 @@ them then read as damaged, and the next build remakes them.
 
 ## Still to design
 
-- The byte cap again, once GPUI's Cargo scratch is measured ("Why these
-  defaults").
+- Whether 10 GiB stays the byte cap, given the GPUI measurement ("Why
+  these defaults").
 - Reservations made before each action, if a real workload's builds start
   failing midway ("Reservations").
 
