@@ -11,13 +11,16 @@
 //   incremental TOOL
 //
 // TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
-// ANDLANG_RUNTIME_DIR set (scripts/incremental.sh does this).
+// ANDLANG_RUNTIME_DIR set (scripts/incremental.sh does this; on Windows,
+// the workflow). The wrappers that log the compiler's and the C
+// compiler's processes are C programs it builds with `CC`'s compiler, so
+// it needs no shell.
 
 import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{metadata, read_dir, remove_dir_all, set_permissions, set_modified}
+import sys.fs.{metadata, read_dir, remove_dir_all, set_modified}
 import sys.proc.{Command}
 import json.{Value, parse}
 
@@ -168,11 +171,161 @@ fn processes(text: str) -> (usize, usize, usize) {
     (emits, compiles, links)
 }
 
+/// The executable suffix of programs on this system.
+@cfg(target_os = "windows")
+const EXE: str = ".exe"
+@cfg(not(target_os = "windows"))
+const EXE: str = ""
+
+/// `p` as a C string literal's contents: `/` for `\`, which Windows
+/// takes too, and `"` escaped.
+fn c_text(p: str) -> String {
+    var out = String.new()
+    var first = true
+    for part in p.split("\\") {
+        if !first {
+            out.push_str("/")
+        }
+        var inner = true
+        for q in part.split("\"") {
+            if !inner {
+                out.push_str("\\\"")
+            }
+            out.push_str(q)
+            inner = false
+        }
+        first = false
+    }
+    out
+}
+
+/// A wrapper, in C so that it runs wherever the suite does, built with
+/// `cc`: it appends `NAME ARGS` to the log in one write, then runs the
+/// first of `real` with the rest of `real` and its own arguments. With
+/// `race`, the first `emit-c` while the marker exists copies `race_from`
+/// over `race_to` first. Returns the wrapper's path.
+fn make_wrapper(work: str, cc: str, name: str, real: [String], log: str, race: bool, marker: str, race_from: str, race_to: str) -> String {
+    var source = String.new()
+    for line in [
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "#ifdef _WIN32",
+        "#include <process.h>",
+        "#include <windows.h>",
+        "#else",
+        "#include <fcntl.h>",
+        "#include <unistd.h>",
+        "#endif",
+        "static const char *real = REAL;",
+        "static const char *extra[] = {{EXTRA 0}};",
+        "static void append(const char *path, const char *text) {{",
+        "#ifdef _WIN32",
+        "    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);",
+        "    DWORD n;",
+        "    WriteFile(h, text, (DWORD)strlen(text), &n, NULL);",
+        "    CloseHandle(h);",
+        "#else",
+        "    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0644);",
+        "    if (write(fd, text, strlen(text)) < 0) perror(path);",
+        "    close(fd);",
+        "#endif",
+        "}}",
+        "#ifdef _WIN32",
+        "static char *quoted(const char *a) {{",
+        "    if (*a && !strpbrk(a, \" \\t\\\"\")) return (char *)a;",
+        "    char *q = malloc(2 * strlen(a) + 3), *o = q;",
+        "    *o++ = '\"';",
+        "    for (const char *s = a;; s++) {{",
+        "        size_t slashes = 0;",
+        "        while (*s == '\\\\') {{ slashes++; s++; }}",
+        "        if (!*s) {{ while (slashes--) {{ *o++ = '\\\\'; *o++ = '\\\\'; }} break; }}",
+        "        if (*s == '\"') {{ while (slashes--) {{ *o++ = '\\\\'; *o++ = '\\\\'; }} *o++ = '\\\\'; *o++ = '\"'; }}",
+        "        else {{ while (slashes--) *o++ = '\\\\'; *o++ = *s; }}",
+        "    }}",
+        "    *o++ = '\"';",
+        "    *o = 0;",
+        "    return q;",
+        "}}",
+        "#endif",
+        "int main(int argc, char **argv) {{",
+        "    size_t size = strlen(NAME) + 2;",
+        "    for (int i = 1; i < argc; i++) size += strlen(argv[i]) + 1;",
+        "    char *line = malloc(size);",
+        "    strcpy(line, NAME);",
+        "    for (int i = 1; i < argc; i++) {{ strcat(line, \" \"); strcat(line, argv[i]); }}",
+        "    strcat(line, \"\\n\");",
+        "    append(LOG, line);",
+        "    FILE *m;",
+        "    if (RACE && argc > 1 && strcmp(argv[1], \"emit-c\") == 0 && (m = fopen(MARKER, \"rb\"))) {{",
+        "        fclose(m);",
+        "        remove(MARKER);",
+        "        FILE *in = fopen(RACE_FROM, \"rb\"), *out = fopen(RACE_TO, \"wb\");",
+        "        char buf[4096];",
+        "        size_t n;",
+        "        while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);",
+        "        fclose(in);",
+        "        fclose(out);",
+        "    }}",
+        "    int extras = 0;",
+        "    while (extra[extras]) extras++;",
+        "    char **args = malloc((argc + extras + 1) * sizeof *args);",
+        "    int k = 0;",
+        "    args[k++] = (char *)real;",
+        "    for (int i = 0; i < extras; i++) args[k++] = (char *)extra[i];",
+        "    for (int i = 1; i < argc; i++) args[k++] = argv[i];",
+        "    args[k] = 0;",
+        "#ifdef _WIN32",
+        "    for (int i = 0; i < k; i++) args[i] = quoted(args[i]);",
+        "    intptr_t rc = _spawnvp(_P_WAIT, real, (const char *const *)args);",
+        "    return rc < 0 ? 127 : (int)rc;",
+        "#else",
+        "    execvp(real, args);",
+        "    perror(real);",
+        "    return 127;",
+        "#endif",
+        "}}",
+    ] {
+        source.push_str(line)
+        source.push_str("\n")
+    }
+    var extra = String.new()
+    var i: usize = 1
+    while i < real.len() {
+        extra.push_str("\"{c_text(real[i].as_str())}\", ")
+        i += 1
+    }
+    const flag = if race { "1" } else { "0" }
+    const header = "#define NAME \"{name}\"\n#define REAL \"{c_text(real[0].as_str())}\"\n#define EXTRA {extra}\n#define LOG \"{c_text(log)}\"\n#define RACE {flag}\n#define MARKER \"{c_text(marker)}\"\n#define RACE_FROM \"{c_text(race_from)}\"\n#define RACE_TO \"{c_text(race_to)}\"\n"
+    const src = "{work}/bin/{name}.c"
+    write(src.as_str(), "{header}{source}".as_str())
+    const exe = "{work}/bin/{name}{EXE}"
+    const err = "{work}/bin/{name}.err"
+    const made = Command.new(cc).arg("-O1").arg("-o").arg(exe.as_str()).arg(src.as_str()).stdin_from("/dev/null").stdout_to(err.as_str()).stderr_to(err.as_str()).status().unwrap()
+    if !made.success() {
+        const said = read(err.as_str())
+        eprintln("cannot build the {name} wrapper with {cc}: {said}")
+        process.exit(2)
+    }
+    exe
+}
+
+/// The words of a command written as `CC` is: split at spaces.
+fn words_of(text: str) -> List[String] {
+    var out = List[String].new()
+    for w in text.split(" ") {
+        if !w.is_empty() {
+            out.push(w.to_string())
+        }
+    }
+    out
+}
+
 fn build(c: Ctx, app: str, store: str) -> Built {
     const err = "{c.work}/build.stderr"
     write(c.log.as_str(), "")
     const exit = Command.new(c.tool.as_str()).arg("build").arg(app).env("ANDLANG_CACHE_DIR", store).env("ANDLANG_SPLIT_FUNCTIONS", "0")
-        .env("ANDLANG_COMPILER", "{c.work}/bin/compiler".as_str()).env("CC", "{c.work}/bin/cc".as_str())
+        .env("ANDLANG_COMPILER", "{c.work}/bin/compiler{EXE}".as_str()).env("CC", "{c.work}/bin/cc{EXE}".as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
     const stderr = read(err.as_str())
     const (emits, compiles, links) = processes(read(c.log.as_str()).as_str())
@@ -181,7 +334,7 @@ fn build(c: Ctx, app: str, store: str) -> Built {
         return b
     }
     const out = "{c.work}/run.stdout"
-    const _ = Command.new("{app}/target/andl/debug/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    const _ = Command.new("{app}/target/andl/debug/app{EXE}".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
     b.output = read(out.as_str())
     const trace = parse(read("{app}/target/andl/debug/build.json".as_str()).as_str()).unwrap()
     const steps = trace.get("steps").unwrap()
@@ -268,7 +421,7 @@ fn main() {
     const args = env.args()
     const base = match env.get("TMPDIR") {
         Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
-        None => "/tmp".to_string(),
+        None => env.get("TEMP").unwrap_or("/tmp".to_string()),
     }
     const work = "{base}/andlang-incremental-{process.id()}"
     if metadata(work.as_str()) is Ok(_) {
@@ -289,10 +442,11 @@ fn main() {
     const race_from = "{work}/race-source"
     const lib_path = "{work}/app/lib/src/lib.and"
     fs.create_dir_all("{work}/bin".as_str()).unwrap()
-    write("{work}/bin/compiler".as_str(), "#!/bin/sh\necho \"compiler $*\" >> {log}\nif [ \"$1\" = emit-c ] && [ -f {marker} ]; then\n  rm {marker}\n  cp {race_from} {lib_path}\nfi\nexec {real_compiler} \"$@\"\n".as_str())
-    write("{work}/bin/cc".as_str(), "#!/bin/sh\necho \"cc $*\" >> {log}\nexec {real_cc} \"$@\"\n".as_str())
-    set_permissions("{work}/bin/compiler".as_str(), 0o755).unwrap()
-    set_permissions("{work}/bin/cc".as_str(), 0o755).unwrap()
+    const cc_words = words_of(real_cc.as_str())
+    var compiler_words = List[String].new()
+    compiler_words.push(real_compiler.clone())
+    const _ = make_wrapper(work.as_str(), cc_words[0].as_str(), "compiler", compiler_words[..], log.as_str(), true, marker.as_str(), race_from.as_str(), lib_path.as_str())
+    const _ = make_wrapper(work.as_str(), cc_words[0].as_str(), "cc", cc_words[..], log.as_str(), false, marker.as_str(), race_from.as_str(), lib_path.as_str())
     const c = Ctx { tool: args[1].clone(), work: work.clone(), log }
     var failed: u64 = 0
     var k: usize = 0
