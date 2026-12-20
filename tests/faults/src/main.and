@@ -251,7 +251,13 @@ fn command(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Command {
 
 fn build(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Built {
     const err = "{c.work}/build.stderr"
-    const exit = command(c, app, store, vars).stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    const exit = match command(c, app, store, vars).stdout_to("/dev/null").stderr_to(err.as_str()).status() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln("cannot run {c.tool} build {app}: {e}")
+            process.exit(2)
+        },
+    }
     var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), output: String.new(), outcomes: List.new(), blobs: List.new() }
     if b.status != 0 {
         return b
