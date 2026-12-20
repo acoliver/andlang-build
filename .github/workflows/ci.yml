@@ -61,6 +61,8 @@ jobs:
       - run: env PATH=/usr/bin:/bin scripts/machine.sh
       - run: cargo -vV && rustc -vV
       - run: scripts/cargo.sh
+      # andlang and Cargo on equivalent fixtures (acoliver/andlang#19).
+      - run: env ANDLANG_COMPARE_REQUIRED=1 scripts/compare.sh
 
   # andlang lint (acoliver/andlang#23): the parser is generated with Node.js
   # and ast-grep runs it, so this job installs both, then runs the CLI

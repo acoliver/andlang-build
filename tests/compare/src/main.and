@@ -1,0 +1,687 @@
+// Cargo as a comparator, for acoliver/andlang#19: "For overlapping
+// behavior compare equivalent Cargo fixtures by selected graph, observed
+// output and failure class. Cargo is a test comparator only." Each fixture
+// is written once as both: every package directory holds an andlang.toml
+// beside a Cargo.toml and Andlang sources beside Rust ones, so the two
+// cannot drift apart. The same question then goes to both tools: which
+// packages a command selects, the dependency graph, what depends on a
+// package, which tests a filter runs, a program's exit status, and how a
+// broken workspace fails. A difference fails the suite unless it is
+// recorded here with its reason, and a recorded difference that has gone
+// away fails it too, so the record stays true. Without Cargo the suite
+// says so and exits 0, as tests/conformance checks andlang on its own;
+// with ANDLANG_COMPARE_REQUIRED=1 a missing Cargo fails. Exits 1 if a
+// comparison fails.
+//
+//   compare PREFIX WORK
+//
+// PREFIX is an installed toolchain (scripts/install.sh); WORK an empty
+// directory.
+
+import std.env
+import std.fs
+import std.process
+import std.path
+import sys.proc.{Command}
+import sys.dirs.{canonical}
+import json.{Value, parse}
+
+struct Ctx {
+    andlang: String
+    work: String
+    path: String
+}
+
+/// What a command did.
+struct Ran {
+    status: i32
+    out: String
+    err: String
+}
+
+fn expect(mut failed: u64, ok: bool, what: str) {
+    if ok {
+        println("  ok    {what}")
+    } else {
+        println("  FAIL  {what}")
+        failed += 1
+    }
+}
+
+fn write(file: str, text: str) {
+    if path.parent(file) is Some(dir) {
+        fs.create_dir_all(dir).unwrap()
+    }
+    fs.write_file(file, text).unwrap()
+}
+
+fn read(file: str) -> String {
+    fs.read_to_string(file).unwrap_or(String.new())
+}
+
+/// The words of `line`, split at spaces.
+fn words(line: str) -> List[String] {
+    var out = List[String].new()
+    for w in line.split(" ") {
+        if !w.is_empty() {
+            out.push(w.to_string())
+        }
+    }
+    out
+}
+
+/// `tool ARGS` in `dir`, offline, with the suite's store and Cargo target.
+fn run(c: Ctx, tool: str, args: str, dir: str) -> Ran {
+    const out = "{c.work}/run.stdout"
+    const err = "{c.work}/run.stderr"
+    var cmd = Command.new(tool).current_dir(dir).env("PATH", c.path.as_str())
+        .env("ANDLANG_CACHE_DIR", "{c.work}/store".as_str()).env("CARGO_TARGET_DIR", "{c.work}/cargo-target".as_str())
+        .env("CARGO_NET_OFFLINE", "true").env("CARGO_TERM_COLOR", "never").env("RUST_BACKTRACE", "0")
+    for a in words(args) {
+        cmd = cmd.arg(a.as_str())
+    }
+    const status = match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
+        Ok(e) => e.code.unwrap_or(-1),
+        Err(_) => -1,
+    }
+    Ran { status, out: read(out.as_str()), err: read(err.as_str()) }
+}
+
+fn has(list: [String], s: str) -> bool {
+    for x in list {
+        if x.as_str() == s {
+            return true
+        }
+    }
+    false
+}
+
+fn joined(take list: List[String]) -> String {
+    var sorted = take list
+    sorted.sort()
+    sorted.join(", ")
+}
+
+/// `p`, canonical, relative to `root` (itself canonical); `.` for the root.
+fn rel(root: str, p: str) -> String {
+    const real = canonical(p).unwrap_or(p.to_string())
+    if real.as_str() == root {
+        return ".".to_string()
+    }
+    const prefix = "{root}/"
+    if real.as_str().starts_with(prefix.as_str()) {
+        return real.as_str()[prefix.len()..].to_string()
+    }
+    real
+}
+
+/// The text inside the first parentheses of `line`, or empty.
+fn parenthesized(line: str) -> String {
+    match line.find("(") {
+        Some(open) => {
+            const rest = line[open + 1..]
+            match rest.find(")") {
+                Some(close) => rest[..close].to_string(),
+                None => String.new(),
+            }
+        },
+        None => String.new(),
+    }
+}
+
+/// One comparison: equal, unless `differs` gives the reason they differ
+/// by design, in which case they must still differ.
+fn compare(mut failed: u64, mut by_design: List[String], what: str, ours: str, theirs: str, differs: str) {
+    if differs.is_empty() {
+        expect(mut failed, ours == theirs, "{what}: {ours}")
+        if ours != theirs {
+            println("        andlang: {ours}\n        cargo:   {theirs}")
+        }
+    } else {
+        expect(mut failed, ours != theirs, "{what} differs by design")
+        println("        andlang: {ours}\n        cargo:   {theirs}")
+        if ours == theirs {
+            println("        the recorded difference is gone; remove it: {differs}")
+        }
+        by_design.push("{what}: {differs}")
+    }
+}
+
+// ---- Fixtures ----
+
+/// A package of a fixture: its directory, relative to the fixture's root,
+/// its name, whether it is a program, and its dependencies as (alias,
+/// directory relative to the root).
+struct Pkg {
+    dir: String
+    name: String
+    bin: bool
+    deps: List[(String, String)]
+}
+
+fn package_of(dir: str, name: str, bin: bool, deps: [(str, str)]) -> Pkg {
+    var d = List[(String, String)].new()
+    for x in deps {
+        d.push((x.0.to_string(), x.1.to_string()))
+    }
+    Pkg { dir: dir.to_string(), name: name.to_string(), bin, deps: d }
+}
+
+/// `to` relative to `from`, both relative to the same root.
+fn relative(from: str, to: str) -> String {
+    var up = String.new()
+    if from != "." {
+        for part in from.split("/") {
+            if !part.is_empty() {
+                up.push_str("../")
+            }
+        }
+    }
+    "{up}{to}"
+}
+
+fn name_at(pkgs: [Pkg], dir: str) -> String {
+    for p in pkgs {
+        if p.dir.as_str() == dir {
+            return p.name.clone()
+        }
+    }
+    panic("no package at {dir}")
+}
+
+/// Writes `pkgs`, each as an Andlang and a Cargo package, under `root`,
+/// with `workspace` (the body of a `[workspace]` table, or empty) in the
+/// manifests of the directory `ws_at`, relative to the root.
+fn write_fixture(root: str, ws_at: str, workspace: str, pkgs: [Pkg]) {
+    var ws_is_package = false
+    for p in pkgs {
+        if p.dir.as_str() == ws_at {
+            ws_is_package = true
+        }
+    }
+    const ws_dir = if ws_at == "." { root.to_string() } else { "{root}/{ws_at}" }
+    if !workspace.is_empty() && !ws_is_package {
+        write("{ws_dir}/andlang.toml".as_str(), "[workspace]\n{workspace}".as_str())
+        write("{ws_dir}/Cargo.toml".as_str(), "[workspace]\nresolver = \"2\"\n{workspace}".as_str())
+    }
+    for p in pkgs {
+        const dir = if p.dir.as_str() == "." { root.to_string() } else { "{root}/{p.dir}" }
+        var and_deps = String.new()
+        var cargo_deps = String.new()
+        for d in p.deps {
+            const to = relative(p.dir.as_str(), d.1.as_str())
+            const target = name_at(pkgs, d.1.as_str())
+            and_deps.push_str("{d.0} = {{ path = \"{to}\" }}\n")
+            cargo_deps.push_str("{d.0} = {{ path = \"{to}\", package = \"{target}\" }}\n")
+        }
+        const at_root = p.dir.as_str() == ws_at && !workspace.is_empty()
+        const ws_and = if at_root { "\n[workspace]\n{workspace}" } else { String.new() }
+        const ws_cargo = if at_root { "\n[workspace]\nresolver = \"2\"\n{workspace}" } else { String.new() }
+        write("{dir}/andlang.toml".as_str(), "[package]\nname = \"{p.name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\n{and_deps}{ws_and}".as_str())
+        write("{dir}/Cargo.toml".as_str(), "[package]\nname = \"{p.name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{cargo_deps}{ws_cargo}".as_str())
+        if p.bin {
+            write("{dir}/src/main.and".as_str(), "fn main() {{\n}}\n")
+            write("{dir}/src/main.rs".as_str(), "fn main() {{}}\n")
+        } else {
+            write("{dir}/src/lib.and".as_str(), "pub fn one() -> i32 {{\n    1\n}}\n")
+            write("{dir}/src/lib.rs".as_str(), "pub fn one() -> i32 {{ 1 }}\n")
+        }
+    }
+}
+
+/// The shape of tests/cli's `ws` fixture, in `ws`: a program and the
+/// library it uses, tools by glob with one excluded, a library its user
+/// imports under another name, and an excluded package that shares a
+/// member's name. The libraries the members share are outside the
+/// workspace's directory, in `libs`, where Cargo does not make them
+/// members; and they have different names, as Cargo allows one package of
+/// a name and version in a graph. Both rules differ here and are compared
+/// on their own below.
+fn ws_packages() -> List[Pkg] {
+    var out = List[Pkg].new()
+    out.push(package_of("ws/app", "app", true, [("util", "ws/util")][..]))
+    out.push(package_of("ws/util", "util", false, [("base", "libs/shared/base")][..]))
+    out.push(package_of("ws/tools/fmt", "fmt", true, [("u", "ws/util"), ("base", "libs/shared/base")][..]))
+    out.push(package_of("ws/tools/old", "old", true, [][..]))
+    out.push(package_of("ws/legacy", "legacy", false, [("base", "libs/vendor/base")][..]))
+    out.push(package_of("libs/shared/base", "base", false, [][..]))
+    out.push(package_of("libs/vendor/base", "vbase", false, [][..]))
+    out.push(package_of("ws/dup", "app", true, [][..]))
+    out
+}
+
+/// A member that depends on a package in the workspace's directory that
+/// is not listed, `inner`.
+fn inside_packages() -> List[Pkg] {
+    var out = List[Pkg].new()
+    out.push(package_of("a", "a", false, [("inner", "inner")][..]))
+    out.push(package_of("inner", "inner", false, [][..]))
+    out
+}
+
+/// A member that depends on two packages named `base`, in two
+/// directories outside the workspace.
+fn twins_packages() -> List[Pkg] {
+    var out = List[Pkg].new()
+    out.push(package_of("ws/a", "a", false, [("base", "libs/x/base"), ("other", "libs/y/base")][..]))
+    out.push(package_of("libs/x/base", "base", false, [][..]))
+    out.push(package_of("libs/y/base", "base", false, [][..]))
+    out
+}
+
+const WS: str = "members = [\"app\", \"util\", \"tools/*\", \"legacy\"]\nexclude = [\"tools/old\", \"dup\"]\ndefault-members = [\"app\"]\n"
+
+/// A root package with a member below it and no `default-members`.
+fn rootpkg_packages() -> List[Pkg] {
+    var out = List[Pkg].new()
+    out.push(package_of(".", "top", true, [("sub", "sub")][..]))
+    out.push(package_of("sub", "sub", false, [][..]))
+    out
+}
+
+// ---- What each tool says ----
+
+/// The packages `andlang metadata ARGS` selects in `dir`, or its error.
+fn andlang_selected(c: Ctx, dir: str, args: str) -> String {
+    const r = run(c, c.andlang.as_str(), "metadata {args}".as_str(), dir)
+    if r.status != 0 {
+        return "fails".to_string()
+    }
+    const v = parse(r.out.as_str()).unwrap()
+    var names = List[String].new()
+    if v.get("selected") is Some(sel) && sel.as_array() is Some(items) {
+        for n in items {
+            if n.as_str() is Some(s) {
+                names.push(s.to_string())
+            }
+        }
+    }
+    joined(take names)
+}
+
+/// The packages `cargo tree ARGS` takes as roots in `dir`, or its error.
+fn cargo_selected(c: Ctx, dir: str, args: str) -> String {
+    const r = run(c, "cargo", "tree --offline -e normal --depth 0 --prefix none {args}".as_str(), dir)
+    if r.status != 0 {
+        return "fails".to_string()
+    }
+    var names = List[String].new()
+    for line in r.out.lines() {
+        for w in line.split(" ") {
+            if !w.is_empty() {
+                names.push(w.to_string())
+            }
+            break
+        }
+    }
+    joined(take names)
+}
+
+/// Every dependency edge of the workspace at `root`, as `FROM -> TO as
+/// ALIAS` by directory, from `andlang metadata --workspace`.
+fn andlang_edges(c: Ctx, root: str, dir: str) -> String {
+    const r = run(c, c.andlang.as_str(), "metadata --workspace", dir)
+    if r.status != 0 {
+        return "fails ({r.status}): {r.err}"
+    }
+    const v = parse(r.out.as_str()).unwrap()
+    var edges = List[String].new()
+    if v.get("packages") is Some(ps) && ps.as_array() is Some(packages) {
+        for p in packages {
+            const from = rel(root, text(p, "dir").as_str())
+            if p.get("dependencies") is Some(ds) && ds.as_array() is Some(deps) {
+                for d in deps {
+                    const to = rel(root, text(d, "dir").as_str())
+                    const alias = text(d, "alias")
+                    edges.push("{from} -> {to} as {alias}")
+                }
+            }
+        }
+    }
+    joined(take edges)
+}
+
+/// The same from `cargo metadata`: its resolve graph, packages by the
+/// directory of their manifests, and each edge's name in the dependent.
+fn cargo_edges(c: Ctx, root: str, dir: str) -> String {
+    const r = run(c, "cargo", "metadata --format-version 1 --offline", dir)
+    if r.status != 0 {
+        return "fails ({r.status}): {r.err}"
+    }
+    const v = parse(r.out.as_str()).unwrap()
+    var ids = List[(String, String)].new()
+    if v.get("packages") is Some(ps) && ps.as_array() is Some(packages) {
+        for p in packages {
+            const id = text(p, "id")
+            const manifest = text(p, "manifest_path")
+            const dir = path.parent(manifest).unwrap()
+            ids.push((id.to_string(), rel(root, dir)))
+        }
+    }
+    var edges = List[String].new()
+    if v.get("resolve") is Some(res) && res.get("nodes") is Some(ns) && ns.as_array() is Some(nodes) {
+        for n in nodes {
+            const from = dir_of(ids[..], text(n, "id").as_str())
+            if n.get("deps") is Some(ds) && ds.as_array() is Some(deps) {
+                for d in deps {
+                    const to = dir_of(ids[..], text(d, "pkg").as_str())
+                    const alias = text(d, "name")
+                    edges.push("{from} -> {to} as {alias}")
+                }
+            }
+        }
+    }
+    joined(take edges)
+}
+
+/// The string at `key` in `v`; the tools' JSON always has it.
+fn text(v: Value, key: str) -> String {
+    if v.get(key) is Some(x) && x.as_str() is Some(t) {
+        return t.to_string()
+    }
+    panic("no string `{key}` in {v.to_json()}")
+}
+
+fn dir_of(ids: [(String, String)], id: str) -> String {
+    for x in ids {
+        if x.0.as_str() == id {
+            return x.1.clone()
+        }
+    }
+    id.to_string()
+}
+
+/// The directories `andlang tree -i NAME --workspace` shows.
+fn andlang_inverse(c: Ctx, root: str, dir: str, name: str) -> String {
+    const r = run(c, c.andlang.as_str(), "tree -i {name} --workspace".as_str(), dir)
+    if r.status != 0 {
+        return "fails".to_string()
+    }
+    var dirs = List[String].new()
+    for line in r.out.lines() {
+        const shown = parenthesized(line)
+        // andlang shows a directory inside the workspace relative to it,
+        // and one outside by its absolute path.
+        const d = if shown.is_empty() { shown } else if shown.as_str().starts_with("/") { rel(root, shown.as_str()) } else { rel(root, "{dir}/{shown}".as_str()) }
+        if !d.is_empty() && !has(dirs[..], d.as_str()) {
+            dirs.push(take d)
+        }
+    }
+    joined(take dirs)
+}
+
+/// The directories `cargo tree -i NAME --workspace` shows.
+fn cargo_inverse(c: Ctx, root: str, dir: str, name: str) -> String {
+    const r = run(c, "cargo", "tree --offline -e normal --prefix none -i {name} --workspace".as_str(), dir)
+    if r.status != 0 {
+        return "fails".to_string()
+    }
+    var dirs = List[String].new()
+    for line in r.out.lines() {
+        const p = parenthesized(line)
+        if !p.is_empty() {
+            const d = rel(root, p.as_str())
+            if !has(dirs[..], d.as_str()) {
+                dirs.push(take d)
+            }
+        }
+    }
+    joined(take dirs)
+}
+
+/// The tests a run reported, each `NAME RESULT`, and its counts.
+fn test_report(r: Ran) -> String {
+    var tests = List[String].new()
+    var counts = String.new()
+    const text = "{r.out}{r.err}"
+    for line in text.as_str().lines() {
+        if line.starts_with("test ") && line.contains(" ... ") {
+            const at = line.find(" ... ").unwrap()
+            tests.push("{line[5..at]} {line[at + 5..]}")
+        } else if line.starts_with("test result:") {
+            const passed = count_before(line, " passed")
+            const failed = count_before(line, " failed")
+            const filtered = count_before(line, " filtered out")
+            counts = "{passed} passed, {failed} failed, {filtered} filtered out"
+        }
+    }
+    const status = if r.status == 0 { "succeeds" } else { "fails" }
+    "{status}; {joined(take tests)}; {counts}"
+}
+
+/// The number written just before `word` in `line`, or `?`.
+fn count_before(line: str, word: str) -> String {
+    match line.find(word) {
+        Some(at) => {
+            var start = at
+            while start > 0 && line[start - 1..start] != " " {
+                start -= 1
+            }
+            line[start..at].to_string()
+        },
+        None => "?".to_string(),
+    }
+}
+
+/// Whether a failing command failed with the class `pattern` names.
+fn failure(r: Ran, pattern: str) -> String {
+    if r.status == 0 {
+        return "succeeds".to_string()
+    }
+    if r.err.as_str().contains(pattern) {
+        "fails: the class matches".to_string()
+    } else {
+        "fails otherwise: {r.err.as_str().trim()}"
+    }
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() != 3 {
+        eprintln("usage: compare PREFIX WORK")
+        process.exit(2)
+    }
+    const prefix = args[1].clone()
+    const work = canonical(args[2].as_str()).unwrap()
+    const outer = env.get("PATH").unwrap_or("/usr/bin:/bin".to_string())
+    const c = Ctx { andlang: "{prefix}/bin/andlang", work: work.clone(), path: "{prefix}/bin:{outer}" }
+    const version = run(c, "cargo", "--version", work.as_str())
+    if version.status != 0 {
+        println("skip: no cargo on PATH; Cargo is only a comparator, and tests/conformance checks andlang alone")
+        if env.get("ANDLANG_COMPARE_REQUIRED").unwrap_or(String.new()).as_str() == "1" {
+            println("ANDLANG_COMPARE_REQUIRED is set, so a missing cargo is a failure")
+            process.exit(1)
+        }
+        process.exit(0)
+    }
+    println("comparing with {version.out.as_str().trim()}")
+    var failed: u64 = 0
+    var by_design = List[String].new()
+
+    println("1. Selection")
+    const ws = "{work}/ws"
+    const ws_pkgs = ws_packages()
+    write_fixture(ws.as_str(), "ws", WS, ws_pkgs[..])
+    const rp = "{work}/rootpkg"
+    const rp_pkgs = rootpkg_packages()
+    write_fixture(rp.as_str(), ".", "members = [\"sub\"]\n", rp_pkgs[..])
+    for case in [
+        ("ws", "ws", "", "the root of a virtual workspace: default-members"),
+        ("ws", "ws", "--workspace", "--workspace: every member, by glob, less the excluded"),
+        ("ws", "ws", "-p util", "-p util"),
+        ("ws", "ws", "-p fmt -p util", "-p fmt -p util"),
+        ("ws", "ws", "-p nope", "-p naming no package"),
+        ("ws", "ws/tools/fmt", "", "inside a member: that member"),
+        ("ws", "ws/util/src", "", "inside a member's src: that member"),
+        ("ws", "ws/tools/old", "", "in an excluded directory: the package there, alone"),
+        ("rootpkg", ".", "", "a root package without default-members: the root package"),
+        ("rootpkg", "sub", "", "inside a member below a root package: that member"),
+        ("rootpkg", ".", "--workspace", "a root package with --workspace"),
+    ] {
+        const root = if case.0 == "ws" { ws.clone() } else { rp.clone() }
+        const dir = "{root}/{case.1}"
+        const ours = andlang_selected(c, dir.as_str(), case.2)
+        const theirs = cargo_selected(c, dir.as_str(), case.2)
+        compare(mut failed, mut by_design, "{case.0}, {case.3}", ours.as_str(), theirs.as_str(), "")
+    }
+
+    println("2. The graph")
+    const ws_dir = "{ws}/ws"
+    const ours_edges = andlang_edges(c, ws.as_str(), ws_dir.as_str())
+    const theirs_edges = cargo_edges(c, ws.as_str(), ws_dir.as_str())
+    compare(mut failed, mut by_design, "every edge of ws, by directory and alias", ours_edges.as_str(), theirs_edges.as_str(), "")
+    const ours_rp = andlang_edges(c, rp.as_str(), rp.as_str())
+    const theirs_rp = cargo_edges(c, rp.as_str(), rp.as_str())
+    compare(mut failed, mut by_design, "every edge of rootpkg", ours_rp.as_str(), theirs_rp.as_str(), "")
+    for name in ["util", "base"] {
+        const ours_inv = andlang_inverse(c, ws.as_str(), ws_dir.as_str(), name)
+        const theirs_inv = cargo_inverse(c, ws.as_str(), ws_dir.as_str(), name)
+        compare(mut failed, mut by_design, "tree -i {name}: it and what depends on it", ours_inv.as_str(), theirs_inv.as_str(), "")
+    }
+
+    println("3. Rules that differ by design")
+    const inside = "{work}/inside"
+    const inside_pkgs = inside_packages()
+    write_fixture(inside.as_str(), ".", "members = [\"a\"]\n", inside_pkgs[..])
+    const ours_inside = andlang_selected(c, inside.as_str(), "--workspace")
+    const theirs_inside = cargo_selected(c, inside.as_str(), "--workspace")
+    compare(mut failed, mut by_design, "--workspace where a member depends on an unlisted package inside the workspace", ours_inside.as_str(), theirs_inside.as_str(), "Cargo makes every path dependency inside the workspace's directory a member; andlang's members are the ones listed (workspaces.md)")
+    const twins = "{work}/twins"
+    const twins_pkgs = twins_packages()
+    write_fixture(twins.as_str(), "ws", "members = [\"a\"]\n", twins_pkgs[..])
+    const twins_ws = "{twins}/ws"
+    const ours_twins = andlang_edges(c, twins.as_str(), twins_ws.as_str())
+    const theirs_twins = cargo_edges(c, twins.as_str(), twins_ws.as_str())
+    compare(mut failed, mut by_design, "a graph with two packages named base", ours_twins.as_str(), theirs_twins.as_str(), "andlang tells packages apart by directory, so one graph may hold two of a name (tree -d shows them); Cargo allows one package of a name and version")
+
+    println("4. Tests and programs")
+    const ex = "{work}/exits"
+    write("{ex}/andlang.toml".as_str(), "[package]\nname = \"exits\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{ex}/Cargo.toml".as_str(), "[package]\nname = \"exits\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{ex}/src/main.and".as_str(), exits_and().as_str())
+    write("{ex}/src/main.rs".as_str(), exits_rs().as_str())
+    for case in [
+        ("test", "test", "every test, one failing", ""),
+        ("test -- adds", "test adds", "a filter: two of three", ""),
+        ("test -- adds_more", "test adds_more", "a filter matching one", ""),
+        ("test adds", "test adds", "a filter as Cargo writes it", "andlang's positional argument is a package directory, so a filter follows `--`"),
+        ("test -- nothing", "test nothing", "a filter matching nothing", "andlang refuses a filter that matches no test, where Cargo runs none and succeeds"),
+    ] {
+        const ours = test_report(run(c, c.andlang.as_str(), case.0, ex.as_str()))
+        const theirs = test_report(run(c, "cargo", case.1, ex.as_str()))
+        compare(mut failed, mut by_design, "`{case.0}` against `cargo {case.1}`: {case.2}", ours.as_str(), theirs.as_str(), case.3)
+    }
+    for case in [
+        ("run", "the program exits 3"),
+        ("run -- a b", "two arguments, then exit 3"),
+        ("run -- panic", "a panic"),
+    ] {
+        const ours = run(c, c.andlang.as_str(), case.0, ex.as_str())
+        const theirs = run(c, "cargo", case.0, ex.as_str())
+        const ours_text = "status {ours.status}, {ours.out.as_str().trim()}"
+        const theirs_text = "status {theirs.status}, {theirs.out.as_str().trim()}"
+        compare(mut failed, mut by_design, "`{case.0}`: {case.1}", ours_text.as_str(), theirs_text.as_str(), "")
+    }
+
+    println("5. Failure classes")
+    const missing = "{work}/missing"
+    write_fixture(missing.as_str(), ".", "members = [\"a\", \"gone\"]\n", [package_of("a", "a", false, [][..])][..])
+    const dup = "{work}/dup"
+    write_fixture(dup.as_str(), ".", "members = [\"a\", \"b\"]\n", [package_of("a", "same", false, [][..]), package_of("b", "same", false, [][..])][..])
+    const cycle = "{work}/cycle"
+    write_fixture(cycle.as_str(), ".", "members = [\"a\", \"b\"]\n", [package_of("a", "a", false, [("b", "b")][..]), package_of("b", "b", false, [("a", "a")][..])][..])
+    for case in [
+        (missing.clone(), "metadata --workspace", "metadata --format-version 1 --offline", "does not exist", "failed to load manifest for workspace member", "a member that does not exist"),
+        (dup.clone(), "metadata --workspace", "metadata --format-version 1 --offline", "two members are named `same`", "two packages named `same`", "two members with one name"),
+        (cycle.clone(), "metadata --workspace", "metadata --format-version 1 --offline", "package cycle", "cyclic package dependency", "a dependency cycle"),
+        (ws_dir.clone(), "tree -p nope", "tree --offline -p nope", "no package `nope`", "did not match any packages", "-p naming no package"),
+    ] {
+        const ours = failure(run(c, c.andlang.as_str(), case.1, case.0.as_str()), case.3)
+        const theirs = failure(run(c, "cargo", case.2, case.0.as_str()), case.4)
+        compare(mut failed, mut by_design, case.5, ours.as_str(), theirs.as_str(), "")
+    }
+
+    // The class above matches; the status is each tool's convention.
+    const ours_status = run(c, c.andlang.as_str(), "tree -p nope", ws_dir.as_str()).status
+    const theirs_status = run(c, "cargo", "tree --offline -p nope", ws_dir.as_str()).status
+    compare(mut failed, mut by_design, "the exit status of a refused command", "{ours_status}".as_str(), "{theirs_status}".as_str(), "andlang exits 2 for a refused command and 1 for failed code or tests, as the compiler does; Cargo exits 101 for both")
+
+    println("\nDifferences by design")
+    for d in by_design {
+        println("  {d}")
+    }
+    if failed > 0 {
+        println("\n{failed} comparisons failed")
+        process.exit(1)
+    }
+    println("\nall comparisons held")
+}
+
+fn exits_and() -> String {
+    var out = String.new()
+    for line in [
+        "import std.process",
+        "import std.env",
+        "",
+        "fn main() {{",
+        "    const args = env.args()",
+        "    println(\"args {{args.len() - 1}}\")",
+        "    if args.len() > 1 && args[1].as_str() == \"panic\" {{",
+        "        panic(\"on purpose\")",
+        "    }}",
+        "    process.exit(3)",
+        "}}",
+        "",
+        "@test",
+        "fn adds() {{",
+        "    assert_eq(1 + 1, 2)",
+        "}}",
+        "",
+        "@test",
+        "fn adds_more() {{",
+        "    assert_eq(2 + 2, 4)",
+        "}}",
+        "",
+        "@test",
+        "fn fails_on_purpose() {{",
+        "    assert_eq(1, 2)",
+        "}}",
+    ] {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
+
+fn exits_rs() -> String {
+    var out = String.new()
+    for line in [
+        "fn main() {{",
+        "    let args: Vec<String> = std::env::args().collect();",
+        "    println!(\"args {{}}\", args.len() - 1);",
+        "    if args.len() > 1 && args[1] == \"panic\" {{",
+        "        panic!(\"on purpose\");",
+        "    }}",
+        "    std::process::exit(3);",
+        "}}",
+        "",
+        "#[test]",
+        "fn adds() {{",
+        "    assert_eq!(1 + 1, 2);",
+        "}}",
+        "",
+        "#[test]",
+        "fn adds_more() {{",
+        "    assert_eq!(2 + 2, 4);",
+        "}}",
+        "",
+        "#[test]",
+        "fn fails_on_purpose() {{",
+        "    assert_eq!(1, 2);",
+        "}}",
+    ] {
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    out
+}
