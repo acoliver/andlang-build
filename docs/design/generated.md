@@ -173,6 +173,16 @@ output's relative name and content digest in the inputs to `check` and
 This lets two checkouts reuse a result and distinguishes different outputs
 from an uncached generator with identical declared inputs.
 
+## Through an action request
+
+`andlang action` (`docs/design/actions.md`) runs a program's generators as
+`build` does, with the same keys, so the two share results. It lays each
+package out only where the compiler reads it, not under the package's
+`target/andl/gen`, and lists the declaration, the program, the declared
+inputs and the generator's directories in `read` and the depfile. A
+generator with `cache = false` or `[inputs] env` makes the request run on
+every build, since no depfile can name what it depends on.
+
 ## Not in the first version
 
 - **Native outputs**: C headers, objects and libraries. The compiler

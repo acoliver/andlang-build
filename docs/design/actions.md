@@ -6,8 +6,9 @@ driver") and D022 section 4 of the compiler repository's
 `docs/design/build-architecture.md`.
 
 Status: `action --describe` and requests are implemented (`tests/cli`
-sections 25 and 26, including two requests at once), and the recipes
-below run with Ninja, Make and CMake (`tests/drivers`).
+sections 25 and 26, including two requests at once and programs with
+generated packages), and the recipes below run with Ninja, Make and CMake
+(`tests/drivers`). Not yet done: programs with `cargo` providers.
 
 ## The gap
 
@@ -150,8 +151,12 @@ cannot be run:
   build loads it. `andlang.lock` is neither read nor written: for path
   dependencies it follows from the manifests, which the key covers.
   Workspace membership is not checked, since no key depends on it. A
-  graph with a `generate` or `cargo` provider is refused with reason
-  `unsupported`, naming each. Examples and benches cannot be named.
+  graph with a `cargo` provider is refused with reason `unsupported`,
+  naming each. The root package's `generate` providers run as in a build
+  (`docs/design/generated.md`), but each package is laid out only in the
+  store's scratch for the compiler, not under the package's
+  `target/andl/gen`: a request writes nothing in a package's directory.
+  Examples and benches cannot be named.
 - `profile` has `release` and `test` (bools) and optionally `contracts`
   (`none`, `safety`, `all`); without it, what `andlang build` uses for
   that `release`, so the two share results.
@@ -172,16 +177,21 @@ The request runs in this order:
    components, compared without ASCII case. The request, the stamp, the
    response, `RESPONSE.json.failed`, the depfile, and the program, its
    record and its lock must not overlap one another, and none may overlap
-   a package's `src` or `andlang.toml`, a package's `target/andl`, the
-   store root, or the std or runtime directories. A path the depfile
+   a package's `src` or `andlang.toml`, a package's `target/andl`, a
+   generator's directory, the store root, or the std or runtime
+   directories. With a depfile, `RESPONSE.json.always` (below) is one of
+   the driver's paths too. A path the depfile
    must name that it cannot write (below) is refused.
-5. Remove the old `RESPONSE.json`, `RESPONSE.json.failed` and depfile.
+5. Remove the old `RESPONSE.json`, `RESPONSE.json.failed`, depfile and
+   `RESPONSE.json.always`.
 6. Run the program's steps and place it (below). A relative library
    directory, or a library path the depfile cannot write, found when the
    link's libraries are, fails the request with `bad-request` before the
    program is placed.
 7. Check what was read: load the graph again and compare its sources with
-   what was hashed (`first_change`); compare the compiler, std, runtime,
+   what was hashed (`first_change`); compute each generator's key again
+   from its declaration, program and inputs as they are now, and compare
+   it with the key its step had; compare the compiler, std, runtime,
    andlang-build, the link's library files, the request and the stamp
    with their identities. Drivers that use `restat` date an edge by its
    newest output, which is the program, placed after any edit made during
@@ -309,8 +319,18 @@ one response at once is a driver error.
   every `.and` file under it whose name does not begin with `.`, and the
   link's library files; instead of each library directory searched, the
   nearest existing ancestor of one that does not exist, whose time changes
-  when it is made. A missing path would make every build run the request
+  when it is made. For each generator: its `generate.toml`, its program,
+  its declared input files, and its directory and every directory under
+  it but `target`, whose times change when a file a glob could match is
+  added or removed. A missing path would make every build run the request
   again. The toolchain's own files are not listed: the stamp covers them.
+- `always_run` lists why the request must run on every build, and is
+  empty when it need not: a generator with `cache = false`, whose inputs
+  are not declared, or one that reads a variable (`[inputs] env`), which
+  a depfile cannot name. The depfile then makes every build run it (below);
+  a driver run with `--no-depfile` must do so itself. The steps are hits
+  when nothing changed, and an unchanged program is left alone, so what
+  depends on it is not rebuilt.
 - `outcome` is `hit`, `built` or `waited`; `damaged` says why a stored
   result found could not be used.
 - The program's `status` is `ok` or `failed`. A failed one has `reason`
@@ -351,7 +371,12 @@ or later (`deps = gcc`) and CMake (`DEPFILE`) read:
 - one rule whose target is the response path as it was given, and whose
   prerequisites are the response's `read` list;
 - an empty rule for each prerequisite, as `gcc -MP` writes, so that a
-  removed one does not stop make.
+  removed one does not stop make;
+- when `always_run` is not empty, `RESPONSE.json.always` as one more
+  prerequisite. andlang-build never makes it and removes it at step 5, so
+  Make, with its empty rule, takes it as remade, and Ninja takes the
+  missing input as dirty: both run the request on every build. The
+  recipes need no change for it.
 
 Paths may hold letters, digits, non-ASCII UTF-8, `.`, `_`, `/`, `+`,
 `,`, `@`, `~`, `-`, and space, written `\ `. Make reads `=`, `;`, `|`,
@@ -463,7 +488,8 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
 - More than one program per request.
 - Separate steps: placing the C or the objects, compiling some units only,
   an archive, and linking Andlang code into a C or C++ target.
-- Rust and generated providers.
+- Rust providers (`provider = "cargo"`).
+- Generated packages of other packages than the root, as in a build.
 - `check`, `test` and `dsym` as kinds.
 - Library files declared by the driver. A library the project builds is
   found on the search path the driver sets (an absolute `LIBRARY_PATH` or
@@ -498,6 +524,14 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
    `app.exe`; an `--expect` stamp of another toolchain; a package with a
    `cargo` provider; `CC` with `--target`; a source path with `=`; a
    relative `LIBRARY_PATH`.
+14. A program with a generated package: the generator runs first, `read`
+    lists its declaration, script, declared input and directories but not
+    an undeclared file, nothing is laid out under the package's
+    `target/andl/gen`, and `always_run` is empty. A declared input
+    changed: the generator runs again. One edited while the C compiler
+    runs: the request starts again and builds the edit. A generator with
+    `[inputs] env`, and one with `cache = false`: `always_run` says why and
+    the depfile names `RESPONSE.json.always`, which does not exist.
 6. A source edited while a request runs, once while emit-c runs and once
    while the C compiler runs (wrappers that edit it the first time): the
    request starts again, succeeds, and the program is built from the new
@@ -533,8 +567,11 @@ restored; that a comment-only edit leaves the copy alone under Ninja; that
 a source edited during the request is built by the end of the next build;
 that make's jobserver reaches the request (it runs more than one compile
 under `make -j4`); and, under Ninja, and under make once 2 seconds have
-passed, that a build with nothing changed runs no request. The tool
-versions are recorded with the results.
+passed, that a build with nothing changed runs no request. The program
+uses a generated package: a change to its declared input reaches the
+copy, an edit to an undeclared file in its directory runs no request, and
+with `[inputs] env` every build runs the request. The tool versions are
+recorded with the results.
 
 Negative controls: placing by hard link fails 2 and 11; backdating the
 program fails the drivers' copy case; rewriting an unchanged program
@@ -543,7 +580,11 @@ failing on emit-c's change instead of starting again fails 6; writing the
 record after the program fails 7; removing the old response before the
 checks fails 5's first case; listing missing directories in `read` fails
 12; leaving `src` directories out of the depfile fails the drivers'
-added-source case.
+added-source case; leaving a generator's files out of `read` fails 14
+and the drivers' generator-input case; skipping the generators' keys at
+step 7 fails 14's edit case; leaving `RESPONSE.json.always` out of the
+depfile fails 14 and the drivers' every-build case; laying generated
+packages out under the package fails 14.
 
 ## Documents
 

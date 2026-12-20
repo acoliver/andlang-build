@@ -51,7 +51,7 @@ import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_t
 import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
-import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir}
+import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir, root_generators, generator_key, generator_reads}
 import build.archive.{foreign_names, defined_twice}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
@@ -797,9 +797,9 @@ fn check_one_definition(pins: str, unit_blobs: [String], archive: str, alias: st
 /// Runs the program's steps through the store, from its generators to its
 /// link. `build` and `action` both build with this, so that their keys
 /// cannot differ; what it says goes through `said`.
-fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant, locked: bool, offline: bool, mut steps: List[Step], mut said: Said) -> Result[Linked, Failure] {
+fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str, origin: Instant, locked: bool, offline: bool, views: bool, mut steps: List[Step], mut said: Said) -> Result[Linked, Failure] {
     var cargo_run: CargoRun? = None
-    const generated = run_root_generators(mut st, mut g, pins, origin, mut steps)
+    const generated = run_root_generators(mut st, mut g, pins, origin, views, mut steps)
     for step in steps {
         said.say(step_line(step).as_str())
     }
@@ -916,7 +916,7 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
 /// debug information bundle beside it.
 fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pins: str, origin: Instant, dsym: bool, writable: bool, locked: bool, offline: bool, mut steps: List[Step]) -> Result[Ran, Failure] {
     var said = Said.new(false)
-    var built = run_program(mut st, mut g, tc, p, pins, origin, locked, offline, mut steps, mut said)?
+    var built = run_program(mut st, mut g, tc, p, pins, origin, locked, offline, true, mut steps, mut said)?
     const l = take built.link
     const objects = take built.objects
     var tokens = take built.tokens
@@ -2047,7 +2047,7 @@ fn check(o: Options) -> i32 {
     }
     // The generated packages, before the compiler reads them.
     var steps = List[Step].new()
-    const generated = run_root_generators(mut st, mut g, pins.as_str(), start, mut steps)
+    const generated = run_root_generators(mut st, mut g, pins.as_str(), start, true, mut steps)
     for step in steps {
         show_step(step)
     }
@@ -3993,6 +3993,8 @@ fn reason_word(r: Reason) -> str {
 struct Answered {
     response: Value
     read: List[String]
+    /// Why the request must run on every build, if it must.
+    always: List[String]
     dated_s: u64
 }
 
@@ -4003,6 +4005,9 @@ struct Own {
     response: String
     failed: String
     depfile: String?
+    /// With a depfile: a name the depfile lists, never made, when the
+    /// request must run on every build.
+    always: String?
     stamp: String?
 }
 
@@ -4403,13 +4408,18 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     var providers = List[String].new()
     for pk in g.packages {
         for pr in pk.providers {
-            const kind = if pr.is_generate() { "generate" } else { "cargo" }
-            providers.push("`{pr.alias}` ({kind}) in {pk.dir}")
+            if !pr.is_generate() {
+                providers.push("`{pr.alias}` (cargo) in {pk.dir}")
+            }
         }
     }
     if !providers.is_empty() {
         const listed = providers.join(", ")
-        return Err(refused("unsupported", "version 1 of the action protocol builds programs without providers; this one has {listed}".as_str()))
+        return Err(refused("unsupported", "version 1 of the action protocol does not yet build programs with `cargo` providers; this one has {listed}".as_str()))
+    }
+    const generators = match root_generators(g) {
+        Ok(gs) => gs,
+        Err(e) => return Err(refused("bad-request", e.as_str())),
     }
     // 3. The store and the toolchain.
     const choice = match default_root(None) {
@@ -4488,6 +4498,9 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     if own.depfile is Some(d) {
         mine.push(("the depfile".to_string(), d.clone()))
     }
+    if own.always is Some(a) {
+        mine.push(("the always-run name".to_string(), a.clone()))
+    }
     if own.stamp is Some(s) {
         mine.push(("the stamp".to_string(), s.clone()))
     }
@@ -4499,6 +4512,11 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
         guarded.push(("the sources of `{pk.name}`", "{pk.dir}/src"))
         guarded.push(("the manifest of `{pk.name}`", "{pk.dir}/andlang.toml"))
         guarded.push(("the build directory of `{pk.name}`", "{pk.dir}/target/andl"))
+    }
+    for gr in generators {
+        if canonical(gr.dir.as_str()) is Ok(r) {
+            guarded.push(("the generator of `{gr.package}`", r))
+        }
     }
     if canonical(st.root()) is Ok(r) {
         guarded.push(("the build store".to_string(), r))
@@ -4532,6 +4550,9 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     if own.depfile is Some(d) {
         stale.push(d.clone())
     }
+    if own.always is Some(a) {
+        stale.push(a.clone())
+    }
     for p in stale {
         match remove_file(p.as_str()) {
             Ok(()) => {},
@@ -4550,7 +4571,7 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     }
     var steps = List[Step].new()
     var said = Said.new(true)
-    const ran = run_program(mut st, mut g, tc, p, pins.as_str(), Instant.now(), false, true, mut steps, mut said)
+    const ran = run_program(mut st, mut g, tc, p, pins.as_str(), Instant.now(), false, true, false, mut steps, mut said)
     for n in said.notes {
         notes.push(n.clone())
     }
@@ -4570,7 +4591,34 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
             return Err(Refused { reason: reason_word(f.reason).to_string(), message: f.message.clone(), status: f.status, program: Some(take entry) })
         },
     }
-    const read = read_list(g, linked, tc)
+    var read = read_list(g, linked, tc)
+    var always = List[String].new()
+    for gr in generators {
+        match generator_reads(gr) {
+            Ok(rs) => for r in rs {
+                read.push(canonical(r.as_str()).unwrap_or(r.clone()))
+            },
+            Err(e) => {
+                const _ = remove_dir_all(pins.as_str())
+                return Err(refused("changed", "the generator of `{gr.package}` changed while the request ran: {e}".as_str()))
+            },
+        }
+        if !gr.cache {
+            always.push("the generator of `{gr.package}` sets `cache = false`, so its inputs are not declared")
+        }
+        if !gr.env.is_empty() {
+            const names = gr.env.join(", ")
+            always.push("the generator of `{gr.package}` reads {names}, which a depfile cannot name")
+        }
+    }
+    read.sort()
+    var unique_read = List[String].new()
+    for r in read {
+        if unique_read.is_empty() || unique_read[unique_read.len() - 1] != r {
+            unique_read.push(r.clone())
+        }
+    }
+    read = unique_read
     if own.depfile is Some(_) {
         for r in read {
             if depfile_refusal(r.as_str()) is Some(why) {
@@ -4615,6 +4663,23 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
             changed_what = Some("{file} changed while the request ran")
         },
         Err(e) => { changed_what = Some("the packages changed while the request ran: {e}") },
+    }
+    for gr in generators {
+        if changed_what.is_some() {
+            break
+        }
+        var was = String.new()
+        for done in g.packages[0].generated {
+            if done.alias == gr.package {
+                was = done.input_digest.clone()
+            }
+        }
+        match generator_key(mut st, gr) {
+            Ok(k) => if k != was {
+                changed_what = Some("the inputs of the generator of `{gr.package}` changed while the request ran")
+            },
+            Err(e) => { changed_what = Some("the generator of `{gr.package}` changed while the request ran: {e}") },
+        }
     }
     for l in linked.libraries {
         const now = match file_metadata(l.path.as_str()) {
@@ -4689,8 +4754,9 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     response.set("status", Value.Int(0))
     response.set("toolchain", Value.str(toolchain.as_str()))
     response.set("read", strings_value(read[..]))
+    response.set("always_run", strings_value(always[..]))
     response.set("programs", take programs)
-    Ok(Answered { response, read, dated_s })
+    Ok(Answered { response, read, always, dated_s })
 }
 
 /// Writes `text` at `dest` by a temporary file beside it and a rename,
@@ -4742,6 +4808,7 @@ fn action_request(request_arg: str, response_arg: str, expect: String?, diagnost
     given.push(("the failure response".to_string(), "{absolute(response_arg, cwd.as_str())}.failed"))
     if depfile {
         given.push(("the depfile".to_string(), "{absolute(response_arg, cwd.as_str())}.d"))
+        given.push(("the always-run name".to_string(), "{absolute(response_arg, cwd.as_str())}.always"))
     }
     if expect is Some(e) {
         given.push(("the stamp".to_string(), absolute(e.as_str(), cwd.as_str())))
@@ -4775,6 +4842,7 @@ fn action_request(request_arg: str, response_arg: str, expect: String?, diagnost
         response: paths[1].clone(),
         failed: paths[2].clone(),
         depfile: if depfile { Some(paths[3].clone()) } else { None },
+        always: if depfile { Some(paths[4].clone()) } else { None },
         stamp: if expect is Some(_) { Some(paths[paths.len() - 1].clone()) } else { None },
     }
     var notes = List[String].new()
@@ -4787,7 +4855,13 @@ fn action_request(request_arg: str, response_arg: str, expect: String?, diagnost
                 var response = take a.response
                 response.set("notes", strings_value(notes[..]))
                 if own.depfile is Some(d) {
-                    match write_dated(d.as_str(), depfile_text(response_arg, a.read[..]).as_str(), 0) {
+                    var prerequisites = a.read.clone()
+                    // A name that is never made: Make and Ninja then run
+                    // the request on every build.
+                    if !a.always.is_empty() && own.always is Some(al) {
+                        prerequisites.push(al.clone())
+                    }
+                    match write_dated(d.as_str(), depfile_text(response_arg, prerequisites[..]).as_str(), 0) {
                         Ok(()) => {},
                         Err(e) => {
                             eprintln("andlang-build: action: {e}")
