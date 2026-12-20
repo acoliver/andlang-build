@@ -1876,6 +1876,13 @@ fn main() {
             }
         }
         expect(mut failed, g1.status == "exit status 0" && g2.status == "exit status 0" && g3.status == "exit status 0" && changed.out == from_full && changed.out.as_str().contains("src/other.and:2:5: warning[andlang.compare-to-false]") && changed.out.as_str().contains("src/other.and:2:19: warning[andlang.compare-to-true]") && !changed.out.as_str().contains("src/main.and") && changed.err.as_str().contains("in 1 files"), "--changed checks the changed file only, with the same findings the full run gives for it")
+        // An integration test is linted too, and is a change --changed sees.
+        fs.create_dir_all("{app}/tests".as_str()).unwrap()
+        write("{app}/tests/flags.and".as_str(), "@test\nfn flags() {{\n    const x = true\n    assert(x == true)\n}}\n")
+        const lt_full = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        const lt_changed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        fs.remove_file("{app}/tests/flags.and".as_str()).unwrap()
+        expect(mut failed, lt_full.out.as_str().contains("tests/flags.and:4:12: warning[andlang.compare-to-true]") && lt_changed.out.as_str().contains("tests/flags.and:4:12: warning[andlang.compare-to-true]"), "lint and lint --changed cover an integration test")
         // Rule levels in andlang-lint.toml: the root's, then a member's.
         const lw = "{lt}/levels"
         fs.create_dir_all("{lw}/a/src".as_str()).unwrap()
@@ -2028,6 +2035,22 @@ fn main() {
     const x11 = run(c, c.andlang.as_str(), strs(["run", "--example", "circle"][..])[..], shapes.as_str(), null, xenv[..])
     const x12 = run(c, c.andlang.as_str(), strs(["test", "--test", "circle"][..])[..], shapes.as_str(), null, xenv[..])
     expect(mut failed, x10.status == "exit status 2" && x10.err.as_str().contains("examples/Bad-Name.and: the name of a program in examples/ must be lowercase letters, digits and `_`") && x11.status == "exit status 2" && x11.err.as_str().contains("the selected packages have no example `circle` (examples/circle.and)") && x12.status == "exit status 2" && x12.err.as_str().contains("no integration test `circle`"), "a file name that cannot name a program is an error, as is an example or test that is not there")
+    // fmt and metrics cover every target, as cargo fmt does: a benchmark,
+    // and the modules of an integration test of several files.
+    fs.create_dir_all("{shapes}/benches".as_str()).unwrap()
+    fs.create_dir_all("{shapes}/tests/multi".as_str()).unwrap()
+    write("{shapes}/benches/speed.and".as_str(), "fn main(){{println(\"x\")}}\n")
+    write("{shapes}/tests/multi/main.and".as_str(), "import helper.{{two}}\n\n@test\nfn two_is_two() {{\n    assert_eq(two(), 2)\n}}\n")
+    write("{shapes}/tests/multi/helper.and".as_str(), "pub fn two()->i32{{ if true {{ 2 }} else {{ 3 }} }}\n")
+    const f1 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], shapes.as_str(), null, xenv[..])
+    const m1 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], shapes.as_str(), null, xenv[..])
+    const f2 = run(c, c.andlang.as_str(), strs(["fmt"][..])[..], shapes.as_str(), null, xenv[..])
+    const f3 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], shapes.as_str(), null, xenv[..])
+    const bench_text = fs.read_to_string("{shapes}/benches/speed.and".as_str()).unwrap()
+    expect(mut failed, f1.status == "exit status 1" && f1.out.as_str().contains("benches/speed.and") && f1.out.as_str().contains("tests/multi/helper.and") && !f1.out.as_str().contains("tests/multi/main.and") && f2.status == "exit status 0" && f3.status == "exit status 0" && bench_text.as_str() != "fn main(){{println(\"x\")}}\n", "fmt --check lists an unformatted benchmark and a test's module, and fmt formats them ({f1.status}, {f3.status})")
+    expect(mut failed, m1.status == "exit status 0" && m1.out.as_str().contains("  benches/speed.and:1 main") && m1.out.as_str().contains("  examples/square.and:4 main") && m1.out.as_str().contains("  tests/geometry.and:4 wide") && m1.out.as_str().contains("  tests/multi/helper.and:1 two  cyclomatic 2"), "metrics measures the examples, the integration tests with their modules, and the benchmarks")
+    fs.remove_file("{shapes}/benches/speed.and".as_str()).unwrap()
+    remove_dir_all("{shapes}/tests/multi".as_str()).unwrap()
 
     println("22. doc tests")
     // tests/cli/fixtures/doctests: a library whose doc comments hold a

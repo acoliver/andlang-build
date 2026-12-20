@@ -48,7 +48,7 @@ import build.explain.{explain_text, trace_of}
 import sys.os.{set_env, load_average, Error}
 import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
-import build.metrics.{Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
+import build.metrics.{code_under, is_code, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir, root_generators, generator_key, generator_reads}
@@ -5477,7 +5477,7 @@ fn fmt_command(o: Options) -> i32 {
     var files = List[String].new()
     for k in selected {
         ref mb = ws.members[k]
-        match sources_under(mb.dir.as_str()) {
+        match code_under(mb.dir.as_str()) {
             Ok(list) => {
                 for f in list {
                     files.push("{mb.dir}/{f}")
@@ -5606,7 +5606,7 @@ fn metrics_command(o: Options) -> i32 {
         for _ in b.allow {
             used.push(false)
         }
-        const files = match sources_under(mb.dir.as_str()) {
+        const files = match code_under(mb.dir.as_str()) {
             Ok(f) => f,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -5798,8 +5798,8 @@ fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, St
     }
 }
 
-/// The paths under `src/`, from `dir`, that git says differ from HEAD or
-/// are new and not ignored.
+/// The package's code (`code_under`), from `dir`, that git says differs
+/// from HEAD or is new and not ignored.
 fn changed_sources(dir: str, work: str) -> Result[List[String], String] {
     var out = List[String].new()
     for (name, args) in [("diff", ["diff", "--name-only", "--relative", "HEAD", "--"]), ("new", ["ls-files", "--others", "--exclude-standard", "--", "."])] {
@@ -5808,7 +5808,7 @@ fn changed_sources(dir: str, work: str) -> Result[List[String], String] {
             return Err("--changed asks git what changed in {dir}, and it said: {err.as_str().trim()}")
         }
         for line in text.as_str().lines() {
-            if line.starts_with("src/") && line.ends_with(".and") && !has(out[..], line) {
+            if is_code(line) && !has(out[..], line) {
                 out.push(line.to_string())
             }
         }
@@ -6239,7 +6239,7 @@ fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
     var files = List[String].new()
     for k in selected {
         ref mb = ws.members[k]
-        const rel = if lint_flag(o, "--changed") { changed_sources(mb.dir.as_str(), work) } else { sources_under(mb.dir.as_str()) }
+        const rel = if lint_flag(o, "--changed") { changed_sources(mb.dir.as_str(), work) } else { code_under(mb.dir.as_str()) }
         match rel {
             Ok(list) => {
                 for f in list {
