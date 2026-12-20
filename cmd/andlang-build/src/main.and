@@ -5203,17 +5203,13 @@ fn cargo_command(args: [String]) -> i32 {
         Some(c) if !c.is_empty() => c,
         _ => "cargo".to_string(),
     }
-    var roots = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str()).roots
-    if roots.is_empty() {
-        // The first run: ask Cargo which packages are local before taking
-        // the digest, so the one recorded after the build is usable.
-        roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
-            Some(r) => r,
-            None => List.new(),
-        }
-        if roots.is_empty() {
-            roots.push(program.clone())
-        }
+    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str())
+    // Older state records did not identify the workspace.
+    const discover = saved.workspace.is_empty() || saved.roots.is_empty()
+    const (workspace, roots) = if discover {
+        cargo_roots(cargo.as_str(), program.as_str(), work.as_str())
+    } else {
+        (saved.workspace.clone(), saved.roots.clone())
     }
     var vars = List[(String, String)].new()
     for kv in environment() {
@@ -5228,11 +5224,11 @@ fn cargo_command(args: [String]) -> i32 {
         }
     }
     vars.sort_by(by_name)
-    const inputs = match cargo_inputs(program.as_str(), roots[..], crates[..], skip[..], vars[..]) {
+    const inputs = match cargo_inputs(program.as_str(), workspace.as_str(), roots[..], crates[..], skip[..], vars[..]) {
         Ok(d) => d,
         Err(m) => {
-            eprintln("andlang-build: {m}")
-            return 2
+            eprintln("cargo      cannot skip: {m}")
+            String.new()
         },
     }
     var all_there = !before.built.is_empty()
@@ -5242,7 +5238,7 @@ fn cargo_command(args: [String]) -> i32 {
         }
     }
     var built = copy_built(before.built[..])
-    if ca.force || before.inputs != inputs || !all_there {
+    if ca.force || discover || inputs.is_empty() || before.inputs != inputs || !all_there {
         const messages = "{work}/cargo-messages.json"
         var cmd = Command.new(cargo.as_str())
         cmd = if tests { cmd.arg("test").arg("--no-run") } else { cmd.arg("build") }
@@ -5288,19 +5284,16 @@ fn cargo_command(args: [String]) -> i32 {
             built[k].stamp = stamp(built[k].path.as_str())
             k += 1
         }
-        const new_roots = match cargo_roots(cargo.as_str(), program.as_str(), work.as_str()) {
-            Some(r) => r,
-            None => roots.clone(),
-        }
+        const (new_workspace, new_roots) = cargo_roots(cargo.as_str(), program.as_str(), work.as_str())
         // Taken before Cargo ran, so an edit made meanwhile is seen next
         // time; unusable if the packages it covered were not all of them.
-        const recorded = if new_roots == roots { inputs.clone() } else { String.new() }
-        const roots_text = state_text(State { inputs: String.new(), roots: new_roots.clone(), built: List.new() })
+        const recorded = if new_workspace == workspace && new_roots == roots { inputs.clone() } else { String.new() }
+        const roots_text = state_text(State { inputs: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { inputs: recorded, roots: List.new(), built: copy_built(built[..]) })
+        const text = state_text(State { inputs: recorded, workspace: String.new(), roots: List.new(), built: copy_built(built[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
@@ -5356,17 +5349,16 @@ fn cargo_command(args: [String]) -> i32 {
     status
 }
 
-/// The directories of the program's local packages, from `cargo
-/// metadata`, or None if Cargo could not say.
-fn cargo_roots(cargo: str, program: str, work: str) -> List[String]? {
+/// Without a workspace and local package list, no build can be skipped.
+fn cargo_roots(cargo: str, program: str, work: str) -> (String, List[String]) {
     const meta_out = "{work}/cargo-metadata.json"
     const meta = Command.new(cargo).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
     if !(meta is Ok(e) && e.success()) {
-        return None
+        return (String.new(), List.new())
     }
     match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
-        Ok(r) => Some(r),
-        Err(_) => None,
+        Ok(r) => r,
+        Err(_) => (String.new(), List.new()),
     }
 }
 

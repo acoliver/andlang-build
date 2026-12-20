@@ -2243,6 +2243,48 @@ fn main() {
     const first_static_ms = (t2 - t1) / 1_000_000
     println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 
+    // Cargo lists no package for a virtual workspace root. The program
+    // reads its inherited version, and a module linked from outside it.
+    const vws = "{md}/workspace"
+    const child = "{vws}/member"
+    fs.create_dir_all("{child}/src".as_str()).unwrap()
+    write("{vws}/Cargo.toml".as_str(), "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n[workspace.package]\nversion = \"0.1.0\"\n")
+    write("{child}/Cargo.toml".as_str(), "[package]\nname = \"probe\"\nversion.workspace = true\nedition = \"2021\"\n[dependencies]\ngeom = {{ path = \"../../geom/target/andl/package/cargo/geom-0.1.0\" }}\n")
+    write("{child}/andlang-managed.toml".as_str(), "libraries = [\"../../geom\"]\n")
+    write("{child}/src/main.rs".as_str(), "mod label; fn main() {{ println!(\"{{}} {{}} {{}}\", env!(\"CARGO_PKG_VERSION\"), label::NAME, geom::area(geom::make(2.0, 3.0))); }}\n")
+    const label_file = "{md}/label.rs"
+    write(label_file.as_str(), "pub const NAME: &str = \"red\";\n")
+    symlink_to(label_file.as_str(), "{child}/src/label.rs".as_str()).unwrap()
+    const first_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    clear_log(c)
+    const warm_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, first_ws.ok && first_ws.out == "0.1.0 red 1406\n" && warm_ws.ok && warm_ws.out == first_ws.out && rust_tools(c).is_empty(), "a virtual workspace with a linked module starts no Rust tools on the repeat")
+    edit(lib_src.as_str(), "    r.w * r.h + 1400.0\n", "    r.w * r.h + 1500.0\n")
+    write("{vws}/notes".as_str(), "outside every package\n")
+    clear_log(c)
+    const private_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, private_ws.ok && private_ws.out == "0.1.0 red 1506\n" && private_ws.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "a private Andlang edit and unrelated workspace file start no Cargo or rustc ({private_ws.out.as_str().trim()})")
+    edit("{vws}/Cargo.toml".as_str(), "0.1.0", "0.2.0")
+    const version_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, version_ws.ok && version_ws.out == "0.2.0 red 1506\n" && version_ws.err.as_str().contains("cargo      ran"), "an inherited version edit in the workspace manifest reaches the program ({version_ws.out.as_str().trim()})")
+    // Cargo rewrites the lock for the new version. Let that settle before
+    // changing just the module's bytes, keeping the link itself intact.
+    const _ = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    clear_log(c)
+    const settled_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, settled_ws.ok && settled_ws.out == version_ws.out && rust_tools(c).is_empty(), "the workspace hits again after Cargo updates the lockfile")
+    edit(label_file.as_str(), "red", "green")
+    const linked_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, linked_ws.ok && linked_ws.out == "0.2.0 green 1506\n" && linked_ws.err.as_str().contains("cargo      ran"), "an edit behind a source link reaches the program ({linked_ws.out.as_str().trim()})")
+    const lock_file = "{vws}/Cargo.lock"
+    write(lock_file.as_str(), "# lock edit\n{read(lock_file.as_str())}".as_str())
+    const lock_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, lock_ws.ok && lock_ws.err.as_str().contains("cargo      ran"), "the virtual workspace lockfile alone sends the decision back to Cargo")
+    symlink_to(".", "{child}/loop".as_str()).unwrap()
+    const _ = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    const loop_ws = ran(c, child.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, loop_ws.ok && loop_ws.err.as_str().contains("cannot track a link") && loop_ws.err.as_str().contains("cargo      ran"), "a directory link never loops or permits a skip from an incomplete digest")
+
     println("16b. Several managed libraries in one program, and one library in two programs")
     const md2 = "{work}/managed2"
     fs.create_dir_all(md2.as_str()).unwrap()
