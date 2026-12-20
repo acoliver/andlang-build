@@ -266,6 +266,24 @@ fn rust_tools(c: Ctx) -> String {
     fs.read_to_string(c.log.as_str()).unwrap_or(String.new())
 }
 
+/// `andlang-build action app.request.json app.response.json` in `dir`;
+/// its exit status. Its standard error goes to WORK/request.stderr.
+fn request(c: Ctx, dir: str, store: str) -> i32 {
+    const err = "{c.work}/request.stderr"
+    const exit = Command.new(c.tool.as_str()).arg("action").arg("app.request.json").arg("app.response.json").current_dir(dir)
+        .env("ANDLANG_CACHE_DIR", store).env("PATH", c.path.as_str())
+        .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    exit.code.unwrap_or(-1)
+}
+
+/// The response in `dir`, or the failure response, as text.
+fn response_text(dir: str) -> String {
+    match fs.read_to_string("{dir}/app.response.json".as_str()) {
+        Ok(t) => t,
+        Err(_) => fs.read_to_string("{dir}/app.response.json.failed".as_str()).unwrap_or(String.new()),
+    }
+}
+
 fn clear_log(c: Ctx) {
     const _ = remove_file(c.log.as_str())
 }
@@ -2333,6 +2351,37 @@ fn main() {
     edit("{glue}/src/lib.rs".as_str(), "read_bonus::bonus!()", "1 + read_bonus::bonus!()")
     const expired = configured(c, rv_app.as_str(), store.as_str(), review.as_str(), extra)
     expect(mut failed, expired.status == 0 && expired.stderr.as_str().contains("the proc macro read_bonus") && run(c, rv_app.as_str()) == "total: 29", "a source edit expires the review and restores the ordinary fallback")
+
+    println("19. An action request for a program with a Rust package")
+    // After a build, a request is all hits and starts no Rust tool. It
+    // lists the Rust package's files in `read`, and, as the Rust
+    // toolchain and Cargo's variables are not in the stamp, says it must
+    // run on every build.
+    const rq = "{work}/request"
+    const rq_app = "{rq}/app"
+    fs.create_dir_all(rq.as_str()).unwrap()
+    copy_tree("{args[2]}/app".as_str(), rq_app.as_str())
+    const rq_built = build(c, rq_app.as_str(), store.as_str())
+    write("{rq}/app.request.json".as_str(), "{{\"version\": 1, \"programs\": [{{\"package\": \"app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}\n")
+    const real_rq = canonical(rq.as_str()).unwrap()
+    clear_log(c)
+    const rq1 = request(c, rq.as_str(), store.as_str())
+    const resp1 = response_text(rq.as_str())
+    const rq_out = "{work}/request.stdout"
+    const _ = Command.new("{rq}/bin/app".as_str()).stdin_from("/dev/null").stdout_to(rq_out.as_str()).stderr_to("/dev/null").status()
+    expect(mut failed, rq_built.status == 0 && rq1 == 0 && read(rq_out.as_str()).as_str().trim() == "commas: 3" && resp1.as_str().contains("\"kind\":\"cargo\"") && !resp1.as_str().contains("\"outcome\":\"built\"") && rust_tools(c).is_empty(), "after a build, a request is all hits, starts no Rust tool, and the program calls the Rust package")
+    if rq1 != 0 {
+        const rq_err = read("{work}/request.stderr".as_str())
+        println("    {rq_err}")
+    }
+    const rq_dep = fs.read_to_string("{rq}/app.response.json.d".as_str()).unwrap_or(String.new())
+    expect(mut failed, resp1.as_str().contains("\"{real_rq}/app/rust/glue/src/lib.rs\"") && resp1.as_str().contains("\"{real_rq}/app/rust/glue/Cargo.lock\"") && resp1.as_str().contains("\"{real_rq}/app/rust/glue/src\""), "`read` lists the Rust package's files and directories")
+    expect(mut failed, resp1.as_str().contains("the program uses Cargo packages (`glue`)") && rq_dep.as_str().contains("{real_rq}/app.response.json.always") && metadata("{rq}/app.response.json.always".as_str()).is_err(), "`always_run` says why every build must run it, and the depfile names a file never made")
+    edit("{rq_app}/rust/glue/src/lib.rs".as_str(), "const BONUS: usize = 0;", "const BONUS: usize = 977;")
+    clear_log(c)
+    const rq2 = request(c, rq.as_str(), store.as_str())
+    const _ = Command.new("{rq}/bin/app".as_str()).stdin_from("/dev/null").stdout_to(rq_out.as_str()).stderr_to("/dev/null").status()
+    expect(mut failed, rq2 == 0 && read(rq_out.as_str()).as_str().trim() == "commas: 980" && rust_tools(c).as_str().contains("cargo rustc "), "a Rust edit: the request runs Cargo and the program shows it")
 
     if failed == 0 {
         println("\nall expectations met")
