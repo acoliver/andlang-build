@@ -546,7 +546,8 @@ them then read as damaged, and the next build remakes them.
 ## The variant matrix (`tests/variants`)
 
 Acceptance test 1 of #20, run in CI on macOS and Ubuntu
-(`scripts/variants.sh`). One store serves two git repositories that hold
+(`scripts/variants.sh`), and on Windows with MinGW-w64 gcc, the default
+C compiler there, where the SDK rows are left out. One store serves two git repositories that hold
 the same program, with a library dependency, at different depths.
 
 - **Two repositories:** the second build is all hits with the same keys,
@@ -586,7 +587,10 @@ which compile and link keys now record whenever it is not plain `cc`.
 
 ## Incremental against clean (`tests/incremental`)
 
-Acceptance test 2 of #20, run in CI (`scripts/incremental.sh`). A program
+Acceptance test 2 of #20, run in CI (`scripts/incremental.sh`), on
+Windows too. The wrappers that log every process the build starts, and
+make the edit during emit-c, are C programs the suite builds with `CC`,
+so it needs no shell. A program
 and its library are edited step by step and built through one store,
 with every function its own C unit (`ANDLANG_SPLIT_FUNCTIONS=0`). After
 each edit the same tree is copied and built from nothing in an empty

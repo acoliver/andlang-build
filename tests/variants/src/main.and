@@ -211,20 +211,26 @@ fn all_explained(text: str) -> bool {
     built > 0
 }
 
+/// The executable suffix of programs on this system.
+@cfg(target_os = "windows")
+const EXE: str = ".exe"
+@cfg(not(target_os = "windows"))
+const EXE: str = ""
+
 fn run_program(c: Ctx, app: str, variant: str) -> String {
     const out = "{c.work}/run.stdout"
-    const _ = Command.new("{app}/target/andl/{variant}/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    const _ = Command.new("{app}/target/andl/{variant}/app{EXE}".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
     read(out.as_str()).as_str().trim().to_string()
 }
 
-fn output_of(program: str, args: [str]) -> String {
-    const out = "/tmp/variants-probe.stdout"
+fn output_of(c: Ctx, program: str, args: [str]) -> String {
+    const out = "{c.work}/probe.stdout"
     var cmd = Command.new(program)
     for a in args {
         cmd = cmd.arg(a)
     }
-    match cmd.stdin_from("/dev/null").stdout_to(out).stderr_to("/dev/null").status() {
-        Ok(e) => if e.success() { read(out).as_str().trim().to_string() } else { String.new() },
+    match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status() {
+        Ok(e) => if e.success() { read(out.as_str()).as_str().trim().to_string() } else { String.new() },
         Err(_) => String.new(),
     }
 }
@@ -255,7 +261,7 @@ fn main() {
     const tool = args[1].clone()
     const base = match env.get("TMPDIR") {
         Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
-        None => "/tmp".to_string(),
+        None => env.get("TEMP").unwrap_or("/tmp".to_string()),
     }
     const work = "{base}/andlang-variants-{process.id()}"
     if metadata(work.as_str()) is Ok(_) {
@@ -363,9 +369,12 @@ fn main() {
     row(mut table, "test program", t1.built(), "test: was false, now true")
 
     println("5. CPU")
-    const arch = output_of("uname", ["-m"][..])
+    // The default C compiler, as andlang-build picks it, with a flag for
+    // this machine's CPU.
+    const arch = env.target_arch()
     const cpu_flag = if arch.as_str() == "x86_64" { "-march=native" } else { "-mcpu=native" }
-    const cpu_cc = "cc {cpu_flag}"
+    const default_cc = if env.target_os().as_str() == "windows" { "gcc" } else { "cc" }
+    const cpu_cc = "{default_cc} {cpu_flag}"
     var cpu = List[(str, str)].new()
     cpu.push(("CC", cpu_cc.as_str()))
     const p1 = build(c, mut produced, a.as_str(), "build", [][..], cpu[..], "debug")
@@ -373,7 +382,7 @@ fn main() {
     expect(mut failed, p1.status == 0 && p1.outcome_of("emit-c").as_str() == "hit" && all_explained(xp1.as_str()) && xp1.as_str().contains("cc_command: added, {cpu_cc}".as_str()), "CC=\"{cpu_cc}\" on {arch}: C rebuilt, emit-c a hit, explained:\n{xp1}")
     row(mut table, "CC={cpu_cc}", p1.built(), "cc_command: added")
     const p2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
-    expect(mut failed, p2.all("hit"), "back to cc: all hits ({p2.summary()})")
+    expect(mut failed, p2.all("hit"), "back to {default_cc}: all hits ({p2.summary()})")
 
     println("6. Toolchain")
     // A copy of std with one comment added: a different standard library
@@ -408,7 +417,7 @@ fn main() {
     const e2 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
     expect(mut failed, e2.all("hit"), "without it: all hits ({e2.summary()})")
     if env.target_os().as_str() == "macos" {
-        const sdk = output_of("/usr/bin/xcrun", ["--show-sdk-path"][..])
+        const sdk = output_of(c, "/usr/bin/xcrun", ["--show-sdk-path"][..])
         var with_sdk = List[(str, str)].new()
         with_sdk.push(("SDKROOT", sdk.as_str()))
         const d1 = build(c, mut produced, a.as_str(), "build", [][..], with_sdk[..], "debug")
@@ -421,7 +430,7 @@ fn main() {
         deployment.push(("MACOSX_DEPLOYMENT_TARGET", "12.0"))
         const d2 = build(c, mut produced, a.as_str(), "build", [][..], deployment[..], "debug")
         const xd2 = explain(c, a.as_str(), [][..])
-        const minos = output_of("/usr/bin/otool", ["-l", "{a}/target/andl/debug/app".as_str()][..])
+        const minos = output_of(c, "/usr/bin/otool", ["-l", "{a}/target/andl/debug/app".as_str()][..])
         expect(mut failed, d2.status == 0 && all_explained(xd2.as_str()) && xd2.as_str().contains("env MACOSX_DEPLOYMENT_TARGET: added, 12.0") && minos.as_str().contains("minos 12.0"), "MACOSX_DEPLOYMENT_TARGET=12.0: a program for macOS 12.0, explained:\n{xd2}")
         row(mut table, "deployment 12.0", d2.built(), "env MACOSX_DEPLOYMENT_TARGET: added, 12.0")
         const d3 = build(c, mut produced, a.as_str(), "build", [][..], none, "debug")
@@ -446,7 +455,7 @@ fn main() {
     println("9. Not supported yet")
     const target = build(c, mut produced, a.as_str(), "build", ["--target", "x86_64-unknown-linux-gnu"][..], none, "debug")
     expect(mut failed, target.status == 2 && target.stderr.as_str().contains("unknown option `--target`"), "another target is refused as an unknown option: andlang-build builds for this machine only")
-    println("  --    generated headers: there are no generated actions yet (#20), so no variant can be made")
+    println("  --    generated headers: generators make Andlang packages only (docs/design/generated.md), so no variant can be made")
 
     println("\nVariants and what explained them")
     for line in table {

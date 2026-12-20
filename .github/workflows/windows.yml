@@ -1217,3 +1217,30 @@ jobs:
           ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang-build -o out/bin/andlang-build.exe
           ./third_party/andlang/stage2.exe build --error-format=short tests/faults -o out/bin/faults.exe
           ./out/bin/faults.exe "$pwd/out/bin/andlang-build.exe"
+      # acoliver/andlang#20 acceptance test 2: edits built incrementally,
+      # each compared with a clean build of a copy, byte for byte, and held
+      # to the processes the edit needs. The suite builds its logging
+      # wrappers for the compiler and the C compiler from C with CC.
+      - name: Incremental builds (tests/incremental)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
+          ./third_party/andlang/stage2.exe build --error-format=short tests/incremental -o out/bin/incremental.exe
+          ./out/bin/incremental.exe "$pwd/out/bin/andlang-build.exe"
+      # Acceptance test 1: one store for two repositories, then variants by
+      # flags, CPU, toolchain and environment, each explained. CC is unset,
+      # so the builds use andlang-build's default C compiler, gcc, and the
+      # CPU variant adds a flag to it.
+      - name: Variants (tests/variants)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
+          ./third_party/andlang/stage2.exe build --error-format=short tests/variants -o out/bin/variants.exe
+          Remove-Item Env:CC
+          ./out/bin/variants.exe "$pwd/out/bin/andlang-build.exe"

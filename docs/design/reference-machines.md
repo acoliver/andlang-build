@@ -87,8 +87,15 @@ that only Windows has, both from replacing files by rename (`store.md`):
 memos written by several builds at once, and results opened just as they
 were published.
 
-The Windows workflow repeats sections of `tests/cargo`, which is a POSIX
-program, in PowerShell:
+The Windows workflow runs `tests/faults`, `tests/incremental` and
+`tests/variants` as they are, since their C compiler wrappers are C
+programs they build with `CC`. `tests/faults` found that a Windows build's
+bytes depended on how the store's path was spelled: the compiler ran in
+the work directory as given, an 8.3 short name from `TEMP`, while the
+debug path map named the long one (`store.md`).
+
+It repeats sections of `tests/cargo`, which is a POSIX program, in
+PowerShell:
 
 | Step | `tests/cargo` sections | Checks | Found on Windows |
 |---|---|---|---|
