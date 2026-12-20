@@ -483,13 +483,13 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     const slot = wait_for_slot(st)?
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
-    const ran = run_generator(mut st, g, program.as_str(), inputs[..], key.as_str(), work.as_str(), pins)
+    const ran = run_generator(mut st, g, program.as_str(), inputs[..], key.as_str(), work.as_str(), pins, slot.lent().as_str())
     st.discard(work.as_str())
     const (outputs, used) = ran?
     Ok(step_of(key.as_str(), key_inputs.as_str(), "built", label, take damaged, asked, begin, origin.elapsed_ns(), Some(used), take outputs))
 }
 
-fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, String)], key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
+fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, String)], key: str, work: str, pins: str, lent: str) -> Result[(List[Output], Exit), Failure] {
     // The generator gets copies taken now, each checked against the
     // digest in the key, so an edit made while it runs cannot mix two
     // versions: the result is the one for the inputs the key names.
@@ -531,6 +531,9 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
             cmd = cmd.env(name, v.as_str())
         }
     }
+    // The job's slot, lent to an `andlang build` the generator runs in the
+    // same store. It changes no output, so it is in no key.
+    cmd = cmd.env("ANDLANG_JOB_SLOT", lent)
     for name in g.env {
         if env.get(name.as_str()) is Some(v) {
             cmd = cmd.env(name.as_str(), v.as_str())

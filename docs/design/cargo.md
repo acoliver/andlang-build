@@ -545,7 +545,9 @@ Under ordinary policy Cargo's target directory is a scratch area of the store,
 - **Job slots:** Cargo gets `-j N`, where N is the number of slots this
   build could take at that moment. Cargo makes a jobserver of N tokens
   for the compiles it starts, and rustc's code generation threads and
-  build scripts using the `cc` crate draw on it too.
+  build scripts using the `cc` crate draw on it too. A build script that
+  runs `andlang build` in the same store is lent the first slot
+  (`store.md`, "A build inside a build").
 - **A parent's jobserver** (under `make -jN`, or a Cargo build script) is
   passed to Cargo in `CARGO_MAKEFLAGS`, and Cargo takes its jobs from it,
   ignoring `-j`. This build runs nothing else while Cargo runs, so Cargo's

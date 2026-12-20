@@ -295,6 +295,18 @@ at once.
 Builds that share a store should agree on `N`. A build with a larger `N`
 can also use the extra slot files, so the bound is the largest `N` in use.
 
+**A build inside a build.** A generator, or a Cargo build script, may run
+`andlang build` itself, in the same store. Its parent holds a slot while
+it runs, and with `N = 1` that was the only one, so the inner build waited
+for its own parent and neither finished. A build now lends the slot its
+tool holds: the tool's environment gets `ANDLANG_JOB_SLOT`, naming
+`slots/K.lent` beside the held `slots/K`, and a build in that store takes
+that file before the shared ones. The parent does nothing else on that
+slot while it waits for its tool, so the bound holds, as a make job's
+children run on its implicit token. A build in another store ignores the
+variable. `tests/cli` section 17 runs such a generator under
+`ANDLANG_JOBS=1`, with a deadline.
+
 Every file the toolchain opens is close-on-exec. Before that, each tool a
 build started inherited the slot and producer-lock descriptors of the jobs
 already running, and held those locks until it exited, long after their
