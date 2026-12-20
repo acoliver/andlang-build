@@ -119,5 +119,47 @@ broken link, an unknown status and a script that does not exist.
 - **Rows that need a network or a registry:** Git dependencies, `fetch`,
   `update`, `vendor` and `publish` do not exist yet.
 - **Cargo rows,** which need Cargo installed, stay in `tests/cargo`.
+
+## Cargo as a comparator (`tests/compare`)
+
+For #19: "For overlapping behavior compare equivalent Cargo fixtures by
+selected graph, observed output and failure class. Cargo is a test
+comparator only. The native suite must also run on a machine without it."
+The records above are the native suite. `tests/compare`
+(`scripts/compare.sh`, in the Cargo CI job with
+`ANDLANG_COMPARE_REQUIRED=1`) puts the same questions to andlang and to
+Cargo:
+
+1. **Selection:** the packages a bare command, `--workspace`, `-p` and
+   the starting directory select, in a virtual workspace with globs,
+   `exclude` and `default-members`, and in one whose root is a package
+   (`andlang metadata` against `cargo tree --depth 0`).
+2. **The graph:** every edge by directory and import name (`metadata`
+   against `cargo metadata`), and what `tree -i` shows.
+3. **Rules that differ by design,** each on a fixture of its own.
+4. **Tests and programs:** which tests a filter runs and their counts,
+   and a program's exit status, arguments and panic.
+5. **Failure classes:** a missing member, two members with one name, a
+   cycle, and `-p` naming nothing: both tools must refuse, each with its
+   own message for the class.
+
+Each fixture is written once as both: every package directory gets an
+`andlang.toml` beside a `Cargo.toml`, and Andlang sources beside Rust
+ones, so the two sides cannot drift apart. The libraries the `ws` fixture
+shares sit outside the workspace's directory, where Cargo does not make
+them members. A difference fails the suite unless the suite records its
+reason, and a recorded difference that has gone away fails it too. The
+recorded differences:
+
+| Difference | Why |
+|---|---|
+| A path dependency inside the workspace's directory | Cargo makes it a member; andlang's members are the ones listed |
+| Two packages named `base` in one graph | andlang tells packages apart by directory; Cargo allows one of a name and version |
+| `test adds` | andlang's positional argument is a package directory, so a filter follows `--` |
+| A filter matching no test | andlang refuses it; Cargo runs no test and succeeds |
+| The exit status of a refused command | andlang exits 2, and 1 for failed code or tests, as the compiler does; Cargo exits 101 |
+
+The suite found two of these: the Cargo matrix said `andlang test
+[FILTER]`, and the membership rule was not written down.
 - **Lint, format and metrics** stay in `tests/cli` section 20, since they
   need tools that are installed separately.

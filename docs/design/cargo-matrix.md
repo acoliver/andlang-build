@@ -34,8 +34,8 @@ every command the records run must be cited by a row that names it.
 | `cargo add --path` | `andlang add --path DIR [--rename ALIAS] [-p NAME]` | done | cli 8; conformance | Writes one line, keeps comments and spacing, rolls back a cycle |
 | `cargo add NAME`, `--git` | none | not yet | | No registry or Git dependencies yet (#19 C) |
 | `cargo remove` | `andlang remove ALIAS` | done | cli 8; conformance | Restores the manifest exactly as it was written |
-| Workspaces: members, globs, `exclude`, `default-members`, root package | `[workspace]` in `andlang.toml` | done | cli 4 | Only a trailing `/*` glob. A package below a workspace that does not list it is an error, not silently separate (`workspaces.md`) |
-| `-p`, `--workspace`, nearest package | `andlang build -p NAME`, `--workspace`, and the same for the other commands | done | cli 4; conformance | A name that is no member, or an excluded one, is an error that builds nothing |
+| Workspaces: members, globs, `exclude`, `default-members`, root package | `[workspace]` in `andlang.toml` | done | cli 4; compare 1, 3 | Only a trailing `/*` glob. A package below a workspace that does not list it is an error, not silently separate. The members are the ones listed, where Cargo also makes every path dependency inside the workspace's directory a member (`workspaces.md`) |
+| `-p`, `--workspace`, nearest package | `andlang build -p NAME`, `--workspace`, and the same for the other commands | done | cli 4; conformance; compare 1 | A name that is no member, or an excluded one, is an error that builds nothing |
 | Workspace inheritance (`workspace.package`, `workspace.dependencies`) | none | not yet | | Each member states its own version and dependencies. The compiler reads each member's manifest itself and stops at `version.workspace = true` (E0203), and andlang-build rejects `[workspace.package]`. Revisit in v0.3 with D022: `version.workspace = true` changes package identity, so root selection, effective member manifests, lock identity and identical results from the compiler and the driver come first ([#19](https://github.com/acoliver/andlang/issues/19#issuecomment-7703996509)) |
 
 ## Building and running
@@ -47,7 +47,7 @@ every command the records run must be cited by a row that names it.
 | `--profile NAME`, custom profiles | none | not yet | | Debug and release only, with `--release` and `--contracts` meanwhile. Planned after Gate 3: one driver-owned `[profile]` table with inline values, read alike by the compiler and the driver, validated by the driver, with the resolved settings in action keys ([#19](https://github.com/acoliver/andlang/issues/19#issuecomment-7703996509)) |
 | Contract levels | `--contracts=all\|safety\|none` | done | variants | Andlang only |
 | `cargo check` | `andlang check` | done | cli 11; conformance | No C compiler, no link, nothing written into the package; warnings are kept with the stored result and shown again |
-| `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2; conformance | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
+| `cargo run -- ARGS` | `andlang run -- ARGS` | done | cli 1, 2; conformance; compare 4 | Exit status and signals pass through; a program macOS kills at exec is run again once (`notes/macos-exec-kills.md`) |
 | `--bin`, `--example`, `examples/` | `andlang build --example NAME`, `andlang build --examples`, `andlang run --example NAME` | partial | cli 21, 21b; conformance | `examples/NAME.and` or `examples/NAME/main.and` with its modules, built as programs of their own that import the library (`targets.md`). One `src/main.and` per package, so no `--bin` |
 | `--target`, `runner` | none | by design for now | variants 9 | Builds for the host only. `--target` is refused as an unknown option |
 | `-j N`, `--jobs N` | the same, or `ANDLANG_JOBS`, or a parent's jobserver | done | cli 10, 14, 15 | `-j` wins over `ANDLANG_JOBS`, and is the limit across every build sharing the store, not only this one. A parent `make` or Cargo's tokens are shared. A value that is not a positive number is a usage error |
@@ -68,7 +68,7 @@ every command the records run must be cited by a row that names it.
 
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
-| `cargo test`, `cargo test FILTER` | `andlang test [FILTER]` | done | cli 2, 4; conformance | `@test` functions in the entry module. A filter that matches nothing is an error |
+| `cargo test`, `cargo test FILTER` | `andlang test [-- FILTER]` | done | cli 2, 4; conformance; compare 4 | `@test` functions in the entry module. The filter follows `--`, as the positional argument is a package directory. A filter that matches nothing is an error, where Cargo runs no test and succeeds |
 | Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
 | Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `compile_fail` with required error codes, `ignore` and hidden lines; failures at their line and column (`doctests.md`) |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15; conformance | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
@@ -85,9 +85,9 @@ every command the records run must be cited by a row that names it.
 | Registry dependencies, version ranges | none | by design for now | | Deferred until needed (#19 C); the eventual work and the solvers to evaluate are recorded in `registry.md` |
 | Features | none | by design | | §9.5 restricts native features. Cargo features belong to Cargo providers |
 | `[patch]`, `[replace]` | none | not yet | | With path dependencies only, a dependency is changed by editing its path. Needed once Git or registry dependencies exist (#19 C) |
-| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4; conformance | Packages are named by directory, so two packages with one name are told apart. A cycle is reported as the path that closes it, each package by name and directory |
+| `cargo tree`, `-i`, `-d` | `andlang tree [-i NAME] [-d]` | done | cli 4; conformance; compare 2, 3 | Packages are named by directory, so two packages with one name are told apart, where Cargo allows one package of a name and version in a graph. A cycle is reported as the path that closes it, each package by name and directory |
 | Why a package is in the graph | `andlang why NAME` | done | cli 4; conformance | Lists every path from each member to it. A workspace member outside the selection, and a name in no graph, are told apart. Cargo has no direct equivalent; `cargo tree -i` is the closest |
-| `cargo metadata` | `andlang metadata` | done | cli 4; conformance | JSON, version 1 |
+| `cargo metadata` | `andlang metadata` | done | cli 4; conformance; compare 1, 2 | JSON, version 1 |
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
 | A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `char` by value, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |

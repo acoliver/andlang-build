@@ -19,6 +19,12 @@ default-members = ["app"]              # optional
 - **Members** are listed in manifest order. A `dir/*` entry expands in byte
   order of the names. The only glob form is a trailing `/*`; anything else
   is an error.
+- **Only what is listed.** Cargo also makes every path dependency inside
+  the workspace's directory a member, so `--workspace` builds it; here a
+  dependency is a member only if `members` lists it. And a graph may hold
+  two packages of one name from different directories (`tree -d`), where
+  Cargo allows one of a name and version. `tests/compare` section 3 keeps
+  both differences true.
 - **Errors in the manifest:** an unknown key, a member that does not
   exist, and two members with the same package name are each an error,
   naming the file and the cause.
