@@ -16,7 +16,7 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
 | `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
 | `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; every file the linker could take for each `-l` name, by file name and digest; the C tools' environment, when any of it is set | `program`, stored executable |
-| `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
+| `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; test mode and diagnostic format; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
 
 ### The C tools' environment
 
@@ -91,14 +91,17 @@ Known limits:
   build fails, or ignores the variable, and is never silently mixed with
   another.
 
-`check` runs the compiler's `check` and nothing else: no C, no C compiler,
-no view, no trace file, and nothing written into the package.
+Plain `check` runs the compiler's `check` without producing C, a program
+view or a trace file. For [test targets](targets.md#checking-targets) it
+runs `emit-c --units --test` instead and discards the units. The two
+modes have separate store entries because the compiler skips `@test`
+bodies in ordinary mode and replaces `main` in test mode.
 
 - **A package the compiler accepts** is remembered. Checking it again with
   nothing it reads changed does not run the compiler, and prints the stored
   warnings again, so a warning does not disappear after the first run.
 - **A package it rejects** is not remembered. Its diagnostics and exit
-  status are the compiler's, unchanged, every time.
+  status come from the compiler every time.
 - **Paths in diagnostics** are relative to the package, so the stored text
   is the same in every checkout.
 - **A build does not reuse a check, or the reverse.** `emit-c` runs the
@@ -107,7 +110,7 @@ no view, no trace file, and nothing written into the package.
 - **Diagnostic format.** The tool asks the compiler for
   `--error-format=short` unless the command was given
   `--error-format=json`, which it passes to `emit-c` and `check`. The
-  compiler's JSON lines reach standard error unchanged; the tool's own
+  tool maps target paths back to source paths on output. Its own
   progress lines stay text, as Cargo's do beside rustc's JSON. A stored
   check keeps its warnings in the format it was made in, so the JSON format
   is in its key, and in emit-c's. Keys for the short format are unchanged.

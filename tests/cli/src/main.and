@@ -1285,6 +1285,54 @@ fn main() {
     const fmt_human = via(c, strs(["check", "--error-format=human"][..])[..], cw.as_str(), null)
     expect(mut failed, fmt_human.status == "exit status 2" && fmt_human.err.as_str().contains("the formats are short and json; the compiler has not ported its human-readable diagnostics"), "a diagnostic format the compiler has not ported is refused, naming the ones there are")
 
+    // Prime the ordinary key with a broken test, then the test key with a
+    // broken main. The two checks must not answer for each other.
+    const member = "{cw}/tools/fmt"
+    const entry = "{member}/src/main.and"
+    write(entry.as_str(), "fn main() {{}}\n@test\nfn bad_test() {{ missing_test() }}\n")
+    const ct_plain = via(c, strs(["check"][..])[..], member.as_str(), null)
+    const ct_bad = via(c, strs(["check", "--tests", "-p", "fmt"][..])[..], cw.as_str(), null)
+    expect(mut failed, ct_plain.status == "exit status 0" && ct_bad.status == "exit status 1" && ct_bad.err.as_str().contains("src/main.and:3:") && ct_bad.err.as_str().contains("missing_test"), "after a plain check, --tests still checks the member's @test bodies")
+    write(entry.as_str(), "fn main() {{ missing_main() }}\n@test\nfn not_run() {{ assert(false) }}\n")
+    const ct_good = via(c, strs(["check", "--tests"][..])[..], member.as_str(), null)
+    const ct_main = via(c, strs(["check", "--all-targets"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_good.status == "exit status 0" && ct_good.out.is_empty() && ct_main.status == "exit status 1" && ct_main.err.as_str().contains("missing_main"), "--tests does not run the failing assertion, and --all-targets also checks the ordinary main")
+    write(entry.as_str(), "fn main() {{}}\n@test\nfn not_run() {{ assert(false) }}\n")
+    for sub in ["tests", "examples", "benches/areas"] {
+        fs.create_dir_all("{member}/{sub}".as_str()).unwrap()
+    }
+    const integ = "{member}/tests/integ.and"
+    write(integ.as_str(), "@test\nfn broken() {{ missing_integration() }}\n")
+    const ct_it = via(c, strs(["check", "--tests", "--error-format=json"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_it.status == "exit status 1" && ct_it.err.as_str().contains("\"path\":\"tests/integ.and\"") && ct_it.err.as_str().contains("missing_integration"), "the integration test's JSON error names its source, not the wrapper")
+    write(integ.as_str(), "@test\nfn integration() {{ assert(false) }}\n")
+    write("{member}/examples/broken.and".as_str(), "fn main() {{ missing_example() }}\n")
+    write("{member}/examples/good.and".as_str(), "fn main() {{ assert(false) }}\n")
+    write("{member}/benches/areas/main.and".as_str(), "import self.helper.{{area}}\nfn main() {{ assert_eq(area(), 1) }}\n")
+    const helper = "{member}/benches/areas/helper.and"
+    write(helper.as_str(), "pub fn area() -> i32 {{ missing_area() }}\n")
+    const ct_skip = via(c, strs(["check", "--tests"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_skip.status == "exit status 0" && ct_skip.out.is_empty() && ct_skip.err.as_str().contains("tests/integ") && !ct_skip.err.as_str().contains("examples/") && !ct_skip.err.as_str().contains("benches/"), "--tests accepts an integration test without main and skips examples and benchmarks")
+    const ct_one = via(c, strs(["check", "--example", "good"][..])[..], member.as_str(), null)
+    const ct_many = via(c, strs(["check", "--examples"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_one.status == "exit status 0" && ct_one.err.as_str().contains("examples/good") && ct_many.status == "exit status 1" && ct_many.err.as_str().contains("examples/broken.and:1:"), "--example selects one example, --examples finds the broken one")
+    const ct_missing = via(c, strs(["check", "--example", "absent"][..])[..], member.as_str(), null)
+    const ct_mixed = via(c, strs(["check", "--tests", "--examples"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_missing.status == "exit status 2" && ct_missing.err.as_str().contains("no example `absent`") && ct_mixed.status == "exit status 2" && ct_mixed.err.as_str().contains("--all-targets"), "check refuses a missing example or conflicting selectors")
+    const ct_twice = via(c, strs(["check", "--example", "broken", "--example", "good"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_twice.status == "exit status 2" && ct_twice.err.as_str().contains("choose one example"), "a second --example cannot silently drop the first")
+    const ct_all_ex = via(c, strs(["check", "--all-targets"][..])[..], member.as_str(), null)
+    expect(mut failed, ct_all_ex.status == "exit status 1" && ct_all_ex.err.as_str().contains("examples/broken.and:1:") && !ct_all_ex.err.as_str().contains("benches/"), "--all-targets stops at the broken example before the benchmark")
+    write("{member}/examples/broken.and".as_str(), "fn main() {{}}\n")
+    const ct_mod = via(c, strs(["check", "--all-targets"][..])[..], member.as_str(), null)
+    const ct_sel = via(c, strs(["check", "--all-targets", "-p", "util"][..])[..], cw.as_str(), null)
+    expect(mut failed, ct_mod.status == "exit status 1" && ct_mod.err.as_str().contains("benches/areas/helper.and:1:") && ct_mod.err.as_str().contains("missing_area") && ct_sel.status == "exit status 0", "a benchmark error names the module's own path and does not affect another selected member")
+    write(helper.as_str(), "pub fn area() -> i32 {{\n    match 1 {{\n        _ => 1,\n        2 => 2,\n    }}\n}}\n")
+    const ct_all = via(c, strs(["check", "--all-targets"][..])[..], member.as_str(), null)
+    const ct_repeat = via(c, strs(["check", "--all-targets"][..])[..], member.as_str(), null)
+    const ct_warning = "benches/areas/helper.and:4:9: warning[W0801]"
+    expect(mut failed, ct_all.status == "exit status 0" && ct_all.out.is_empty() && ct_all.err.as_str().contains(ct_warning) && ct_repeat.status == "exit status 0" && ct_repeat.err.as_str().contains(ct_warning) && ct_repeat.err.as_str().contains("check      hit") && !ct_repeat.err.as_str().contains("check      built"), "a repeat --all-targets is all hits and replays the warning at the original path")
+
     println("12. generate")
     // A shell generator: one Andlang function per line of data/*.csv.
     // EDIT_DURING, when set, names a file it appends to while it runs.

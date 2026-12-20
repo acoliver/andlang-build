@@ -68,7 +68,7 @@ import build.graph.{load_all}
 import build.lock.{LOCK_FILE, render, differences, relative}
 import build.deps.{tree, duplicates, named, named_providers, provider_tree, why, is_known, packages_json}
 
-const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build lock [DIR] [--check]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]\n       andlang-build action --describe [--output FILE]"
+const USAGE: str = "usage: andlang-build build|run|test|check|explain|metadata|tree|why [-p NAME]... [--workspace] [--locked|--frozen] [--offline] [--timings] [--dsym] [--writable] [--release] [-j N] [--no-run] [--contracts=all|safety|none] [--cache-dir DIR] [DIR] [-- ARGS]\n       andlang-build check --tests | --all-targets | --example NAME | --examples\n       andlang-build build --example NAME | --examples; run --example NAME; test --test NAME | --doc; bench [--bench NAME] [--runs N] [-- ARGS]\n       andlang-build new DIR [--lib] [--name NAME]\n       andlang-build init [DIR] [--lib] [--name NAME]\n       andlang-build add --path DIR [--rename ALIAS] [-p NAME]\n       andlang-build remove ALIAS [-p NAME]\n       andlang-build clean [-p NAME]... [--workspace] [--release]\n       andlang-build lock [DIR] [--check]\n       andlang-build tree [-i NAME] [-d] [-p NAME]... [--workspace]\n       andlang-build why NAME [-p NAME]... [--workspace]\n       andlang-build ledger [-p NAME] [--release] [--json] [--cache-dir DIR]\n       andlang-build generate [DIR] [--check] [--cache-dir DIR]\n       andlang-build install [DIR] [-p NAME]... [--workspace] [--debug] [--root ROOT] [--force]\n       andlang-build install --list [--root ROOT]\n       andlang-build uninstall NAME... [--root ROOT]\n       andlang-build package [DIR] [-p NAME] [--list] [--no-verify] [--no-license]\n       andlang-build package inspect|verify FILE.tar [--no-license]\n       andlang-build metrics [DIR] [-p NAME]... [--workspace] [--json] [--against REPORT.json]\n       andlang-build fmt [--check] [-p NAME]... [--workspace]\n       andlang-build lint [DIR] [-p NAME]... [--workspace] [--json | --sarif] [--fix] [--changed]\n       andlang-build lint --test | --update-snapshots\n       andlang-build doc [DIR] [-p NAME]... [--workspace]\n       andlang-build explain [-p NAME] [--release] [--tests] [--against VARIANT] [--json]\n       andlang-build cache status|gc|verify [--cache-dir DIR] [--max-bytes N] [--max-entries N] [--grace-seconds N] [--strict] [--dry-run]\n       andlang-build action --describe [--output FILE]"
 
 struct Options {
     command: String
@@ -108,7 +108,8 @@ struct Options {
     timings: bool
     /// `ledger --json`, `explain --json`.
     json: bool
-    /// `explain --tests`: the test program's variant.
+    /// `explain --tests`: the test program's variant. `check --tests`:
+    /// each package's tests and integration tests.
     tests: bool
     /// `-j N`, `--jobs N`: tools to run at once, as ANDLANG_JOBS.
     jobs: String?
@@ -147,10 +148,12 @@ struct Options {
     lint_flags: List[String]
     /// `package --for cargo`.
     export_for: String?
-    /// `build --example NAME`, `run --example NAME`.
+    /// `build`, `run` or `check --example NAME`.
     example: String?
-    /// `build --examples`.
+    /// `build --examples` or `check --examples`.
     examples: bool
+    /// `check --all-targets`: ordinary and test profiles, examples and benchmarks.
+    all_targets: bool
     /// `test --test NAME`: that integration test only.
     test_name: String?
     /// Paths to rename in what the compiler and tests print, for a
@@ -189,7 +192,7 @@ fn with_package(o: Options, dir: str) -> Options {
         }, dsym: o.dsym, writable: o.writable, dep_path: None, rename: None, root: None, force: o.force, debug: o.debug, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: o.lint_flags.clone(), export_for: match o.export_for {
             Some(f) => Some(f.clone()),
             None => None,
-        }, example: None, examples: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: o.runs,
+        }, example: None, examples: false, all_targets: false, test_name: None, shown: List.new(), doc: o.doc, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: o.runs,
     }
 }
 
@@ -200,7 +203,7 @@ fn parse_options(args: [String]) -> Result[Options, String] {
         packages: List.new(), workspace: false, target: None, duplicates: false, locked: false, offline: false,
         lib: false, name: None, package_given: false, timings: false, json: false, tests: false, jobs: None, no_run: false, against: None, dsym: false, writable: false, dep_path: None, rename: None,
         root: None, force: false, debug: false, list: false, names: List.new(), no_verify: false, no_license: false, lint_flags: List.new(), export_for: None,
-        example: None, examples: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: None,
+        example: None, examples: false, all_targets: false, test_name: None, shown: List.new(), doc: false, doc_file: String.new(), doc_map: List.new(), doc_failure: String.new(), bench_name: None, runs: None,
     }
     var have_package = false
     var k: usize = 1
@@ -215,6 +218,9 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 return Err("`{a}` needs a name")
             }
             if a == "--example" {
+                if o.command.as_str() == "check" && o.example is Some(_) {
+                    return Err("choose one example with `--example NAME` or all with `--examples`".to_string())
+                }
                 o.example = Some(args[k].clone())
             } else {
                 o.test_name = Some(args[k].clone())
@@ -222,6 +228,8 @@ fn parse_options(args: [String]) -> Result[Options, String] {
             k += 1
         } else if a == "--examples" {
             o.examples = true
+        } else if a == "--all-targets" && o.command.as_str() == "check" {
+            o.all_targets = true
         } else if a == "--doc" && o.command.as_str() == "test" {
             o.doc = true
         } else if (a == "--bench" || a == "--runs") && o.command.as_str() == "bench" {
@@ -392,6 +400,14 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     }
     if o.command.is_empty() {
         return Err("no command given".to_string())
+    }
+    if o.command.as_str() == "check" && (o.example is Some(_) || o.examples) {
+        if o.tests || o.all_targets {
+            return Err("choose examples alone or use `check --all-targets` to include tests".to_string())
+        }
+        if o.example is Some(_) && o.examples {
+            return Err("choose one example with `--example NAME` or all with `--examples`".to_string())
+        }
     }
     Ok(o)
 }
@@ -1362,6 +1378,15 @@ fn json_inner(text: str) -> String {
     quoted.as_str()[1..quoted.len() - 1].to_string()
 }
 
+/// Short diagnostics have a colon after the path. JSON diagnostics
+/// instead have a quoted path field. Keep the stored text unmodified.
+fn show_source(mut po: Options, from: str, to: str) {
+    po.shown.push(("{from}:", "{to}:"))
+    if po.json_errors {
+        po.shown.push(("\"path\":{Value.str(from).to_json()}", "\"path\":{Value.str(to).to_json()}"))
+    }
+}
+
 /// Options that build `sub/name.and` of the package at `dir` as a program
 /// of its own (docs/design/targets.md).
 fn target_options(o: Options, dir: str, is_library: bool, sub: str, name: str) -> Result[Options, i32] {
@@ -1390,10 +1415,10 @@ fn target_options(o: Options, dir: str, is_library: bool, sub: str, name: str) -
             },
         }
         for f in files {
-            po.shown.push(("src/{f}:", "{sub}/{name}/{f}:"))
+            show_source(mut po, "src/{f}".as_str(), "{sub}/{name}/{f}".as_str())
         }
     } else {
-        po.shown.push(("src/main.and:".to_string(), "{sub}/{name}.and:"))
+        show_source(mut po, "src/main.and", "{sub}/{name}.and".as_str())
     }
     Ok(po)
 }
@@ -1773,8 +1798,8 @@ fn bench_command(o: Options) -> i32 {
     0
 }
 
-/// `build --example NAME` and `build --examples`.
-fn build_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+/// `build` or `check` with `--example NAME` or `--examples`.
+fn selected_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
     const want: String? = match o.example {
         Some(e) => Some(e.clone()),
         None => None,
@@ -1794,9 +1819,59 @@ fn build_examples(o: Options, ws: Workspace, selected: [usize]) -> i32 {
             Ok(p) => p,
             Err(s) => return s,
         }
-        match build(po) {
-            Ok(_) => {},
+        if o.command.as_str() == "check" {
+            const status = check(po, false)
+            if status != 0 {
+                return status
+            }
+        } else {
+            match build(po) {
+                Ok(_) => {},
+                Err(s) => return s,
+            }
+        }
+    }
+    0
+}
+
+/// Test harnesses replace `main`, so `--all-targets` must check the
+/// ordinary package as well. Integration tests need no `main` of their own.
+fn check_members(o: Options, ws: Workspace, selected: [usize]) -> i32 {
+    for k in selected {
+        ref mb = ws.members[k]
+        const po = with_package(o, mb.dir.as_str())
+        if o.all_targets {
+            eprintln("== {mb.name}")
+            const ordinary = check(po, false)
+            if ordinary != 0 {
+                return ordinary
+            }
+        }
+        eprintln("== {mb.name} (tests)")
+        const status = check(po, true)
+        if status != 0 {
+            return status
+        }
+    }
+    for sub in ["tests", "examples", "benches"] {
+        if sub != "tests" && !o.all_targets {
+            break
+        }
+        const found = match targets_of(ws, selected, sub, None) {
+            Ok(t) => t,
             Err(s) => return s,
+        }
+        for t in found {
+            ref mb = ws.members[t.0]
+            eprintln("== {mb.name}: {sub}/{t.1}")
+            const po = match target_options(o, mb.dir.as_str(), mb.kind is .Lib, sub, t.1.as_str()) {
+                Ok(p) => p,
+                Err(s) => return s,
+            }
+            const status = check(po, sub == "tests")
+            if status != 0 {
+                return status
+            }
         }
     }
     0
@@ -2005,11 +2080,9 @@ fn lock_command(o: Options) -> i32 {
     }
 }
 
-/// `check`: the compiler's front end on one package and its
-/// dependencies, with no C written. A result is kept in the store, so a
-/// package checked before, with nothing it reads changed, is answered
-/// without running the compiler, and its warnings are shown again.
-fn check(o: Options) -> i32 {
+/// `check` on one package and its dependencies, without compiling or
+/// linking C. A store hit replays the warnings without running the compiler.
+fn check(o: Options, with_tests: bool) -> i32 {
     const start = Instant.now()
     var st = match open_store(o) {
         Ok(s) => s,
@@ -2036,7 +2109,7 @@ fn check(o: Options) -> i32 {
         Some(c) => c,
         None => if o.release { 1 } else { 2 },
     }
-    const p = Profile { release: o.release, test: false, contracts, json_errors: o.json_errors }
+    const p = Profile { release: o.release, test: with_tests, contracts, json_errors: o.json_errors }
     const pins = st.scratch_path(".pins")
     match fs.create_dir_all(pins.as_str()) {
         Ok(()) => {},
@@ -2068,7 +2141,7 @@ fn check(o: Options) -> i32 {
                     String.new()
                 },
             }
-            eprint(said)
+            eprint(shown_text(said.as_str(), o.shown[..]))
             show_step(step)
             if status == 0 {
                 for generator in steps {
@@ -2077,7 +2150,10 @@ fn check(o: Options) -> i32 {
                 refresh_step(st, step)
             }
         },
-        Err(f) => { status = failed(f) },
+        Err(f) => {
+            const message = shown_text(f.message.as_str(), o.shown[..])
+            status = failed(Failure { message, status: f.status, reason: f.reason })
+        },
     }
     const _ = remove_dir_all(pins.as_str())
     match collect_if_due(st, default_policy(None, None, None), AUTO_INTERVAL_NS, wall_ns()) {
@@ -2109,11 +2185,15 @@ fn each(o: Options) -> i32 {
         Err(s) => return s,
     }
     const building = o.command.as_str() == "build"
-    if building && (o.example is Some(_) || o.examples) {
-        return build_examples(o, ws, selected[..])
+    const checking = o.command.as_str() == "check"
+    if (building || checking) && (o.example is Some(_) || o.examples) {
+        return selected_examples(o, ws, selected[..])
     }
     if o.command.as_str() == "test" {
         return test_members(o, ws, selected[..])
+    }
+    if checking && (o.tests || o.all_targets) {
+        return check_members(o, ws, selected[..])
     }
     var programs = List[usize].new()
     for k in selected {
@@ -2136,8 +2216,8 @@ fn each(o: Options) -> i32 {
         const po = with_package(o, mb.dir.as_str())
         const status = if o.command.as_str() == "test" {
             test(po)
-        } else if o.command.as_str() == "check" {
-            check(po)
+        } else if checking {
+            check(po, false)
         } else {
             match build(po) {
                 Ok(_) => 0,
@@ -3139,7 +3219,7 @@ fn uninstall_command(o: Options) -> i32 {
 fn check_extracted(o: Options, dir: str, tmp: str) -> i32 {
     var po = with_package(o, dir)
     po.command = "check".to_string()
-    const status = check(po)
+    const status = check(po, false)
     const _ = remove_dir_all(tmp)
     if status != 0 {
         eprintln("andlang-build: the packaged sources do not check")
