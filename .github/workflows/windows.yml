@@ -1199,3 +1199,18 @@ jobs:
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
+      # acoliver/andlang#20 acceptance test 4 on Windows: builds killed at
+      # twelve points (TerminateProcess), a linker killed while it writes,
+      # stored blobs truncated, flipped and removed, the store moved, and a
+      # source edited while the C is compiled. tests/faults builds its own C
+      # compiler wrapper with CC, so it needs no shell.
+      - name: Faults (tests/faults)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
+          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
+          New-Item -ItemType Directory -Force -Path out/bin | Out-Null
+          ./third_party/andlang/stage2.exe build --error-format=short tests/faults -o out/bin/faults.exe
+          ./out/bin/faults.exe "$pwd/installed tools/lib/andlang/andlang-build.exe"

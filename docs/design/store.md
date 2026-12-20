@@ -691,10 +691,15 @@ replaces, by rename, one that is there with another size. A store unit
 test covers it, and with the old store this suite fails at the
 truncation.
 
+The suite runs on Windows too, in the Windows workflow with MinGW-w64.
+Its C compiler wrapper, which edits a source during a compile and kills
+the linker, is a C program it builds with `CC`, so it needs no shell. A
+kill there is `TerminateProcess` on andlang-build alone: the compiler and
+C compiler it started run on, as they would after a crash, while the
+next build starts.
+
 Not covered here: a full disk (tests/diskfull), kills among 20 concurrent
 worktrees (tests/worktrees) and a crash of the whole machine.
-The Windows job checks native builds with a per-user store. It does
-not run this fault injection suite.
 
 ## 20 worktrees (`tests/worktrees`, `tests/diskfull`)
 
