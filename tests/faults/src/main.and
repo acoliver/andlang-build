@@ -10,7 +10,9 @@
 //   faults TOOL
 //
 // TOOL is andlang-build, with ANDLANG_COMPILER, ANDLANG_STD_DIR and
-// ANDLANG_RUNTIME_DIR set (scripts/faults.sh does this).
+// ANDLANG_RUNTIME_DIR set (scripts/faults.sh does this; on Windows, the
+// workflow). The C compiler wrapper the faults need is built from C with
+// `CC`'s compiler, so the suite runs on Windows as elsewhere.
 
 import std.env
 import std.fs
@@ -44,6 +46,155 @@ fn write(file: str, text: str) {
 
 fn read(file: str) -> String {
     fs.read_to_string(file).unwrap()
+}
+
+/// The executable suffix of programs on this system.
+@cfg(target_os = "windows")
+const EXE: str = ".exe"
+@cfg(not(target_os = "windows"))
+const EXE: str = ""
+
+/// A C compiler wrapper, in C so that it runs wherever the suite does: it
+/// passes every call to the real compiler, except that while WORK/edit-once
+/// exists the first compile (`-c`) writes WORK/edit-text over the file
+/// named in WORK/edit-into, and while WORK/die-once exists the first link
+/// writes half a program and kills itself. Built with the C compiler the
+/// builds use; returns the `CC` that runs it, with that compiler's flags.
+fn fault_cc(c: Ctx) -> String {
+    const given = env.get("CC").unwrap_or(String.new())
+    var words = List[String].new()
+    for w in given.as_str().split(" ") {
+        if !w.is_empty() {
+            words.push(w.to_string())
+        }
+    }
+    if words.is_empty() {
+        words.push("cc".to_string())
+    }
+    var source = String.new()
+    for line in [
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "#ifdef _WIN32",
+        "#include <process.h>",
+        "#include <windows.h>",
+        "#else",
+        "#include <signal.h>",
+        "#include <unistd.h>",
+        "#endif",
+        "static const char *work = WORK;",
+        "static const char *real = REAL;",
+        "static int exists(const char *p) {{",
+        "    FILE *f = fopen(p, \"rb\");",
+        "    if (!f) return 0;",
+        "    fclose(f);",
+        "    return 1;",
+        "}}",
+        "static void at(char *out, const char *name) {{ snprintf(out, 4096, \"%s/%s\", work, name); }}",
+        "#ifdef _WIN32",
+        "static char *quoted(const char *a) {{",
+        "    if (*a && !strpbrk(a, \" \\t\\\"\")) return (char *)a;",
+        "    char *q = malloc(2 * strlen(a) + 3), *o = q;",
+        "    *o++ = '\"';",
+        "    for (const char *s = a;; s++) {{",
+        "        size_t slashes = 0;",
+        "        while (*s == '\\\\') {{ slashes++; s++; }}",
+        "        if (!*s) {{ while (slashes--) {{ *o++ = '\\\\'; *o++ = '\\\\'; }} break; }}",
+        "        if (*s == '\"') {{ while (slashes--) {{ *o++ = '\\\\'; *o++ = '\\\\'; }} *o++ = '\\\\'; *o++ = '\"'; }}",
+        "        else {{ while (slashes--) *o++ = '\\\\'; *o++ = *s; }}",
+        "    }}",
+        "    *o++ = '\"';",
+        "    *o = 0;",
+        "    return q;",
+        "}}",
+        "#endif",
+        "int main(int argc, char **argv) {{",
+        "    char p[4096], q[4096];",
+        "    int compiling = 0, probing = 0;",
+        "    for (int i = 1; i < argc; i++) {{",
+        "        if (strcmp(argv[i], \"-c\") == 0) compiling = 1;",
+        "    }}",
+        "    if (argc > 1 && (strcmp(argv[1], \"--version\") == 0 || strncmp(argv[1], \"-print-\", 7) == 0 || strcmp(argv[1], \"-dumpmachine\") == 0 || strcmp(argv[1], \"-Wl,-v\") == 0)) probing = 1;",
+        "    at(p, \"edit-once\");",
+        "    if (compiling && exists(p)) {{",
+        "        remove(p);",
+        "        char into[4096] = {{0}};",
+        "        at(q, \"edit-into\");",
+        "        FILE *f = fopen(q, \"rb\");",
+        "        size_t n = fread(into, 1, sizeof into - 1, f);",
+        "        fclose(f);",
+        "        while (n > 0 && (into[n - 1] == '\\n' || into[n - 1] == '\\r')) into[--n] = 0;",
+        "        at(q, \"edit-text\");",
+        "        FILE *in = fopen(q, \"rb\"), *out = fopen(into, \"wb\");",
+        "        char buf[4096];",
+        "        size_t m;",
+        "        while ((m = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, m, out);",
+        "        fclose(in);",
+        "        fclose(out);",
+        "    }}",
+        "    at(p, \"die-once\");",
+        "    if (!compiling && !probing && exists(p)) {{",
+        "        remove(p);",
+        "        FILE *f = fopen(\"program\", \"wb\");",
+        "        fputs(\"half a program\", f);",
+        "        fclose(f);",
+        "#ifdef _WIN32",
+        "        f = fopen(\"program.exe\", \"wb\");",
+        "        fputs(\"half a program\", f);",
+        "        fclose(f);",
+        "        TerminateProcess(GetCurrentProcess(), 9);",
+        "#else",
+        "        kill(getpid(), SIGKILL);",
+        "#endif",
+        "    }}",
+        "    argv[0] = (char *)real;",
+        "#ifdef _WIN32",
+        "    char **args = malloc((argc + 1) * sizeof *args);",
+        "    for (int i = 0; i < argc; i++) args[i] = quoted(argv[i]);",
+        "    args[argc] = 0;",
+        "    intptr_t rc = _spawnvp(_P_WAIT, real, (const char *const *)args);",
+        "    return rc < 0 ? 127 : (int)rc;",
+        "#else",
+        "    execvp(real, argv);",
+        "    perror(real);",
+        "    return 127;",
+        "#endif",
+        "}}",
+    ] {
+        source.push_str(line)
+        source.push_str("\n")
+    }
+    // Windows takes `/` as well as `\`, and the C string then needs no
+    // escapes.
+    var work = String.new()
+    var first = true
+    for part in c.work.as_str().split("\\") {
+        if !first {
+            work.push_str("/")
+        }
+        work.push_str(part)
+        first = false
+    }
+    const header = "#define WORK \"{work}\"\n#define REAL \"{words[0]}\"\n"
+    const src = "{c.work}/faultcc.c"
+    write(src.as_str(), "{header}{source}".as_str())
+    const exe = "{c.work}/faultcc{EXE}"
+    const err = "{c.work}/faultcc.err"
+    const made = Command.new(words[0].as_str()).arg("-O1").arg("-o").arg(exe.as_str()).arg(src.as_str()).stdin_from("/dev/null").stdout_to(err.as_str()).stderr_to(err.as_str()).status().unwrap()
+    if !made.success() {
+        const said = read(err.as_str())
+        eprintln("cannot build the C compiler wrapper with {words[0]}: {said}")
+        process.exit(2)
+    }
+    var cc = exe.clone()
+    var i: usize = 1
+    while i < words.len() {
+        cc.push_str(" ")
+        cc.push_str(words[i].as_str())
+        i += 1
+    }
+    cc
 }
 
 fn lib_source(secret: i64) -> String {
@@ -106,7 +257,7 @@ fn build(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Built {
         return b
     }
     const out = "{c.work}/run.stdout"
-    const _ = Command.new("{app}/target/andl/debug/app".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
+    const _ = Command.new("{app}/target/andl/debug/app{EXE}".as_str()).stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to("/dev/null").status().unwrap()
     b.output = read(out.as_str()).as_str().trim().to_string()
     const trace = parse(read("{app}/target/andl/debug/build.json".as_str()).as_str()).unwrap()
     const steps = trace.get("steps").unwrap()
@@ -167,7 +318,7 @@ fn main() {
     const args = env.args()
     const base = match env.get("TMPDIR") {
         Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
-        None => "/tmp".to_string(),
+        None => env.get("TEMP").unwrap_or("/tmp".to_string()),
     }
     const work = "{base}/andlang-faults-{process.id()}"
     if metadata(work.as_str()) is Ok(_) {
@@ -175,6 +326,7 @@ fn main() {
     }
     fs.create_dir_all(work.as_str()).unwrap()
     const c = Ctx { tool: args[1].clone(), work: work.clone() }
+    const wrapped_cc = fault_cc(c)
     var failed: u64 = 0
     const app = "{work}/app"
     const store = "{work}/store"
@@ -229,15 +381,12 @@ fn main() {
     println("2. The linker killed while it writes the program")
     // A linker that writes half a program and is then killed: what it
     // wrote must not become the program, and the next link must run.
-    const ld = "{work}/cc-dies-linking"
     const marker = "{work}/die-once"
-    write(ld.as_str(), "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -c ] && exec cc \"$@\"; done\n[ \"$1\" = --version ] && exec cc --version\ncase \"$1\" in -print-*|-dumpmachine|-Wl,-v) exec cc \"$@\";; esac\nif [ -f {marker} ]; then rm {marker}; printf 'half a program' > program; kill -9 $$; fi\nexec cc \"$@\"\n".as_str())
-    set_permissions(ld.as_str(), 0o755).unwrap()
     secret += 1
     write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
     write(marker.as_str(), "")
     var cc = List[(str, str)].new()
-    cc.push(("CC", ld.as_str()))
+    cc.push(("CC", wrapped_cc.as_str()))
     const died = build(c, app.as_str(), store.as_str(), cc[..])
     expect(mut failed, died.status != 0 && !fs.exists(marker.as_str()).unwrap(), "the link failed when its linker was killed (status {died.status})")
     const relinked = build(c, app.as_str(), store.as_str(), cc[..])
@@ -250,8 +399,9 @@ fn main() {
     for b in base_blobs {
         if fs.exists(blob_path(store.as_str(), b.as_str()).as_str()).unwrap() && read_bytes(blob_path(store.as_str(), b.as_str()).as_str()).unwrap().len() > 10000 && !b.as_str().ends_with(".x") && object.is_empty() {
             const bytes = read_bytes(blob_path(store.as_str(), b.as_str()).as_str()).unwrap()
-            // An object file starts with a Mach-O or ELF magic number.
-            if (bytes[0] == 0xcf && bytes[1] == 0xfa) || (bytes[0] == 0x7f && bytes[1] == 0x45) {
+            // An object file starts with a Mach-O or ELF magic number, or
+            // a COFF machine type (x86-64 or arm64).
+            if (bytes[0] == 0xcf && bytes[1] == 0xfa) || (bytes[0] == 0x7f && bytes[1] == 0x45) || (bytes[0] == 0x64 && (bytes[1] == 0x86 || bytes[1] == 0xaa)) {
                 object = b.clone()
             }
         }
@@ -310,15 +460,14 @@ fn main() {
     // which fails the build. Here the edit lands later, while the C made
     // from the hashed sources is being compiled: that build is of the old
     // sources, and the next one is of the new.
-    const editing = "{work}/cc-edits"
     const edit_marker = "{work}/edit-once"
-    write(editing.as_str(), "#!/bin/sh\ncompiling=no\nfor a in \"$@\"; do [ \"$a\" = -c ] && compiling=yes; done\nif [ $compiling = yes ] && [ -f {edit_marker} ]; then rm {edit_marker}; printf '{lib_source(9000)}' > {app}/lib/src/lib.and; fi\nexec cc \"$@\"\n".as_str())
-    set_permissions(editing.as_str(), 0o755).unwrap()
+    write("{work}/edit-into".as_str(), "{app}/lib/src/lib.and".as_str())
+    write("{work}/edit-text".as_str(), lib_source(9000).as_str())
     secret += 1
     write("{app}/lib/src/lib.and".as_str(), lib_source(secret).as_str())
     // Built once without the wrapper's edit, so the store has these keys.
     var ed = List[(str, str)].new()
-    ed.push(("CC", editing.as_str()))
+    ed.push(("CC", wrapped_cc.as_str()))
     const before5 = build(c, app.as_str(), store.as_str(), ed[..])
     write(edit_marker.as_str(), "")
     secret += 1
@@ -336,7 +485,7 @@ fn main() {
     expect(mut failed, back5.all_hits() && back5.blobs.join(",") == during.blobs.join(","), "and putting back the source the edited build hashed is all hits on that build's results")
 
     println("\nNot covered here: a full disk (tests/diskfull), kills among 20 concurrent")
-    println("worktrees (tests/worktrees), a crash of the whole machine, and Windows.")
+    println("worktrees (tests/worktrees), and a crash of the whole machine.")
     remove_dir_all(work.as_str()).unwrap()
     if failed > 0 {
         println("\n{failed} expectations failed")
