@@ -282,8 +282,8 @@ fn main() {
     expect(mut failed, a1.all("built") && run_program(c, a.as_str(), "debug") == "answer 42", "the first repository builds everything ({a1.summary()})")
     const b1 = build(c, mut produced, b.as_str(), "build", [][..], none, "debug")
     expect(mut failed, b1.all("hit") && b1.keys.join(",") == a1.keys.join(",") && run_program(c, b.as_str(), "debug") == "answer 42", "the second, in another directory, is all hits with the same keys ({b1.summary()})")
-    const va = metadata("{a}/target/andl/debug/app".as_str()).unwrap()
-    const vb = metadata("{b}/target/andl/debug/app".as_str()).unwrap()
+    const va = metadata("{a}/target/andl/debug/app{EXE}".as_str()).unwrap()
+    const vb = metadata("{b}/target/andl/debug/app{EXE}".as_str()).unwrap()
     expect(mut failed, va.dev == vb.dev && va.ino == vb.ino && va.nlink >= 3, "both programs are one file, the store's: one inode, {va.nlink} links")
 
     println("2. Inputs that do not matter stay hits")
