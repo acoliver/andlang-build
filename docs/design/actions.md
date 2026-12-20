@@ -7,8 +7,8 @@ driver") and D022 section 4 of the compiler repository's
 
 Status: `action --describe` and requests are implemented (`tests/cli`
 sections 25 and 26, including two requests at once and programs with
-generated packages), and the recipes below run with Ninja, Make and CMake
-(`tests/drivers`). Not yet done: programs with `cargo` providers.
+generated packages; `tests/cargo` section 19 for Rust packages), and the
+recipes below run with Ninja, Make and CMake (`tests/drivers`).
 
 ## The gap
 
@@ -150,9 +150,12 @@ cannot be run:
   program, or any package when `test` is true. Its graph is loaded as a
   build loads it. `andlang.lock` is neither read nor written: for path
   dependencies it follows from the manifests, which the key covers.
-  Workspace membership is not checked, since no key depends on it. A
-  graph with a `cargo` provider is refused with reason `unsupported`,
-  naming each. The root package's `generate` providers run as in a build
+  Workspace membership is not checked, since no key depends on it.
+  `cargo` providers are built as `andlang build --locked --offline`
+  builds them: a request never writes the program's `andlang.cargo.lock`,
+  which is in the package's directory, and fetches nothing, so a crate
+  not yet downloaded or a lock that needs writing fails the request until
+  a build has run. The root package's `generate` providers run as in a build
   (`docs/design/generated.md`), but each package is laid out only in the
   store's scratch for the compiler, not under the package's
   `target/andl/gen`: a request writes nothing in a package's directory.
@@ -178,7 +181,7 @@ The request runs in this order:
    response, `RESPONSE.json.failed`, the depfile, and the program, its
    record and its lock must not overlap one another, and none may overlap
    a package's `src` or `andlang.toml`, a package's `target/andl`, a
-   generator's directory, the store root, or the std or runtime
+   generator's directory, a Cargo package's directory, the store root, or the std or runtime
    directories. With a depfile, `RESPONSE.json.always` (below) is one of
    the driver's paths too. A path the depfile
    must name that it cannot write (below) is refused.
@@ -322,12 +325,22 @@ one response at once is a driver error.
   when it is made. For each generator: its `generate.toml`, its program,
   its declared input files, and its directory and every directory under
   it but `target`, whose times change when a file a glob could match is
-  added or removed. A missing path would make every build run the request
+  added or removed. For each Cargo package: its directory, every file in
+  it that the provider hashes (all but `target` and `.git` at the top)
+  and the directories holding them; and the program's
+  `andlang.cargo.lock`, if it has one. A missing path would make every build run the request
   again. The toolchain's own files are not listed: the stamp covers them.
 - `always_run` lists why the request must run on every build, and is
   empty when it need not: a generator with `cache = false`, whose inputs
   are not declared, or one that reads a variable (`[inputs] env`), which
-  a depfile cannot name. The depfile then makes every build run it (below);
+  a depfile cannot name; and any `cargo` provider, since the Rust
+  toolchain (rustup can change it per directory) and the variables Cargo
+  reads are not in the toolchain stamp. A Cargo package whose library is
+  stored is a hit on each run, with no Cargo process; one Cargo builds on
+  every build anyway (the ordinary fallback, `docs/design/cargo.md`) is
+  unchanged by this. Step 7 does not check a Cargo package's files
+  again: an edit made while the request ran is built by the next build,
+  which runs the request. The depfile then makes every build run it (below);
   a driver run with `--no-depfile` must do so itself. The steps are hits
   when nothing changed, and an unchanged program is left alone, so what
   depends on it is not rebuilt.
@@ -488,8 +501,9 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
 - More than one program per request.
 - Separate steps: placing the C or the objects, compiling some units only,
   an archive, and linking Andlang code into a C or C++ target.
-- Rust providers (`provider = "cargo"`).
 - Generated packages of other packages than the root, as in a build.
+- Listing the Rust toolchain in the stamp, so that a program with a
+  stored Cargo package need not run on every build.
 - `check`, `test` and `dsym` as kinds.
 - Library files declared by the driver. A library the project builds is
   found on the search path the driver sets (an absolute `LIBRARY_PATH` or
@@ -521,8 +535,8 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
    file of the user's at the program's name; a record naming another
    program; a record whose inode is not the program's; a symbolic link as
    `out_dir`; an unknown field; two programs; a `name` of `..` and
-   `app.exe`; an `--expect` stamp of another toolchain; a package with a
-   `cargo` provider; `CC` with `--target`; a source path with `=`; a
+   `app.exe`; an `--expect` stamp of another toolchain; `CC` with
+   `--target`; a source path with `=`; a
    relative `LIBRARY_PATH`.
 14. A program with a generated package: the generator runs first, `read`
     lists its declaration, script, declared input and directories but not
@@ -532,6 +546,13 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
     runs: the request starts again and builds the edit. A generator with
     `[inputs] env`, and one with `cache = false`: `always_run` says why and
     the depfile names `RESPONSE.json.always`, which does not exist.
+15. A program with a Cargo package without a `Cargo.lock` is not refused
+    as unsupported; it fails in the provider, naming the file. In
+    `tests/cargo` (section 19), where Cargo is installed: after a build, a
+    request is all hits and starts no Rust tool; `read` lists the Rust
+    package's files; `always_run` names the Cargo packages and the
+    depfile names `RESPONSE.json.always`; after a Rust edit, the request
+    runs Cargo and the program shows the edit.
 6. A source edited while a request runs, once while emit-c runs and once
    while the C compiler runs (wrappers that edit it the first time): the
    request starts again, succeeds, and the program is built from the new
@@ -584,7 +605,9 @@ added-source case; leaving a generator's files out of `read` fails 14
 and the drivers' generator-input case; skipping the generators' keys at
 step 7 fails 14's edit case; leaving `RESPONSE.json.always` out of the
 depfile fails 14 and the drivers' every-build case; laying generated
-packages out under the package fails 14.
+packages out under the package fails 14; leaving a Cargo package's files
+out of `read` fails `tests/cargo` 19's `read` check; leaving out the
+Cargo reason fails its `always_run` check.
 
 ## Documents
 

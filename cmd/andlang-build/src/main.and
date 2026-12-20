@@ -41,7 +41,7 @@ import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
 import build.actions.{Library, library_search, Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
-import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun}
+import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun, provider_reads}
 import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
@@ -4405,17 +4405,9 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
         Ok(g) => g,
         Err(e) => return Err(refused("bad-request", e.as_str())),
     }
-    var providers = List[String].new()
-    for pk in g.packages {
-        for pr in pk.providers {
-            if !pr.is_generate() {
-                providers.push("`{pr.alias}` (cargo) in {pk.dir}")
-            }
-        }
-    }
-    if !providers.is_empty() {
-        const listed = providers.join(", ")
-        return Err(refused("unsupported", "version 1 of the action protocol does not yet build programs with `cargo` providers; this one has {listed}".as_str()))
+    const rust = match program_providers(g) {
+        Ok(p) => p,
+        Err(e) => return Err(refused("bad-request", e.as_str())),
     }
     const generators = match root_generators(g) {
         Ok(gs) => gs,
@@ -4518,6 +4510,11 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
             guarded.push(("the generator of `{gr.package}`", r))
         }
     }
+    for pr in rust {
+        if canonical(pr.dir.as_str()) is Ok(r) {
+            guarded.push(("the Cargo package of `{pr.alias}`", r))
+        }
+    }
     if canonical(st.root()) is Ok(r) {
         guarded.push(("the build store".to_string(), r))
     }
@@ -4571,7 +4568,10 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     }
     var steps = List[Step].new()
     var said = Said.new(true)
-    const ran = run_program(mut st, mut g, tc, p, pins.as_str(), Instant.now(), false, true, false, mut steps, mut said)
+    // Locked, as `build --locked`: a request never writes the program's
+    // andlang.cargo.lock, which is in the package's directory. Offline:
+    // the crates must have been fetched by a build.
+    const ran = run_program(mut st, mut g, tc, p, pins.as_str(), Instant.now(), true, true, false, mut steps, mut said)
     for n in said.notes {
         notes.push(n.clone())
     }
@@ -4610,6 +4610,27 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
             const names = gr.env.join(", ")
             always.push("the generator of `{gr.package}` reads {names}, which a depfile cannot name")
         }
+    }
+    var aliases = List[String].new()
+    for pr in rust {
+        match provider_reads(pr) {
+            Ok(rs) => for r in rs {
+                read.push(canonical(r.as_str()).unwrap_or(r.clone()))
+            },
+            Err(e) => {
+                const _ = remove_dir_all(pins.as_str())
+                return Err(refused("changed", "the Cargo package of `{pr.alias}` changed while the request ran: {e}".as_str()))
+            },
+        }
+        aliases.push("`{pr.alias}`")
+    }
+    if !aliases.is_empty() {
+        const cargo_lock = "{g.packages[0].dir}/andlang.cargo.lock"
+        if file_metadata(cargo_lock.as_str()) is Ok(_) {
+            read.push(canonical(cargo_lock.as_str()).unwrap_or(cargo_lock.clone()))
+        }
+        const listed = aliases.join(", ")
+        always.push("the program uses Cargo packages ({listed}); the Rust toolchain and the variables Cargo reads are not in the toolchain stamp, so no depfile can show when they change")
     }
     read.sort()
     var unique_read = List[String].new()

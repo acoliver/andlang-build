@@ -2329,7 +2329,9 @@ fn main() {
     write("{rusty}/rust/glue/src/lib.rs".as_str(), "")
     write("{drv}/rusty.request.json".as_str(), request_text("../rusty", "rusty", "rbin").as_str())
     const rust_req = run(c, c.andlang.as_str(), strs(["action", "rusty.request.json", "rusty.response.json"][..])[..], drv.as_str(), null, rq_env[..])
-    expect(mut failed, rust_req.status == "exit status 2" && text_of(response_of("{drv}/rusty.response.json.failed".as_str()), "reason").as_str() == "unsupported" && rust_req.err.as_str().contains("`glue` (cargo)"), "a package with a Rust provider is refused as unsupported, naming it")
+    // Built as `build --locked` builds it: here the Cargo package has no
+    // Cargo.lock, found before Cargo would run (tests/cargo runs one).
+    expect(mut failed, rust_req.status == "exit status 2" && text_of(response_of("{drv}/rusty.response.json.failed".as_str()), "reason").as_str() != "unsupported" && rust_req.err.as_str().contains("has no Cargo.lock"), "a package with a Rust provider is not refused as unsupported; one without a Cargo.lock fails, naming it")
     fs.create_dir_all("{app}/src/x=y".as_str()).unwrap()
     const equals = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, rq_env[..])
     expect(mut failed, equals.status == "exit status 2" && equals.err.as_str().contains("a depfile cannot name"), "a source directory a depfile cannot name is refused")

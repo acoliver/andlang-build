@@ -302,6 +302,41 @@ fn crate_files(base: str, rel: str, mut out: List[(String, String)]) -> Result[(
     Ok(())
 }
 
+/// What a provider's build depends on in its directory, as paths: the
+/// directory, every file Cargo could read there (as `crate_files` hashes
+/// them) and the directories holding them.
+pub fn provider_reads(pr: Provider) -> Result[List[String], String] {
+    var files = List[(String, String)].new()
+    crate_files(pr.dir.as_str(), "", mut files)?
+    var out = List[String].new()
+    out.push(pr.dir.clone())
+    for f in files {
+        if f.1.as_str() == "link to nothing" || f.1.as_str() == "link to a directory" {
+            continue
+        }
+        out.push("{pr.dir}/{f.0}")
+        var rel = f.0.as_str()
+        while relative_parent(rel) is Some(up) {
+            out.push("{pr.dir}/{up}")
+            rel = up
+        }
+    }
+    Ok(out)
+}
+
+/// The part of relative path `p` before its last `/`, or None for a name
+/// with none.
+fn relative_parent(p: str) -> str? {
+    var i = p.len()
+    while i > 0 {
+        i -= 1
+        if p.byte_at(i) == 0x2f {
+            return Some(p[0..i])
+        }
+    }
+    None
+}
+
 /// The directory holding `p`, or None for the root.
 fn parent_of(p: str) -> str? {
     if p.len() <= 1 {
