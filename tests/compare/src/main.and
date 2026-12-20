@@ -583,6 +583,34 @@ fn main() {
         compare(mut failed, mut by_design, "`{case.0}`: {case.1}", ours_text.as_str(), theirs_text.as_str(), "")
     }
 
+    // A test which would fail at run time must still check. Then give
+    // the example and the unit test distinct errors.
+    write("{ex}/examples/bad.and".as_str(), "fn main() {{ missing_example() }}\n")
+    write("{ex}/examples/bad.rs".as_str(), "fn main() {{ missing_example(); }}\n")
+    for case in [
+        ("check", ""),
+        ("check --tests", ""),
+        ("check --example bad", "missing_example"),
+        ("check --examples", "missing_example"),
+        ("check --all-targets", "missing_example"),
+    ] {
+        const ours = run(c, c.andlang.as_str(), case.0, ex.as_str())
+        const theirs = run(c, "cargo", case.0, ex.as_str())
+        const ok = if case.1.is_empty() {
+            ours.status == 0 && theirs.status == 0
+        } else {
+            ours.status == 1 && theirs.status == 101 && ours.err.as_str().contains(case.1) && theirs.err.as_str().contains(case.1)
+        }
+        expect(mut failed, ok, "`{case.0}` with a broken example: andlang {ours.status}, Cargo {theirs.status}")
+    }
+    write("{ex}/src/main.and".as_str(), "fn main() {{}}\n@test\nfn broken() {{ missing_test() }}\n")
+    write("{ex}/src/main.rs".as_str(), "fn main() {{}}\n#[test]\nfn broken() {{ missing_test(); }}\n")
+    for tool in [c.andlang.as_str(), "cargo"] {
+        const plain = run(c, tool, "check", ex.as_str())
+        const tests = run(c, tool, "check --tests", ex.as_str())
+        expect(mut failed, plain.status == 0 && tests.status != 0 && tests.err.as_str().contains("missing_test"), "{tool}: only the test check diagnoses the broken test body")
+    }
+
     println("5. Failure classes")
     const missing = "{work}/missing"
     write_fixture(missing.as_str(), ".", "members = [\"a\", \"gone\"]\n", [package_of("a", "a", false, [][..])][..])

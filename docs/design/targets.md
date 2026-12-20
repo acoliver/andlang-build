@@ -56,6 +56,32 @@ back to `examples/show.and` or `tests/round_trip.and` in a failed build,
 and in the output of a failing test. For a directory, each of its files
 is mapped, so an error in a module names `examples/report/fmt.and`.
 
+## Checking targets
+
+Run these in a package or workspace, with `-p NAME` or `--workspace` to
+select members. Naming a file or directory, as in `andlang check .`,
+still calls the compiler directly.
+
+| Command | What it checks |
+|---|---|
+| `andlang check` | Each member's ordinary program or library, without its `@test` bodies |
+| `andlang check --tests` | Each member in test mode, then its integration tests |
+| `andlang check --example NAME` | Just the named example |
+| `andlang check --examples` | All examples |
+| `andlang check --all-targets` | Each member in ordinary and test mode, then integration tests, examples and benchmarks |
+
+The test harness replaces `main`, so checking both modes catches errors
+in `main` as well as in tests. Integration tests need no `main`. Examples
+and benchmarks are checked as ordinary programs. Use `--all-targets` to
+include examples and tests together. Doc tests belong to `test --doc`.
+
+Checks use the target packages above, including their manifests and
+source links. They do not compile C, link or run a program. Test mode
+writes temporary C units in the store because the compiler's `check`
+cannot include tests. Only diagnostics are kept. Both fresh and cached
+diagnostics name the original source, including in JSON. `tests/cli`
+section 11 and `tests/compare` section 4 cover target selection.
+
 ## Commands
 
 | Command | What it does |

@@ -8,8 +8,7 @@
 //   cc-compile  one unit + the common header + C compiler + flags -> object
 //   link        every object + libraries + C compiler -> executable
 //   check       package graph + compiler identity + profile
-//                 -> the compiler's warnings, for `check`, which stops
-//                    before any C
+//                 -> the compiler's warnings, without compiling or linking C
 //
 // The compiles run in parallel. The C compiler and linker run in a fresh
 // directory on the files' own names, with debug information made
@@ -185,6 +184,11 @@ pub fn check_inputs(g: Graph, tc: Toolchain, p: Profile) -> String {
     var v = Value.object()
     v.set("schema", Value.Int(KEY_SCHEMA))
     v.set("kind", Value.str("check"))
+    // Preserve ordinary check keys. A hit for one of them says nothing
+    // about the test bodies that the compiler left out.
+    if p.test {
+        v.set("test", Value.Bool(true))
+    }
     v.set("toolchain", Value.str(tc.compiler_identity.as_str()))
     v.set("release", Value.Bool(p.release))
     v.set("contracts", Value.Int(p.contracts as i64))
@@ -497,7 +501,7 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
 pub const DIAGNOSTICS: str = "diagnostics"
 
 /// The root package of `g` and its dependencies checked: from the store,
-/// or by running the compiler's `check`. A package the compiler rejects is
+/// or by running the compiler. A package the compiler rejects is
 /// a `Failure` carrying its diagnostics, and nothing is stored for it, so
 /// it is checked again next time. The compiler names files relative to
 /// their package, so the stored text is the same in every checkout.
@@ -533,7 +537,15 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
 
 fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work: str, pins: str) -> Result[(List[Output], Exit), Failure] {
     const said = "{work}/{DIAGNOSTICS}"
-    var cmd = Command.new(tc.compiler.as_str()).arg("check").arg(error_format(p))
+    // The compiler's `check` has no test mode. Emit the test harness into
+    // the disposable work directory and keep only the diagnostics.
+    var cmd = Command.new(tc.compiler.as_str())
+    if p.test {
+        cmd = cmd.arg("emit-c").arg("--units").arg("--test")
+    } else {
+        cmd = cmd.arg("check")
+    }
+    cmd = cmd.arg(error_format(p))
     if p.release {
         cmd = cmd.arg("--release")
     }
@@ -547,7 +559,10 @@ fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work:
     }
     // The compiler reports paths relative to its working directory.
     cmd = cmd.arg(g.packages[0].dir.as_str())
-        .env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
+    if p.test {
+        cmd = cmd.arg("-o").arg("{work}/c")
+    }
+    cmd = cmd.env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
         .current_dir(g.packages[0].dir.as_str())
     const exit = match cmd.stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(said.as_str()).status() {
         Ok(e) => e,

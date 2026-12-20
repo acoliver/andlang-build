@@ -138,7 +138,8 @@ Cargo:
    against `cargo metadata`), and what `tree -i` shows.
 3. **Rules that differ by design,** each on a fixture of its own.
 4. **Tests and programs:** which tests a filter runs and their counts,
-   and a program's exit status, arguments and panic.
+   a program's exit status, arguments and panic, and which `check` flags
+   find a broken test body or example.
 5. **Failure classes:** a missing member, two members with one name, a
    cycle, and `-p` naming nothing: both tools must refuse, each with its
    own message for the class.
