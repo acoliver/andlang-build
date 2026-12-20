@@ -214,8 +214,9 @@ struct Built {
     stderr: String
     output: String
     outcomes: List[String]
-    /// Every output's blob, in trace order.
+    /// Every output's blob, in trace order, and its name.
     blobs: List[String]
+    names: List[String]
 }
 
 impl Built {
@@ -258,7 +259,7 @@ fn build(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Built {
             process.exit(2)
         },
     }
-    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), output: String.new(), outcomes: List.new(), blobs: List.new() }
+    var b = Built { status: exit.code.unwrap_or(-1), stderr: read(err.as_str()), output: String.new(), outcomes: List.new(), blobs: List.new(), names: List.new() }
     if b.status != 0 {
         return b
     }
@@ -272,9 +273,65 @@ fn build(c: Ctx, app: str, store: str, vars: [(str, str)]) -> Built {
         const outputs = s.get("outputs").unwrap()
         for o in outputs.as_array().unwrap() {
             b.blobs.push(field(o, "blob"))
+            b.names.push(field(o, "name"))
         }
     }
     b
+}
+
+/// The names of the outputs whose bytes differ between two builds.
+fn differing(a: Built, b: Built) -> String {
+    if a.blobs.len() != b.blobs.len() {
+        return "{a.blobs.len()} outputs against {b.blobs.len()}"
+    }
+    var out = List[String].new()
+    var i: usize = 0
+    while i < a.blobs.len() {
+        if a.blobs[i] != b.blobs[i] {
+            out.push(a.names[i].clone())
+        }
+        i += 1
+    }
+    out.join(", ")
+}
+
+/// Where the first output that differs first differs: its offset, and
+/// the printable text around it in each, so a path or a time shows.
+fn first_difference(a: Built, a_store: str, b: Built, b_store: str) -> String {
+    var i: usize = 0
+    while i < a.blobs.len() && i < b.blobs.len() {
+        if a.blobs[i] != b.blobs[i] {
+            const x = read_bytes(blob_path(a_store, a.blobs[i].as_str()).as_str()).unwrap_or(List.new())
+            const y = read_bytes(blob_path(b_store, b.blobs[i].as_str()).as_str()).unwrap_or(List.new())
+            var at: usize = 0
+            while at < x.len() && at < y.len() && x[at] == y[at] {
+                at += 1
+            }
+            const from = if at > 40 { at - 40 } else { 0 }
+            return "{a.names[i]} ({x.len()} and {y.len()} bytes) first differs at {at}: `{printable(x[..], from, at + 80)}` against `{printable(y[..], from, at + 80)}`"
+        }
+        i += 1
+    }
+    String.new()
+}
+
+/// The printable ASCII characters, 0x20 to 0x7e, in order.
+const PRINTABLE: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{{|}}~"
+
+fn printable(bytes: [u8], from: usize, to: usize) -> String {
+    var out = String.new()
+    var i = from
+    while i < to && i < bytes.len() {
+        const b = bytes[i]
+        if b >= 0x20 && b < 0x7f {
+            const at = (b - 0x20) as usize
+            out.push_str(PRINTABLE[at..at + 1])
+        } else {
+            out.push_str(".")
+        }
+        i += 1
+    }
+    out
 }
 
 /// The blobs a clean build of a copy of `app` makes, in an empty store.
@@ -370,6 +427,13 @@ fn main() {
         const clean = oracle(c, app.as_str(), "kill-{k}")
         if after.blobs.join(",") == clean.blobs.join(",") {
             matched += 1
+        } else {
+            println("    kill {k}: differs from a clean build in {differing(after, clean)}")
+            if k == 0 {
+                const oracle_store = "{c.work}/oracle-kill-{k}-store"
+                const located = first_difference(after, store.as_str(), clean, oracle_store.as_str())
+                println("    {located}")
+            }
         }
         if build(c, app.as_str(), store.as_str(), none).all_hits() {
             hits_after += 1
@@ -430,6 +494,11 @@ fn main() {
         remove_dir_all("{app}/target".as_str()).unwrap()
         const after = build(c, app.as_str(), store.as_str(), none)
         expect(mut failed, after.ok() && after.stderr.as_str().contains("stored result unusable") && after.blobs.join(",") == base_blobs.join(","), "{fault} the object and the program: rebuilt to the same bytes ({after.status})")
+        if after.blobs.join(",") != base_blobs.join(",") {
+            println("    differs in {differing(after, relinked)}")
+            // What follows removes the program this build made.
+            break
+        }
         expect(mut failed, read_bytes(target_file.as_str()).unwrap().len() > 1000, "and the object's blob is whole again")
         expect(mut failed, build(c, app.as_str(), store.as_str(), none).all_hits(), "and the next build is all hits")
     }
