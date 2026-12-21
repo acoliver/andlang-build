@@ -583,6 +583,32 @@ fn main() {
         compare(mut failed, mut by_design, "`{case.0}`: {case.1}", ours_text.as_str(), theirs_text.as_str(), "")
     }
 
+    // A test that fails if run must still produce an executable.
+    const sel = "{work}/selection"
+    write("{sel}/andlang.toml".as_str(), "[package]\nname = \"selection\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+    write("{sel}/Cargo.toml".as_str(), "[package]\nname = \"selection\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{sel}/src/lib.and".as_str(), "pub fn answer() -> i32 {{ 42 }}\n")
+    write("{sel}/src/lib.rs".as_str(), "pub fn answer() -> i32 {{ 42 }}\n")
+    write("{sel}/tests/probe.and".as_str(), "@test\nfn not_run() {{ assert(false) }}\n")
+    write("{sel}/tests/probe.rs".as_str(), "#[test]\nfn not_run() {{ assert!(false); }}\n")
+    const no_run = "test --test probe --no-run"
+    const our_build = run(c, c.andlang.as_str(), no_run, sel.as_str())
+    const their_build = run(c, "cargo", no_run, sel.as_str())
+    const built = our_build.status == 0 && our_build.out.as_str().contains("probe") && canonical(our_build.out.as_str().trim()).is_ok()
+    expect(mut failed, built && their_build.status == 0 && their_build.err.as_str().contains("tests/probe.rs"), "`{no_run}` builds without running the failing assertion in either tool")
+    // Cargo selects both names. Andlang accepts only one. Neither may
+    // silently succeed by keeping just the second name.
+    for case in [
+        ("test --doc --no-run", "`--doc` cannot be combined with `--no-run`", "--no-run"),
+        ("test --test probe --doc", "`--doc` or one integration test", "--doc"),
+        ("test --test missing --test probe --no-run", "`--test` takes one name", "missing"),
+    ] {
+        const ours = run(c, c.andlang.as_str(), case.0, sel.as_str())
+        const theirs = run(c, "cargo", case.0, sel.as_str())
+        const refused = ours.status == 2 && ours.err.as_str().contains(case.1)
+        expect(mut failed, refused && theirs.status == 101 && theirs.err.as_str().contains(case.2), "`{case.0}` refused: andlang {ours.status}, Cargo {theirs.status}")
+    }
+
     // A test which would fail at run time must still check. Then give
     // the example and the unit test distinct errors.
     write("{ex}/examples/bad.and".as_str(), "fn main() {{ missing_example() }}\n")

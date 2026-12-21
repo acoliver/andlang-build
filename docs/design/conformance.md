@@ -139,7 +139,10 @@ Cargo:
 3. **Rules that differ by design,** each on a fixture of its own.
 4. **Tests and programs:** which tests a filter runs and their counts,
    a program's exit status, arguments and panic, and which `check` flags
-   find a broken test body or example.
+   find a broken test body or example. Both tools refuse `test --doc`
+   with `--no-run` or `--test NAME`, but allow `test --test NAME --no-run`.
+   Neither drops a missing first test in favor of a valid second one:
+   Andlang refuses the second selector and Cargo reports the missing test.
 5. **Failure classes:** a missing member, two members with one name, a
    cycle, and `-p` naming nothing: both tools must refuse, each with its
    own message for the class.

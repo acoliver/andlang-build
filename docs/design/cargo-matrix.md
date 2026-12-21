@@ -70,8 +70,8 @@ every command the records run must be cited by a row that names it.
 | Cargo | Andlang | Status | Tested | Difference |
 |---|---|---|---|---|
 | `cargo test`, `cargo test FILTER` | `andlang test [-- FILTER]` | done | cli 2, 4; conformance; compare 4 | `@test` functions in the entry module. The filter follows `--`, as the positional argument is a package directory. A filter that matches nothing is an error, where Cargo runs no test and succeeds |
-| Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file (`targets.md`) |
-| Doc tests | `andlang test`, `test --doc` | done | cli 22 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `compile_fail` with required error codes, `ignore` and hidden lines; failures at their line and column (`doctests.md`) |
+| Integration tests in `tests/` | `andlang test`, `test --test NAME` | done | cli 21; compare 4 | Each `tests/NAME.and` is a test program importing the library, run after the package's own tests; failures name the file. Cargo accepts several `--test NAME` options, Andlang only one (`targets.md`) |
+| Doc tests | `andlang test`, `test --doc` | done | cli 22; compare 4 | Code blocks in `///` and `//!` comments of a library, with `no_run`, `should_panic`, `compile_fail` with required error codes, `ignore` and hidden lines; failures at their line and column (`doctests.md`) |
 | `cargo test --no-run` | `andlang test --no-run` | done | cli 15; conformance | Prints the test program's path in the worktree, one line, rather than Cargo's `Executable` line on stderr |
 | `[dev-dependencies]` | none | not yet | | The compiler's manifest has no such table |
 | `cargo bench` | `andlang bench`, `--bench NAME`, `--runs N` | partial | cli 23; conformance | Programs in `benches/`, as Cargo with `harness = false`: built in release mode, timed over N runs with min, median, max and the load average (`bench.md`). No benchmark attribute in the language |

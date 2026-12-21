@@ -91,6 +91,11 @@ section 11 and `tests/compare` section 4 cover target selection.
 | `andlang run --example NAME [-- ARGS]` | builds and runs it |
 | `andlang test` | the package's own tests, then each file in `tests/` in name order, then builds every example |
 | `andlang test --test NAME` | that integration test only |
+| `andlang test --test NAME --no-run` | builds just that integration test without running it |
+
+Use `--example NAME`, `--test NAME` or `--bench NAME` only once per
+command. To select every example, use `build --examples` or `check
+--examples` instead of `--example NAME`. `run` takes just one example.
 
 - **Broken examples fail `andlang test`,** as in Cargo, so an example cannot
   quietly stop compiling.

@@ -81,7 +81,9 @@ line and column in the source file, not in the written program.
 
 - `andlang test` runs doc tests after the integration tests and before
   building the examples.
-- `andlang test --doc` runs only the doc tests.
+- `andlang test --doc` runs only the doc tests. It cannot be combined
+  with `--test NAME` or `--no-run`, since both skip doc tests. To build a
+  single block without running it, mark its fence `no_run`.
 - A filter (`-- FILTER`) matches a doc test's name, `src/lib.and:12`,
   which is the file and the line of its opening fence.
 
