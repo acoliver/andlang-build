@@ -545,7 +545,7 @@ extern "C" {
     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
     fn CloseHandle(h: usize) -> i32
     fn CreateFileA(name: *u8, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
-    fn CreateProcessA(app: usize, args: *mut u8, pa: usize, ta: usize, inherit: i32, flags: u32, envp: *u8, cwd: *u8, si: *u64, pi: *mut u64) -> i32
+    fn CreateProcessW(app: usize, args: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, envp: *u8, cwd: *u16, si: *u64, pi: *mut u64) -> i32
     fn WaitForSingleObject(h: usize, timeout: u32) -> u32
     fn GetExitCodeProcess(h: usize, code: *mut i32) -> i32
     fn GetProcessId(h: usize) -> i32
@@ -636,10 +636,9 @@ impl Command {
         var line = String.new()
         quote_arg(mut line, self.program.as_str())
         for arg in self.args { quote_arg(mut line, arg.as_str()) }
-        const _ = cpath(line.as_str(), "command")?
-        var args = List[u8].new()
-        for b in line.as_str().bytes() { args.push(b) }
-        args.push(0)
+        // CreateProcessW may write to the command line. The environment
+        // stays a byte block since CREATE_UNICODE_ENVIRONMENT is unset.
+        var args = os.wpath(line.as_str(), "command")?
         var vars = List[u8].new()
         for entry in self.environment_for() {
             const _ = cpath(entry.as_str(), "environment")?
@@ -648,7 +647,7 @@ impl Command {
         }
         vars.push(0)
         vars.push(0)
-        const cwd = cpath(match self.dir { Some(d) => d.as_str(), None => "." }, "cwd")?
+        const cwd = os.wpath(match self.dir { Some(d) => d.as_str(), None => "." }, "cwd")?
         const input = stream(self.stdin, 0, false)?
         const output = stream(self.stdout, 1, self.append)?
         const error = stream(self.stderr, 2, self.append)?
@@ -660,7 +659,7 @@ impl Command {
         si[12] = error.h as u64
         var pi = [0u64; 3]
         const flags: u32 = if self.own_group { 512 } else { 0 }
-        const ok = unsafe { CreateProcessA(0, std.ptr.addr_of_mut(mut args[0]), 0, 0, 1, flags, vars[..].as_ptr(), cwd.as_ptr(), si.as_ptr(), pi.as_mut_ptr()) }
+        const ok = unsafe { CreateProcessW(0, std.ptr.addr_of_mut(mut args[0]), 0, 0, 1, flags, vars[..].as_ptr(), cwd[..].as_ptr(), si.as_ptr(), pi.as_mut_ptr()) }
         if ok == 0 { return Err(os.win_error("start {self.program}")) }
         unsafe { CloseHandle(pi[1] as! usize) }
         // Windows kernel handles fit in 32 bits even on 64-bit hosts.

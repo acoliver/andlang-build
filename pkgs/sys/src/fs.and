@@ -233,10 +233,22 @@ impl Drop for File {
     }
 }
 
-fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
+@cfg(not(target_os = "windows"))
+fn open_stream(path: str, mode: str, what: str) -> Result[*mut u8, Error] {
     const c = cpath(path, what)?
     const m = cpath(mode, what)?
-    const fp = unsafe { fopen(c.as_ptr(), m.as_ptr()) }
+    Ok(unsafe { fopen(c.as_ptr(), m.as_ptr()) })
+}
+
+@cfg(target_os = "windows")
+fn open_stream(path: str, mode: str, what: str) -> Result[*mut u8, Error] {
+    const c = os.wpath(path, what)?
+    const m = os.wpath(mode, what)?
+    Ok(unsafe { _wfopen(c[..].as_ptr(), m[..].as_ptr()) })
+}
+
+fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
+    const fp = open_stream(path, mode, what)?
     if fp.is_null() {
         return Err(last_error("{what} {path}"))
     }
@@ -369,11 +381,36 @@ impl File {
     }
 }
 
+@cfg(not(target_os = "windows"))
+fn needs_wide_open(path: str) -> bool { false }
+
+@cfg(target_os = "windows")
+fn needs_wide_open(path: str) -> bool {
+    for b in path.bytes() {
+        if b >= 128 { return true }
+    }
+    false
+}
+
 /// The bytes of the file at `path`.
 ///
 /// This is std's `fs.read` (acoliver/andlang#28). std's error carries only
 /// the code; this one also says which file.
 pub fn read_bytes(path: str) -> Result[List[u8], Error] {
+    // The pinned std.fs.read calls narrow fopen. Keep its bulk read for
+    // ASCII paths, including large archives in the store.
+    if needs_wide_open(path) {
+        var f = File.open(path)?
+        var out = List[u8].new()
+        var buf = [0u8; 8192]
+        loop {
+            const n = f.read(mut buf[..])?
+            for i in 0..n { out.push(buf[i]) }
+            if n < buf.len() { break }
+        }
+        f.close()?
+        return Ok(out)
+    }
     match std_fs.read(path) {
         Ok(bytes) => Ok(bytes),
         Err(e) => Err(Error.new(e.code(), "read {path}")),
@@ -732,7 +769,8 @@ pub fn is_open(fd: i32) -> bool {
 // including the volume and file index used to distinguish hard links.
 @cfg(target_os = "windows")
 extern "C" {
-    fn CreateFileA(path: *u8, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn _wfopen(path: *u16, mode: *u16) -> *mut u8
+    fn CreateFileW(path: *u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
     fn GetFileInformationByHandle(h: usize, info: *mut u32) -> i32
     fn CloseHandle(h: usize) -> i32
     fn GetDiskFreeSpaceExA(path: *u8, free: *mut u64, total: usize, avail: usize) -> i32
@@ -773,9 +811,9 @@ fn flock(fd: i32, op: i32) -> i32 {
 
 @cfg(target_os = "windows")
 fn win_info(path: str, follow: bool) -> Result[Metadata, Error] {
-    const c = cpath(path, "metadata")?
+    const c = os.wpath(path, "metadata")?
     const flags: u32 = if follow { 0x02000000 } else { 0x02200000 }
-    const h = unsafe { CreateFileA(c.as_ptr(), 0, 7, 0, 3, flags, 0) }
+    const h = unsafe { CreateFileW(c[..].as_ptr(), 0, 7, 0, 3, flags, 0) }
     if h == 0xffffffffffffffff { return Err(os.win_error("metadata {path}")) }
     var info = [0u32; 13]
     if unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) } == 0 {
