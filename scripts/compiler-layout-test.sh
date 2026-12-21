@@ -19,7 +19,7 @@ trap 'rm -rf "$work"' EXIT
 # path: - unsets the variable, + sets it to an existing directory, and a
 # path sets it verbatim. Prints the resolved pair on stdout.
 probe() {
-    _mode=$1 _co=$2 _std=${3:--} _rt=${4:--}
+    _mode=$1 _co=$2 _std=${3--} _rt=${4--}
     sh -c '
         . "$1"
         case "$3" in

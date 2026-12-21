@@ -30,15 +30,15 @@ fn is_dir(path: str) -> bool {
 }
 
 struct Layout {
-    std: String,
-    runtime: String,
+    std: String
+    runtime: String
 }
 
 // Resolve the compiler checkout's std and runtime as one pair, once.
 // Only two of the 16 combinations are valid: lang/std and
 // lang/runtime together, or lang/stage0/std and lang/stage0/runtime
 // together. Partial, duplicate and mixed layouts all fail here.
-fn resolve_layout() -> Layout {
+fn resolve_layout(root: str) -> Layout {
     const new_std = is_dir("lang/std")
     const new_runtime = is_dir("lang/runtime")
     const old_std = is_dir("lang/stage0/std")
@@ -47,33 +47,21 @@ fn resolve_layout() -> Layout {
         if old_std || old_runtime {
             fail("lang holds std and runtime and part of stage0/std and stage0/runtime")
         }
-        Layout { std: "lang/std".to_string(), runtime: "lang/runtime".to_string() }
+        Layout { std: "{root}/lang/std", runtime: "{root}/lang/runtime" }
     } else if old_std && old_runtime {
         if new_std || new_runtime {
             fail("lang holds stage0/std and stage0/runtime and part of std and runtime")
         }
-        Layout { std: "lang/stage0/std".to_string(), runtime: "lang/stage0/runtime".to_string() }
+        Layout { std: "{root}/lang/stage0/std", runtime: "{root}/lang/stage0/runtime" }
     } else {
         fail("lang holds neither std and runtime nor stage0/std and stage0/runtime")
     }
 }
 
-// Prefer the resource pair already set by packaging; fall back to the
-// resolved checkout layout. Ambient values that do not point at a
-// directory are rejected, never trusted.
-fn resource_pair() -> Layout {
-    const std = env.get("ANDLANG_STD_DIR")
-    const runtime = env.get("ANDLANG_RUNTIME_DIR")
-    if std is Some(s) && runtime is Some(r) {
-        if !s.is_empty() && !r.is_empty() && is_dir(s.as_str()) && is_dir(r.as_str()) {
-            return Layout { std: s.clone(), runtime: r.clone() }
-        }
-        fail("ANDLANG_STD_DIR and ANDLANG_RUNTIME_DIR must both name directories")
-    }
-    if std is Some(_) || runtime is Some(_) {
-        fail("ANDLANG_STD_DIR and ANDLANG_RUNTIME_DIR must be set together")
-    }
-    resolve_layout()
+// The direct reference build and each installation use the same checkout.
+fn direct(compiler: str, layout: Layout) -> Command {
+    Command.new(compiler).env("ANDLANG_STD_DIR", layout.std.as_str())
+        .env("ANDLANG_RUNTIME_DIR", layout.runtime.as_str())
 }
 
 fn prepare(prefix: str, rev: str, layout: Layout) {
@@ -143,13 +131,14 @@ fn main() {
     const seed = "{root}/initial"
     const first = "{root}/rebuilt"
     const final_dir = "{root}/distribution"
+    const layout = resolve_layout(root.as_str())
     for path in [seed.as_str(), first.as_str(), final_dir.as_str()] {
-        prepare(path, args[1].as_str(), resource_pair())
+        prepare(path, args[1].as_str(), layout)
     }
     // Independent bootstrap reference. Invoke stage2 directly, without
     // the dispatcher, build driver or either generation's store.
     const stage3 = "{root}/stage3{suffix()}"
-    run(Command.new("{root}/stage2{suffix()}".as_str())
+    run(direct("{root}/stage2{suffix()}".as_str(), layout)
         .env("ANDLANG_CACHE_DIR", "{cache}/direct".as_str())
         .arg("build").arg("--release").arg("--error-format=short")
         .arg("lang/compiler").arg("-o").arg(stage3.as_str()), "direct stage3")
@@ -157,13 +146,13 @@ fn main() {
     fs.copy_file("stage2{suffix()}".as_str(), compiler.as_str()).unwrap()
     for tool in TOOLS {
         if tool.0 != "lang/compiler" {
-            run(Command.new(compiler.as_str()).arg("build").arg("--release").arg("--error-format=short")
+            run(direct(compiler.as_str(), layout).arg("build").arg("--release").arg("--error-format=short")
                 .arg(tool.0).arg("-o").arg("{seed}/{tool.2}{suffix()}".as_str()), tool.0)
         }
     }
     rebuild(seed.as_str(), first.as_str(), "{cache}/first".as_str())
     rebuild(first.as_str(), final_dir.as_str(), "{cache}/second".as_str())
-    run(Command.new(stage3.as_str()).arg("emit-c").arg("lang/compiler").arg("-o").arg("direct.c"), "stage3 emit")
+    run(direct(stage3.as_str(), layout).arg("emit-c").arg("lang/compiler").arg("-o").arg("direct.c"), "stage3 emit")
     run(installed(final_dir.as_str()).arg("emit-c").arg("lang/compiler").arg("-o").arg("package.c"), "packaged emit")
     const direct = fs.read_to_string("direct.c").unwrap()
     if direct.is_empty() || direct.as_str() != fs.read_to_string("package.c").unwrap().as_str() {

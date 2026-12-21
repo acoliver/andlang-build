@@ -30,8 +30,8 @@ if ($IsWindows) {
 }
 & "./seed$ext" build --release --error-format=short lang/compiler -o "stage2$ext"
 & "./stage2$ext" build --release --error-format=short tools/cmd/distribute -o "distribute$ext"
-& "./distribute$ext" $env:LANG_SHA
 Clear-CompilerLayoutEnv
+& "./distribute$ext" $env:LANG_SHA
 if ($IsWindows) { Remove-Item Env:CC }
 @"
 $env:NAME $env:BUILD_ID ($env:PLATFORM)
