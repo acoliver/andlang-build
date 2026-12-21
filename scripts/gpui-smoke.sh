@@ -172,7 +172,14 @@ export ANDLANG="$PWD/a/andlang"
 # root, so the absolute paths under `a/` work everywhere.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_DIR CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ANDLANG_CACHE_DIR PYTHONOPTIMIZE
 export CARGO_BUILD_JOBS=4 CARGO_TERM_COLOR=never
-export ANDLANG_STD_DIR="$PWD/a/stage0/std" ANDLANG_RUNTIME_DIR="$PWD/a/stage0/runtime"
+if [ -d "$PWD/a/std" ] && [ -d "$PWD/a/runtime" ]; then
+    export ANDLANG_STD_DIR="$PWD/a/std" ANDLANG_RUNTIME_DIR="$PWD/a/runtime"
+elif [ -d "$PWD/a/stage0/std" ] && [ -d "$PWD/a/stage0/runtime" ]; then
+    export ANDLANG_STD_DIR="$PWD/a/stage0/std" ANDLANG_RUNTIME_DIR="$PWD/a/stage0/runtime"
+else
+    echo "gpui-smoke: $PWD/a holds neither std and runtime nor stage0/std and stage0/runtime" >&2
+    exit 1
+fi
 
 # Only the directories this experiment uses.
 for x in a gp gtest colorlib; do [[ ! -e "$x" ]] || { echo "Use a fresh directory ($x exists)"; exit 1; }; done

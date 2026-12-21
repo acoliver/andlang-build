@@ -120,13 +120,18 @@ $prefix = "$pwd/out/windows"
 $lib = "$prefix/lib/andlang"
 New-Item -ItemType Directory -Force -Path "$prefix/bin", $lib
 gcc -std=c11 -O1 -w -fno-strict-aliasing -fwrapv -ffp-contract=off '-Wa,-mbig-obj' '-Wl,--stack,33554432' "$src/bootstrap/windows.c" -o "$prefix/seed.exe"
-$env:ANDLANG_STD_DIR = "$src/stage0/std"
-$env:ANDLANG_RUNTIME_DIR = "$src/stage0/runtime"
+if (Test-Path "$src/std" -PathType Container -and (Test-Path "$src/runtime" -PathType Container)) {
+    $env:ANDLANG_STD_DIR = "$src/std"
+    $env:ANDLANG_RUNTIME_DIR = "$src/runtime"
+} else {
+    $env:ANDLANG_STD_DIR = "$src/stage0/std"
+    $env:ANDLANG_RUNTIME_DIR = "$src/stage0/runtime"
+}
 $env:CC = 'gcc -Wl,--stack,33554432'
 & "$prefix/seed.exe" build --release --error-format=short "$src/compiler" -o "$lib/compiler.exe"
 & "$lib/compiler.exe" build --release cmd/andlang -o "$prefix/bin/andlang.exe"
 & "$lib/compiler.exe" build --release cmd/andlang-build -o "$lib/andlang-build.exe"
-Copy-Item -Recurse -Force "$src/stage0/std","$src/stage0/runtime" "$lib/"
+Copy-Item -Recurse -Force "$env:ANDLANG_STD_DIR","$env:ANDLANG_RUNTIME_DIR" "$lib/"
 git -C $src rev-parse HEAD | Set-Content "$lib/compiler.rev"
 Remove-Item Env:ANDLANG_STD_DIR, Env:ANDLANG_RUNTIME_DIR, Env:CC
 $env:PATH = "$prefix/bin;$env:PATH"

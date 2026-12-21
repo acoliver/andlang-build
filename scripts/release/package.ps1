@@ -16,8 +16,18 @@ $version = Get-PackageVersion tools/cmd/andlang
 if ($version -ne (Get-PackageVersion tools/cmd/andlang-build)) { throw 'tool versions disagree' }
 $compilerVersion = Get-PackageVersion lang/compiler
 $ext = ''
-$env:ANDLANG_STD_DIR = "$pwd/lang/stage0/std"
-$env:ANDLANG_RUNTIME_DIR = "$pwd/lang/stage0/runtime"
+function Resolve-LayoutDir($name) {
+    $new = "$pwd/lang/$name"
+    $old = "$pwd/lang/stage0/$name"
+    if ((Test-Path $new -PathType Container) -and (Test-Path $old -PathType Container)) {
+        throw "lang holds both $name and stage0/$name"
+    }
+    if (Test-Path $new -PathType Container) { return $new }
+    if (Test-Path $old -PathType Container) { return $old }
+    throw "lang holds neither $name nor stage0/$name"
+}
+$env:ANDLANG_STD_DIR = Resolve-LayoutDir "std"
+$env:ANDLANG_RUNTIME_DIR = Resolve-LayoutDir "runtime"
 $flags = @('-std=c11', '-O1', '-w', '-fno-strict-aliasing', '-fwrapv', '-ffp-contract=off')
 if ($IsWindows) {
     $ext = '.exe'

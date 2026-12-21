@@ -8,7 +8,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 "$root/scripts/andlang" build --error-format=short "$root/tests/incremental" -o "$root/out/bin/incremental"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" incremental
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 exec "$root/out/bin/incremental" "$root/out/bin/andlang-build"

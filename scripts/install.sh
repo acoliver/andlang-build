@@ -18,6 +18,8 @@ src="$root/third_party/andlang"
 prefix=${1:-$root/out/install}
 
 "$root/scripts/bootstrap.sh" > /dev/null
+. "$root/scripts/compiler-layout.sh"
+resolve_layout "$src" install
 stage="$prefix.stage.$$"
 rm -rf "$stage"
 mkdir -p "$stage/bin" "$stage/lib/andlang"
@@ -28,8 +30,8 @@ build() {
 }
 cp "$root/out/bin/andlang" "$stage/lib/andlang/compiler"
 cp "$root/out/bin/andlang.rev" "$stage/lib/andlang/compiler.rev"
-cp -R "$src/stage0/std" "$stage/lib/andlang/std"
-cp -R "$src/stage0/runtime" "$stage/lib/andlang/runtime"
+cp -R "$ANDLANG_STD_DIR" "$stage/lib/andlang/std"
+cp -R "$ANDLANG_RUNTIME_DIR" "$stage/lib/andlang/runtime"
 build "$root/cmd/andlang-build" "$stage/lib/andlang/andlang-build"
 build "$root/cmd/andlang" "$stage/bin/andlang"
 build "$root/cmd/cargo-andlang" "$stage/bin/cargo-andlang"

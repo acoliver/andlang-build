@@ -42,7 +42,7 @@ printf '[package]\nname = "lib"\nversion = "0.1.0"\nedition = "2027"\n' > "$app/
 
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" diskfull
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 "$root/out/bin/diskfull" "$root/out/bin/andlang-build" "$vol" "$app"

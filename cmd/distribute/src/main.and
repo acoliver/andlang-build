@@ -21,11 +21,18 @@ fn suffix() -> str {
     if env.target_os().as_str() == "windows" { ".exe" } else { "" }
 }
 
+fn layout_src(dir: str) -> str {
+    const new = fs.exists("lang/{dir}".as_str()).unwrap()
+    const old = fs.exists("lang/stage0/{dir}".as_str()).unwrap()
+    if new && old { fail("lang holds both {dir} and stage0/{dir}".as_str()) }
+    if new { "lang/{dir}" } else if old { "lang/stage0/{dir}" } else { fail("lang holds neither {dir} nor stage0/{dir}".as_str()) }
+}
+
 fn prepare(prefix: str, rev: str) {
     fs.create_dir_all("{prefix}/bin".as_str()).unwrap()
     const lib = "{prefix}/lib/andlang"
     for dir in ["std", "runtime"] {
-        const src = "lang/stage0/{dir}"
+        const src = layout_src(dir.as_str())
         fs.create_dir_all("{lib}/{dir}".as_str()).unwrap()
         for name in fs.read_dir(src.as_str()).unwrap() {
             fs.copy_file("{src}/{name}".as_str(), "{lib}/{dir}/{name}".as_str()).unwrap()
