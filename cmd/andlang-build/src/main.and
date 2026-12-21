@@ -48,7 +48,7 @@ import build.explain.{explain_text, trace_of}
 import sys.os.{set_env, load_average, Error}
 import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
-import build.metrics.{code_under, is_code, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
+import build.metrics.{code_under, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir, root_generators, generator_key, generator_reads}
@@ -5873,19 +5873,28 @@ fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, St
 /// The package's code (`code_under`), from `dir`, that git says differs
 /// from HEAD or is new and not ignored.
 fn changed_sources(dir: str, work: str) -> Result[List[String], String] {
-    var out = List[String].new()
-    for (name, args) in [("diff", ["diff", "--name-only", "--relative", "HEAD", "--"]), ("new", ["ls-files", "--others", "--exclude-standard", "--", "."])] {
+    const code = code_under(dir)?
+    var changed = List[String].new()
+    // With -z Git writes the actual names, including tabs and newlines.
+    // --name-only reports the destination of a rename.
+    for (name, args) in [("diff", ["diff", "--name-only", "-z", "--relative", "HEAD", "--"]), ("new", ["ls-files", "--others", "-z", "--exclude-standard", "--", "."])] {
         const (e, text, err) = captured(Command.new("git").arg("-C").arg(dir).args(strings(args[..])[..]), work, name)?
         if !e.success() {
             return Err("--changed asks git what changed in {dir}, and it said: {err.as_str().trim()}")
         }
-        for line in text.as_str().lines() {
-            if is_code(line) && !has(out[..], line) {
-                out.push(line.to_string())
+        for file in text.as_str().split("\0") {
+            if file.ends_with(".and") {
+                changed.push(file.to_string())
             }
         }
     }
-    out.sort()
+    // Walk the sorted list once, omitting deleted files and duplicates.
+    var out = List[String].new()
+    for file in code {
+        if has(changed[..], file.as_str()) {
+            out.push(file.clone())
+        }
+    }
     Ok(out)
 }
 

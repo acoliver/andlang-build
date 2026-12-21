@@ -36,6 +36,45 @@ jobs:
           Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
           Copy-Item -Recurse third_party/andlang/stage0/std,third_party/andlang/stage0/runtime 'installed tools/lib/andlang/'
           git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
+      - name: Lint changed sources with Git for Windows
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $lint = "$pwd/installed tools/lib/andlang/lint"
+          $env:TMPDIR = $env:RUNNER_TEMP
+          New-Item -ItemType Directory $lint | Out-Null
+          Copy-Item -Recurse lint/rules $lint
+          # Use the native executable rather than npm's command shim.
+          npm install --prefix "$env:RUNNER_TEMP/sg" --no-audit --no-fund '@ast-grep/cli-win32-x64-msvc@0.40.5'
+          $env:PATH = "$env:RUNNER_TEMP/sg/node_modules/@ast-grep/cli-win32-x64-msvc;$env:PATH"
+          ast-grep.exe --version
+          Push-Location third_party/andlang/grammar/tree-sitter-andlang
+          npm ci --no-audit --no-fund
+          npm run generate
+          gcc -shared -O2 -Isrc src/parser.c src/scanner.c -o "$lint/parser.so"
+          Pop-Location
+          New-Item -ItemType Directory 'lint-app/src' | Out-Null
+          Set-Location lint-app
+          git init -q
+          git config core.quotePath true
+          Set-Content andlang.toml "[package]`nname = `"sample`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content src/main.and 'fn main() { assert(true == true) }'
+          Set-Content src/gone.and 'pub fn gone() {}'
+          git add .
+          git -c user.name=t -c user.email=t@t commit -qm base
+          git rm -q src/gone.and
+          & $tool lint --changed 2> deleted.log
+          if (!(Select-String '0 findings in 0 files' deleted.log)) { throw 'lint selected a deleted or unchanged file' }
+          New-Item -ItemType Directory examples/demo | Out-Null
+          Set-Content examples/demo/main.and 'fn main() {}'
+          Set-Content 'examples/demo/π part.and' 'pub fn flag(x: bool) -> bool { x == false }'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $report = & $tool lint --changed
+          if ($LASTEXITCODE -ne 1 -or !($report -match '^examples/demo/π part\.and:1:\d+: warning\[andlang.compare-to-false\]') -or ($report -match 'src/main\.and')) {
+            throw "wrong changed sources: $report"
+          }
+          exit 0
       - name: Build a package twice, then rebuild the compiler
         shell: pwsh
         run: |
