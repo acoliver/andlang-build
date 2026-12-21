@@ -359,7 +359,86 @@ jobs:
           if ("$heldOut" -ne 'area 106') { throw "the held program printed $heldOut; it should keep the library it started with" }
           Get-ChildItem target/andl/managed/providers | Select-Object Name, Length
           Pop-Location
+          # A virtual workspace member, with its own copy of geom so the
+          # edits here do not reach the MSVC step. Cargo lists no package
+          # for the root, but the program reads its inherited version.
+          $env:ANDLANG_CACHE_DIR = Join-Path $env:LOCALAPPDATA ([IO.Path]::GetRandomFileName())
+          New-Item -ItemType Directory -Force -Path 'managed/virtual/member/src' | Out-Null
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'managed/vgeom'
+          Set-Content 'managed/virtual/Cargo.toml' "[workspace]`nmembers = [`"member`"]`nresolver = `"2`"`n`n[workspace.package]`nversion = `"0.1.0`""
+          Set-Content 'managed/virtual/member/Cargo.toml' "[package]`nname = `"probe`"`nversion.workspace = true`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../../vgeom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'managed/virtual/member/andlang-managed.toml' 'libraries = ["../../vgeom"]'
+          Set-Content 'managed/virtual/member/src/main.rs' 'fn main() { println!("{} {}", env!("CARGO_PKG_VERSION"), geom::area(geom::make(2.0, 3.0))); }'
+          Push-Location 'managed/virtual/member'
+          Run-Managed 'virtual-first' '0.1.0 6' @('provider   geom: built', 'cargo      ran')
+          Run-Managed 'virtual-again' '0.1.0 6' @('provider   geom: hit', 'cargo      skipped')
+          # A private Andlang edit, and an unrelated file in the workspace,
+          # rebuild the provider but not the program.
+          (Get-Content ../../vgeom/src/lib.and) -replace '    r.w \* r.h$', '    r.w * r.h + 100.0' | Set-Content ../../vgeom/src/lib.and
+          Set-Content ../notes 'outside every package'
+          Run-Managed 'virtual-private' '0.1.0 106' @('provider   geom: built', 'cargo      skipped')
+          (Get-Content ../Cargo.toml) -replace 'version = "0.1.0"', 'version = "0.2.0"' | Set-Content ../Cargo.toml
+          Run-Managed 'virtual-version' '0.2.0 106' @('cargo      ran')
+          # Cargo rewrites the lock for the new version. Let it settle,
+          # then change only the lock and require another Cargo invocation.
+          Run-Managed 'settle' '0.2.0 106' @('provider   geom: hit')
+          Run-Managed 'settled' '0.2.0 106' @('cargo      skipped')
+          Add-Content ../Cargo.lock '# lock edit'
+          Run-Managed 'lock' '0.2.0 106' @('cargo      ran')
+          Pop-Location
           exit 0
+      - name: A program with no Rust dependency, and a native workspace member
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $env:ANDLANG_CACHE_DIR = Join-Path $env:LOCALAPPDATA ([IO.Path]::GetRandomFileName())
+          $gccDir = Split-Path (Get-Command gcc).Source
+          $env:PATH = @($gccDir, "$env:SystemRoot\System32", $env:SystemRoot) -join ';'
+          if (Get-Command cargo,rustc -ErrorAction SilentlyContinue) { throw 'Rust tools still on PATH' }
+          function NativeKeys($dir, $outcome) {
+            $steps = (Get-Content -Raw "$dir/target/andl/debug/build.json" | ConvertFrom-Json).steps
+            $kinds = $steps.kind -join ' '
+            if ($kinds -ne 'emit-c cc-compile link') { throw "unexpected actions in ${dir}: $kinds" }
+            foreach ($s in $steps) {
+              if ($s.outcome -ne $outcome -or $s.key -notmatch '^[a-f0-9]{64}$') {
+                throw "expected $outcome and a key for $($s.kind) in ${dir}: $s"
+              }
+              $s.key
+            }
+          }
+          $root = "$pwd/native work"
+          New-Item -ItemType Directory -Force -Path "$root/plain/src", "$root/mixed-ws/nat/src", "$root/mixed-ws/mixed/src", "$root/native-ws/nat/src" | Out-Null
+          Set-Content "$root/plain/andlang.toml" "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content "$root/plain/src/main.and" 'fn main() { println("plain") }'
+          foreach ($w in @("$root/mixed-ws", "$root/native-ws")) {
+            Set-Content "$w/nat/andlang.toml" "[package]`nname = `"nat`"`nversion = `"0.1.0`"`nedition = `"2027`""
+            Set-Content "$w/nat/src/main.and" 'fn main() { println("native") }'
+          }
+          Copy-Item -Recurse tests/cargo/fixture/app/rust/glue "$root/mixed-ws/mixed/glue"
+          Set-Content "$root/mixed-ws/andlang.toml" "[workspace]`nmembers = [`"nat`", `"mixed`"]"
+          Set-Content "$root/mixed-ws/mixed/andlang.toml" "[package]`nname = `"mixed`"`nversion = `"0.1.0`"`nedition = `"2027`"`n`n[dependencies]`nglue = { provider = `"cargo`", path = `"glue`" }"
+          Set-Content "$root/mixed-ws/mixed/src/main.and" 'fn main() { println("mixed") }'
+          Set-Content "$root/native-ws/andlang.toml" "[workspace]`nmembers = [`"nat`"]"
+          Push-Location "$root/plain"
+          & $tool build
+          NativeKeys "$root/plain" 'built'
+          if ((& "$root/plain/target/andl/debug/app.exe") -ne 'plain') { throw 'wrong plain output' }
+          $ledger = & $tool ledger 2>&1 | Out-String
+          Pop-Location
+          if (!$ledger.Contains('rust       none') -or !$ledger.Contains('cc-compile: 1 action, 1 built')) {
+            throw "unexpected ledger: $ledger"
+          }
+          Push-Location "$root/mixed-ws"
+          & $tool build -p nat
+          Pop-Location
+          $mixed = NativeKeys "$root/mixed-ws/nat" 'built'
+          if ((& "$root/mixed-ws/nat/target/andl/debug/nat.exe") -ne 'native') { throw 'wrong member output' }
+          Push-Location "$root/native-ws"
+          & $tool build -p nat
+          Pop-Location
+          $native = NativeKeys "$root/native-ws/nat" 'hit'
+          if (($mixed -join ',') -ne ($native -join ',')) { throw 'the Rust sibling changed native action keys' }
       - name: A relocated installation, a second checkout sharing the store, and arguments and status
         shell: pwsh
         run: |

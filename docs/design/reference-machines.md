@@ -60,8 +60,11 @@ checks:
 - pure Andlang builds, warm reuse, invalidation, a failing build's
   status, and rebuilding the compiler with the installed tools;
 - a Cargo provider, the Cargo export and the managed edit loop, with
-  Rust's GNU toolchain (`cargo.md`, `cargo-export.md`,
-  `cargo-andlang.md`);
+  Rust's GNU toolchain, including a managed program in a virtual
+  Cargo workspace (`cargo.md`, `cargo-export.md`, `cargo-andlang.md`);
+- a program with no Rust dependency, and a native member of a
+  workspace whose other member uses Rust, built with no Rust tools on
+  PATH (`cargo.md`);
 - the installation moved to another directory, where `andlang --version`
   names the tools at their new place;
 - a second checkout of the first package, built through the moved
@@ -70,8 +73,11 @@ checks:
 - `andlang run -- 'a b' 'c"d' '' 'x\y' 'tail\'` reaching the program as
   those five arguments, and a program's exit status 7 coming back as 7.
 
-The POSIX fault suite, the rest of the Cargo integration and the
-performance measurements above still apply only to Linux and macOS.
+The POSIX Cargo suite itself, `tests/cargo`, still applies only to
+Linux and macOS. Windows repeats some sections in PowerShell, below,
+and `tests/faults`, `tests/incremental` and `tests/variants` also run
+there as they are. The performance measurements above still apply
+only to Linux and macOS.
 Isolation between two users is by the store's place under each user's
 LOCALAPPDATA (`store.md`). The job checks that a store elsewhere is
 refused, and prints the default store's access rules. A second local
@@ -106,14 +112,17 @@ PowerShell:
 | Two Rust packages in one program, and a reviewed proc macro | 11c without the store copies, 17, 18 | 16 | a reviewed result was never reused, because the library held its temporary build directory (`cargo.md`) |
 | A parent's jobserver, a named semaphore | 11e, and `tests/cli` 10 | 5 | every build under Cargo or `make -j` failed, because the semaphore form of the jobserver was not read (`store.md`) |
 | A function defined twice in a Rust library, and crates from the registry | 11b, 11d | 13 | the second build of a program with a registry crate failed, because a CRLF `Cargo.lock` was read as having no entries (`cargo.md`) |
+| A program with no Rust dependency, and a native workspace member | 12, 12b | native-only trace, ledger, output and reuse with identical keys | pending native run |
+| The managed edit loop | part of 16 | private edit, held DLL, inherited version and lock edit | pending native run |
 
 Section 10 needs a `cargo` that edits a source while Cargo runs. On
 Windows it is a small C program, built in the step, which passes its own
 command line on to the real `cargo` so arguments with spaces arrive
 unchanged. Sections of `tests/cargo` with no Windows step yet:
 
-- 11, misuse reported, and 12, a program with no Rust dependency;
+- 11, misuse reported;
 - 15b to 15g, the export variants, and 16b, several managed libraries;
+- the linked module and directory link in 16;
 - 14, the twenty checkouts, which the eight-checkout step stands in for;
 - 8b's link to the directory above, which needs privileges to create;
 - the parts of 11c that count copies in the store;
