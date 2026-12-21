@@ -6,9 +6,8 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 fixture="$root/tests/cargo/fixture"
 driver="$root/out/bin/andlang-build"
 export ANDLANG_COMPILER="$root/out/bin/andlang"
-unset ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 . "$root/scripts/compiler-layout.sh"
-resolve_layout "$root/third_party/andlang" "cargo bench"
+resolve_layout_checkout_bound "$root/third_party/andlang" "cargo bench"
 export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

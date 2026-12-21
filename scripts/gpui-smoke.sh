@@ -15,6 +15,7 @@
 #     provider edit row, which the original run observed but never enforced.
 set -euo pipefail
 
+origin=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "$PWD/andlang-bench.XXXXXXXX")
 cd "$work"
 echo "Experiment directory: $work"
@@ -172,14 +173,10 @@ export ANDLANG="$PWD/a/andlang"
 # root, so the absolute paths under `a/` work everywhere.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_DIR CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER ANDLANG_CACHE_DIR PYTHONOPTIMIZE
 export CARGO_BUILD_JOBS=4 CARGO_TERM_COLOR=never
-if [ -d "$PWD/a/std" ] && [ -d "$PWD/a/runtime" ]; then
-    export ANDLANG_STD_DIR="$PWD/a/std" ANDLANG_RUNTIME_DIR="$PWD/a/runtime"
-elif [ -d "$PWD/a/stage0/std" ] && [ -d "$PWD/a/stage0/runtime" ]; then
-    export ANDLANG_STD_DIR="$PWD/a/stage0/std" ANDLANG_RUNTIME_DIR="$PWD/a/stage0/runtime"
-else
-    echo "gpui-smoke: $PWD/a holds neither std and runtime nor stage0/std and stage0/runtime" >&2
-    exit 1
-fi
+# The std and runtime paths are resolved after the pinned compiler is
+# downloaded, below: they do not exist yet. The pinned revision 37501b7e
+# predates Gate 7, so discovery must find its stage0 layout; an inherited
+# ANDLANG_STD_DIR or ANDLANG_RUNTIME_DIR must not leak into the run.
 
 # Only the directories this experiment uses.
 for x in a gp gtest colorlib; do [[ ! -e "$x" ]] || { echo "Use a fresh directory ($x exists)"; exit 1; }; done
@@ -188,6 +185,9 @@ get() { mkdir "$1"; curl -fsSL "https://codeload.github.com/$2/tar.gz/$3" | tar 
 # The pinned compiler 37501b7e, built from its C seed as in the replay, then
 # smoke-tested with the replay's probe program.
 get a acoliver/andlang 37501b7e2b12ad9d1920ee8d87c29cbe82dd2764
+. "$origin/compiler-layout.sh"
+resolve_layout_checkout_bound "$PWD/a" gpui-smoke
+export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 (cd a; cc -std=c11 -O0 -fno-strict-aliasing -fwrapv -ffp-contract=off -w -o andlang0 bootstrap/andlang.c -lm; ./andlang0 build compiler -o andlang)
 "$ANDLANG" build kit/probe.and -o native-only
 ./native-only

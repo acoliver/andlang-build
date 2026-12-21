@@ -16,18 +16,10 @@ $version = Get-PackageVersion tools/cmd/andlang
 if ($version -ne (Get-PackageVersion tools/cmd/andlang-build)) { throw 'tool versions disagree' }
 $compilerVersion = Get-PackageVersion lang/compiler
 $ext = ''
-function Resolve-LayoutDir($name) {
-    $new = "$pwd/lang/$name"
-    $old = "$pwd/lang/stage0/$name"
-    if ((Test-Path $new -PathType Container) -and (Test-Path $old -PathType Container)) {
-        throw "lang holds both $name and stage0/$name"
-    }
-    if (Test-Path $new -PathType Container) { return $new }
-    if (Test-Path $old -PathType Container) { return $old }
-    throw "lang holds neither $name nor stage0/$name"
-}
-$env:ANDLANG_STD_DIR = Resolve-LayoutDir "std"
-$env:ANDLANG_RUNTIME_DIR = Resolve-LayoutDir "runtime"
+# Resolve the std/runtime pair once, before any seed invocation, and
+# ignore any stale ambient ANDLANG_STD_DIR / ANDLANG_RUNTIME_DIR.
+. (Join-Path $pwd 'tools/scripts/release/compiler-layout.ps1')
+Set-CompilerLayoutEnv -Checkout "$pwd/lang" | Out-Null
 $flags = @('-std=c11', '-O1', '-w', '-fno-strict-aliasing', '-fwrapv', '-ffp-contract=off')
 if ($IsWindows) {
     $ext = '.exe'
@@ -39,7 +31,7 @@ if ($IsWindows) {
 & "./seed$ext" build --release --error-format=short lang/compiler -o "stage2$ext"
 & "./stage2$ext" build --release --error-format=short tools/cmd/distribute -o "distribute$ext"
 & "./distribute$ext" $env:LANG_SHA
-Remove-Item Env:ANDLANG_STD_DIR, Env:ANDLANG_RUNTIME_DIR
+Clear-CompilerLayoutEnv
 if ($IsWindows) { Remove-Item Env:CC }
 @"
 $env:NAME $env:BUILD_ID ($env:PLATFORM)
@@ -74,6 +66,10 @@ name = "hello"
 version = "0.1.0"
 edition = "2027"
 '@ | Set-Content andlang.toml -Encoding utf8NoBOM
+# Installed smoke tests run with cleared paths: no ANDLANG_STD_DIR,
+# ANDLANG_RUNTIME_DIR or ANDLANG_COMPILER from the packaging environment.
+Clear-CompilerLayoutEnv
+Remove-Item Env:ANDLANG_COMPILER -ErrorAction SilentlyContinue
 $report = & $tool --version
 $report
 if (!$report[0].StartsWith("andlang $version,") -or !$report[1].Contains($env:LANG_SHA) -or

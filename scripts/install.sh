@@ -19,7 +19,7 @@ prefix=${1:-$root/out/install}
 
 "$root/scripts/bootstrap.sh" > /dev/null
 . "$root/scripts/compiler-layout.sh"
-resolve_layout "$src" install
+resolve_layout_checkout_bound "$src" install
 stage="$prefix.stage.$$"
 rm -rf "$stage"
 mkdir -p "$stage/bin" "$stage/lib/andlang"
