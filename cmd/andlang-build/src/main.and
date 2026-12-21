@@ -218,11 +218,14 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 return Err("`{a}` needs a name")
             }
             if a == "--example" {
-                if o.command.as_str() == "check" && o.example is Some(_) {
-                    return Err("choose one example with `--example NAME` or all with `--examples`".to_string())
+                if o.example is Some(_) {
+                    return Err("choose one example with `--example NAME`".to_string())
                 }
                 o.example = Some(args[k].clone())
             } else {
+                if o.test_name is Some(_) {
+                    return Err("`--test` takes one name".to_string())
+                }
                 o.test_name = Some(args[k].clone())
             }
             k += 1
@@ -237,6 +240,9 @@ fn parse_options(args: [String]) -> Result[Options, String] {
                 return Err("`{a}` needs a value")
             }
             if a == "--bench" {
+                if o.bench_name is Some(_) {
+                    return Err("`--bench` takes one name".to_string())
+                }
                 o.bench_name = Some(args[k].clone())
             } else {
                 o.runs = match parse_u64(args[k].as_str()) {
@@ -401,13 +407,29 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     if o.command.is_empty() {
         return Err("no command given".to_string())
     }
-    if o.command.as_str() == "check" && (o.example is Some(_) || o.examples) {
-        if o.tests || o.all_targets {
+    if o.example is Some(_) || o.examples {
+        const cmd = o.command.as_str()
+        if cmd != "build" && cmd != "check" && cmd != "run" {
+            return Err("`--example NAME` applies to build, check and run; `--examples` applies to build and check".to_string())
+        }
+        if cmd == "run" && o.examples {
+            return Err("`--examples` cannot run several programs; choose one with `run --example NAME`".to_string())
+        }
+        if cmd == "check" && (o.tests || o.all_targets) {
             return Err("choose examples alone or use `check --all-targets` to include tests".to_string())
         }
         if o.example is Some(_) && o.examples {
             return Err("choose one example with `--example NAME` or all with `--examples`".to_string())
         }
+    }
+    if o.doc && o.no_run {
+        return Err("`--doc` cannot be combined with `--no-run`, which skips doc tests".to_string())
+    }
+    if o.doc && o.test_name is Some(_) {
+        return Err("choose doc tests with `--doc` or one integration test with `--test NAME`".to_string())
+    }
+    if o.tests && o.command.as_str() != "check" && o.command.as_str() != "explain" {
+        return Err("`--tests` applies to check and explain".to_string())
     }
     Ok(o)
 }

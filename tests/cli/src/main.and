@@ -2257,6 +2257,36 @@ fn main() {
     const z6 = run(c, c.andlang.as_str(), strs(["bench", "--runs", "many"][..])[..], shapes.as_str(), null, xenv[..])
     expect(mut failed, z3.status == "exit status 1" && z3.out.as_str().contains("about to fail\npanic: assertion failed") && z3.out.as_str().contains("at benches/fails.and:3:5") && z3.err.as_str().contains("benches/fails ended with exit status 101") && z4.status == "exit status 2" && z4.err.as_str().contains("no benchmark `nope`") && z5.status == "exit status 2" && z5.err.as_str().contains("`--runs` must be at least 1") && z6.status == "exit status 2" && z6.err.as_str().contains("`--runs` needs a number of runs, not `many`"), "a benchmark that fails stops bench with its output, at its own file; a missing name and a bad --runs are errors")
 
+    println("23b. Target selectors")
+    // A valid last name would hide the first if the parser overwrote it.
+    for case in [
+        ("test --doc --no-run", "`--doc` cannot be combined with `--no-run`"),
+        ("test --no-run --doc", "`--doc` cannot be combined with `--no-run`"),
+        ("test --doc --test geometry", "`--doc` or one integration test with `--test NAME`"),
+        ("test --test geometry --doc", "`--doc` or one integration test with `--test NAME`"),
+        ("test --test missing --test geometry", "`--test` takes one name"),
+        ("bench --bench missing --bench areas --runs 1", "`--bench` takes one name"),
+        ("build --example missing --example report", "choose one example"),
+        ("run --example missing --example report", "choose one example"),
+        ("build --example square --examples", "choose one example"),
+        ("build --examples --example square", "choose one example"),
+        ("run --examples", "`--examples` cannot run several programs"),
+        ("test --example square", "`--example NAME` applies to build, check and run"),
+        ("test --examples", "`--examples` applies to build and check"),
+        ("lint --example square", "`--example NAME` applies to build, check and run"),
+        ("doc --examples", "`--examples` applies to build and check"),
+        ("build --tests", "`--tests` applies to check and explain"),
+    ] {
+        var flags = List[String].new()
+        for word in case.0.split(" ") {
+            flags.push(word.to_string())
+        }
+        const r = run(c, c.andlang.as_str(), flags[..], shapes.as_str(), null, xenv[..])
+        expect(mut failed, r.status == "exit status 2" && r.out.is_empty() && r.err.as_str().starts_with("andlang-build: ") && r.err.as_str().contains(case.1), "`{case.0}` is refused: {case.1} ({r.status})")
+    }
+    const filtered = run(c, c.andlang.as_str(), strs(["test", "--test", "geometry", "--", "--no-run"][..])[..], shapes.as_str(), null, xenv[..])
+    expect(mut failed, filtered.status == "exit status 1" && filtered.err.as_str().contains("no test matches `--no-run`"), "--no-run after -- is a test filter")
+
     println("24. A failing C compiler")
     // Its own exit code means nothing in this tool's protocol: the build
     // exits 2, and says which tool failed and how, before its messages.
