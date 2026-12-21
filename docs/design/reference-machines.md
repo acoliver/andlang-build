@@ -112,8 +112,8 @@ PowerShell:
 | Two Rust packages in one program, and a reviewed proc macro | 11c without the store copies, 17, 18 | 16 | a reviewed result was never reused, because the library held its temporary build directory (`cargo.md`) |
 | A parent's jobserver, a named semaphore | 11e, and `tests/cli` 10 | 5 | every build under Cargo or `make -j` failed, because the semaphore form of the jobserver was not read (`store.md`) |
 | A function defined twice in a Rust library, and crates from the registry | 11b, 11d | 13 | the second build of a program with a registry crate failed, because a CRLF `Cargo.lock` was read as having no entries (`cargo.md`) |
-| A program with no Rust dependency, and a native workspace member | 12, 12b | native-only trace, ledger, output and reuse with identical keys | pending native run |
-| The managed edit loop | part of 16 | private edit, held DLL, inherited version and lock edit | pending native run |
+| A program with no Rust dependency, and a native workspace member | 12, 12b | native-only trace, ledger, output and reuse with identical keys | [passed on Windows](https://github.com/acoliver/andlang-build/actions/runs/50716118458/job/156497568156) |
+| The managed edit loop | part of 16 | private edit, held DLL, inherited version and lock edit | [passed on Windows](https://github.com/acoliver/andlang-build/actions/runs/50716118458/job/156497568156) |
 
 Section 10 needs a `cargo` that edits a source while Cargo runs. On
 Windows it is a small C program, built in the step, which passes its own
