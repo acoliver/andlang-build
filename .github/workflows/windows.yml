@@ -342,17 +342,25 @@ jobs:
           Run-Managed 'again' 'area 6' @('provider   geom: hit', 'cargo      skipped')
           (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h$', '    r.w * r.h + 100.0' | Set-Content ../geom/src/lib.and
           Run-Managed 'edited' 'area 106' @('provider   geom: built', 'cargo      skipped')
-          # A program still running holds its DLL, which Windows will not let
-          # anyone replace or delete. Publishing the next one must neither
-          # fail nor change what the running program calls.
+          # The DLL has not been loaded yet. Hold the first call until
+          # nine newer publications have pruned its original name.
+          $original = ((Get-Content target/andl/managed/current.launch)[1] -split ' ', 5)[4]
+          if (!(Test-Path -LiteralPath $original)) { throw "missing provider: $original" }
           $started = "$pwd/../started"; $go = "$pwd/../go"
           $held = Start-Process -FilePath $tool -ArgumentList 'cargo', 'run', '--', 'wait', $started, $go -NoNewWindow -PassThru -RedirectStandardOutput ../held.out -RedirectStandardError ../held.log
-          for ($i = 0; !(Test-Path $started) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
-          if (!(Test-Path $started)) { Get-Content ../held.log; throw 'the held program did not start' }
-          (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h \+ 100.0$', '    r.w * r.h + 200.0' | Set-Content ../geom/src/lib.and
-          Run-Managed 'while-held' 'area 206' @('provider   geom: built', 'cargo      skipped')
-          New-Item -ItemType File $go | Out-Null
-          $held.WaitForExit()
+          try {
+            for ($i = 0; !(Test-Path $started) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
+            if (!(Test-Path $started)) { Get-Content ../held.log; throw 'the held program did not start' }
+            foreach ($n in 101,102,103,104,105,106,107,108,200) {
+              (Get-Content ../geom/src/lib.and) -replace '    r.w \* r.h \+ \d+\.0$', "    r.w * r.h + $n.0" | Set-Content ../geom/src/lib.and
+              Run-Managed "while-held-$n" "area $($n + 6)" @('provider   geom: built', 'cargo      skipped')
+            }
+            if (Test-Path -LiteralPath $original) { throw "provider not pruned: $original" }
+          } finally {
+            New-Item -ItemType File $go | Out-Null
+            if (!$held.WaitForExit(60000)) { throw 'the held program did not exit' }
+          }
+          if (Get-ChildItem -Force target/andl/managed/runs) { throw 'run files left after exit' }
           Get-Content ../held.log
           $heldOut = Get-Content ../held.out
           if ($held.ExitCode -ne 0) { throw "the held program exited with $($held.ExitCode)" }
