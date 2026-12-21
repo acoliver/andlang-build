@@ -258,6 +258,14 @@ rules over checked facts, below, read a whole program, so they run on
 every selected program with `--changed` too: changing one file can give
 a finding in a file that did not change.
 
+The driver asks Git for NUL-separated names with `git diff --name-only
+-z --relative HEAD` and `git ls-files --others --exclude-standard -z`.
+Git then leaves names unquoted, including names with tabs or non-ASCII
+characters. The driver keeps only names on the full run's source list.
+A deletion drops out, a rename is checked at its destination, and an
+invalid target gives the same error as a full run. See `tests/cli`
+section 20 and the Windows workflow.
+
 ## Kept results
 
 Both commands read one source file at a time, so each file's result is

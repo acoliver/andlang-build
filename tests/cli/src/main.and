@@ -1931,6 +1931,34 @@ fn main() {
         const lt_changed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
         fs.remove_file("{app}/tests/flags.and".as_str()).unwrap()
         expect(mut failed, lt_full.out.as_str().contains("tests/flags.and:4:12: warning[andlang.compare-to-true]") && lt_changed.out.as_str().contains("tests/flags.and:4:12: warning[andlang.compare-to-true]"), "lint and lint --changed cover an integration test")
+        // Only the deleted file differs from HEAD. The unchanged main
+        // still has a warning, which would show up if we scanned it.
+        fs.remove_file("{app}/src/other.and".as_str()).unwrap()
+        const removed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        const stage = run(c, "/usr/bin/git", strs(["add", "-u", "src/other.and"][..])[..], app.as_str(), null, git_env[..])
+        const staged = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, stage.status == "exit status 0" && removed.status == "exit status 0" && removed.out.is_empty() && removed.err.as_str().contains("0 findings in 0 files") && staged.status == removed.status && staged.out == removed.out && staged.err.as_str().contains("0 findings in 0 files"), "--changed skips a deletion before and after staging it")
+        // Give the deleted file's contents a new name. Force Git quoting
+        // on this repository even if the user has disabled it globally.
+        const quote = run(c, "/usr/bin/git", strs(["config", "core.quotePath", "true"][..])[..], app.as_str(), null, git_env[..])
+        write("{app}/src/π.and".as_str(), "pub fn b(x: bool) -> bool {{\n    x == false\n}}\n")
+        const added = run(c, "/usr/bin/git", strs(["add", "src/π.and"][..])[..], app.as_str(), null, git_env[..])
+        const renamed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, quote.status == "exit status 0" && added.status == "exit status 0" && renamed.status == "exit status 1" && renamed.err.as_str().contains("1 findings in 1 files") && renamed.out.as_str().starts_with("src/π.and:2:5: warning[andlang.compare-to-false]"), "--changed reports a staged rename at its UTF-8 destination")
+        fs.create_dir_all("{app}/benches/sample".as_str()).unwrap()
+        write("{app}/benches/sample/main.and".as_str(), "fn main() {{}}\n")
+        write("{app}/benches/sample/δ part.and".as_str(), "pub fn f(x: bool) -> bool {{\n    x == true\n}}\n")
+        write("{app}/.git/info/exclude".as_str(), "src/ignored.and\n")
+        write("{app}/src/ignored.and".as_str(), "pub fn ignored(x: bool) -> bool {{ x == true }}\n")
+        const fresh = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        const all_files = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        const module_warning = "benches/sample/δ part.and:2:5: warning[andlang.compare-to-true]"
+        expect(mut failed, fresh.status == "exit status 1" && fresh.err.as_str().contains("2 findings in 3 files") && fresh.out.as_str().contains(module_warning) && all_files.out.as_str().contains(module_warning) && fresh.out.as_str().contains(renamed.out.as_str()) && !fresh.out.as_str().contains("src/ignored.and"), "--changed includes an untracked benchmark module with a quoted name but skips ignored files")
+        fs.create_dir_all("{app}/examples".as_str()).unwrap()
+        write("{app}/examples/Bad-Name.and".as_str(), "fn main() {{}}\n")
+        const bad_changed = run(c, c.andlang.as_str(), strs(["lint", "--changed"][..])[..], app.as_str(), null, lenv[..])
+        const bad_full = run(c, c.andlang.as_str(), strs(["lint"][..])[..], app.as_str(), null, lenv[..])
+        expect(mut failed, bad_changed.status == "exit status 2" && bad_full.status == bad_changed.status && bad_changed.err == bad_full.err && bad_changed.err.as_str().contains("examples/Bad-Name.and: the name of a program"), "--changed reports the same target discovery error as full lint")
         // Rule levels in andlang-lint.toml: the root's, then a member's.
         const lw = "{lt}/levels"
         fs.create_dir_all("{lw}/a/src".as_str()).unwrap()
