@@ -149,6 +149,28 @@ pub fn cpath(path: str, what: str) -> Result[CString, Error] {
     }
 }
 
+/// Windows wide calls take NUL-terminated UTF-16. The narrow calls
+/// would interpret UTF-8 file names in the system code page.
+@cfg(target_os = "windows")
+pkg fn wpath(path: str, what: str) -> Result[List[u16], Error] {
+    var units = List[u16].new()
+    for c in path.chars() {
+        if c == '\0' {
+            return Err(Error.new(EINVAL, "{what} {path}: path contains NUL"))
+        }
+        const code = c as u32
+        if code < 0x10000 {
+            units.push(code as! u16)
+        } else {
+            const v = code - 0x10000
+            units.push((0xd800 + (v >> 10)) as! u16)
+            units.push((0xdc00 + (v & 0x3ff)) as! u16)
+        }
+    }
+    units.push(0)
+    Ok(units)
+}
+
 /// Reads a value of a C struct held in an 8-byte-aligned buffer.
 pkg unsafe fn read_u64(buf: *u64, offset: usize) -> u64 {
     *((buf as *u8).add(offset) as *u64)
