@@ -92,7 +92,7 @@ every command the records run must be cited by a row that names it.
 | `cargo fetch`, `update`, `vendor` | none | not yet | | No remote dependencies to fetch yet |
 | `cargo package`, `package --list`, `--no-verify` | `andlang package`, `package inspect`, `package verify` | done | cli 18 | A reproducible ustar archive of the manifest (normalized), sources and notices only; a license file is required unless `--no-license`; path dependencies are refused (`package.md`) |
 | A library for Rust consumers (cdylib/staticlib crates) | `andlang package --for cargo` | partial | cargo 15, 15b to 15g | A Cargo source crate around a library, its Andlang dependencies and the crates.io crates they call, with exports of scalars, `char` by value, `@repr(C)` structs, `extern "C" fn` pointers and raw pointers (pointer-and-length pairs as slices): façade, build shim, interface, verification by `cargo package`, `cargo test` and `cargo doc`; used through a path, Git and an isolated test registry; local Cargo packages refused (`cargo-export.md`) |
-| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test` with `-p NAME` and `--lib`, `cargo andlang run`/`test` | done | cargo 16, cli 16; workloads | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. macOS and Linux (`cargo-andlang.md`) |
+| Editing a library a Rust program uses, without rebuilding the program | `andlang cargo run`/`test` with `-p NAME` and `--lib`, `cargo andlang run`/`test` | done | cargo 16, cli 16; workloads; windows | The library as a shared provider chosen at launch through a per-run manifest checked against the interface and the provider's SHA-256; a body edit starts no Cargo or rustc, debug or release. The Windows workflow exercises `cargo run` with GNU and MSVC (`cargo-andlang.md`) |
 | `cargo publish` | none | not yet | | No registry yet (#19 C). Publishing to Cargo is #22 |
 
 ## Tools and installation
@@ -107,22 +107,22 @@ every command the records run must be cited by a row that names it.
 | Complexity budgets (clippy's `cognitive_complexity`, `too_many_arguments`, `too_many_lines`) | `andlang metrics` | done | cli 19 | Five metrics per function from the compiler's own parse, budgets in `andlang-lint.toml` with explained suppressions, `--json` and `--against` (`lint.md`) |
 | `cargo clippy`, `--fix`, `--message-format=json` | `andlang lint`, `--changed`, `--fix`, `--json`, `--sarif` | partial | cli 20; windows | Three shipped ast-grep rules and the repository's YAML rules check changed sources. The semantic rule `andlang.unit-binding` checks whole programs even with `--changed` (`lint.md`). |
 | Cache status and cleanup (`cargo cache`, `cargo-sweep`) | `andlang cache status\|gc\|verify`, `ledger` | done | faults; diskfull; cli 2 | Size cap, free-space reserve, verification |
-| Windows | `andlang` built with MinGW-w64 GCC | partial | windows | Pure Andlang builds, warm reuse, invalidation, diagnostics and rebuilding the compiler. Cargo providers with Rust's GNU toolchain: cold, warm, Andlang and Rust edits, and MSVC refused (`cargo.md`). The Cargo export, verified, used by a Rust program, and edited (`cargo-export.md`). Managed mode: hit, skip, edit, and a running program keeping its DLL (`cargo-andlang.md`). No fault suites yet (`reference-machines.md`) |
+| Windows | `andlang` built with MinGW-w64 GCC | partial | windows | Native builds without Rust tools, including a workspace with a Rust member. Cargo providers with GNU Rust, exports and managed edits, including a virtual workspace. The workflow runs `tests/faults`, `tests/incremental`, `tests/variants` and selected Cargo cases (`reference-machines.md`) |
 
 ## Missing features
 
 The rows above that are not done, by what they wait on:
 
 - **On the compiler:** `[dev-dependencies]`, human-readable
-  diagnostics, semantic lint rules, a benchmark attribute, more than one program per
+  diagnostics, further semantic lint rules, a benchmark attribute, more than one program per
   package (`--bin`), and `@repr(C)` enums for the Cargo export (E0200).
 - **On both:** workspace inheritance, in v0.3 with D022, and custom
   profiles, after Gate 3. The compiler's manifest reader and
   andlang-build's would each have to accept them alike.
 - **On remote dependencies (#19 C):** Git and registry dependencies,
   `cargo add NAME`, `fetch`, `update`, `vendor`, `[patch]` and `publish`.
-- **On this repository:** on Windows, running
-  `tests/cargo`; and an exported crate statically linked into an MSVC
+- **On this repository:** on Windows, the parts of
+  `tests/cargo` with no PowerShell step yet; and an exported crate statically linked into an MSVC
   Rust program, which is refused, while managed mode works
   (`cargo-export.md`). It needs the compiler to make MSVC archives
   (acoliver/andlang#232).
