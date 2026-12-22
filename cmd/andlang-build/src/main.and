@@ -20,7 +20,7 @@ import std.fs
 import std.process
 import std.path
 import sys.proc.{Command, Exit, environment}
-import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, File, set_modified}
+import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
@@ -5334,24 +5334,49 @@ fn cargo_command(args: [String]) -> i32 {
         eprintln("andlang-build: Cargo built {built.len()} binaries; name one with `--bin`")
         return 2
     }
+    var retained = List[Selected].new()
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], ca.args[..], mut retained)
+    // This also releases a partial selection if a later link failed.
+    for r in retained {
+        const _ = remove_file(r.path.as_str())
+    }
+    status
+}
+
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], args: [String], mut retained: List[Selected]) -> i32 {
+    const managed = "{program}/target/andl/managed"
+    const runs = "{managed}/runs"
+    // A program may first load a library after pruning has removed its
+    // published name. Keep a private name through the last test executable.
+    const stamp = wall_ns()
+    for s in selected {
+        const name = provider_name(s.name.as_str(), s.digest.as_str(), env.target_os().as_str())
+        const link = "{runs}/{process.id()}-{stamp}-{retained.len()}-{name}"
+        if hard_link(s.path.as_str(), link.as_str()) is Err(e) {
+            eprintln("andlang-build: cannot retain {s.path} for this run: {e}")
+            return 2
+        }
+        retained.push(Selected { name: s.name.clone(), interface: s.interface.clone(), digest: s.digest.clone(), path: link })
+    }
     // 4: publish, after everything succeeded.
-    const launch = launch_text(selected[..])
+    const launch = launch_text(selected)
     const current = "{managed}/current.launch"
     if write_atomic_str(current.as_str(), "{current}.tmp{process.id()}".as_str(), launch.as_str()) is Err(e) {
         eprintln("andlang-build: {e}")
         return 2
     }
-    prune_providers(providers.as_str(), keep[..])
+    prune_providers("{managed}/providers".as_str(), keep)
     // 5: each program gets a manifest of its own.
+    const private_launch = launch_text(retained[..])
     var status = 0
     for b in chosen {
         const mine = "{runs}/{process.id()}-{wall_ns()}.launch"
-        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), launch.as_str()) is Err(e) {
+        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), private_launch.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("launch     {b.path}")
-        const ran = Command.new(b.path.as_str()).args(ca.args[..]).current_dir(program.as_str()).env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).status()
+        const ran = Command.new(b.path.as_str()).args(args).current_dir(program).env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).status()
         const _ = remove_file(mine.as_str())
         match ran {
             Ok(e) => {

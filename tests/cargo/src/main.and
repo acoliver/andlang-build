@@ -2061,7 +2061,7 @@ fn main() {
     // `app wait STARTED GO` writes STARTED, waits for GO, and only then
     // calls the library: a program launched before a publication that
     // first calls the library after it.
-    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 1 && args[1] == \"exit\" {{\n        std::process::exit(7);\n    }}\n    if args.len() > 1 && args[1] == \"abort\" {{\n        std::process::abort();\n    }}\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        while !std::path::Path::new(&args[3]).exists() {{\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let args: Vec<String> = std::env::args().collect();\n    if args.len() > 1 && args[1] == \"exit\" {{\n        std::process::exit(7);\n    }}\n    if args.len() > 1 && args[1] == \"abort\" {{\n        std::process::abort();\n    }}\n    if args.len() > 3 && args[1] == \"wait\" {{\n        std::fs::write(&args[2], \"\").unwrap();\n        let start = std::time::Instant::now();\n        while !std::path::Path::new(&args[3]).exists() {{\n            assert!(start.elapsed().as_secs() < 300);\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }}\n    }}\n    let r = geom::make(2.0, 3.0);\n    println!(\"area {{}}\", geom::area(r));\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn area_is_what_the_library_says() {{\n        let expected: f64 = std::env::var(\"EXPECT_AREA\").unwrap().parse().unwrap();\n        assert_eq!(geom::area(geom::make(2.0, 3.0)), expected);\n    }}\n}}\n")
     var menv = List[(String, String)].new()
     for v in cenv {
         menv.push((v.0.clone(), v.1.clone()))
@@ -2106,8 +2106,9 @@ fn main() {
     edit(lib_src.as_str(), "    r.w * r.h\n", "    r.w * r.h + 100.0\n")
     const m6 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
     expect(mut failed, m5.ok && m5.out == "area 6\n" && m5.err.as_str().contains("provider   geom: hit") && m6.ok && m6.out == "area 106\n" && m6.err.as_str().contains("provider   geom: hit") && rust_tools(c).is_empty(), "rolling the edit back and forward takes each provider from the store, with no Rust tool ({m5.out.as_str().trim()}, then {m6.out.as_str().trim()})")
-    // Two programs at once: one launched before an edit, whose first call
-    // comes after the next publication, keeps the provider it was given.
+    // Delay the first call until the original provider has been pruned.
+    const before = words_of(line_of(read(current.as_str()).as_str(), 1).as_str())
+    clear_log(c)
     const flag = "{md}/go"
     const started = "{md}/started"
     const held_out = "{md}/held.out"
@@ -2121,11 +2122,26 @@ fn main() {
         sleep_ns(100_000_000)
         waited += 1
     }
-    edit(lib_src.as_str(), "    r.w * r.h + 100.0\n", "    r.w * r.h + 200.0\n")
-    const m7 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    var previous: i64 = 100
+    var fresh = fs.exists(started.as_str()).unwrap()
+    for next in [101, 102, 103, 104, 105, 106, 107, 108, 200] {
+        edit(lib_src.as_str(), "    r.w * r.h + {previous}.0\n".as_str(), "    r.w * r.h + {next}.0\n".as_str())
+        const m7 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+        if !m7.ok || m7.out != "area {next + 6}\n" || !m7.err.as_str().contains("provider   geom: built") || !m7.err.as_str().contains("cargo      skipped") {
+            eprintln("provider +{next}: {m7.out}{m7.err}")
+            fresh = false
+        }
+        previous = next
+    }
+    const pruned = !fs.exists(before[4].as_str()).unwrap()
     write(flag.as_str(), "")
     const held_exit = held.wait().unwrap()
-    expect(mut failed, m7.ok && m7.out == "area 206\n" && held_exit.success() && read(held_out.as_str()) == "area 106\n", "two programs at once: one launched before an edit uses the provider it was given, though it first calls the library after the next publication ({read(held_out.as_str()).as_str().trim()}), and one launched after it gets the new one ({m7.out.as_str().trim()})")
+    expect(mut failed, fresh && rust_tools(c).is_empty(), "nine private edits each build a new provider and give a fresh program its new answer without Cargo or rustc")
+    const managed_dir = "{app}/target/andl/managed"
+    const count = read_dir("{managed_dir}/providers".as_str()).unwrap().len()
+    expect(mut failed, pruned && count == 8, "the original provider name is gone before the first call, leaving the current provider and seven others ({count})")
+    expect(mut failed, held_exit.success() && read(held_out.as_str()) == "area 106\n", "a program first calling its library after nine publications still gets its original answer ({read(held_out.as_str()).as_str().trim()})")
+    expect(mut failed, read_dir("{managed_dir}/runs".as_str()).unwrap().is_empty(), "the run manifest and private provider names are gone after exit")
     // Manifests that do not match the program or the provider.
     const good = read(current.as_str())
     const fields = words_of(line_of(good.as_str(), 1).as_str())

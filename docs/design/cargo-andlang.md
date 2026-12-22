@@ -119,7 +119,8 @@ so a body edit leaves both files byte for byte the same.
    it contains a directory link, the driver leaves the freshness decision
    to Cargo. It never descends into directory links, which can loop.
    `--cargo` runs Cargo regardless.
-4. **Publish.** After all of that succeeds, `target/andl/managed/current.launch`
+4. **Publish.** The driver first makes a private hard link in `runs/` for
+   each provider. After that succeeds, `target/andl/managed/current.launch`
    is replaced in one rename. A failed build publishes nothing and launches
    nothing; there is no falling back to the last good build.
 5. **Launch.** Each run gets its own manifest,
@@ -128,7 +129,9 @@ so a body edit leaves both files byte for byte the same.
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, each test executable is run in turn with its
-   own manifest.
+   own manifest. These manifests name the private links, while
+   `current.launch` names the published files in `providers/`. The driver
+   removes the links after the last executable exits or on error.
 
 ## Several libraries
 
@@ -196,9 +199,10 @@ start.
   tells the builds apart.
 - **Rollback:** undoing the edit and redoing it takes each provider from the
   store, with no Rust tool.
-- **Two running programs:** one launched before an edit, which first calls
-  the library only after the next publication, uses the provider it was
-  given; one launched after the edit gets the new one.
+- **Delayed first call:** nine body edits each produce a new answer without
+  running Cargo or rustc. The original provider name has been pruned when
+  the waiting program makes its first call and gets the original answer.
+  The run directory is empty after exit.
 - **Stale and wrong manifests:** a provider whose bytes do not match,
   another interface, another protocol and no manifest each stop the
   program with their own message.
@@ -313,9 +317,9 @@ The `windows` workflow runs the loop with the `geom` fixture:
 - a second run has a provider hit, and Cargo is skipped;
 - an Andlang edit builds a new DLL, Cargo is skipped, and the program
   prints `area 106`;
-- a program started before the next edit, and waiting, keeps the DLL it
-  loaded while the following one is published for `area 206`, and prints
-  `area 106` when it goes on.
+- a program waits before loading its DLL while nine edits take the answer
+  to `area 206`. After pruning removes the original published name, the
+  waiting program makes its first call and prints `area 106`.
 
 The step's own logs had to stay outside the Rust package. Managed mode
 hashes every file of a local package, so a log written into it made
@@ -342,7 +346,9 @@ Cargo run again. That is the intended behavior.
   uses. A crate taken from a registry cannot be switched to managed mode
   without a `[patch]`.
 - Provider files in `target/andl/managed/providers` are pruned to the
-  current one and the seven newest. On macOS and Linux a running program
-  keeps a pruned file mapped.
+  current selection and the seven newest others. Pruning leaves private
+  links alone, including those for libraries not yet loaded. Killing the
+  driver can leave links and manifests in `runs/` until manual cleanup
+  after the programs have exited.
 - Every file of the local packages is hashed on each run. That is cheap for
   a small program. A large workspace would want modification times first.
