@@ -230,6 +230,27 @@ CASE=clean EVENT=push TAG=v0.1.0 REF_NAME=v0.1.0 PRE=false bash "$scripts/publis
 # A tag push may publish only its own tag.
 CASE=clean EVENT=push TAG=v0.1.0 REF_NAME=v0.1.1 PRE=false reject bash "$scripts/publish.sh"
 
+# A version tag's notes file follows the two commits. A retry with the
+# same text is accepted, and one with other text or none is not. An empty
+# or missing file, or notes for a nightly, publish nothing.
+reset_state
+printf '%s\n' '## Premises' '' '- one' > notes.md
+printf '%s\n' '## Premises' '' '- two' > other.md
+: > empty.md
+tagged() { CASE=clean EVENT=push TAG=v0.1.0 REF_NAME=v0.1.0 NOTES_FILE=$1 bash "$scripts/publish.sh"; }
+reject tagged empty.md
+reject tagged missing.md
+[[ ! -e releases/v0.1.0 ]]
+tagged notes.md
+[[ $(cat releases/v0.1.0/state) == published ]]
+[[ $(cat releases/v0.1.0/body) == "$notes"$'\n\n## Premises\n\n- one' ]]
+tagged notes.md
+reject tagged other.md
+reject tagged ''
+reset_state
+CASE=clean NOTES_FILE=notes.md reject bash "$scripts/publish.sh"
+[[ ! -e created && ! -e "releases/$TAG" && ! -e index ]]
+
 # An interrupted upload leaves a draft with some of the files. The retry
 # resumes it, uploads the rest, checks everything and publishes it.
 reset_state
