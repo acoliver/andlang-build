@@ -43,6 +43,16 @@ jobs:
           command -v ninja || { if command -v brew; then brew install ninja; else sudo apt-get install -y ninja-build; fi; }
           env ANDLANG_DRIVERS_REQUIRED=1 scripts/drivers.sh
       - run: env PATH=/usr/bin:/bin scripts/conformance.sh
+      - name: Bootstrap and install with relocated compiler resources
+        if: runner.os == 'Linux'
+        run: |
+          src=third_party/andlang
+          if test -d "$src/stage0/std"; then
+            mv "$src/stage0/std" "$src/stage0/runtime" "$src/"
+          fi
+          scripts/bootstrap.sh --force
+          scripts/install.sh "$RUNNER_TEMP/relocated"
+          "$RUNNER_TEMP/relocated/bin/andlang" run "$src/tests/run/hello.and"
 
   # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
   # above, this one needs Rust, which the runner images provide, and

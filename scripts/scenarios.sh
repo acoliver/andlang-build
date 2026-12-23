@@ -18,7 +18,7 @@ echo "== machine"
 "$root/scripts/machine.sh" | sed 's/^/  /'
 echo "== scenarios"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" scenarios
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 exec "$root/out/bin/scenarios" "$root/out/bin/andlang-build" "$root" "${1:-5}"

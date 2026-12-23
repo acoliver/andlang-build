@@ -9,8 +9,8 @@ if [ ! -x "$root/out/bin/andlang" ]; then
     echo "andlang: not built; run scripts/bootstrap.sh" >&2
     exit 2
 fi
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" andlang
 ANDLANG_CACHE_DIR=${ANDLANG_CACHE_DIR:-$root/out/cache}
 export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR ANDLANG_CACHE_DIR
 exec "$root/out/bin/andlang" "$@"

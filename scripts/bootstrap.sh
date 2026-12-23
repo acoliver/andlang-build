@@ -31,8 +31,8 @@ mkdir -p "$out/bin" "$out/seed" "$out/cache"
 
 # The compiler finds std and the runtime through these, so it works from any
 # directory (acoliver/andlang#26).
-ANDLANG_STD_DIR="$src/stage0/std"
-ANDLANG_RUNTIME_DIR="$src/stage0/runtime"
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout_checkout_bound "$src" bootstrap
 ANDLANG_CACHE_DIR="$out/cache"
 export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR ANDLANG_CACHE_DIR
 

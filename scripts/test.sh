@@ -5,6 +5,7 @@
 # the toolchain can run itself.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/scripts/compiler-layout-test.sh"
 "$root/scripts/bootstrap.sh"
 failed=0
 for t in "$root"/pkgs/*/test; do

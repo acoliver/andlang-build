@@ -8,7 +8,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 "$root/scripts/andlang" build --error-format=short "$root/tests/first-result" -o "$root/out/bin/first-result"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" first-result
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 exec "$root/out/bin/first-result" "$root/out/bin/andlang-build"

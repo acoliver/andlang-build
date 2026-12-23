@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - scripts/gpui-smoke.sh
+      - scripts/compiler-layout.sh
       - .github/workflows/gpui-smoke.yml
   workflow_dispatch:
 

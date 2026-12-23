@@ -11,8 +11,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 "$root/scripts/andlang" build --error-format=short "$root/cmd/cargo-andlang" -o "$root/out/bin/cargo-andlang"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" cargo
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 "$root/out/bin/cargo-check" "$root/out/bin/andlang-build" "$root/tests/cargo/fixture"
 sh "$root/tests/cargo/shared.sh" "$root/out/bin/andlang-build" "$root/tests/cargo/fixture"

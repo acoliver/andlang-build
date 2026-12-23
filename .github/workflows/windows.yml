@@ -21,20 +21,23 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          & ../../scripts/release/compiler-layout.Tests.ps1
+          . ../../scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout $PWD.Path | Out-Null
           gcc -std=c11 -O1 -w -fno-strict-aliasing -fwrapv -ffp-contract=off '-Wa,-mbig-obj' '-Wl,--stack,33554432' bootstrap/windows.c -o seed.exe
           ./seed.exe build --release --error-format=short compiler -o stage2.exe
       - name: Compile the Andlang dispatcher and build driver
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
-          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          . ./scripts/release/compiler-layout.ps1
+          $layout = Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang"
           New-Item -ItemType Directory -Force -Path 'installed tools/bin'
           New-Item -ItemType Directory -Force -Path 'installed tools/lib/andlang'
           ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang -o 'installed tools/bin/andlang.exe'
           ./third_party/andlang/stage2.exe build --release --error-format=short cmd/andlang-build -o 'installed tools/lib/andlang/andlang-build.exe'
           Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
-          Copy-Item -Recurse third_party/andlang/stage0/std,third_party/andlang/stage0/runtime 'installed tools/lib/andlang/'
+          Copy-Item -Recurse $layout.StdDir,$layout.RuntimeDir 'installed tools/lib/andlang/'
           git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
       - name: Lint changed sources with Git for Windows
         shell: pwsh
@@ -1334,8 +1337,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
-          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          . ./scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang" | Out-Null
           $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
           New-Item -ItemType Directory -Force -Path out/bin | Out-Null
           # An earlier step moves the installation, so andlang-build is
@@ -1351,8 +1354,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
-          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          . ./scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang" | Out-Null
           $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
           ./third_party/andlang/stage2.exe build --error-format=short tests/incremental -o out/bin/incremental.exe
           ./out/bin/incremental.exe "$pwd/out/bin/andlang-build.exe"
@@ -1364,8 +1367,8 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $env:ANDLANG_STD_DIR = "$pwd/third_party/andlang/stage0/std"
-          $env:ANDLANG_RUNTIME_DIR = "$pwd/third_party/andlang/stage0/runtime"
+          . ./scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang" | Out-Null
           $env:ANDLANG_COMPILER = "$pwd/third_party/andlang/stage2.exe"
           ./third_party/andlang/stage2.exe build --error-format=short tests/variants -o out/bin/variants.exe
           Remove-Item Env:CC

@@ -21,8 +21,8 @@ profile=${4:-debug}
 "$root/scripts/andlang" build --error-format=short "$root/tests/harness" -o "$root/out/bin/harness"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" managed-measure
 ANDLANG="$root/out/bin/andlang-build"
 work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-measure.XXXXXX")
 ANDLANG_CACHE_DIR="$work/store"

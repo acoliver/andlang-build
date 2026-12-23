@@ -17,7 +17,7 @@ if [ ! -x "$tool" ] || [ -n "$(find "$root/cmd" "$root/pkgs" "$root/out/bin/andl
     mv "$tool.tmp" "$tool"
 fi
 ANDLANG_COMPILER="$root/out/bin/andlang"
-ANDLANG_STD_DIR=${ANDLANG_STD_DIR:-$src/stage0/std}
-ANDLANG_RUNTIME_DIR=${ANDLANG_RUNTIME_DIR:-$src/stage0/runtime}
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" andlang-build
 export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 exec "$tool" "$@"
