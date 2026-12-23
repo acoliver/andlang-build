@@ -7,10 +7,19 @@
 # EVENT and REF_NAME are the release run's event and ref name. The
 # publishing workflow is started by that run finishing, so its own
 # GITHUB_EVENT_NAME is workflow_run.
+#
+# NOTES_FILE, for a version tag only, is a file whose text follows the two
+# commits in the release notes. A retry must be given the same text.
 set -euo pipefail
 : "${EVENT:?the release run event is required}" "${REF_NAME:?the release run ref name is required}"
 # shellcheck source=scripts/release/verify.sh
 source "$(dirname "$0")/verify.sh"
+extra=
+if [[ -n ${NOTES_FILE:-} ]]; then
+    [[ $EVENT == push ]] || { echo "only a version tag takes release notes" >&2; exit 1; }
+    extra=$(cat "$NOTES_FILE")
+    [[ -n $extra ]] || { echo "the release notes $NOTES_FILE are empty" >&2; exit 1; }
+fi
 cd bundle
 check_bundle .
 check_manifest .
@@ -76,6 +85,7 @@ elif [[ $EVENT != push || $TAG != "$REF_NAME" ]]; then
 fi
 check_tag
 notes="Compiler $LANG_SHA"$'\n'"Build tools $TOOLS_SHA"
+if [[ -n $extra ]]; then notes+=$'\n\n'"$extra"; fi
 expected=$(printf '%s\n' "${archives[@]}" SHA256SUMS manifest.json | jq -R . | jq -s 'sort')
 
 # The release is created as a draft, so nobody can see it until every

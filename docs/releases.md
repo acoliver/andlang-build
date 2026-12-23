@@ -81,6 +81,12 @@ The index links to the latest verified run by original UTC creation time
 and run ID, and an index that already links a newer run is left alone. A
 retry keeps the original date.
 
+**Release notes.** The notes start with the compiler and tools commits.
+For a version tag, a publishing workflow can set `NOTES_FILE` to a file
+whose text follows them, such as the premises a compiler release still
+assumes. An existing release with other notes stops the run. Nightlies
+take no notes file.
+
 **Compatibility floors.** `scripts/release/floors.conf` states the oldest
 supported hosts: glibc 2.38 (Ubuntu 24.04, Debian 13) for Linux x86-64
 and macOS 13.0 for arm64. 2.38 is what the `ubuntu-latest` image
