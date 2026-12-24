@@ -5266,7 +5266,9 @@ fn main() {
     const unread = Command.new(c.tool.as_str()).arg("build").arg(reg.as_str())
         .env("ANDLANG_CACHE_DIR", store.as_str()).env("PATH", c.path.as_str())
         .stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(unread_err.as_str()).status().unwrap()
-    expect(mut failed, unread.code == Some(2) && read(unread_err.as_str()).as_str().contains("cannot read {program_lock}: ".as_str()), "an andlang.cargo.lock that cannot be read is not taken for a missing one ({read(unread_err.as_str()).as_str().trim()})")
+    // The driver names the resolved path; macOS's TMPDIR is behind a link.
+    const unread_text = read(unread_err.as_str())
+    expect(mut failed, unread.code == Some(2) && unread_text.as_str().contains("cannot read /") && unread_text.as_str().contains("/reg/a/andlang.cargo.lock: "), "an andlang.cargo.lock that cannot be read is not taken for a missing one ({read(unread_err.as_str()).as_str().trim()})")
     fs.remove_dir(program_lock.as_str()).unwrap()
     // memchr from the registry beside glue: no build script anywhere, so
     // the library is stored, and another checkout reuses it.
