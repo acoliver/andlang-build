@@ -41,7 +41,9 @@ extern "C" {
     fn posix_spawn_file_actions_addopen(actions: *mut u64, fd: i32, path: *u8, flags: i32, mode: u32) -> i32
 }
 
+// In libc from glibc 2.34, which keeps an empty libdl; in libdl before.
 @cfg(target_os = "linux")
+@link("dl")
 extern "C" {
     fn dlsym(handle: usize, name: *u8) -> usize
 }
@@ -53,7 +55,6 @@ unsafe fn environ_array() -> Result[*usize, Error] {
 
 // An extern block cannot declare the variable `environ`, so look it up.
 // /proc/self/environ is the block at startup, without later `set_env`s.
-// `dlsym` is in libc from glibc 2.34; before that a program needs `-ldl`.
 @cfg(target_os = "linux")
 unsafe fn environ_array() -> Result[*usize, Error] {
     const name = cpath("environ", "dlsym")?

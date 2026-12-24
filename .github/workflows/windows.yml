@@ -455,7 +455,9 @@ jobs:
           NativeKeys "$root/plain" 'built'
           if ((& "$root/plain/target/andl/debug/app.exe") -ne 'plain') { throw 'wrong plain output' }
           $ledger = & $tool ledger 2>&1 | Out-String
+          $told = $LASTEXITCODE
           Pop-Location
+          if ($told -ne 0) { throw "ledger exited with $told`: $ledger" }
           if (!$ledger.Contains('rust       none') -or !$ledger.Contains('cc-compile: 1 action, 1 built')) {
             throw "unexpected ledger: $ledger"
           }
@@ -1046,9 +1048,12 @@ jobs:
           Expect ($status -eq 0 -and $ran -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 10') "the next build is of the file as it now is: $out"
           Put $lib $plain
           Build 'plain'
+          Expect ($status -eq 0) 'the source as it was builds'
           # Cargo's working files are counted, and collected over the limit.
-          $before = [long](((& $tool cache status 2>&1 | Out-String) -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
-          Expect ($before -gt 1MB) "cache status counts Cargo's target directory: $before bytes"
+          $held = (& $tool cache status 2>&1 | Out-String)
+          $held_status = $LASTEXITCODE
+          $before = [long](($held -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
+          Expect ($held_status -eq 0 -and $before -gt 1MB) "cache status counts Cargo's target directory: $before bytes"
           $collected = (& $tool cache gc --max-bytes 1 --grace-seconds 0 2>&1 | Out-String)
           $gc_status = $LASTEXITCODE
           Write-Output $collected

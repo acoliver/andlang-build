@@ -21,7 +21,7 @@ import std.io
 import std.io.{Error}
 import std.path
 import std.process
-import sys.dirs.{current_exe}
+import sys.dirs.{absolute, current_exe}
 import sys.fs.{read_bytes, remove_dir_all, remove_file, symlink_metadata, write_bytes}
 import sys.os.{set_env}
 import sys.proc.{Command, env_name_equal, environment}
@@ -240,9 +240,29 @@ fn check_drive_entries_survive() {
     check(!has_name_ci("C:"), "hidden drive entry is not mistaken for a C: entry")
 }
 
+// Windows uses a drive's entry only if it names a directory that exists,
+// written with backslashes. That directory may be on another drive, so the
+// test needs no second one.
+fn drive_seed() -> String {
+    const program = exe()
+    var out = String.new()
+    for c in path.parent(program.as_str()).unwrap().chars() {
+        out.push(if c == '/' { '\\' } else { c })
+    }
+    out
+}
+
 fn win_drive_child() {
+    const seed = drive_seed()
     check(has_entry("ANDLANG_OTHER", "1"), "the unrelated variable is set")
-    check(has_entry("=Q:", "Q:\\seeded"), "an inherited drive entry arrives with its value")
+    check(has_entry("=Q:", seed.as_str()), "an inherited drive entry arrives with its value")
+    check(has_entry("=R:", "R:\\missing"), "an entry for a missing directory arrives with its value")
+    const program = exe()
+    const dir = path.parent(program.as_str()).unwrap()
+    const under = absolute("Q:a", "C:/x")
+    check(under.as_str() == "{dir}/a", "a path relative to another drive is under that drive's directory: {under}")
+    const root = absolute("R:a", "C:/x")
+    check(root.as_str() == "R:/a", "it is under the drive's root if that directory is missing: {root}")
 }
 
 fn win_mixed_child() {
@@ -311,7 +331,8 @@ fn set_parent(name: str, value: str) {
 }
 
 fn run_windows() {
-    run_child(Command.new(exe().as_str()).arg("--spawn-drive").env("=Q:", "Q:\\seeded"), "drive child failed")
+    run_child(Command.new(exe().as_str()).arg("--spawn-drive")
+        .env("=Q:", drive_seed().as_str()).env("=R:", "R:\\missing"), "drive child failed")
     // The removal is only a check if the variable was there to remove.
     const shell = env.get("ComSpec").unwrap_or(String.new())
     set_parent("ComSpec", "removed-by-fixture")
@@ -510,6 +531,26 @@ fn run_merged() {
     }
 }
 
+// On Windows a child is held by a handle, which is not its id.
+fn run_id() {
+    const dir = scratch_dir()
+    const out = path.join(dir.as_str(), "id.txt")
+    var child = match Command.new(exe().as_str()).arg("--print-id").stdout_to(out.as_str()).spawn() {
+        Ok(c) => c,
+        Err(e) => fail("start the child that prints its id: {e}"),
+    }
+    const id = child.id()
+    match child.wait() {
+        Ok(e) => check(e.success(), "the child that prints its id failed: {e}"),
+        Err(e) => fail("wait for the child that prints its id: {e}"),
+    }
+    const own = read_checked(out.as_str(), "the child's id")
+    check(own.as_str().trim() == "{id}", "a child's id is the one it has itself: {id}, `{own}`")
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
 fn both_child() {
     println("to stdout")
     eprintln("to stderr")
@@ -581,6 +622,7 @@ fn main() {
         run_redirect_unicode()
         run_args()
         run_merged()
+        run_id()
         run_handles()
         run_set()
         if env.target_os().as_str() == "windows" {
@@ -597,6 +639,7 @@ fn main() {
         "--check-redirect" => redirect_child(),
         "--check-args" => args_child(args[2..]),
         "--write-both" => both_child(),
+        "--print-id" => println("{process.id()}"),
         "--wait-for" => wait_child(args[2].as_str()),
         "--check-override" => win_override_child(),
         "--check-mixed" => win_mixed_child(),

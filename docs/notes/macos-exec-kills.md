@@ -63,6 +63,15 @@ the kill described above. The same section passed 10 times out of 10
 afterwards. The suite's waits now give up after 10 minutes. `andlang
 cargo run` has no limit of its own and waits for the program.
 
+On 2026-12-24, at a load of about 10 to 15, `scripts/test-install.sh`
+stopped for more than 17 minutes in section 4. It was waiting for a
+two-line shell script that stands in for `mv`, which had started at
+13:19:11 and used no measurable CPU time. It was still there at 13:36:50
+and gone by 13:38:04. The test then went on, and passed with 94 checks.
+No line from the kernel or `syspolicyd` between 13:19:10 and 13:21:30
+names the process or its directory, so the cause is not known. It may not
+be the delay described above.
+
 ## Seen again in tests/cargo
 
 On 2026-12-23, at a load of about 22 to 27, section 3 of `tests/cargo`
