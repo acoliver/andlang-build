@@ -1,19 +1,40 @@
 // An Andlang library as a Cargo crate (docs/design/cargo-export.md): its
 // exports, the crate's generated files, and the build shim's work.
 
+import std.env
 import std.fs
 import sys.fs.{read_bytes}
+import self.toolchain.{last_separator}
 import sys.proc.{Command}
+import sys.text as sys_text
 import json.{Value, parse}
-import self.metrics.{Node, read_dump}
-import self.package.{Plan, sha256_hex}
+import toml.{parse as parse_toml}
+import self.metrics.{Node, read_dump, line_of, has}
+import self.package.{Plan, sha256_hex, is_license}
+import self.graph.{declared_providers}
+import self.targets.{replaced}
 import sha256.{digest_str, hex}
+
+/// One snapshot file: its crate-relative path, its bytes, and the
+/// digest of those bytes. Defined here, not in `build.shim`, so the
+/// shim can consume it without the two modules importing each other;
+/// `build.shim` only reads and stages snapshots.
+pub struct SnapFile {
+    pub rel: String
+    pub bytes: List[u8]
+    pub digest: String
+}
 
 /// One parameter of an export.
 pub struct Param {
     pub name: String
+    /// Its name in the generated Rust (`bind_params`).
+    pub bind: String
     /// The C type as Rust writes it: a scalar, or `*const T` / `*mut T`.
     pub ty: String
+    /// The type as Andlang writes it where `ty` does not tell a `char` from
+    /// a `u32`, or empty.
+    pub andl: String
     /// "slice" or "slice_mut" for a pointer the façade takes as a slice,
     /// "len" for the length after it, "char" for a `char` passed as its
     /// `u32`, or empty.
@@ -30,10 +51,14 @@ pub struct Export {
     /// Whether the result is a `char`: `ret` is then `u32`, its C type,
     /// and the façade returns a Rust `char`.
     pub ret_char: bool
+    /// As `Param.andl`, for the result.
+    pub ret_andl: String
     pub docs: List[String]
     /// Whether the façade function is `unsafe`: a raw pointer in its
     /// signature that is not part of a slice.
     pub is_unsafe: bool
+    /// The library's structs its signature names, as the library spells them.
+    pub structs: List[String]
 }
 
 /// An export the façade leaves out, and why.
@@ -41,21 +66,30 @@ pub struct Skipped {
     pub c_name: String
     pub name: String
     pub reason: String
+    /// Under a `@cfg`, so the library may not have the symbol either.
+    pub conditional: bool
 }
 
 /// Types with the same representation in C, Andlang and Rust.
 pub const SCALARS: [str; 13] = ["i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "bool"]
 
-const RUST_KEYWORDS: [str; 38] = [
+const RUST_KEYWORDS: [str; 47] = [
     "as", "async", "await", "break", "const", "continue", "dyn", "else", "enum", "extern", "false", "fn",
     "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
     "static", "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
-    "box", "yield",
+    "box", "yield", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual",
 ]
 
-/// `name` as a Rust identifier.
+/// `name` as a Rust identifier. Four names cannot be written even as `r#`
+/// and take a `_`; so does each of them that already ends in `_`, so no two
+/// names meet.
 pub fn rust_ident(name: str) -> String {
-    if name == "self" || name == "Self" || name == "super" || name == "crate" {
+    var end = name.len()
+    while end > 0 && name.byte_at(end - 1) == 0x5f {
+        end -= 1
+    }
+    const stem = name[0..end]
+    if stem == "self" || stem == "Self" || stem == "super" || stem == "crate" {
         return "{name}_"
     }
     for k in RUST_KEYWORDS {
@@ -64,6 +98,15 @@ pub fn rust_ident(name: str) -> String {
         }
     }
     name.to_string()
+}
+
+/// The name of the C function `c_name` in the façade's `sys` modules. Four
+/// C identifiers cannot be written in Rust even as `r#`, and `_` names
+/// nothing there; they take a prefix,
+/// and so does a name that already has it, so no two names meet.
+pub fn sys_ident(c_name: str) -> String {
+    const id = rust_ident(c_name)
+    if c_name != "_" && !c_name.starts_with("andlang_c_") && (id.as_str() == c_name || id.as_str().starts_with("r#")) { id } else { "andlang_c_{c_name}" }
 }
 
 fn before_at(word: str) -> String {
@@ -89,14 +132,24 @@ pub struct TypeRef {
     /// Every struct it names, at any depth, including inside a function
     /// pointer's signature: each must be mirrored.
     pub names: List[String]
-    /// The structs it holds by value at its top level.
+    /// The structs it holds by value at its top level, or a call of it
+    /// returns.
     pub direct: List[String]
-    /// Whether it holds a raw pointer at its top level.
+    /// Whether it holds a raw pointer at its top level, or a call of it
+    /// returns one.
     pub has_ptr: bool
     /// Whether it holds an Andlang `char` anywhere, written as its `u32`
     /// code: Rust's `char` has no C type, and memory read back from
     /// Andlang could not be checked as a `char` without copying it.
     pub has_char: bool
+    /// Whether passing it to Andlang passes a code that Rust chose: a
+    /// callback's result does, what a callback is given does not.
+    pub gives_char: bool
+    /// The structs Andlang could hand to Rust through it: those behind a
+    /// pointer and those a callback is given.
+    pub given: List[String]
+    /// The type as Andlang writes it.
+    pub andl: String
 }
 
 /// A `@repr(C)` struct of the library, which the façade may mirror.
@@ -120,7 +173,7 @@ fn is_scalar(t: str) -> bool {
 }
 
 fn copy_type(t: TypeRef) -> TypeRef {
-    TypeRef { rust: t.rust.clone(), names: t.names.clone(), direct: t.direct.clone(), has_ptr: t.has_ptr, has_char: t.has_char }
+    TypeRef { rust: t.rust.clone(), names: t.names.clone(), direct: t.direct.clone(), has_ptr: t.has_ptr, has_char: t.has_char, gives_char: t.gives_char, given: t.given.clone(), andl: t.andl.clone() }
 }
 
 fn has_word(ws: [String], w: str) -> bool {
@@ -132,10 +185,34 @@ fn has_word(ws: [String], w: str) -> bool {
     false
 }
 
+/// Whether the type node `t` has a function behind a pointer or among the
+/// parameters of a callback. Rust could get an Andlang function there, and
+/// call it without the library's lock.
+fn hides_fn(nodes: [Node], t: usize) -> bool {
+    const k = nodes[t].kind.as_str()
+    for c in nodes[t].children {
+        const ck = nodes[c].kind.as_str()
+        if k == "tptr" && (ck == "tfn" || hides_fn(nodes, c)) {
+            return true
+        }
+        if k == "tfn" && (ck == "param" || ck == "ret") {
+            for inner in nodes[c].children {
+                if (ck == "param" && nodes[inner].kind.as_str() == "tfn") || hides_fn(nodes, inner) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The type node `t` as Rust writes it, if the façade can: a scalar, a
 /// struct name, a raw pointer to either at any depth, or an
-/// `extern "C" fn` of such types.
+/// `extern "C" fn` of such types that `hides_fn` does not hold for.
 fn type_at(nodes: [Node], t: usize) -> TypeRef? {
+    if hides_fn(nodes, t) {
+        return None
+    }
     const k = nodes[t].kind.as_str()
     const w = words(nodes[t].rest.as_str())
     if k == "tpath" && nodes[t].children.is_empty() {
@@ -144,10 +221,10 @@ fn type_at(nodes: [Node], t: usize) -> TypeRef? {
         }
         const name = before_at(w[1].as_str())
         if is_scalar(name.as_str()) {
-            return Some(TypeRef { rust: name, names: List.new(), direct: List.new(), has_ptr: false, has_char: false })
+            return Some(TypeRef { rust: name.clone(), names: List.new(), direct: List.new(), has_ptr: false, has_char: false, gives_char: false, given: List.new(), andl: name })
         }
         if name.as_str() == "char" {
-            return Some(TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true })
+            return Some(TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true, gives_char: true, given: List.new(), andl: "char".to_string() })
         }
         if name.as_str().contains(".") {
             return None
@@ -156,23 +233,33 @@ fn type_at(nodes: [Node], t: usize) -> TypeRef? {
         names.push(name.clone())
         var direct = List[String].new()
         direct.push(name.clone())
-        return Some(TypeRef { rust: rust_ident(name.as_str()), names, direct, has_ptr: false, has_char: false })
+        return Some(TypeRef { rust: rust_ident(name.as_str()), names, direct, has_ptr: false, has_char: false, gives_char: false, given: List.new(), andl: name.clone() })
     }
     if k == "tptr" && nodes[t].children.len() == 1 {
         const inner = type_at(nodes, nodes[t].children[0])?
         const is_mut = w.len() >= 2 && w[1].as_str() == "mut"
         const rust = if is_mut { "*mut {inner.rust}" } else { "*const {inner.rust}" }
-        return Some(TypeRef { rust, names: inner.names.clone(), direct: List.new(), has_ptr: true, has_char: inner.has_char })
+        const andl = if is_mut { "*mut {inner.andl}" } else { "*{inner.andl}" }
+        return Some(TypeRef { rust, names: inner.names.clone(), direct: List.new(), has_ptr: true, has_char: inner.has_char, gives_char: inner.gives_char, given: inner.names.clone(), andl })
     }
     if k == "tfn" && has_word(w[..], "extern_c") {
         var args = List[String].new()
         var names = List[String].new()
         var ret = String.new()
+        var direct = List[String].new()
+        var has_ptr = false
         var has_char = false
+        var gives_char = false
+        var given = List[String].new()
+        var andl_args = List[String].new()
+        var andl_ret = String.new()
         for c in nodes[t].children {
             const ck = nodes[c].kind.as_str()
             if ck != "param" && ck != "ret" {
                 return None
+            }
+            if ck == "ret" && is_unit(nodes, c) {
+                continue
             }
             const inner = type_of(nodes, c)?
             if inner.has_char {
@@ -183,12 +270,19 @@ fn type_at(nodes: [Node], t: usize) -> TypeRef? {
             }
             if ck == "ret" {
                 ret = " -> {inner.rust}"
+                direct = inner.direct.clone()
+                has_ptr = inner.has_ptr
+                gives_char = inner.gives_char
+                push_new(mut given, inner.given[..])
+                andl_ret = " -> {inner.andl}"
             } else {
+                push_new(mut given, inner.names[..])
+                andl_args.push(inner.andl.clone())
                 args.push(inner.rust.clone())
             }
         }
         const sep = ", "
-        return Some(TypeRef { rust: "extern \"C\" fn({args.join(sep)}){ret}", names, direct: List.new(), has_ptr: false, has_char })
+        return Some(TypeRef { rust: "extern \"C\" fn({args.join(sep)}){ret}", names, direct, has_ptr, has_char, gives_char, given, andl: "extern \"C\" fn({andl_args.join(sep)}){andl_ret}" })
     }
     None
 }
@@ -203,6 +297,16 @@ fn type_of(nodes: [Node], i: usize) -> TypeRef? {
         }
     }
     None
+}
+
+/// Whether the result node `i` is written `-> ()`, which is no result.
+fn is_unit(nodes: [Node], i: usize) -> bool {
+    for c in nodes[i].children {
+        if nodes[c].kind.as_str() == "tunit" {
+            return true
+        }
+    }
+    false
 }
 
 /// Whether the parameter or result node `i` has the type `char` itself,
@@ -253,6 +357,23 @@ pub fn pair_slices(mut params: List[Param]) {
     }
 }
 
+/// Whether an export's doc comment has the heading `# Safe slices`, by
+/// which its author promises that any slices, empty ones too, are valid
+/// arguments. It counts only at the start of a line and before any code
+/// block or HTML, inside which the same words promise nothing.
+pub fn promises_slices(docs: [String]) -> bool {
+    for d in docs {
+        const line = d.as_str()
+        if line.starts_with("# ") && line.trim() == "# Safe slices" {
+            return true
+        }
+        if line.contains("```") || line.contains("~~~") || line.contains("<") {
+            return false
+        }
+    }
+    false
+}
+
 /// Where the item holding node `i` starts in the source.
 fn item_start(nodes: [Node], i: usize) -> usize {
     match nodes[i].parent {
@@ -264,21 +385,22 @@ fn item_start(nodes: [Node], i: usize) -> usize {
     }
 }
 
-/// The structs of one source file, from its `source` and parse.
-/// What is written before the tuple field whose type node is `node` and
-/// starts at byte `at` of `source`: the text after the `(` or `,` that
-/// precedes it, without the `extern "C"` of a function pointer, whose
-/// span starts at `fn`. The parse dump records no visibility for tuple
-/// fields, so this is read from the source, and anything but `pub` or
-/// nothing is not guessed at.
-pub fn tuple_field_prefix(source: str, at: usize, kind: str) -> String {
-    var k = at
-    while k > 0 {
-        const b = source.byte_at(k - 1)
+/// What is written before the tuple field whose type starts at byte `at`
+/// of `source`, where the struct's name or the field before it ends at
+/// `from`: the text after the first `(` or `,` between them, without the
+/// `extern "C"` of a function pointer, whose span starts at `fn`. The
+/// parse dump records no visibility for tuple fields, so this is read from
+/// the source, and anything but `pub` or nothing is not guessed at. If the
+/// first `(` or `,` is in a comment, the real one is in the text returned,
+/// so that is neither.
+pub fn tuple_field_prefix(source: str, from: usize, at: usize, kind: str) -> String {
+    var k = from
+    while k < at {
+        const b = source.byte_at(k)
+        k += 1
         if b == b'(' || b == b',' {
             break
         }
-        k -= 1
     }
     var text = source[k..at].trim()
     if kind == "tfn" && text.ends_with("extern \"C\"") {
@@ -287,7 +409,21 @@ pub fn tuple_field_prefix(source: str, at: usize, kind: str) -> String {
     text.to_string()
 }
 
-pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
+// The library is built without test items, even for a Rust test harness.
+fn item_has_cfg(nodes: [Node], i: usize) -> bool {
+    if nodes[i].parent is Some(p) {
+        for c in nodes[p].children {
+            if nodes[c].kind.as_str() == "cfg" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The structs one source file declares. A field may name only a struct
+/// that is `visible` in this module.
+pub fn structs_of(source: str, nodes: [Node], visible: [String], mut out: List[CStruct]) {
     var i: usize = 0
     while i < nodes.len() {
         if nodes[i].kind.as_str() != "struct" {
@@ -297,21 +433,28 @@ pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
         const w = words(nodes[i].rest.as_str())
         const name = before_at(w[0].as_str())
         var reason = String.new()
+        if item_has_cfg(nodes, i) {
+            // A cfg on a mirrored type would decide which builds the
+            // façade sees; the producer does not evaluate predicates.
+            reason = "its `@cfg` predicate is not evaluated by the façade".to_string()
+        }
         const tuple = has_word(w[..], "tuple")
-        if !has_word(w[..], "repr_c") {
+        if reason.is_empty() && !has_word(w[..], "repr_c") {
             reason = "it is not @repr(C)".to_string()
-        } else if !has_word(w[..], "named") && !tuple {
+        } else if reason.is_empty() && !has_word(w[..], "named") && !tuple {
             reason = "it has neither named fields nor tuple fields".to_string()
         }
         var fields = List[(String, TypeRef)].new()
         var index: usize = 0
+        var before = span_end(w[0].as_str())
         for c in nodes[i].children {
             const ck = nodes[c].kind.as_str()
             if tuple && (ck == "tpath" || ck == "tptr" || ck == "tfn") {
                 const fname = "{index}"
                 index += 1
                 const span = words(nodes[c].rest.as_str())[0].clone()
-                const prefix = tuple_field_prefix(source, number(span.as_str()), ck)
+                const prefix = tuple_field_prefix(source, before, number(span.as_str()), ck)
+                before = span_end(span.as_str())
                 if reason.is_empty() && (prefix.is_empty() || prefix.as_str() == "pkg") {
                     reason = "its field `{fname}` is private"
                 } else if reason.is_empty() && prefix.as_str() != "pub" {
@@ -338,6 +481,13 @@ pub fn structs_of(source: str, nodes: [Node], mut out: List[CStruct]) {
                 None => if reason.is_empty() {
                     reason = "its field `{fname}` has a type the façade cannot write"
                 },
+            }
+        }
+        for f in fields {
+            for n in f.1.names {
+                if reason.is_empty() && !has_word(visible, n.as_str()) {
+                    reason = "its field `{f.0}` names `{n}`, which the façade cannot mirror"
+                }
             }
         }
         out.push(CStruct { name, tuple, fields, docs: docs_above(source, item_start(nodes, i)), reason })
@@ -404,19 +554,117 @@ fn unmirrored_reason(structs: [CStruct], name: str) -> String {
     ", which is not a struct of this library".to_string()
 }
 
-/// Whether the struct `name` holds a raw pointer, at any depth by value.
-fn struct_has_ptr(structs: [CStruct], name: str, depth: usize) -> bool {
-    if depth > 64 {
-        return true
+/// The struct `name` and every struct it holds, at any depth. A function
+/// pointer can lead back to a struct that holds it.
+fn held_structs(structs: [CStruct], name: str) -> List[String] {
+    var reached = List[String].new()
+    reached.push(name.to_string())
+    var next: usize = 0
+    while next < reached.len() {
+        const at = reached[next].clone()
+        next += 1
+        for s in structs {
+            if s.name != at {
+                continue
+            }
+            for f in s.fields {
+                for d in f.1.direct {
+                    if !has_word(reached[..], d.as_str()) {
+                        reached.push(d.clone())
+                    }
+                }
+            }
+        }
     }
+    reached
+}
+
+/// Whether the struct `name` holds a raw pointer, at any depth by value.
+fn struct_has_ptr(structs: [CStruct], name: str) -> bool {
+    const held = held_structs(structs, name)
     for s in structs {
-        if s.name.as_str() == name {
+        if has_word(held[..], s.name.as_str()) {
             for f in s.fields {
                 if f.1.has_ptr {
                     return true
                 }
-                for d in f.1.direct {
-                    if struct_has_ptr(structs, d.as_str(), depth + 1) {
+            }
+        }
+    }
+    false
+}
+
+/// Whether a value of type `t` carries a raw pointer.
+pub fn carries_ptr(structs: [CStruct], t: TypeRef) -> bool {
+    if t.has_ptr {
+        return true
+    }
+    for d in t.direct {
+        if struct_has_ptr(structs, d.as_str()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the struct `name` holds an Andlang `char`, itself or in a struct
+/// it holds.
+fn struct_has_char(structs: [CStruct], name: str) -> bool {
+    const held = held_structs(structs, name)
+    for s in structs {
+        if has_word(held[..], s.name.as_str()) {
+            for f in s.fields {
+                if f.1.gives_char {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the struct `name` leads to a function pointer, by value or
+/// behind pointers, at any depth.
+fn reaches_fn(structs: [CStruct], name: str) -> bool {
+    var reached = List[String].new()
+    reached.push(name.to_string())
+    var next: usize = 0
+    while next < reached.len() {
+        const at = reached[next].clone()
+        next += 1
+        for s in structs {
+            if s.name != at {
+                continue
+            }
+            for f in s.fields {
+                if f.1.rust.as_str().contains("extern \"C\" fn") {
+                    return true
+                }
+                push_new(mut reached, f.1.names[..])
+            }
+        }
+    }
+    false
+}
+
+/// Whether Andlang could hand Rust a function in a struct through a value
+/// of type `t`: any struct in a result, and otherwise one behind a pointer
+/// or given to a callback, also inside a struct `t` holds.
+pub fn hands_fn(structs: [CStruct], t: TypeRef, result: bool) -> bool {
+    for n in if result { t.names.clone() } else { t.given.clone() } {
+        if reaches_fn(structs, n.as_str()) {
+            return true
+        }
+    }
+    for d in t.direct {
+        const held = held_structs(structs, d.as_str())
+        for s in structs {
+            if !has_word(held[..], s.name.as_str()) {
+                continue
+            }
+            for f in s.fields {
+                for n in f.1.given {
+                    if reaches_fn(structs, n.as_str()) {
                         return true
                     }
                 }
@@ -426,13 +674,14 @@ fn struct_has_ptr(structs: [CStruct], name: str, depth: usize) -> bool {
     false
 }
 
-/// Whether a value of type `t` carries a raw pointer.
-fn carries_ptr(structs: [CStruct], t: TypeRef) -> bool {
-    if t.has_ptr {
+/// Whether passing a `t` to Andlang passes a `char` code that Rust chose.
+/// Andlang takes every `char` to be valid, and a `u32` need not be one.
+fn gives_code(structs: [CStruct], t: TypeRef) -> bool {
+    if t.gives_char {
         return true
     }
     for d in t.direct {
-        if struct_has_ptr(structs, d.as_str(), 0) {
+        if struct_has_char(structs, d.as_str()) {
             return true
         }
     }
@@ -440,8 +689,9 @@ fn carries_ptr(structs: [CStruct], t: TypeRef) -> bool {
 }
 
 /// The exports of one source file, from its `source` and the compiler's
-/// parse of it, with the library's settled `structs`.
-pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected: List[Export], mut skipped: List[Skipped]) {
+/// parse of it, with the library's settled `structs` and those `visible`
+/// in this module (`visible_structs`).
+pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], visible: [String], mut projected: List[Export], mut skipped: List[Skipped]) {
     var i: usize = 0
     while i < nodes.len() {
         if nodes[i].kind.as_str() != "fn" {
@@ -449,13 +699,17 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
             continue
         }
         const w = words(nodes[i].rest.as_str())
-        var c_name = String.new()
-        for x in w {
-            if x.as_str().starts_with("export=") && !x.as_str().starts_with("export=-") {
-                c_name = before_at(x.as_str()[7..x.len()])
-            }
+        const c_name = match fn_names(nodes[i].rest.as_str()) {
+            Some(names) if names.1 != "-" => names.1.clone(),
+            _ => {
+                i += 1
+                continue
+            },
         }
-        if c_name.is_empty() {
+        if item_has_cfg(nodes, i) {
+            // A cfg on an export would decide which builds the façade
+            // sees; the producer does not evaluate predicates.
+            skipped.push(Skipped { c_name: c_name.clone(), name: before_at(w[0].as_str()), reason: "its `@cfg` predicate is not evaluated by the façade".to_string(), conditional: true })
             i += 1
             continue
         }
@@ -467,14 +721,17 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
         var reason = String.new()
         for c in nodes[i].children {
             const k = nodes[c].kind.as_str()
+            if k == "ret" && is_unit(nodes, c) {
+                continue
+            }
             if (k == "param" || k == "ret") && is_char(nodes, c) {
-                const code = TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true }
+                const code = TypeRef { rust: "u32".to_string(), names: List.new(), direct: List.new(), has_ptr: false, has_char: true, gives_char: true, given: List.new(), andl: "char".to_string() }
                 if k == "ret" {
                     ret = Some(code)
                     ret_char = true
                 } else {
                     const pw = words(nodes[c].rest.as_str())
-                    params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: "u32".to_string(), role: "char".to_string() })
+                    params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), bind: rust_ident(before_at(pw[pw.len() - 1].as_str()).as_str()), ty: "u32".to_string(), andl: String.new(), role: "char".to_string() })
                     types.push(take code)
                 }
             } else if k == "param" || k == "ret" {
@@ -482,19 +739,34 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
                 match type_of(nodes, c) {
                     Some(t) => {
                         for n in t.names {
-                            if reason.is_empty() && !mirrored(structs, n.as_str()) {
+                            if reason.is_empty() && !has_word(visible, n.as_str()) {
+                                reason = "{what} uses `{n}`, which is not a struct of this library by that name"
+                            } else if reason.is_empty() && !mirrored(structs, n.as_str()) {
                                 reason = "{what} uses `{n}`{unmirrored_reason(structs, n.as_str())}"
                             }
+                        }
+                        if reason.is_empty() && k == "ret" && t.rust.as_str().starts_with("extern ") {
+                            reason = "its result is a function, which Rust could call without the library's lock".to_string()
+                        }
+                        if reason.is_empty() && hands_fn(structs, t, k == "ret") {
+                            reason = "{what} can give Rust a struct with a function in it, which Rust could call without the library's lock"
                         }
                         if k == "ret" {
                             ret = Some(t)
                         } else {
                             const pw = words(nodes[c].rest.as_str())
-                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), ty: t.rust.clone(), role: String.new() })
+                            params.push(Param { name: before_at(pw[pw.len() - 1].as_str()), bind: rust_ident(before_at(pw[pw.len() - 1].as_str()).as_str()), ty: t.rust.clone(), andl: if t.has_char { t.andl.clone() } else { String.new() }, role: String.new() })
                             types.push(take t)
                         }
                     },
                     None => {
+                        var hidden = false
+                        for inner in nodes[c].children {
+                            hidden = hidden || hides_fn(nodes, inner)
+                        }
+                        if reason.is_empty() && hidden {
+                            reason = "{what} has a function behind a pointer or passes one to a callback, and Rust could call an Andlang function without the library's lock"
+                        }
                         if reason.is_empty() {
                             reason = "{what} is not a scalar, a `char`, a raw pointer, an `extern \"C\" fn` or a `@repr(C)` struct, the types projected so far"
                         }
@@ -505,11 +777,13 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
             }
         }
         if !reason.is_empty() {
-            skipped.push(Skipped { c_name, name, reason })
+            skipped.push(Skipped { c_name, name, reason, conditional: false })
             i += 1
             continue
         }
         pair_slices(mut params)
+        const docs = docs_above(source, item_start(nodes, i))
+        const promised = promises_slices(docs[..])
         var is_unsafe = false
         if ret is Some(rt) && carries_ptr(structs, rt) {
             is_unsafe = true
@@ -520,19 +794,48 @@ pub fn exports_of(source: str, nodes: [Node], structs: [CStruct], mut projected:
             if role.is_empty() && carries_ptr(structs, types[k]) {
                 is_unsafe = true
             }
+            // A `char` parameter is a Rust `char`, so it is always valid.
+            if role != "char" && gives_code(structs, types[k]) {
+                is_unsafe = true
+            }
             if role == "slice" || role == "slice_mut" {
-                if pointee(params[k].ty.as_str()) is Some(pt) && struct_has_ptr(structs, pt.0.as_str(), 0) {
+                if !promised {
                     is_unsafe = true
+                }
+                // By the library's name: the Rust type may be `r#NAME`.
+                for n in types[k].names {
+                    if struct_has_ptr(structs, n.as_str()) || struct_has_char(structs, n.as_str()) {
+                        is_unsafe = true
+                    }
                 }
             }
             k += 1
+        }
+        var named = List[String].new()
+        for t in types {
+            push_new(mut named, t.names[..])
+        }
+        if ret is Some(rt) {
+            push_new(mut named, rt.names[..])
         }
         const ret_rust = match ret {
             Some(rt) => rt.rust.clone(),
             None => String.new(),
         }
-        projected.push(Export { c_name, name, params, ret: ret_rust, ret_char, docs: docs_above(source, item_start(nodes, i)), is_unsafe })
+        const ret_andl = match ret {
+            Some(rt) if rt.has_char && !ret_char => rt.andl.clone(),
+            _ => String.new(),
+        }
+        projected.push(Export { c_name, name, params, ret: ret_rust, ret_char, ret_andl, docs, is_unsafe, structs: named })
         i += 1
+    }
+}
+
+/// Where the span `START:END`, alone or after `NAME@`, ends.
+fn span_end(s: str) -> usize {
+    match last_find(s, ":") {
+        Some(at) => number(s[at + 1..s.len()]),
+        None => 0,
     }
 }
 
@@ -552,10 +855,7 @@ fn number(s: str) -> usize {
 fn used_structs(structs: [CStruct], projected: [Export]) -> List[CStruct] {
     var wanted = List[String].new()
     for e in projected {
-        for p in e.params {
-            add_names(p.ty.as_str(), structs, mut wanted)
-        }
-        add_names(e.ret.as_str(), structs, mut wanted)
+        push_new(mut wanted, e.structs[..])
     }
     var grew = true
     while grew {
@@ -586,66 +886,492 @@ fn used_structs(structs: [CStruct], projected: [Export]) -> List[CStruct] {
     out
 }
 
-/// Adds the mirrored struct names that occur as words in the Rust type
-/// `ty` to `wanted`.
-fn add_names(ty: str, structs: [CStruct], mut wanted: List[String]) {
-    var word = String.new()
-    for ch in "{ty} ".as_str().chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '#' {
-            word.push(ch)
-        } else {
-            if !word.is_empty() {
-                const plain = if word.as_str().starts_with("r#") { word.as_str()[2..word.len()].to_string() } else { word.clone() }
-                if mirrored(structs, plain.as_str()) && !has_word(wanted[..], plain.as_str()) {
-                    wanted.push(take plain)
-                }
-            }
-            word = String.new()
+/// Adds the `names` that `out` does not hold yet.
+fn push_new(mut out: List[String], names: [String]) {
+    for n in names {
+        if !has_word(out[..], n.as_str()) {
+            out.push(n.clone())
         }
     }
 }
 
-/// The exports of the package in `dir`, whose sources are `files`, using
-/// the compiler at `compiler` and a scratch file `dump`, and the structs
-/// the façade mirrors for them.
-pub fn find_exports(compiler: str, dir: str, files: [String], dump: str) -> Result[(List[Export], List[Skipped], List[CStruct]), String] {
-    var parsed = List[(String, List[Node])].new()
-    for f in files {
+/// Only the import path identifies a module. Selective names and
+/// aliases bind items in that module. Other packages have their own roots.
+pub fn import_targets(nodes: [Node]) -> List[String] {
+    var out = List[String].new()
+    for node in nodes {
+        if node.kind.as_str() != "import" {
+            continue
+        }
+        if self_target(node.rest.as_str()) is Some(target) {
+            out.push(take target)
+        }
+    }
+    out
+}
+
+/// The module path of a `self` import, or `None` for another package.
+fn self_target(rest: str) -> String? {
+    const w = words(rest)
+    if w.is_empty() || w[0].as_str() != "self" {
+        return None
+    }
+    // `import self SPAN self@SPAN ... module|selective`.
+    var parts = List[String].new()
+    var k: usize = 3
+    while k < w.len() && w[k].as_str() != "module" && w[k].as_str() != "selective" {
+        parts.push(before_at(w[k].as_str()))
+        k += 1
+    }
+    Some(parts.join("."))
+}
+
+fn module_file(target: str) -> String {
+    const rel = replaced(target, ".", "/")
+    "src/{rel}.and"
+}
+
+fn declared_structs(nodes: [Node]) -> List[String] {
+    var out = List[String].new()
+    for node in nodes {
+        if node.kind.as_str() == "struct" {
+            out.push(before_at(words(node.rest.as_str())[0].as_str()))
+        }
+    }
+    out
+}
+
+/// The structs of this library that the module at `path` can name by
+/// their own names: those it declares, and those it imports from another
+/// module without renaming. A type alias, a renamed import and a type of
+/// another package are not among them, even when a struct elsewhere in
+/// the library has the same name.
+pub fn visible_structs(path: str, parsed: [(String, String, List[Node])]) -> List[String] {
+    var out = List[String].new()
+    for file in parsed {
+        if file.0.as_str() != path {
+            continue
+        }
+        out = declared_structs(file.2[..])
+        for node in file.2 {
+            if node.kind.as_str() != "import" || !has_word(words(node.rest.as_str())[..], "selective") {
+                continue
+            }
+            const Some(target) = self_target(node.rest.as_str()) else { continue }
+            const from = module_file(target.as_str())
+            for other in parsed {
+                if other.0 != from {
+                    continue
+                }
+                const there = declared_structs(other.2[..])
+                for c in node.children {
+                    const cw = words(file.2[c].rest.as_str())
+                    if file.2[c].kind.as_str() != "name" || cw.len() < 3 {
+                        continue
+                    }
+                    const name = before_at(cw[1].as_str())
+                    const plain = cw[2].as_str() == "alias=-" || before_at(cw[2].as_str()) == "alias={name}"
+                    if plain && has_word(there[..], name.as_str()) {
+                        out.push(take name)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where `sep` last starts in `s`.
+fn last_find(s: str, sep: str) -> usize? {
+    var at: usize? = None
+    var from: usize = 0
+    while s[from..s.len()].find(sep) is Some(k) {
+        at = Some(from + k)
+        from += k + 1
+    }
+    at
+}
+
+/// The names after `link=` and `export=` in a `fn` dump node, `-` for
+/// none.
+fn fn_names(rest: str) -> (String, String)? {
+    const e = last_find(rest, " export=")?
+    const l = last_find(rest[0..e], " link=")?
+    const tail = rest[e + 8..rest.len()]
+    const export = match tail.find(" ") {
+        Some(at) => tail[0..at],
+        None => tail,
+    }
+    Some((without_span(rest[l + 6..e])?, without_span(export)?))
+}
+
+/// `NAME@START:END` without its span, or `-`.
+fn without_span(word: str) -> String? {
+    if word == "-" {
+        return Some("-".to_string())
+    }
+    const at = last_find(word, "@")?
+    Some(word[0..at].to_string())
+}
+
+/// The number `text` ends with before byte `end`, and where it starts.
+fn number_before(text: str, end: usize) -> (usize, usize)? {
+    var at = end
+    while at > 0 && text.byte_at(at - 1) >= 0x30 && text.byte_at(at - 1) <= 0x39 {
+        at -= 1
+    }
+    if at == end { None } else { Some((number(text[at..end]), at)) }
+}
+
+/// Each place in `dump` where a `@safety_doc_only` text may end: where
+/// ` link=` follows `@START:END`, the span of such an attribute in `source`.
+/// Gives the place of ` link=` and END.
+fn safety_text_ends(dump: str, source: str) -> List[(usize, usize)] {
+    var out = List[(usize, usize)].new()
+    var from: usize = 0
+    while dump[from..dump.len()].find(" link=") is Some(found) {
+        const at = from + found
+        from = at + 1
+        const Some((end, colon)) = number_before(dump, at) else { continue }
+        if colon == 0 || dump.byte_at(colon - 1) != 0x3a {
+            continue
+        }
+        const Some((start, sign)) = number_before(dump, colon - 1) else { continue }
+        if sign == 0 || dump.byte_at(sign - 1) != 0x40 {
+            continue
+        }
+        if start + 1 < end && end <= source.len() && source.byte_at(start) == 0x40 && source.byte_at(end - 1) == 0x29 && source[start..end].contains("safety_doc_only") {
+            out.push((at, end))
+        }
+    }
+    out
+}
+
+/// `dump`, the parse of `source`, without its `@safety_doc_only` texts.
+/// The compiler prints them as they are, so one may hold line ends and
+/// look like the rest of the record. The real end of a text is always
+/// among the `safety_text_ends`; a text that adds another is refused.
+pub fn without_safety_texts(dump: str, source: str) -> Result[String, String] {
+    if !source.contains("safety_doc_only") {
+        return Ok(dump.to_string())
+    }
+    const ends = safety_text_ends(dump, source)
+    const label = " safety_doc_only="
+    var out = String.new()
+    var at: usize = 0
+    while at < dump.len() {
+        const stop = match dump[at..dump.len()].find("\n") {
+            Some(n) => at + n + 1,
+            None => dump.len(),
+        }
+        const line = dump[at..stop]
+        if line.trim().starts_with("fn ") && line.find(label) is Some(k) && line[0..k].find(" sig=") is Some(s) {
+            // The attribute comes before the signature.
+            const sig = number(line[s + 5..k])
+            const text = at + k + label.len()
+            var tail: usize? = None
+            for e in ends {
+                if e.0 >= text && e.1 <= sig {
+                    if tail is Some(_) {
+                        return Err("a `@safety_doc_only` text reads like the compiler's own record; reword it".to_string())
+                    }
+                    tail = Some(e.0)
+                }
+            }
+            if tail is Some(after) {
+                out.push_str(dump[at..text])
+                out.push_str("-")
+                at = after
+                continue
+            }
+            if !dump[text..dump.len()].starts_with("- link=") {
+                return Err("cannot tell where a `@safety_doc_only` text ends in the compiler's record".to_string())
+            }
+        }
+        out.push_str(line)
+        at = stop
+    }
+    Ok(out)
+}
+
+/// Whether the `cfg` node `i` holds in a library build on this host, as
+/// the compiler evaluates it.
+fn cfg_holds(nodes: [Node], i: usize, release: bool) -> bool {
+    const rest = nodes[i].rest.as_str()
+    if rest == "all" || rest == "not" {
+        for c in nodes[i].children {
+            if !cfg_holds(nodes, c, release) {
+                return rest == "not"
+            }
+        }
+        return rest == "all"
+    }
+    if rest == "any" {
+        for c in nodes[i].children {
+            if cfg_holds(nodes, c, release) {
+                return true
+            }
+        }
+        return false
+    }
+    const name = before_at(rest)
+    if rest.find(" = ") is Some(at) {
+        const fact = if name == "target_os" { env.target_os() } else if name == "target_arch" { env.target_arch() } else { env.target_family() }
+        return rest[at + 3..rest.len()] == "\"{fact}\""
+    }
+    name == "debug_assertions" && !release
+}
+
+/// Whether a library build on this host keeps the item that holds `n`.
+fn item_kept(nodes: [Node], n: Node, release: bool) -> bool {
+    if n.parent is Some(p) {
+        for c in nodes[p].children {
+            if nodes[c].kind.as_str() == "cfg" && !cfg_holds(nodes, c, release) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The external libraries the parse of one source names in the items a
+/// library build keeps, sorted and without repeats. Only the dump is read:
+/// a comment or string naming `@link` is not a requirement.
+pub fn link_libraries(nodes: [Node], release: bool) -> List[String] {
+    var out = List[String].new()
+    for n in nodes {
+        if n.kind.as_str() == "fn" && item_kept(nodes, n, release) {
+            if fn_names(n.rest.as_str()) is Some(names) && names.0 != "-" && !has_word(out[..], names.0.as_str()) {
+                out.push(names.0.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Renames the parameters that Rust would read as something else: a
+/// parameter is a pattern, and there the name of a constant or of a tuple
+/// struct or variant in scope means that item, and `_` names nothing.
+fn bind_params(mut params: List[Param], structs: [CStruct]) {
+    var items = List[String].new()
+    for name in ["_", "ANDLANG_INTERFACE", "ANDLANG_LIBRARY_DIGEST", "Some", "None", "Ok", "Err"] {
+        items.push(name.to_string())
+    }
+    for st in structs {
+        if st.tuple {
+            items.push(rust_ident(st.name.as_str()))
+        }
+    }
+    var k: usize = 0
+    while k < params.len() {
+        if has_word(items[..], params[k].bind.as_str()) {
+            // Rust reads `r#final_` and `final_` as one name.
+            const bind = params[k].bind.as_str()
+            const stem = if bind.starts_with("r#") { bind[2..bind.len()] } else { bind }
+            var name = "{stem}_"
+            var free = false
+            while !free {
+                free = !has_word(items[..], name.as_str())
+                for p in params {
+                    free = free && p.bind != name
+                }
+                if !free {
+                    name.push('_')
+                }
+            }
+            params[k].bind = name
+        }
+        k += 1
+    }
+}
+
+/// Refuses two projected items that Rust would know by one name, and one
+/// named `_`, which Rust takes for no name.
+fn check_rust_names(projected: [Export], structs: [CStruct]) -> Result[(), String] {
+    var seen = List[(String, String)].new()
+    for constant in ["ANDLANG_INTERFACE", "ANDLANG_LIBRARY_DIGEST"] {
+        seen.push((constant.to_string(), "the façade's own constant".to_string()))
+    }
+    for st in structs {
+        for module in ["sys", "tests", "andlang_entry", "andlang_managed", "AndlangTable", "andlang_c_library"] {
+            if st.name.as_str() == module {
+                return Err("the struct `{st.name}` has a name the façade uses itself; rename it")
+            }
+        }
+        if st.name.as_str() == "_" {
+            return Err("a struct is named `_`, which cannot name one in Rust; rename it".to_string())
+        }
+        for f in st.fields {
+            if f.0.as_str() == "_" {
+                return Err("a field of the struct `{st.name}` is named `_`, which cannot name one in Rust; rename it")
+            }
+        }
+        // A tuple struct's constructor is a function too.
+        if st.tuple {
+            const name = rust_ident(st.name.as_str())
+            for s in seen {
+                if s.0 == name {
+                    return Err("{s.1} and the struct `{st.name}` would both be `{name}` in Rust; rename the struct")
+                }
+            }
+            seen.push((name, "the struct `{st.name}`"))
+        }
+    }
+    for e in projected {
+        const name = rust_ident(e.name.as_str())
+        const what = "`{e.name}` (`{e.c_name}`)"
+        if e.name.as_str() == "_" {
+            return Err("{what} cannot be named `_` in Rust; rename it")
+        }
+        for s in seen {
+            if s.0 == name {
+                return Err("{s.1} and {what} would both be `{name}` in Rust; rename one")
+            }
+        }
+        seen.push((name, what))
+    }
+    Ok(())
+}
+
+/// Use the loader's path mapping. A file named `a.b.and` cannot
+/// supply `self.a.b`, even if both spellings occur in the capture.
+pub fn reachable_modules(package: str, parsed: [(String, String, List[Node])]) -> Result[List[String], String] {
+    var paths = List[String].new()
+    paths.push("src/lib.and".to_string())
+    var head: usize = 0
+    while head < paths.len() {
+        const from = paths[head].clone()
+        var found = false
+        for file in parsed {
+            if file.0 != from {
+                continue
+            }
+            if found {
+                return Err("{package}: duplicate captured module {from}")
+            }
+            found = true
+            for target in import_targets(file.2[..]) {
+                if target.is_empty() {
+                    return Err("{package}/{from}: a self import must name a module")
+                }
+                const path = module_file(target.as_str())
+                if !has_word(paths[..], path.as_str()) {
+                    paths.push(take path)
+                }
+            }
+        }
+        if !found {
+            return Err("{package}: no {from} in the captured sources")
+        }
+        head += 1
+    }
+    Ok(paths)
+}
+
+/// The exports of the root package of `captured`, using the compiler at
+/// `compiler` and a scratch file `dump`, and the structs the façade
+/// mirrors for them. The sources are the captured bytes, not a fresh
+/// read of the package directory, so the projection and the crate built
+/// from the same capture describe the same package.
+pub fn find_exports(compiler: str, captured: [Part], dump: str) -> Result[(List[Export], List[Skipped], List[CStruct]), String] {
+    project(compiler, captured[0].plan.name.as_str(), captured[0].contents[..], dump)
+}
+
+/// Parses one captured source with `compiler`, writing it to a scratch
+/// file beside `dump` and reading the dump back. The pinned compiler's
+/// dump is one `file` root, even for an empty module; anything else is
+/// not a parse of this file. The caller's `what` names the file in the
+/// errors, so `project` and `refuse_external_links` report the same
+/// failures the same way. The caller writes captured bytes, never a
+/// fresh read, so the parse sees exactly what was captured.
+fn parse_captured(compiler: str, source: str, dump: str, what: str) -> Result[List[Node], String] {
+    const scratch = "{dump}.and"
+    match fs.write_file(scratch.as_str(), source) {
+        Ok(()) => {},
+        Err(e) => return Err("cannot write {scratch}: {e}"),
+    }
+    const errors = "{dump}.err"
+    const ran = Command.new(compiler).arg("parse").arg(scratch.as_str()).stdout_to(dump).stderr_to(errors.as_str()).status()
+    const exit = match ran {
+        Ok(e) => e,
+        Err(e) => return Err("cannot run {compiler}: {e}"),
+    }
+    const out = match fs.read_to_string(dump) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {dump}: {e}"),
+    }
+    // The compiler's spans start after a byte order mark.
+    const spanned = if source.starts_with("\u{feff}") { source[3..source.len()] } else { source }
+    const plain = match without_safety_texts(out.as_str(), spanned) {
+        Ok(d) => d,
+        Err(m) => return Err("{what}: {m}"),
+    }
+    const nodes = match read_dump(plain.as_str()) {
+        Ok(n) => n,
+        Err(e) => return Err("{what}:{line_of(source, e.1)}: does not parse (error {e.0}); `andlang check` says why"),
+    }
+    if !exit.success() {
+        const said = sys_text.log_text(errors.as_str())
+        const why = if said.as_str().trim().is_empty() { String.new() } else { ": {said.as_str().trim()}" }
+        return Err("`{compiler} parse` failed on {what}: {exit}{why}")
+    }
+    if nodes.is_empty() || nodes[0].kind.as_str() != "file" || nodes[0].parent is Some(_) {
+        return Err("{what} does not parse; `andlang check` says why")
+    }
+    Ok(nodes)
+}
+
+fn project(compiler: str, package: str, contents: [(String, String)], dump: str) -> Result[(List[Export], List[Skipped], List[CStruct]), String] {
+    var parsed = List[(String, String, List[Node])].new()
+    for item in contents {
+        ref f = item.0
+        ref source = item.1
         if !(f.as_str().starts_with("src/") && f.as_str().ends_with(".and")) {
             continue
         }
-        const path = "{dir}/{f}"
-        const ran = Command.new(compiler).arg("parse").arg(path.as_str()).stdout_to(dump).stderr_to("/dev/null").status()
-        match ran {
-            Ok(_) => {},
-            Err(e) => return Err("cannot run {compiler}: {e}"),
+        const nodes = parse_captured(compiler, source.as_str(), dump, "{package}/{f}")?
+        // The compiler's spans start after a byte order mark.
+        const text = if source.as_str().starts_with("\u{feff}") { source.as_str()[3..source.len()].to_string() } else { source.clone() }
+        parsed.push((f.clone(), text, nodes))
+    }
+    const reachable = reachable_modules(package, parsed[..])?
+    // Only the modules reachable from src/lib.and are projected, in
+    // capture order. Unreachable files are still parsed above, so a
+    // syntax error in one is still reported, but their exports and
+    // structs are not the library's.
+    var kept = List[usize].new()
+    var k: usize = 0
+    while k < parsed.len() {
+        if has_word(reachable[..], parsed[k].0.as_str()) {
+            kept.push(k)
         }
-        const source = match fs.read_to_string(path.as_str()) {
-            Ok(s) => s,
-            Err(e) => return Err("cannot read {path}: {e}"),
-        }
-        const out = fs.read_to_string(dump).unwrap_or(String.new())
-        const nodes = match read_dump(out.as_str()) {
-            Ok(n) => n,
-            Err(_) => return Err("{path} does not parse; `andlang check` says why"),
-        }
-        parsed.push((source, nodes))
+        k += 1
     }
     var structs = List[CStruct].new()
-    for p in parsed {
-        structs_of(p.0.as_str(), p.1[..], mut structs)
+    for idx in kept {
+        const visible = visible_structs(parsed[idx].0.as_str(), parsed[..])
+        structs_of(parsed[idx].1.as_str(), parsed[idx].2[..], visible[..], mut structs)
     }
     settle_structs(mut structs)
     var projected = List[Export].new()
     var skipped = List[Skipped].new()
-    for p in parsed {
-        exports_of(p.0.as_str(), p.1[..], structs[..], mut projected, mut skipped)
+    for idx in kept {
+        const visible = visible_structs(parsed[idx].0.as_str(), parsed[..])
+        exports_of(parsed[idx].1.as_str(), parsed[idx].2[..], structs[..], visible[..], mut projected, mut skipped)
     }
     const used = used_structs(structs[..], projected[..])
+    check_rust_names(projected[..], used[..])?
+    var at: usize = 0
+    while at < projected.len() {
+        bind_params(mut projected[at].params, used[..])
+        at += 1
+    }
     Ok((projected, skipped, used))
 }
 
-/// The `///` lines just above byte `offset` of `source`.
+/// The `///` lines just above the item at byte `offset` of `source`. An
+/// item that follows another on its line has none: they are the first's.
 fn docs_above(source: str, offset: usize) -> List[String] {
     var lines = List[String].new()
     var start: usize = 0
@@ -661,6 +1387,9 @@ fn docs_above(source: str, offset: usize) -> List[String] {
         k += 1
     }
     var docs = List[String].new()
+    if !source[start..offset].trim().is_empty() {
+        return docs
+    }
     var j = lines.len()
     while j > 0 {
         const t = lines[j - 1].as_str().trim()
@@ -674,26 +1403,38 @@ fn docs_above(source: str, offset: usize) -> List[String] {
     docs
 }
 
-/// The revision of the compiler at `compiler`, from the file beside it.
-pub fn compiler_revision(compiler: str) -> Result[String, String] {
-    var cut: usize = 0
-    var k: usize = 0
+/// The files that may hold the revision of the compiler at `compiler`:
+/// `{compiler}.rev`, then `compiler.rev` in its directory. The second
+/// needs a separator; a bare name has no directory.
+pub fn compiler_revision_candidates(compiler: str) -> List[String] {
+    var out = List[String].new()
+    out.push("{compiler}.rev".to_string())
+    var has_sep = false
     for b in compiler.bytes() {
-        if b == 0x2f {
-            cut = k
+        if b == 0x2f || b == 0x5c {
+            has_sep = true
         }
-        k += 1
     }
-    for candidate in ["{compiler}.rev", "{compiler[0..cut]}/compiler.rev"] {
+    if has_sep {
+        out.push("{compiler[0..last_separator(compiler)]}/compiler.rev".to_string())
+    }
+    out
+}
+
+/// The revision of the compiler at `compiler`, from the file beside it.
+/// `compiler` is the resolved path; a bare name is resolved by the caller.
+pub fn compiler_revision(compiler: str) -> Result[String, String] {
+    for candidate in compiler_revision_candidates(compiler) {
         if fs.read_to_string(candidate.as_str()) is Ok(r) {
             return Ok(r.as_str().trim().to_string())
         }
     }
-    Err("cannot find the revision of the compiler {compiler}: there is no {compiler}.rev or compiler.rev beside it")
+    Err("cannot find the revision of the compiler {compiler}: no {compiler}.rev or compiler.rev beside it")
 }
 
 /// The façade function's signature: slices for pointer-and-length pairs,
-/// raw types otherwise, `unsafe` when a raw pointer remains.
+/// raw types otherwise, `unsafe` when a raw pointer remains or the author
+/// does not promise that any slice will do.
 fn rust_signature(e: Export) -> String {
     var ps = List[String].new()
     for p in e.params {
@@ -702,7 +1443,7 @@ fn rust_signature(e: Export) -> String {
             continue
         }
         const ty = if r == "slice" { "&[{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "slice_mut" { "&mut [{pointee(p.ty.as_str()).unwrap().0}]" } else if r == "char" { "char".to_string() } else { p.ty.clone() }
-        ps.push("{rust_ident(p.name.as_str())}: {ty}")
+        ps.push("{p.bind}: {ty}")
     }
     const sep = ", "
     const ret = if e.ret.is_empty() { String.new() } else if e.ret_char { " -> char".to_string() } else { " -> {e.ret}" }
@@ -716,7 +1457,7 @@ fn call_args(e: Export) -> List[String] {
     var last = String.new()
     for p in e.params {
         const r = p.role.as_str()
-        const id = rust_ident(p.name.as_str())
+        const id = p.bind.clone()
         if r == "slice" {
             args.push("{id}.as_ptr()")
         } else if r == "slice_mut" {
@@ -733,6 +1474,25 @@ fn call_args(e: Export) -> List[String] {
     args
 }
 
+// Both lists are sorted by crate-relative path. The provider must use
+// exactly the native files from which we made the Rust interface.
+pub fn check_provider_sources(files: [(String, String)], snap: [SnapFile]) -> Result[(), String] {
+    var i: usize = 0
+    for f in files {
+        if !f.0.starts_with("andlang/") && !f.0.starts_with("andlang-deps/") {
+            continue
+        }
+        if i >= snap.len() || snap[i].rel != f.0 || snap[i].digest != hex(digest_str(f.1.as_str())[..]) {
+            return Err("{f.0} changed after projecting the managed interface")
+        }
+        i += 1
+    }
+    if i != snap.len() {
+        return Err("unexpected source {snap[i].rel} after projecting the managed interface")
+    }
+    Ok(())
+}
+
 fn toml_str(s: str) -> String {
     var out = "\"".to_string()
     for c in s.chars() {
@@ -745,14 +1505,23 @@ fn toml_str(s: str) -> String {
     out
 }
 
-/// One Andlang package the crate carries: where in the crate, what
-/// `package` would take from it, and the directory it is read from. The
-/// first is the library itself, at `andlang`; its dependencies follow, at
-/// `andlang-deps/NAME`.
+/// Project and package the same bytes, even if an edit lands during parsing.
 pub struct Part {
     pub at: String
     pub plan: Plan
-    pub dir: String
+    pub contents: List[(String, String)]
+}
+
+pub fn capture_part(take at: String, take plan: Plan, dir: str) -> Result[Part, String] {
+    var contents = List[(String, String)].new()
+    for f in plan.files {
+        const text = match fs.read_to_string("{dir}/{f}".as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read {dir}/{f}: {e}"),
+        }
+        contents.push((f.clone(), text))
+    }
+    Ok(Part { at, plan, contents })
 }
 
 /// A crate from crates.io the carried Andlang code calls, which becomes a
@@ -764,6 +1533,65 @@ pub struct RustDep {
     pub features: List[String]
 }
 
+/// Adds one registry requirement to `rust`, merging it with the entry
+/// for the same `package`: the versions must agree, and the features
+/// are unioned and sorted. The list stays in the order entries were
+/// first added; sorting is the caller's, once every requirement is in.
+/// A conflicting version is refused, not silently kept: Cargo takes
+/// one requirement per package, and the two callers would each get
+/// what they asked for only if the versions agreed.
+pub fn merge_rust_dep(mut rust: List[RustDep], package: str, version: str, features: [String]) -> Result[(), String] {
+    var found = false
+    var i: usize = 0
+    while i < rust.len() {
+        if rust[i].package.as_str() == package {
+            found = true
+            if rust[i].version.as_str() != version {
+                return Err("the crate {package} is asked for as {rust[i].version} and as {version}; a generated crate takes one requirement per crate, so make them the same")
+            }
+            for f in features {
+                if !has_word(rust[i].features[..], f) {
+                    rust[i].features.push(f.to_string())
+                }
+            }
+            rust[i].features.sort()
+            break
+        }
+        i += 1
+    }
+    if !found {
+        var sorted = List[String].new()
+        for f in features {
+            if !has_word(sorted[..], f) {
+                sorted.push(f.to_string())
+            }
+        }
+        sorted.sort()
+        rust.push(RustDep { package: package.to_string(), version: version.to_string(), features: sorted })
+    }
+    Ok(())
+}
+
+/// The key of the Rust dependency `package` in the generated Cargo.toml.
+/// Cargo gives a dependency whose key is not its package's name that key as
+/// its crate name, whatever the package calls its library.
+pub fn dependency_key(package: str) -> String {
+    "linked-{package}"
+}
+
+/// The pattern in Cargo's `include` that matches only the file `path`:
+/// from the crate's root, with no character read as a wildcard.
+pub fn include_pattern(path: str) -> String {
+    var out = "/".to_string()
+    for c in path.chars() {
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' || c == ' ' {
+            out.push('\\')
+        }
+        out.push(c)
+    }
+    out
+}
+
 /// The Rust crate name Cargo gives the package `package`.
 pub fn crate_name(package: str) -> String {
     var out = String.new()
@@ -773,46 +1601,108 @@ pub fn crate_name(package: str) -> String {
     out
 }
 
-/// The crate's files, as (path, contents), sorted by path, for the
-/// packages `parts`, with the compiler revision `rev`. `rust` are the
-/// crates.io crates their code calls, sorted by package.
-pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export], skipped: [Skipped], structs: [CStruct]) -> Result[List[(String, String)], String] {
-    ref p = parts[0].plan
-    const lib = "andlang_{p.name}"
-    var files = List[(String, String)].new()
-    var licenses = List[String].new()
-    var root = true
-    for part in parts {
-        files.push(("{part.at}/andlang.toml", part.plan.manifest.clone()))
-        for f in part.plan.files {
-            const text = match fs.read_to_string("{part.dir}/{f}".as_str()) {
-                Ok(t) => t,
-                Err(e) => return Err("cannot read {part.dir}/{f}: {e}"),
+fn export_json(projected: [Export]) -> Value {
+    var ex = Value.array()
+    for e in projected {
+        var v = Value.object()
+        v.set("c_name", Value.str(e.c_name.as_str()))
+        v.set("andlang_name", Value.str(e.name.as_str()))
+        v.set("rust_name", Value.str(rust_ident(e.name.as_str()).as_str()))
+        var ps = Value.array()
+        for prm in e.params {
+            var pv = Value.object()
+            pv.set("name", Value.str(prm.name.as_str()))
+            pv.set("type", Value.str(prm.ty.as_str()))
+            if !prm.andl.is_empty() {
+                pv.set("andlang_type", Value.str(prm.andl.as_str()))
             }
-            const notice = f.as_str().starts_with("LICENSE") || f.as_str().starts_with("LICENCE") || f.as_str().starts_with("COPYING") || f.as_str().starts_with("license") || f.as_str().starts_with("licence") || f.as_str().starts_with("copying")
-            if root && notice {
-                licenses.push(f.clone())
-                files.push((f.clone(), text))
-            } else if root && f.as_str() == "src/lib.and" {
-                // The compiler's `build --lib` takes a package whose root
-                // is src/main.and; its `@export` functions are the roots.
-                files.push(("{part.at}/src/main.and", text))
-            } else {
-                files.push(("{part.at}/{f}", text))
+            if !prm.role.is_empty() {
+                pv.set("role", Value.str(prm.role.as_str()))
             }
+            ps.push(take pv)
         }
-        root = false
+        v.set("params", take ps)
+        v.set("returns", Value.str(e.ret.as_str()))
+        if e.ret_char {
+            v.set("returns_role", Value.str("char"))
+        }
+        if !e.ret_andl.is_empty() {
+            v.set("returns_andlang_type", Value.str(e.ret_andl.as_str()))
+        }
+        v.set("unsafe", Value.Bool(e.is_unsafe))
+        ex.push(take v)
     }
-    // build.rs: find the toolchain and hand over to it.
-    files.push(("build.rs".to_string(), "//! Generated by `andlang package --for cargo`. The build policy is the\n//! Andlang toolchain's: this finds `andlang` and runs `andlang cargo-shim`,\n//! which builds the library and tells Cargo how to link it.\nuse std::{{env, process::Command}};\n\nfn main() {{\n    println!(\"cargo:rerun-if-env-changed=ANDLANG\");\n    println!(\"cargo:rerun-if-env-changed=DOCS_RS\");\n    // docs.rs documents crates with no Andlang toolchain. The documentation\n    // needs only the Rust items here, so nothing is built or linked.\n    if env::var_os(\"DOCS_RS\").is_some() {{\n        println!(\"cargo:rustc-check-cfg=cfg(andlang_managed)\");\n        let out = env::var(\"OUT_DIR\").expect(\"Cargo sets OUT_DIR\");\n        std::fs::write(\n            format!(\"{{out}}/andlang_identity.rs\"),\n            \"/// Empty: built for documentation only, with no Andlang library.\\npub const ANDLANG_LIBRARY_DIGEST: &str = \\\"\\\";\\n\",\n        )\n        .expect(\"write andlang_identity.rs\");\n        return;\n    }}\n    let andlang = env::var(\"ANDLANG\").unwrap_or_else(|_| \"andlang\".to_string());\n    let status = Command::new(&andlang).arg(\"cargo-shim\").status().unwrap_or_else(|e| {{\n        panic!(\n            \"this crate is built from Andlang sources by the Andlang toolchain, and `{{andlang}}` could not be run: {{e}}. \\\n             Install the toolchain (see README.md), or set ANDLANG to its `andlang`\"\n        )\n    }});\n    if !status.success() {{\n        std::process::exit(1);\n    }}\n}}\n".to_string()))
-    // src/lib.rs: the façade.
-    var rs = "//! Rust bindings to the Andlang library `{p.name}` {p.version}.\n//!\n//! Generated by `andlang package --for cargo`. When this crate builds, the\n//! installed Andlang toolchain compiles the sources in `andlang/` into a\n//! static library; see README.md. A panic in the Andlang code ends the\n//! process.\n\ninclude!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));\n\n"
+    ex
+}
+
+fn struct_json(structs: [CStruct]) -> Value {
+    var st_v = Value.array()
+    for st in structs {
+        var v = Value.object()
+        v.set("name", Value.str(st.name.as_str()))
+        var fv = Value.array()
+        for f in st.fields {
+            var one = Value.object()
+            one.set("name", Value.str(f.0.as_str()))
+            one.set("type", Value.str(f.1.rust.as_str()))
+            if f.1.has_char {
+                one.set("role", Value.str("char"))
+                one.set("andlang_type", Value.str(f.1.andl.as_str()))
+            }
+            fv.push(take one)
+        }
+        v.set("fields", take fv)
+        if st.tuple {
+            v.set("tuple", Value.Bool(true))
+        }
+        st_v.push(take v)
+    }
+    st_v
+}
+
+/// The Andlang packages a crate carries, each as its directory, name and
+/// version, in the order of the directories: the order a manifest lists
+/// them in does not change the crate.
+fn carried_json(take carried: List[(String, String, String)]) -> Value {
+    var ordered = take carried
+    ordered.sort_by(by_directory)
+    var out = Value.array()
+    for c in ordered {
+        var d = Value.object()
+        d.set("name", Value.str(c.1.as_str()))
+        d.set("version", Value.str(c.2.as_str()))
+        d.set("at", Value.str(c.0.as_str()))
+        out.push(take d)
+    }
+    out
+}
+
+fn by_directory(a: (String, String, String), b: (String, String, String)) -> Ordering {
+    a.0.as_str().cmp(b.0.as_str())
+}
+
+fn skipped_json(skipped: [Skipped]) -> Value {
+    var out = Value.array()
+    for s in skipped {
+        var v = Value.object()
+        v.set("c_name", Value.str(s.c_name.as_str()))
+        v.set("andlang_name", Value.str(s.name.as_str()))
+        v.set("reason", Value.str(s.reason.as_str()))
+        out.push(take v)
+    }
+    out
+}
+
+const CHAR_FIELD_DOC: str = "    /// An Andlang `char`, as its code (`char::from_u32` reads it).\n"
+
+fn facade(package: str, version: str, rust: [String], projected: [Export], structs: [CStruct], iface_text: str) -> String {
+    var rs = "//! Rust bindings to the Andlang library `{package}` {version}.\n//!\n//! Generated by `andlang package --for cargo`. When this crate builds, the\n//! installed Andlang toolchain compiles the sources in `andlang/` into a\n//! static library; see README.md. A panic in the Andlang code ends the\n//! process.\n\ninclude!(concat!(env!(\"OUT_DIR\"), \"/andlang_identity.rs\"));\n\n"
     if !rust.is_empty() {
         // The Andlang library calls these crates' C functions, and nothing
         // in Rust names them, so they are linked explicitly.
         rs.push_str("// Crates the Andlang code calls; linked here for it.\n")
         for d in rust {
-            rs.push_str("extern crate {crate_name(d.package.as_str())} as _;\n")
+            rs.push_str("extern crate {crate_name(dependency_key(d.as_str()).as_str())} as _;\n")
         }
         rs.push_str("\n")
     }
@@ -823,16 +1713,30 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         }
         if st.tuple {
             var ts = List[String].new()
+            var has_char = false
             for f in st.fields {
+                has_char = has_char || f.1.has_char
                 ts.push("pub {f.1.rust}")
             }
-            const sep = ", "
-            rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())}({ts.join(sep)});\n\n")
+            rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())}(")
+            if has_char {
+                rs.push_str("\n")
+                for f in st.fields {
+                    if f.1.has_char {
+                        rs.push_str(CHAR_FIELD_DOC)
+                    }
+                    rs.push_str("    pub {f.1.rust},\n")
+                }
+            } else {
+                const sep = ", "
+                rs.push_str(ts.join(sep).as_str())
+            }
+            rs.push_str(");\n\n")
         } else {
             rs.push_str("#[repr(C)]\n#[derive(Clone, Copy, Debug)]\npub struct {rust_ident(st.name.as_str())} {{\n")
             for f in st.fields {
                 if f.1.has_char {
-                    rs.push_str("    /// An Andlang `char`, as its code (`char::from_u32` reads it).\n")
+                    rs.push_str(CHAR_FIELD_DOC)
                 }
                 rs.push_str("    pub {rust_ident(f.0.as_str())}: {f.1.rust},\n")
             }
@@ -849,14 +1753,18 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     for e in projected {
         var ps = List[String].new()
         for prm in e.params {
-            ps.push("{rust_ident(prm.name.as_str())}: {prm.ty}")
+            ps.push("{prm.bind}: {prm.ty}")
         }
         const sep = ", "
         const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
-        rs.push_str("        pub fn {e.c_name}({ps.join(sep)}){ret};\n")
+        const id = sys_ident(e.c_name.as_str())
+        if id.as_str().starts_with("andlang_c_") && id != e.c_name {
+            rs.push_str("        #[link_name = {rust_str(e.c_name.as_str())}]\n")
+        }
+        rs.push_str("        pub fn {id}({ps.join(sep)}){ret};\n")
     }
     rs.push_str("    }}\n}}\n\n")
-    rs.push_str(managed_sys(p.name.as_str(), projected, !structs.is_empty()).as_str())
+    rs.push_str(managed_sys(package, projected, !structs.is_empty()).as_str())
     for e in projected {
         rs.push_str("\n")
         for d in e.docs {
@@ -874,79 +1782,99 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
             if !e.docs.is_empty() {
                 rs.push_str("///\n")
             }
-            rs.push_str("/// # Safety\n///\n/// The raw pointers are passed to the Andlang function `{e.name}` as they\n/// are, and must be valid for what it does with them.\n")
+            rs.push_str("/// # Safety\n///\n/// Any raw pointers are passed to the Andlang function `{e.name}` as they\n/// are, and must be valid for what it does with them. Any `u32` that is\n/// an Andlang `char`, also one a callback returns, must be a code that\n/// `char::from_u32` accepts.\n")
+            if has_slice {
+                rs.push_str("/// Each slice is passed as its pointer and length. An empty one has no\n/// element to read, and none may be used after the slice's borrow ends.\n")
+            }
+            for p in e.params {
+                if p.ty.as_str().starts_with("extern ") {
+                    rs.push_str("/// So must any raw pointer that `{p.bind}` returns.\n")
+                }
+            }
         }
-        const why = if e.is_unsafe { "the caller upholds the pointer contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer" }
+        const why = if e.is_unsafe { "the caller upholds the safety contract above" } else if has_slice { "each slice is passed as its pointer and its own length, valid for the call" } else { "Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer" }
         if e.ret_char {
-            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    let code = unsafe {{ sys::{e.c_name}({args.join(sep)}) }};\n    char::from_u32(code).expect(\"an Andlang `char` is a Unicode scalar value\")\n}}\n")
+            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    char::from_u32(andlang_entry::run(|| unsafe {{ sys::{sys_ident(e.c_name.as_str())}({args.join(sep)}) }})).expect(\"an Andlang `char` is a Unicode scalar value\")\n}}\n")
         } else {
-            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    unsafe {{ sys::{e.c_name}({args.join(sep)}) }}\n}}\n")
+            rs.push_str("pub {rust_signature(e)} {{\n    // SAFETY: {why}.\n    andlang_entry::run(|| unsafe {{ sys::{sys_ident(e.c_name.as_str())}({args.join(sep)}) }})\n}}\n")
         }
     }
-    rs.push_str("\n#[cfg(all(test, not(andlang_managed)))]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [usize; {projected.len()}] = [")
+    // black_box keeps an optimized test from dropping the references that
+    // make it link the archive.
+    rs.push_str("\n#[cfg(all(test, not(andlang_managed)))]\nmod tests {{\n    #[test]\n    fn every_export_links() {{\n        let exports: [*const (); {projected.len()}] = std::hint::black_box([")
     var k: usize = 0
     for e in projected {
         if k > 0 {
             rs.push_str(", ")
         }
-        rs.push_str("super::sys::{e.c_name} as usize")
+        rs.push_str("super::sys::{sys_ident(e.c_name.as_str())} as *const ()")
         k += 1
     }
-    rs.push_str("];\n        assert!(exports.iter().all(|&address| address != 0));\n        assert_eq!(super::ANDLANG_LIBRARY_DIGEST.len(), 64);\n    }}\n}}\n")
+    rs.push_str("]);\n        assert!(exports.iter().all(|address| !address.is_null()));\n        assert_eq!(super::ANDLANG_LIBRARY_DIGEST.len(), 64);\n    }}\n}}\n")
+    // The interface ID: what a managed program was built for, which the
+    // loader checks the launch manifest against.
+    rs.push_str("\n/// The SHA-256 of `andlang-interface.json`, which a managed build checks\n/// its launch manifest against.\n#[doc(hidden)]\npub const ANDLANG_INTERFACE: &str = \"{hex(digest_str(iface_text)[..])}\";\n\n")
+    rs.push_str(entry_rs().as_str())
+    rs.push_str(managed_helper_rs().as_str())
+    rs
+}
+
+/// The lock every façade function runs under. The library's runtime keeps
+/// state in plain C globals, so two threads inside it would race. A thread
+/// that is already inside, in a callback, enters again without waiting.
+fn entry_rs() -> String {
+    "mod andlang_entry {{\n    //! Lets one thread at a time into the Andlang library, whose runtime\n    //! state is not atomic. A callback may call the library again.\n    use std::cell::Cell;\n    use std::sync::{{Mutex, PoisonError}};\n\n    static INSIDE: Mutex<()> = Mutex::new(());\n\n    thread_local! {{\n        static ENTERED: Cell<bool> = const {{ Cell::new(false) }};\n    }}\n\n    struct Leave;\n\n    impl Drop for Leave {{\n        fn drop(&mut self) {{\n            ENTERED.with(|e| e.set(false));\n        }}\n    }}\n\n    pub fn run<R>(call: impl FnOnce() -> R) -> R {{\n        if ENTERED.with(Cell::get) {{\n            return call();\n        }}\n        let _inside = INSIDE.lock().unwrap_or_else(PoisonError::into_inner);\n        ENTERED.with(|e| e.set(true));\n        let _leave = Leave;\n        call()\n    }}\n}}\n\n".to_string()
+}
+
+/// The crate's files, as (path, contents), sorted by path, for the
+/// packages `parts`, with the compiler revision `rev`. `rust` are the
+/// crates.io crates their code calls, sorted by package. The packaged
+/// source bytes are the captured ones, the same capture `find_exports`
+/// projected from.
+pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export], skipped: [Skipped], structs: [CStruct]) -> Result[List[(String, String)], String] {
+    ref p = parts[0].plan
+    const lib = "andlang_{p.name}"
+    var files = List[(String, String)].new()
+    var licenses = List[String].new()
+    var root = true
+    for part in parts {
+        // The pinned compiler needs a program root for `build --lib`, which
+        // `shim_archive` adds, so the manifest must not say `lib`.
+        const manifest = if root {
+            replaced(part.plan.manifest.as_str(), "\nkind = [\"lib\"]\n", "\n")
+        } else { part.plan.manifest.clone() }
+        files.push(("{part.at}/andlang.toml", manifest))
+        for item in part.contents {
+            ref f = item.0
+            ref text = item.1
+            const notice = !f.as_str().contains("/") && is_license(f.as_str())
+            if root && notice {
+                licenses.push(f.clone())
+                files.push((f.clone(), text.clone()))
+            } else {
+                files.push(("{part.at}/{f}", text.clone()))
+            }
+        }
+        root = false
+    }
+    // build.rs: find the toolchain and hand over to it.
+    files.push(("build.rs".to_string(), "//! Generated by `andlang package --for cargo`. The build policy is the\n//! Andlang toolchain's: this finds `andlang` and runs `andlang cargo-shim`,\n//! which builds the library and tells Cargo how to link it.\nuse std::{{env, process::Command}};\n\nfn main() {{\n    println!(\"cargo:rerun-if-env-changed=ANDLANG\");\n    println!(\"cargo:rerun-if-env-changed=DOCS_RS\");\n    // docs.rs documents crates with no Andlang toolchain. The documentation\n    // needs only the Rust items here, so nothing is built or linked.\n    if env::var_os(\"DOCS_RS\").is_some() {{\n        println!(\"cargo:rustc-check-cfg=cfg(andlang_managed)\");\n        let out = env::var(\"OUT_DIR\").expect(\"Cargo sets OUT_DIR\");\n        std::fs::write(\n            format!(\"{{out}}/andlang_identity.rs\"),\n            \"/// Empty: built for documentation only, with no Andlang library.\\npub const ANDLANG_LIBRARY_DIGEST: &str = \\\"\\\";\\n\",\n        )\n        .expect(\"write andlang_identity.rs\");\n        return;\n    }}\n    let andlang = env::var(\"ANDLANG\").unwrap_or_else(|_| \"andlang\".to_string());\n    let status = Command::new(&andlang).arg(\"cargo-shim\").status().unwrap_or_else(|e| {{\n        let hint = if e.kind() == std::io::ErrorKind::NotFound {{\n            \". Install the toolchain (see README.md), or set ANDLANG to its `andlang`\"\n        }} else {{\n            \"\"\n        }};\n        panic!(\"this crate is built from Andlang sources by the Andlang toolchain, and `{{andlang}}` could not be run: {{e}}{{hint}}\")\n    }});\n    if !status.success() {{\n        std::process::exit(status.code().unwrap_or(1));\n    }}\n}}\n".to_string()))
     // The interface.
     var iface = Value.object()
-    iface.set("version", Value.Int(1))
+    iface.set("version", Value.Int(CRATE_FORMAT))
     iface.set("package", Value.str(p.name.as_str()))
     iface.set("package_version", Value.str(p.version.as_str()))
     iface.set("compiler", Value.str(rev))
     iface.set("protocol", Value.Int(1))
     iface.set("library", Value.str(lib.as_str()))
     iface.set("abi", Value.str("C; scalars, char as its u32 code, @repr(C) structs and extern C function pointers by value, raw pointers to them, and pointer-and-length pairs as slices"))
-    var carried = Value.array()
-    var k_part: usize = 1
-    while k_part < parts.len() {
-        var d = Value.object()
-        d.set("name", Value.str(parts[k_part].plan.name.as_str()))
-        d.set("version", Value.str(parts[k_part].plan.version.as_str()))
-        d.set("at", Value.str(parts[k_part].at.as_str()))
-        carried.push(take d)
-        k_part += 1
+    var carried = List[(String, String, String)].new()
+    for part in parts[1..parts.len()] {
+        carried.push((part.at.clone(), part.plan.name.clone(), part.plan.version.clone()))
     }
-    iface.set("dependencies", take carried)
-    var ex = Value.array()
-    for e in projected {
-        var v = Value.object()
-        v.set("c_name", Value.str(e.c_name.as_str()))
-        v.set("andlang_name", Value.str(e.name.as_str()))
-        v.set("rust_name", Value.str(rust_ident(e.name.as_str()).as_str()))
-        var ps = Value.array()
-        for prm in e.params {
-            var pv = Value.object()
-            pv.set("name", Value.str(prm.name.as_str()))
-            pv.set("type", Value.str(prm.ty.as_str()))
-            if !prm.role.is_empty() {
-                pv.set("role", Value.str(prm.role.as_str()))
-            }
-            ps.push(take pv)
-        }
-        v.set("params", take ps)
-        v.set("returns", Value.str(e.ret.as_str()))
-        if e.ret_char {
-            v.set("returns_role", Value.str("char"))
-        }
-        v.set("unsafe", Value.Bool(e.is_unsafe))
-        ex.push(take v)
-    }
-    iface.set("exports", take ex)
-    var sk = Value.array()
-    for s in skipped {
-        var v = Value.object()
-        v.set("c_name", Value.str(s.c_name.as_str()))
-        v.set("andlang_name", Value.str(s.name.as_str()))
-        v.set("reason", Value.str(s.reason.as_str()))
-        sk.push(take v)
-    }
-    iface.set("skipped", take sk)
+    iface.set("dependencies", carried_json(take carried))
+    iface.set("exports", export_json(projected))
+    iface.set("skipped", skipped_json(skipped))
     var rust_v = Value.array()
     for d in rust {
         var v = Value.object()
@@ -960,32 +1888,13 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         rust_v.push(take v)
     }
     iface.set("rust_dependencies", take rust_v)
-    var st_v = Value.array()
-    for st in structs {
-        var v = Value.object()
-        v.set("name", Value.str(st.name.as_str()))
-        var fv = Value.array()
-        for f in st.fields {
-            var one = Value.object()
-            one.set("name", Value.str(f.0.as_str()))
-            one.set("type", Value.str(f.1.rust.as_str()))
-            if f.1.has_char {
-                one.set("role", Value.str("char"))
-            }
-            fv.push(take one)
-        }
-        v.set("fields", take fv)
-        if st.tuple {
-            v.set("tuple", Value.Bool(true))
-        }
-        st_v.push(take v)
-    }
-    iface.set("structs", take st_v)
+    iface.set("structs", struct_json(structs))
     const iface_text = "{iface.to_json()}\n"
-    // The interface ID: what a managed program was built for, which the
-    // loader checks the launch manifest against.
-    rs.push_str("\n/// The SHA-256 of `andlang-interface.json`, which a managed build checks\n/// its launch manifest against.\n#[doc(hidden)]\npub const ANDLANG_INTERFACE: &str = \"{hex(digest_str(iface_text.as_str())[..])}\";\n\n")
-    rs.push_str(managed_helper_rs().as_str())
+    var dependencies = List[String].new()
+    for d in rust {
+        dependencies.push(d.package.clone())
+    }
+    const rs = facade(p.name.as_str(), p.version.as_str(), dependencies[..], projected, structs, iface_text.as_str())
     files.push(("src/lib.rs".to_string(), rs))
     files.push(("andlang-interface.json".to_string(), iface_text))
     // README.md: what it is, what it needs, what it offers.
@@ -1000,10 +1909,33 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
         }
     }
     if !skipped.is_empty() {
-        readme.push_str("\nNot projected, though the library still exports the symbol:\n\n")
-        for s in skipped {
-            readme.push_str("- `{s.name}` (`{s.c_name}`): {s.reason}.\n")
+        for conditional in [false, true] {
+            var first = true
+            for s in skipped {
+                if s.conditional != conditional {
+                    continue
+                }
+                if first {
+                    readme.push_str(if conditional { "\nNot projected, and in the library only in the builds its `@cfg` selects:\n\n" } else { "\nNot projected, though the library still exports the symbol:\n\n" })
+                    first = false
+                }
+                readme.push_str("- `{s.name}` (`{s.c_name}`): {s.reason}.\n")
+            }
         }
+    }
+    var callbacks = false
+    for e in projected {
+        for prm in e.params {
+            callbacks = callbacks || prm.ty.as_str().contains("extern \"C\" fn")
+        }
+    }
+    for st in structs {
+        for f in st.fields {
+            callbacks = callbacks || f.1.rust.as_str().contains("extern \"C\" fn")
+        }
+    }
+    if callbacks {
+        readme.push_str("\n## Callbacks\n\nOne thread at a time runs inside the library, and others wait for it. A\ncallback may call this crate again on its own thread. It must not wait for\nanother thread that calls this crate: both would wait forever. The same\nhappens when two such crates' callbacks call each other, entered in\nopposite orders by two threads.\n")
     }
     if !rust.is_empty() {
         readme.push_str("\n## Rust dependencies\n\nThe Andlang code calls these crates' C functions. They are ordinary\ndependencies of this crate, so Cargo builds each once for the whole program,\nshared with any other crate that uses it.\n\n")
@@ -1015,9 +1947,9 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
     // Cargo.toml.
     var include = List[String].new()
     for f in files {
-        include.push(toml_str(f.0.as_str()))
+        include.push(toml_str(include_pattern(f.0.as_str()).as_str()))
     }
-    include.push(toml_str("Cargo.toml"))
+    include.push(toml_str(include_pattern("Cargo.toml").as_str()))
     include.sort()
     const sep = ", "
     const description = toml_str("Rust bindings to the Andlang library {p.name}, built from its Andlang sources".as_str())
@@ -1034,7 +1966,7 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
                 fl.push(toml_str(f.as_str()))
             }
             const feats = if fl.is_empty() { String.new() } else { ", features = [{fl.join(sep)}]" }
-            cargo.push_str("{toml_str(d.package.as_str())} = {{ version = {toml_str(d.version.as_str())}{feats} }}\n")
+            cargo.push_str("{toml_str(dependency_key(d.package.as_str()).as_str())} = {{ package = {toml_str(d.package.as_str())}, version = {toml_str(d.version.as_str())}{feats} }}\n")
         }
     }
     cargo.push_str("\n[package.metadata.andlang]\ncompiler = {toml_str(rev)}\nprotocol = 1\n")
@@ -1045,31 +1977,32 @@ pub fn crate_files(parts: [Part], rust: [RustDep], rev: str, projected: [Export]
 
 /// The managed form of the `sys` module: the same unsafe functions, calling
 /// through a table of the library's exports, loaded once from the provider
-/// the launch manifest names.
+/// the launch manifest names. `sys_ident` never yields `andlang_c_table`.
+/// The library's structs are in scope here, and one may be named `std`.
 fn managed_sys(package: str, projected: [Export], has_structs: bool) -> String {
     var rs = "#[cfg(andlang_managed)]\nmod sys {{\n".to_string()
     if has_structs {
         rs.push_str("    use super::*;\n")
     }
-    rs.push_str("    use std::ffi::c_void;\n    use std::sync::OnceLock;\n\n    struct Table {{\n")
+    rs.push_str("    struct AndlangTable {{\n")
     const sep = ", "
     for e in projected {
-        rs.push_str("        {e.c_name}: {fn_type(e)},\n")
+        rs.push_str("        {sys_ident(e.c_name.as_str())}: {fn_type(e)},\n")
     }
-    rs.push_str("    }}\n\n    static TABLE: OnceLock<Table> = OnceLock::new();\n\n    fn table() -> &'static Table {{\n        TABLE.get_or_init(|| {{\n            let lib = crate::andlang_managed::open({rust_str(package)}, crate::ANDLANG_INTERFACE);\n            // SAFETY: each symbol is the export of that name, with the C\n            // signature the interface records, in the provider whose\n            // digest and interface were checked.\n            unsafe {{\n                Table {{\n")
+    rs.push_str("    }}\n\n    fn andlang_c_table() -> &'static AndlangTable {{\n        static TABLE: ::std::sync::OnceLock<AndlangTable> = ::std::sync::OnceLock::new();\n        TABLE.get_or_init(|| {{\n            let andlang_c_library = crate::andlang_managed::open({rust_str(package)}, crate::ANDLANG_INTERFACE);\n            // SAFETY: each symbol is the export of that name, with the C\n            // signature the interface records, in the provider whose\n            // digest and interface were checked.\n            unsafe {{\n                AndlangTable {{\n")
     for e in projected {
-        rs.push_str("                    {e.c_name}: std::mem::transmute::<*mut c_void, {fn_type(e)}>(lib.symbol({rust_str(e.c_name.as_str())})),\n")
+        rs.push_str("                    {sys_ident(e.c_name.as_str())}: ::std::mem::transmute::<*mut ::std::ffi::c_void, {fn_type(e)}>(andlang_c_library.symbol({rust_str(e.c_name.as_str())})),\n")
     }
     rs.push_str("                }}\n            }}\n        }})\n    }}\n")
     for e in projected {
         var ps = List[String].new()
         var args = List[String].new()
         for prm in e.params {
-            ps.push("{rust_ident(prm.name.as_str())}: {prm.ty}")
-            args.push(rust_ident(prm.name.as_str()))
+            ps.push("{prm.bind}: {prm.ty}")
+            args.push(prm.bind.clone())
         }
         const ret = if e.ret.is_empty() { String.new() } else { " -> {e.ret}" }
-        rs.push_str("\n    pub unsafe fn {e.c_name}({ps.join(sep)}){ret} {{\n        unsafe {{ (table().{e.c_name})({args.join(sep)}) }}\n    }}\n")
+        rs.push_str("\n    pub unsafe fn {sys_ident(e.c_name.as_str())}({ps.join(sep)}){ret} {{\n        unsafe {{ (self::andlang_c_table().{sys_ident(e.c_name.as_str())})({args.join(sep)}) }}\n    }}\n")
     }
     rs.push_str("}}\n")
     rs
@@ -1114,35 +2047,617 @@ pub struct Interface {
     pub package: String
     pub compiler: String
     pub library: String
+    text: String
+    fields: Value
 }
+
+fn field(v: Value, key: str) -> Result[String, String] {
+    if v.get(key) is Some(x) && x.as_str() is Some(s) && !s.is_empty() {
+        return Ok(s.to_string())
+    }
+    Err("missing or invalid `{key}` in the Cargo interface")
+}
+
+// Whether `s`, digits with no leading zero, is at most the largest u64.
+fn fits_u64(s: str) -> bool {
+    const most = "18446744073709551615"
+    if s.len() != most.len() {
+        return s.len() < most.len()
+    }
+    for i in 0..s.len() {
+        if s.byte_at(i) != most.byte_at(i) {
+            return s.byte_at(i) < most.byte_at(i)
+        }
+    }
+    true
+}
+
+fn all_digits(s: str) -> bool {
+    for b in s.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+/// Whether `s` is dot-separated identifiers as semantic versioning has
+/// them. In a pre-release, `strict`, a number has no leading zero.
+fn version_words(s: str, strict: bool) -> bool {
+    for part in s.split(".") {
+        for b in part.bytes() {
+            if !((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x2d) {
+                return false
+            }
+        }
+        if part.is_empty() || (strict && part.len() > 1 && part.starts_with("0") && all_digits(part)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Refuses a name or version that Cargo does not take. A crate's directory
+/// is NAME-VERSION, and only for these does it name one package.
+pub fn check_crate_identity(name: str, version: str) -> Result[(), String] {
+    var good = !name.is_empty() && !(name.byte_at(0) >= 0x30 && name.byte_at(0) <= 0x39) && !name.starts_with("-")
+    for b in name.bytes() {
+        good = good && ((b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x2d || b == 0x5f)
+    }
+    if !good {
+        return Err("the package name `{name}` cannot name a Cargo crate; use letters, digits, `-` and `_`, starting with a letter or `_`")
+    }
+    var core = version
+    var valid = true
+    if core.find("+") is Some(at) {
+        valid = version_words(core[at + 1..core.len()], false)
+        core = core[0..at]
+    }
+    if core.find("-") is Some(at) {
+        valid = valid && version_words(core[at + 1..core.len()], true)
+        core = core[0..at]
+    }
+    var numbers = 0
+    for part in core.split(".") {
+        numbers += 1
+        valid = valid && all_digits(part) && (part.len() == 1 || !part.starts_with("0")) && fits_u64(part)
+    }
+    if !valid || numbers != 3 {
+        return Err("the version `{version}` of {name} is not one Cargo takes; write MAJOR.MINOR.PATCH, as in 0.1.0")
+    }
+    Ok(())
+}
+
+/// The format of a generated crate: its files, `build.rs`, the façade and
+/// the interface. The shim compares the façade with what it would write
+/// itself, so any change to those takes a new number.
+pub const CRATE_FORMAT: i64 = 2
 
 pub fn read_interface(path: str) -> Result[Interface, String] {
     const text = match fs.read_to_string(path) {
         Ok(t) => t,
         Err(e) => return Err("cannot read {path}: {e}"),
     }
-    const v = match parse(text.as_str()) {
+    const fields = match parse(text.as_str()) {
         Ok(v) => v,
         Err(e) => return Err("{path}: {e}"),
     }
-    var out = Interface { package: String.new(), compiler: String.new(), library: String.new() }
-    for key in ["package", "compiler", "library"] {
-        const s = match v.get(key) {
-            Some(x) => match x.as_str() {
-                Some(s) => s.to_string(),
-                None => return Err("{path}: `{key}` is not a string"),
-            },
-            None => return Err("{path}: `{key}` is missing"),
+    const package = field(fields, "package")?
+    const Some(at) = fields.get("version") else { return Err("missing or invalid `version` in the Cargo interface".to_string()) }
+    const Some(format) = at.as_i64() else { return Err("missing or invalid `version` in the Cargo interface".to_string()) }
+    if format != CRATE_FORMAT {
+        return Err("the crate {package} is in crate format {format}, and this andlang-build builds format {CRATE_FORMAT}. Install the toolchain that made the crate, or make it again with `andlang package --for cargo` from this one")
+    }
+    const protocol = match fields.get("protocol") {
+        Some(p) => p.as_i64(),
+        None => None,
+    }
+    if protocol != Some(1) {
+        return Err("{path}: `protocol` is not 1, the one this andlang-build speaks; run `andlang package --for cargo` again")
+    }
+    const compiler = field(fields, "compiler")?
+    const library = field(fields, "library")?
+    Ok(Interface { package, compiler, library, text, fields })
+}
+
+/// The interface ID `src/lib.rs` holds as `ANDLANG_INTERFACE`, whatever
+/// line ends the checkout has.
+pub fn facade_interface_id(iface: Interface) -> String {
+    hex(digest_str(replaced(iface.text.as_str(), "\r\n", "\n").as_str())[..])
+}
+
+/// A C symbol keeps its name when an argument changes. Check the same
+/// projection the producer writes before taking even a cached archive.
+pub fn verify_captured_interface(compiler: str, snap: [SnapFile], iface: Interface, manifest_dir: str, dump: str) -> Result[List[(String, String)], String] {
+    const version = field(iface.fields, "package_version")?
+    var contents = List[(String, String)].new()
+    for f in snap {
+        const path = f.rel.as_str()
+        if path == "andlang/andlang.toml" {
+            const Some(text) = sys_text.from_utf8(f.bytes[..]) else { return Err("invalid manifest encoding".to_string()) }
+            const doc = match parse_toml(text.as_str()) {
+                Ok(v) => v,
+                Err(e) => return Err("{path}: {e}"),
+            }
+            const Some(pkg_info) = doc.get("package") else { return Err("missing package in the captured manifest".to_string()) }
+            if field(pkg_info, "name")? != iface.package || field(pkg_info, "version")? != version || iface.library != "andlang_{iface.package}" {
+                return Err("the captured package does not match the Cargo interface".to_string())
+            }
+        } else if path.starts_with("andlang/src/") && path.ends_with(".and") {
+            const Some(text) = sys_text.from_utf8(f.bytes[..]) else { return Err("{path}: invalid source encoding") }
+            const rel = path["andlang/".len()..path.len()]
+            contents.push((rel.to_string(), text))
         }
-        if key == "package" { out.package = s } else if key == "compiler" { out.compiler = s } else { out.library = s }
+    }
+    contents.sort_by(by_path)
+    const (exports, skipped, structs) = project(compiler, iface.package.as_str(), contents[..], dump)?
+    const Some(ex) = iface.fields.get("exports") else { return Err("missing exports in the Cargo interface".to_string()) }
+    const Some(st) = iface.fields.get("structs") else { return Err("missing structs in the Cargo interface".to_string()) }
+    // A CRLF checkout parses to the same values; the interface is
+    // compared by value, not by its bytes.
+    if ex.to_json() != export_json(exports[..]).to_json() || st.to_json() != struct_json(structs[..]).to_json() {
+        return Err("the captured exports do not match andlang-interface.json; run `andlang package --for cargo` again".to_string())
+    }
+    const Some(sk) = iface.fields.get("skipped") else { return Err("missing skipped exports in the Cargo interface".to_string()) }
+    const Some(packages) = iface.fields.get("dependencies") else { return Err("missing dependencies in the Cargo interface".to_string()) }
+    const carried = captured_packages(snap)?
+    if sk.to_json() != skipped_json(skipped[..]).to_json() || packages.to_json() != carried.to_json() {
+        return Err("the captured packages or skipped exports do not match andlang-interface.json; run `andlang package --for cargo` again".to_string())
+    }
+    const Some(deps) = iface.fields.get("rust_dependencies") else { return Err("missing Rust dependencies in the Cargo interface".to_string()) }
+    const Some(items) = deps.as_array() else { return Err("invalid Rust dependencies in the Cargo interface".to_string()) }
+    // The recorded list is checked against the captured manifests, not
+    // trusted: a stale or hand-edited interface can name a crate the
+    // sources no longer ask for, or drop one they do. The manifest
+    // graph is what `export_parts` merged, one requirement per crate.
+    const expected_rust = manifest_rust_deps(snap[..])?
+    if items.len() != expected_rust.len() {
+        return Err("the captured manifests do not match the Rust dependencies in andlang-interface.json; run `andlang package --for cargo` again".to_string())
+    }
+    var rust = List[String].new()
+    var k_dep: usize = 0
+    while k_dep < items.len() {
+        ref want = expected_rust[k_dep]
+        ref item = items[k_dep]
+        if field(item, "package")? != want.package || field(item, "version")? != want.version || dep_features(item)? != want.features {
+            return Err("the captured manifests do not match the Rust dependencies in andlang-interface.json; run `andlang package --for cargo` again".to_string())
+        }
+        rust.push(want.package.clone())
+        k_dep += 1
+    }
+    const cargo_text = match fs.read_to_string("{manifest_dir}/Cargo.toml".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read Cargo.toml: {e}"),
+    }
+    check_cargo_identity(cargo_text.as_str(), iface.package.as_str(), version.as_str(), iface.library.as_str(), iface.compiler.as_str())?
+    check_cargo_dependencies(cargo_text.as_str(), expected_rust[..])?
+    // Git on Windows may have written the generated interface and Rust
+    // with CRLF line ends. The interface digest embedded in the façade
+    // is the digest of its LF text, so the expected Rust is built from
+    // that normalized form and the actual Rust is normalized the same
+    // way before comparison.
+    const text = replaced(iface.text.as_str(), "\r\n", "\n")
+    const expected = facade(iface.package.as_str(), version.as_str(), rust[..], exports[..], structs[..], text.as_str())
+    const actual = match fs.read_to_string("{manifest_dir}/src/lib.rs".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read src/lib.rs: {e}"),
+    }
+    if replaced(actual.as_str(), "\r\n", "\n") != expected {
+        return Err("src/lib.rs does not match the captured interface; run `andlang package --for cargo` again".to_string())
+    }
+    var checked = List[(String, String)].new()
+    checked.push(("andlang-interface.json".to_string(), hex(digest_str(iface.text.as_str())[..])))
+    checked.push(("src/lib.rs".to_string(), hex(digest_str(actual.as_str())[..])))
+    checked.push(("Cargo.toml".to_string(), hex(digest_str(cargo_text.as_str())[..])))
+    Ok(checked)
+}
+
+/// `carried_json` of the packages in the captured `andlang-deps/`.
+fn captured_packages(snap: [SnapFile]) -> Result[Value, String] {
+    var out = List[(String, String, String)].new()
+    for f in snap {
+        const rel = f.rel.as_str()
+        if !rel.starts_with("andlang-deps/") || !is_manifest_rel(rel) {
+            continue
+        }
+        const Some(text) = sys_text.from_utf8(f.bytes[..]) else { return Err("{rel}: the manifest is not UTF-8") }
+        const doc = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{rel}: {e}"),
+        }
+        const Some(info) = doc.get("package") else { return Err("{rel}: no [package]") }
+        out.push((captured_package(rel).to_string(), field(info, "name")?, field(info, "version")?))
+    }
+    Ok(carried_json(take out))
+}
+
+/// The package directory of the captured file `rel`: `andlang`, or a
+/// directory of `andlang-deps`, whatever that directory is called.
+fn captured_package(rel: str) -> str {
+    const deps = "andlang-deps/"
+    const start = if rel.starts_with(deps) { deps.len() } else { 0 }
+    match rel[start..rel.len()].find("/") {
+        Some(at) => rel[0..start + at],
+        None => rel,
+    }
+}
+
+/// Refuses a `Cargo.toml` that gives the crate another identity than its
+/// interface. Cargo keeps two crates from linking one library by `links`,
+/// so that must name the library the shim links.
+pub fn check_cargo_identity(text: str, package: str, version: str, library: str, compiler: str) -> Result[(), String] {
+    const doc = match parse_toml(text) {
+        Ok(v) => v,
+        Err(e) => return Err("Cargo.toml: {e}"),
+    }
+    const Some(info) = doc.get("package") else { return Err("Cargo.toml: no [package]".to_string()) }
+    for want in [("name", package), ("version", version), ("links", library)] {
+        const has = field(info, want.0).unwrap_or(String.new())
+        if has.as_str() != want.1 {
+            return Err("Cargo.toml has {want.0} `{has}`, and andlang-interface.json has `{want.1}`; run `andlang package --for cargo` again")
+        }
+    }
+    if info.get("metadata") is Some(meta) && meta.get("andlang") is Some(own) {
+        const protocol = match own.get("protocol") {
+            Some(p) => p.as_i64(),
+            None => None,
+        }
+        if protocol == Some(1) && field(own, "compiler").unwrap_or(String.new()).as_str() == compiler {
+            return Ok(())
+        }
+    }
+    Err("[package.metadata.andlang] in Cargo.toml does not match andlang-interface.json; run `andlang package --for cargo` again".to_string())
+}
+
+/// Refuses a `Cargo.toml` whose `[dependencies]` are not the ones the
+/// captured manifests ask for. Cargo builds what this file says, so a
+/// feature removed here changes the crate the Andlang code calls. It is
+/// compared by value: `cargo package` rewrites the file in its own style.
+pub fn check_cargo_dependencies(text: str, want: [RustDep]) -> Result[(), String] {
+    const doc = match parse_toml(text) {
+        Ok(v) => v,
+        Err(e) => return Err("Cargo.toml: {e}"),
+    }
+    const wrong = "the dependencies in Cargo.toml do not match the captured manifests; run `andlang package --for cargo` again"
+    var found = List[String].new()
+    if doc.get("dependencies") is Some(table) {
+        const Some(entries) = table.as_object() else { return Err(wrong.to_string()) }
+        for entry in entries {
+            var matched = false
+            const package = required_package(entry.key.as_str(), entry.value)
+            for d in want {
+                if d.package == package {
+                    matched = same_requirement(entry.value, d)
+                }
+            }
+            if !matched || has(found[..], package.as_str()) {
+                return Err(wrong.to_string())
+            }
+            found.push(package.clone())
+        }
+    }
+    if found.len() != want.len() {
+        return Err(wrong.to_string())
+    }
+    Ok(())
+}
+
+/// The package a `Cargo.toml` dependency asks for: its `package`, or its key.
+fn required_package(key: str, entry: Value) -> String {
+    if entry.get("package") is Some(p) && p.as_str() is Some(name) {
+        return name.to_string()
+    }
+    key.to_string()
+}
+
+/// Whether a `Cargo.toml` entry asks for exactly `want`, and nothing else.
+fn same_requirement(entry: Value, want: RustDep) -> bool {
+    const Some(fields) = entry.as_object() else { return false }
+    var version = false
+    var features = List[String].new()
+    for f in fields {
+        if f.key.as_str() == "version" {
+            version = f.value.as_str() is Some(v) && v == want.version.as_str()
+        } else if f.key.as_str() == "package" {
+            const Some(name) = f.value.as_str() else { return false }
+            if name != want.package.as_str() {
+                return false
+            }
+        } else if f.key.as_str() == "features" {
+            const Some(items) = f.value.as_array() else { return false }
+            for item in items {
+                const Some(name) = item.as_str() else { return false }
+                features.push(name.to_string())
+            }
+        } else {
+            return false
+        }
+    }
+    features.sort()
+    version && features == want.features
+}
+
+/// The `features` of one `rust_dependencies` entry, in recorded order.
+fn dep_features(item: Value) -> Result[List[String], String] {
+    const Some(list) = item.get("features") else { return Err("missing `features` in a Rust dependency of the Cargo interface".to_string()) }
+    const Some(items) = list.as_array() else { return Err("invalid `features` in a Rust dependency of the Cargo interface".to_string()) }
+    var out = List[String].new()
+    for f in items {
+        const Some(s) = f.as_str() else { return Err("invalid feature in a Rust dependency of the Cargo interface".to_string()) }
+        out.push(s.to_string())
     }
     Ok(out)
 }
 
+/// The registry Rust dependencies the captured `andlang.toml` files
+/// ask for, one requirement per crate, features unioned and sorted,
+/// through `merge_rust_dep`. Each captured manifest is read through
+/// `build.graph`'s `declared_providers`, the same parser the producer
+/// uses on disk: a declaration that parser refuses, or that is not a
+/// registry `provider = "cargo"` entry, is refused here too, not
+/// skipped. `validate_captured_manifests` has already refused the
+/// shapes a staged crate cannot hold, so a `path` provider or a
+/// `generate` entry cannot reach this point; anything else the
+/// parser accepts that is not a registry entry is skipped.
+pub fn manifest_rust_deps(snap: [SnapFile]) -> Result[List[RustDep], String] {
+    var out = List[RustDep].new()
+    for f in snap {
+        if !is_manifest_rel(f.rel.as_str()) {
+            continue
+        }
+        const Some(text) = sys_text.from_utf8(f.bytes[..]) else { return Err("{f.rel}: the manifest is not UTF-8".to_string()) }
+        const doc = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{f.rel}: {e}"),
+        }
+        // The directory is only a label in error messages: the captured
+        // bytes are the manifest, and the parser reads no host path.
+        for pv in declared_providers(doc, f.rel.as_str(), true)? {
+            if !pv.is_registry() {
+                continue
+            }
+            match merge_rust_dep(mut out, pv.package.as_str(), pv.version.as_str(), pv.features[..]) {
+                Ok(()) => {},
+                Err(e) => return Err("{f.rel}: {e}"),
+            }
+        }
+    }
+    out.sort_by(by_rust_dep)
+    Ok(out)
+}
+
+fn by_rust_dep(a: RustDep, b: RustDep) -> Ordering {
+    a.package.as_str().cmp(b.package.as_str())
+}
+
+/// The external libraries `@link` names, each with the module naming it.
+/// Only the modules the build loads are read: `andlang/src/lib.and` and
+/// what it imports, in the root package and in `andlang-deps/`. `dump` is
+/// the scratch dump path; the scratch source is written beside it.
+pub fn external_links(compiler: str, snap: [SnapFile], release: bool, dump: str) -> Result[List[(String, String)], String] {
+    var links = List[(String, String)].new()
+    var paths = List[String].new()
+    paths.push("andlang/src/lib.and".to_string())
+    var head: usize = 0
+    while head < paths.len() {
+        const rel = paths[head].clone()
+        head += 1
+        const Some(source) = captured_text(snap, rel.as_str())? else { return Err("no {rel} in the captured sources") }
+        const nodes = parse_captured(compiler, source.as_str(), dump, rel.as_str())?
+        for lib in link_libraries(nodes[..], release) {
+            links.push((rel.clone(), lib.clone()))
+        }
+        const package = captured_package(rel.as_str())
+        for node in nodes {
+            if node.kind.as_str() != "import" {
+                continue
+            }
+            const next = if self_target(node.rest.as_str()) is Some(target) {
+                "{package}/{module_file(target.as_str())}"
+            } else {
+                const (alias, module) = package_target(node.rest.as_str())
+                if alias.as_str() == "std" {
+                    continue
+                }
+                const dir = captured_dependency(snap, package, alias.as_str())?
+                "{dir}/{module_file(module.as_str())}"
+            }
+            if !has_word(paths[..], next.as_str()) {
+                paths.push(take next)
+            }
+        }
+    }
+    Ok(links)
+}
+
+/// The names of the `external_links`, once each in the order found, for
+/// Cargo to link after the archive.
+pub fn native_libraries(compiler: str, snap: [SnapFile], release: bool, dump: str) -> Result[List[String], String] {
+    var out = List[String].new()
+    for link in external_links(compiler, snap, release, dump)? {
+        // Cargo gives `:` and `=` a meaning, and a line end starts another
+        // directive.
+        for ch in link.1.as_str().chars() {
+            if !(ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == '+') {
+                return Err("{link.0} names the external library {rust_str(link.1.as_str())} with `@link`, which Cargo cannot be given")
+            }
+        }
+        if !has_word(out[..], link.1.as_str()) {
+            out.push(link.1.clone())
+        }
+    }
+    Ok(out)
+}
+
+/// Where the flags Cargo gives rustc (`CARGO_ENCODED_RUSTFLAGS`, separated
+/// by ASCII 31) have it look for native libraries, and the words they pass
+/// to the linker.
+pub fn rust_link_flags(encoded: str) -> (List[String], List[String]) {
+    var dirs = List[String].new()
+    var passed = List[String].new()
+    var before = ""
+    for flag in encoded.split("\u{1f}") {
+        var dir = ""
+        var codegen = ""
+        if before == "-L" {
+            dir = flag
+        } else if before == "-C" || before == "--codegen" {
+            codegen = flag
+        } else if flag.starts_with("-L") {
+            dir = flag[2..flag.len()]
+        } else if flag.starts_with("-C") {
+            codegen = flag[2..flag.len()]
+        } else if flag.starts_with("--codegen=") {
+            codegen = flag["--codegen=".len()..flag.len()]
+        }
+        // A flag's value is not a flag.
+        const value = before == "-L" || before == "-C" || before == "--codegen"
+        before = if value { "" } else { flag }
+        for kind in ["native=", "all="] {
+            if dir.starts_with(kind) {
+                dir = dir[kind.len()..dir.len()]
+            }
+        }
+        if !dir.is_empty() && !dir.starts_with("dependency=") && !dir.starts_with("crate=") && !dir.starts_with("framework=") {
+            dirs.push(dir.to_string())
+        }
+        if codegen.starts_with("link-arg=") {
+            passed.push(codegen["link-arg=".len()..codegen.len()].to_string())
+        } else if codegen.starts_with("link-args=") {
+            for w in words(codegen["link-args=".len()..codegen.len()]) {
+                passed.push(w.clone())
+            }
+        }
+    }
+    (dirs, passed)
+}
+
+/// Refuses a shared build that would link an external `@link` library.
+/// The compiler's shared link passes `-l` for each one, but the
+/// provider's key does not name the file the linker finds, so a changed
+/// library could be missed.
+pub fn refuse_external_links(compiler: str, snap: [SnapFile], release: bool, dump: str) -> Result[(), String] {
+    for link in external_links(compiler, snap, release, dump)? {
+        return Err("{link.0} names the external library `{link.1}` with `@link`; a managed provider cannot link it, so use the static Cargo export")
+    }
+    Ok(())
+}
+
+fn captured_text(snap: [SnapFile], rel: str) -> Result[String?, String] {
+    for f in snap {
+        if f.rel.as_str() == rel {
+            return match sys_text.from_utf8(f.bytes[..]) {
+                Some(t) => Ok(Some(t)),
+                None => Err("{rel}: invalid source encoding"),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The alias and module of an import from another package. The loader
+/// reads `lib` when the import names only the package.
+pub fn package_target(rest: str) -> (String, String) {
+    // `import SPAN alias@SPAN ... module|selective`.
+    const w = words(rest)
+    var parts = List[String].new()
+    var k: usize = 1
+    while k < w.len() && w[k].as_str() != "module" && w[k].as_str() != "selective" {
+        parts.push(before_at(w[k].as_str()))
+        k += 1
+    }
+    if parts.is_empty() {
+        return (String.new(), String.new())
+    }
+    const alias = parts.remove(0)
+    (alias, if parts.is_empty() { "lib".to_string() } else { parts.join(".") })
+}
+
+/// The crate-relative directory `dep` folds to from `from`, or why
+/// it does not fold inside the snapshot: only relative,
+/// slash-separated components are folded, with `.` and `..`
+/// resolved, and the result must be a directory under the crate
+/// root. Absolute paths, drive letters, backslashes and escapes
+/// above the root are refused. The result is not a host path.
+pub fn snapshot_fold(from: str, dep: str) -> Result[String, String] {
+    if dep.is_empty() {
+        return Err("is empty".to_string())
+    }
+    if dep.starts_with("/") || dep.byte_at(0) == 92 {
+        return Err("is absolute".to_string())
+    }
+    if dep.len() > 1 && dep.byte_at(1) == 58 && ((dep.byte_at(0) >= 65 && dep.byte_at(0) <= 90) || (dep.byte_at(0) >= 97 && dep.byte_at(0) <= 122)) {
+        return Err("names a drive".to_string())
+    }
+    if dep.contains("\\") {
+        return Err("uses a backslash".to_string())
+    }
+    var parts = List[String].new()
+    for c in from.split("/") {
+        if !c.is_empty() && c != "." {
+            parts.push(c.to_string())
+        }
+    }
+    for c in dep.split("/") {
+        if c.is_empty() || c == "." {
+            continue
+        }
+        if c == ".." {
+            if parts.is_empty() {
+                return Err("leaves the crate".to_string())
+            }
+            const _ = parts.pop()
+        } else {
+            parts.push(c.to_string())
+        }
+    }
+    if parts.is_empty() {
+        return Err("names the crate root, not a dependency directory".to_string())
+    }
+    Ok(parts.join("/"))
+}
+
+/// The captured directory of the dependency `package` calls `alias`. The
+/// producer writes every dependency path as a directory of `andlang-deps`.
+pub fn captured_dependency(snap: [SnapFile], package: str, alias: str) -> Result[String, String] {
+    const rel = "{package}/andlang.toml"
+    const Some(text) = captured_text(snap, rel.as_str())? else { return Err("no {rel} in the captured sources") }
+    const doc = match parse_toml(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{rel}: {e}"),
+    }
+    if doc.get("dependencies") is Some(deps) && deps.get(alias) is Some(dep) && dep.get("path") is Some(value) && value.as_str() is Some(to) {
+        return match snapshot_fold(package, to) {
+            Ok(dir) => Ok(dir),
+            Err(e) => Err("{rel}: the `path` `{to}` of `{alias}` {e}"),
+        }
+    }
+    Err("{rel}: no captured dependency `{alias}`")
+}
+
+/// Whether `rel` is a captured manifest path, in the same terms
+/// `validate_captured_manifests` uses.
+fn is_manifest_rel(rel: str) -> bool {
+    if rel == "andlang/andlang.toml" {
+        return true
+    }
+    if rel.starts_with("andlang-deps/") && rel.ends_with("/andlang.toml") {
+        return true
+    }
+    if rel.starts_with("andlang/") && rel.ends_with("/andlang.toml") {
+        return true
+    }
+    false
+}
+
 /// The Rust source naming the archive at `archive`, for lib.rs to include.
-pub fn identity_rs(archive: str) -> Result[String, String] {
+/// Cargo reads lib.rs after the build script ends, so the crate can be made
+/// again in between. The assertion stops new declarations from being
+/// compiled against an archive built for `interface`.
+pub fn identity_rs(archive: str, interface: str) -> Result[String, String] {
+    const check = "const _: () = {{\n    let (made, checked) = (ANDLANG_INTERFACE.as_bytes(), {rust_str(interface)}.as_bytes());\n    assert!(made.len() == checked.len(), \"the crate changed after its Andlang library was built; build again\");\n    let mut i = 0;\n    while i < made.len() {{\n        assert!(made[i] == checked[i], \"the crate changed after its Andlang library was built; build again\");\n        i += 1;\n    }}\n}};\n"
     match read_bytes(archive) {
-        Ok(b) => Ok("/// The SHA-256 of the Andlang library this crate links. Compiling it into\n/// the crate makes every change to the library change the crate.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"{sha256_hex(b[..])}\";\n"),
+        Ok(b) => Ok("/// The SHA-256 of the Andlang library this crate links. Compiling it into\n/// the crate makes every change to the library change the crate.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"{sha256_hex(b[..])}\";\n{check}"),
         Err(e) => Err("{e}"),
     }
 }
@@ -1162,7 +2677,7 @@ pub fn without_target_dirs(value: str, out_dir: str) -> String {
     var cut: usize? = None
     var k: usize = 0
     while k + 7 <= out_dir.len() {
-        if out_dir[k..k + 7] == "/build/" {
+        if out_dir.byte_at(k) == 0x2f && out_dir[k..out_dir.len()].starts_with("/build/") {
             cut = Some(k)
         }
         k += 1

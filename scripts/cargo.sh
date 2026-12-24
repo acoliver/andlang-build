@@ -4,9 +4,17 @@
 # needs Rust: `cargo` and `rustc` on PATH, and the memchr crate, which Cargo
 # downloads once if it is not in its cache.
 set -eu
+# Fixtures choose their target directories and tools. Keep the caller's
+# Cargo and rustup installations, but not overrides for another project.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET \
+    CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTDOCFLAGS \
+    RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC \
+    CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER \
+    CC CFLAGS AR ANDLANG_MANAGED DOCS_RS SOURCE_DATE_EPOCH
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Builds andlang-build and checks it starts; its usage message goes nowhere.
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/build-driver.sh"
+"$root/scripts/andlang" build --error-format=short "$root/tests/process-env" -o "$root/out/bin/process-env"
+"$root/out/bin/process-env"
 "$root/scripts/andlang" build --error-format=short "$root/tests/cargo" -o "$root/out/bin/cargo-check"
 "$root/scripts/andlang" build --error-format=short "$root/cmd/cargo-andlang" -o "$root/out/bin/cargo-andlang"
 src="$root/third_party/andlang"

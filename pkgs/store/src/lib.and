@@ -99,6 +99,20 @@ fn copy_hashing(path: str, tmp: str) -> Result[(String, u64), Error] {
     Ok((hex(h.finish()[..]), size))
 }
 
+/// The digest of the bytes of the file at `path`.
+fn file_digest(path: str) -> Result[String, Error] {
+    var src = File.open(path)?
+    var h = Sha256.new()
+    var buf = [0u8; CHUNK]
+    loop {
+        const n = src.read(mut buf[..])?
+        if n == 0 {
+            return Ok(hex(h.finish()[..]))
+        }
+        h.update(buf[0..n])
+    }
+}
+
 /// One of the store's job slots, held while a tool runs. Released when
 /// dropped, and by the kernel if the process dies, so a crash never leaks
 /// a slot.
@@ -286,6 +300,44 @@ impl Store {
         const id = if executable { "{digest}.x" } else { digest }
         self.install(tmp.as_str(), id.as_str(), if executable { 0o555 } else { 0o444 })?
         Ok((id, size))
+    }
+
+    /// Stores a copy of the file at `path` as `put_file` does, but reads a
+    /// blob already there and replaces it if its bytes are wrong, which
+    /// `put_file` cannot tell when the size is right. The replacement is a
+    /// rename, so two builds repairing one blob cannot remove each other's
+    /// copy.
+    pub fn replace_file(mut self, path: str) -> Result[(String, u64), Error] {
+        const tmp = self.temp_path()
+        const copied = copy_hashing(path, tmp.as_str())
+        if copied is Err(_) {
+            const _ = remove_file(tmp.as_str())
+        }
+        const (digest, size) = copied?
+        self.stored += size
+        const blob = self.blob_path(digest.as_str())
+        const wrong = match file_digest(blob.as_str()) {
+            Ok(d) => d != digest,
+            Err(e) => if e.is_not_found() {
+                false
+            } else {
+                const _ = remove_file(tmp.as_str())
+                return Err(e)
+            },
+        }
+        if !wrong {
+            self.install(tmp.as_str(), digest.as_str(), 0o444)?
+            return Ok((digest, size))
+        }
+        var placed = set_permissions(tmp.as_str(), 0o444)
+        if placed is Ok(()) {
+            placed = rename_file(tmp.as_str(), blob.as_str())
+        }
+        if placed is Err(_) {
+            const _ = remove_file(tmp.as_str())
+        }
+        placed?
+        Ok((digest, size))
     }
 
     /// Moves a complete, synced staging file into place as blob `digest`.

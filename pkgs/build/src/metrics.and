@@ -39,10 +39,15 @@ pub fn read_dump(dump: str) -> Result[List[Node], (String, usize)] {
             Some(at) => (text[0..at].to_string(), text[at + 1..text.len()].to_string()),
             None => (text.to_string(), String.new()),
         }
+        // The parse dump prints a warning as an `error` line with a W code.
+        if depth == 0 && kind.as_str() == "error" && rest.as_str().starts_with("W") {
+            continue
+        }
         if depth == 0 && kind.as_str() == "error" {
             const parts = words(rest.as_str())
             const at = if parts.len() >= 2 { number(parts[1].as_str()) } else { 0 }
-            return Err((parts[0].clone(), at))
+            const code = if parts.is_empty() { String.new() } else { parts[0].clone() }
+            return Err((code, at))
         }
         while stack.len() > depth {
             const _ = stack.pop()
@@ -256,7 +261,7 @@ fn cog(nodes: [Node], i: usize, nesting: u64, mut c: Cognitive) {
 }
 
 /// The line of byte `offset` in `source`, from 1.
-fn line_of(source: str, offset: usize) -> usize {
+pub fn line_of(source: str, offset: usize) -> usize {
     var line: usize = 1
     var k: usize = 0
     for b in source.bytes() {

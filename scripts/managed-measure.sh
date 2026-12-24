@@ -17,7 +17,16 @@ modules=${1:-100}
 functions=${2:-50}
 edits=${3:-5}
 profile=${4:-debug}
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+for count in "$modules" "$functions" "$edits"; do
+    case $count in
+    '' | *[!0-9]*) echo "managed-measure: not a count: $count" >&2; exit 2 ;;
+    esac
+done
+case $profile in
+debug | release) ;;
+*) echo "managed-measure: the profile is debug or release, not $profile" >&2; exit 2 ;;
+esac
+"$root/scripts/build-driver.sh"
 "$root/scripts/andlang" build --error-format=short "$root/tests/harness" -o "$root/out/bin/harness"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"
@@ -60,7 +69,7 @@ a=$(ms); (cd "$work/managed" && "$ANDLANG" cargo run $flag > /dev/null 2>&1); b=
 echo "cold managed build and run: $((b - a)) ms"
 
 v=0
-for i in $(seq 1 "$edits"); do
+while [ "$v" -lt "$edits" ]; do
     n=$((v + 1))
     sed -i.bak "s/    r.w \* r.h\$/    r.w * r.h + $n.0/; s/    r.w \* r.h + $v.0\$/    r.w * r.h + $n.0/" "$lib"
     v=$n
@@ -72,7 +81,7 @@ for i in $(seq 1 "$edits"); do
     out_m=$(cd "$work/managed" && "$ANDLANG" cargo run $flag 2>"$work/managed.err")
     c=$(ms)
     cargo_ran=$(grep -c 'cargo      ran' "$work/managed.err" || true)
-    echo "edit $i: static $((b - a)) ms (package $((m - a)), cargo $((b - m))) -> $out_s; managed $((c - b)) ms, cargo ran $cargo_ran -> $out_m"
+    echo "edit $n: static $((b - a)) ms (package $((m - a)), cargo $((b - m))) -> $out_s; managed $((c - b)) ms, cargo ran $cargo_ran -> $out_m"
 done
 
 echo "disk: static target $(kb "$work/static/target") KiB; managed target $(kb "$work/managed/target") KiB, of which providers $(kb "$work/managed/target/andl/managed/providers") KiB; shared store $(kb "$work/store") KiB"

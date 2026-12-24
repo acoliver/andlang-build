@@ -1,0 +1,361 @@
+// The headers a program's C units read, for the keys of their compiles.
+//
+// `emit-c` writes the C, so what it includes is known only afterwards. One
+// real unit is scanned with its real flags for each set of preprocessor
+// lines: a header can be included under debug's flags alone, or under a
+// macro only one unit defines. The answer is remembered in the store with
+// the identity of every file read and the places where a new file would be
+// found first, so a build that changes none of them runs no compiler here.
+
+import std.env
+import std.fs
+import self.actions.{Step, Units, Failure, Reason, changed, pinned, work_dir, wait_for_slot}
+import self.header_search.{is_built_in, other_places, search_order, tested_key}
+import self.toolchain.{Toolchain, changed_read, file_identity, framework_dirs, has_timestamp, include_dirs, listing_commands, make_prerequisites, publish_memo, with_cc_environment}
+import json.{Value, parse}
+import sha256.{digest, digest_str, hex}
+import store.{Store}
+import sys.dirs.{canonical, is_absolute}
+import sys.fs.{hard_link, metadata, read_bytes, remove_file}
+import sys.proc.{Command}
+import sys.text.{log_text}
+
+const COMMON: str = "common.h"
+/// Scans before a header that keeps changing is reported.
+const TRIES: usize = 4
+
+/// The headers of the units that share their preprocessor lines.
+pub struct HeaderSet {
+    /// For the key: each header by path and digest, those in the
+    /// compiler's own directories as one digest.
+    pub keyed: List[(String, String)]
+    /// Every header with its identity, and every other path that decides
+    /// which are read (`header_search.Places`), with an empty one if no
+    /// file is there.
+    pub reads: List[(String, String)]
+    /// What a header tests for is unknown, so the set is of this build only.
+    pub computed: bool
+}
+
+pub struct UnitHeaders {
+    pub sets: List[HeaderSet]
+    /// For each unit, its set.
+    pub of: List[usize]
+}
+
+fn failed(message: str) -> Failure {
+    Failure { message: message.to_string(), status: 2, reason: Reason.Other }
+}
+
+fn text_digest(text: str) -> String {
+    hex(digest_str(text)[..])
+}
+
+/// The preprocessor lines of `c`, with the lines they continue on.
+pub fn directives(c: str) -> String {
+    var out = String.new()
+    var continued = false
+    for line in c.lines() {
+        if continued || line.trim().starts_with("#") {
+            out.push_str(line)
+            out.push('\n')
+            continued = line.trim_end().ends_with("\\")
+        }
+    }
+    out
+}
+
+fn add(mut list: List[String], item: str) {
+    if !list.contains(item.to_string()) {
+        list.push(item.to_string())
+    }
+}
+
+fn pairs_value(pairs: [(String, String)]) -> Value {
+    var out = Value.array()
+    for p in pairs {
+        var pair = Value.array()
+        pair.push(Value.str(p.0.as_str()))
+        pair.push(Value.str(p.1.as_str()))
+        out.push(take pair)
+    }
+    out
+}
+
+fn pairs_of(v: Value, field: str) -> List[(String, String)]? {
+    const Some(value) = v.get(field) else { return None }
+    const Some(list) = value.as_array() else { return None }
+    var out = List[(String, String)].new()
+    for e in list {
+        const Some(pair) = e.as_array() else { return None }
+        if pair.len() != 2 {
+            return None
+        }
+        const Some(a) = pair[0].as_str() else { return None }
+        const Some(b) = pair[1].as_str() else { return None }
+        out.push((a.to_string(), b.to_string()))
+    }
+    Some(out)
+}
+
+/// The set remembered in `memo`, if no file it names has changed since.
+fn remembered(memo: str) -> HeaderSet? {
+    const Ok(text) = fs.read_to_string(memo) else { return None }
+    const Ok(v) = parse(text.as_str()) else { return None }
+    const Some(keyed) = pairs_of(v, "keyed") else { return None }
+    const Some(reads) = pairs_of(v, "reads") else { return None }
+    if changed_read(reads[..]) is Some(_) { None } else { Some(HeaderSet { keyed, reads, computed: false }) }
+}
+
+/// The headers the C compiler reads for `unit` in `dir`, and what it said.
+/// With `verbose` it also says where it searches.
+fn scan(dir: str, unit: str, tc: Toolchain, cflags: [String], verbose: bool) -> Result[(List[String], String), Failure] {
+    var headers = List[String].new()
+    var said = String.new()
+    for words in listing_commands(tc.cc[..], tc.cc_family) {
+        const one = scan_with(words[..], dir, unit, tc, cflags, verbose, mut headers)?
+        said.push_str(one.as_str())
+    }
+    Ok((headers, said))
+}
+
+/// One run of `words` for `scan`. Adds to `headers`.
+fn scan_with(words: [String], dir: str, unit: str, tc: Toolchain, cflags: [String], verbose: bool, mut headers: List[String]) -> Result[String, Failure] {
+    var cmd = with_cc_environment(Command.new(words[0].as_str()), tc.cc_env[..]).current_dir(dir)
+    for w in words[1..words.len()] {
+        cmd = cmd.arg(w.as_str())
+    }
+    for f in cflags {
+        cmd = cmd.arg(f.as_str())
+    }
+    if verbose {
+        cmd = cmd.arg("-v")
+    }
+    const rule = "{dir}/headers.d"
+    const errors = "{dir}/stderr"
+    const _ = remove_file(rule.as_str())
+    const ran = cmd.arg("-MF").arg("headers.d").arg(unit).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(errors.as_str()).status()
+    const said = log_text(errors.as_str())
+    const line = tc.cc_named.join(" ")
+    match ran {
+        Ok(e) if e.success() => {},
+        Ok(e) => return Err(Failure { message: "listing the headers of {unit} with `{line}` failed ({e}):\n{said}", status: 2, reason: Reason.ToolFailed }),
+        Err(e) => return Err(failed("cannot run the C compiler `{tc.cc[0]}`: {e}".as_str())),
+    }
+    const text = match fs.read_to_string(rule.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err(failed("cannot read the dependencies `{line}` wrote for {unit}: {e}".as_str())),
+    }
+    var complete = false
+    for f in make_prerequisites(text.as_str()) {
+        const name = if f.as_str().starts_with("./") { f.as_str()[2..f.len()] } else { f.as_str() }
+        if name == unit {
+            complete = true
+        } else if name == COMMON || name == "{dir}/{COMMON}".as_str() {
+            continue
+        } else if !is_absolute(name) {
+            return Err(failed("`{line}` reads {name}, a path relative to the directory it runs in, which a stored result cannot depend on; name it by its full path".as_str()))
+        } else {
+            add(mut headers, name)
+        }
+    }
+    // The rule ends its last line. One cut off can lack headers.
+    if !complete || !text.ends_with("\n") {
+        return Err(failed("`{line}` wrote no complete dependency rule for {unit}, so the headers it reads cannot be keyed".as_str()))
+    }
+    Ok(said)
+}
+
+fn identities(files: [String], places: [String]) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for list in [files, places] {
+        for f in list {
+            out.push((f.clone(), match metadata(f.as_str()) {
+                Ok(m) => file_identity(m),
+                Err(_) => String.new(),
+            }))
+        }
+    }
+    out
+}
+
+/// Scans `unit` until a scan reads the files the one before it listed and
+/// none of them changed around it.
+fn scanned(dir: str, unit: str, tc: Toolchain, cflags: [String]) -> Result[HeaderSet, Failure] {
+    const (found, said) = match scan(dir, unit, tc, cflags, true) {
+        Ok(r) => r,
+        Err(e) => {
+            // Without -v, so the message holds only the compiler's errors.
+            // If only the first run failed, where it searches is unknown.
+            const _ = scan(dir, unit, tc, cflags, false)?
+            return Err(e)
+        },
+    }
+    var headers = take found
+    const named = include_dirs(tc.cc[..])
+    const dirs = search_order(said.as_str(), named[..], framework_dirs(tc.cc[..])[..])
+    var sources = List[String].new()
+    for name in [COMMON, unit] {
+        match fs.read_to_string("{dir}/{name}".as_str()) {
+            Ok(t) => sources.push(take t),
+            Err(e) => return Err(failed("read the C the compiler wrote: {e}".as_str())),
+        }
+    }
+    for _ in 0..TRIES {
+        var own = List[String].new()
+        var system = List[String].new()
+        for h in headers {
+            if is_built_in(h.as_str(), said.as_str(), named[..]) { system.push(h.clone()) } else { own.push(h.clone()) }
+        }
+        const places = match other_places(sources[..], headers[..], own[..], dirs[..]) {
+            Ok(p) => p,
+            Err(m) => return Err(failed(m.as_str())),
+        }
+        const reads = identities(headers[..], places.paths[..])
+        var keyed = List[(String, String)].new()
+        var rest = String.new()
+        var times = String.new()
+        var stamped = false
+        for h in headers {
+            const bytes = match read_bytes(h.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err(failed("the C compiler reads {h}, which cannot be keyed: {e}".as_str())),
+            }
+            const d = hex(digest(bytes[..])[..])
+            stamped = stamped || has_timestamp(bytes[..])
+            if metadata(h.as_str()) is Ok(m) {
+                times.push_str("{h} {m.modified_ns}\n".as_str())
+            }
+            if system.contains(h) {
+                rest.push_str("{h} {d}\n".as_str())
+            } else {
+                keyed.push((h.clone(), d))
+            }
+        }
+        keyed.push(("the compiler's own headers".to_string(), text_digest(rest.as_str())))
+        keyed.push(("the headers tested for".to_string(), text_digest(tested_key(places).as_str())))
+        // A header can use the macro through one another header defines.
+        if stamped {
+            keyed.push(("the headers' modification times, for __TIMESTAMP__".to_string(), text_digest(times.as_str())))
+        }
+        const (again, _) = scan(dir, unit, tc, cflags, false)?
+        if again == headers && changed_read(reads[..]) is None {
+            return Ok(HeaderSet { keyed, reads, computed: places.computed })
+        }
+        headers = take again
+    }
+    Err(changed("the headers of {unit} kept changing while they were listed"))
+}
+
+/// The preprocessor lines of each unit of `c`, by digest, remembered
+/// under the key of `c`: reading every unit costs more than a warm build.
+fn unit_directives(mut st: Store, c: Step, units: [String], pins: str) -> Result[List[String], Failure] {
+    const id = text_digest("unit-directives 1\n{c.key}".as_str())
+    const memo = "{st.root()}/memo/{id}"
+    if fs.read_to_string(memo.as_str()) is Ok(text) {
+        var known = List[String].new()
+        for line in text.as_str().lines() {
+            if line.len() == 64 {
+                known.push(line.to_string())
+            }
+        }
+        if known.len() == units.len() {
+            return Ok(known)
+        }
+    }
+    const shared = directives_of(pins, c.output(COMMON).unwrap())?
+    var out = List[String].new()
+    var text = String.new()
+    for u in units {
+        const own = directives_of(pins, c.output(u.as_str()).unwrap())?
+        const d = text_digest("{shared}\n{own}".as_str())
+        text.push_str("{d}\n".as_str())
+        out.push(take d)
+    }
+    match publish_memo(mut st, memo.as_str(), text.as_str()) {
+        Ok(()) => Ok(out),
+        Err(e) => Err(failed(e.as_str())),
+    }
+}
+
+fn directives_of(pins: str, blob: str) -> Result[String, Failure] {
+    match fs.read_to_string(pinned(pins, blob).as_str()) {
+        Ok(t) => Ok(directives(t.as_str())),
+        Err(e) => Err(failed("read the C the compiler wrote: {e}".as_str())),
+    }
+}
+
+/// The headers each of `units`, the C units `c` wrote, reads when it is
+/// compiled with `cflags`.
+pub fn unit_headers(mut st: Store, c: Step, units: [String], cflags: [String], tc: Toolchain, pins: str) -> Result[UnitHeaders, Failure] {
+    const kinds = unit_directives(mut st, c, units, pins)?
+    var seen = List[String].new()
+    var sets = List[HeaderSet].new()
+    var of = List[usize].new()
+    var i: usize = 0
+    while i < units.len() {
+        var at = seen.len()
+        var k: usize = 0
+        while k < seen.len() {
+            if seen[k] == kinds[i] {
+                at = k
+            }
+            k += 1
+        }
+        if at == seen.len() {
+            seen.push(kinds[i].clone())
+            sets.push(headers_of(mut st, c, units[i].as_str(), kinds[i].as_str(), cflags, tc, pins)?)
+        }
+        of.push(at)
+        i += 1
+    }
+    Ok(UnitHeaders { sets, of })
+}
+
+fn headers_of(mut st: Store, c: Step, unit: str, kind: str, cflags: [String], tc: Toolchain, pins: str) -> Result[HeaderSet, Failure] {
+    const path = env.get("PATH").unwrap_or(String.new())
+    var basis = Value.array()
+    for part in ["unit-headers 7", kind, tc.cc_identity.as_str(), tc.target.as_str(), path.as_str()] {
+        basis.push(Value.str(part))
+    }
+    basis.push(pairs_value(tc.cc_env[..]))
+    for f in cflags {
+        basis.push(Value.str(f.as_str()))
+    }
+    const id = text_digest(basis.to_json().as_str())
+    const memo = "{st.root()}/memo/{id}"
+    if remembered(memo.as_str()) is Some(set) {
+        return Ok(set)
+    }
+    const slot = wait_for_slot(st)?
+    const work = work_dir(mut st)?
+    const made = scanned_in(work.as_str(), c, unit, cflags, tc, pins)
+    st.discard(work.as_str())
+    const set = made?
+    if changed_read(tc.cc_files[..]) is Some(p) {
+        return Err(changed("`{p}` changed while the headers of {unit} were listed"))
+    }
+    if set.computed {
+        return Ok(set)
+    }
+    var v = Value.object()
+    v.set("keyed", pairs_value(set.keyed[..]))
+    v.set("reads", pairs_value(set.reads[..]))
+    match publish_memo(mut st, memo.as_str(), v.to_json().as_str()) {
+        Ok(()) => Ok(set),
+        Err(e) => Err(failed(e.as_str())),
+    }
+}
+
+fn scanned_in(work: str, c: Step, unit: str, cflags: [String], tc: Toolchain, pins: str) -> Result[HeaderSet, Failure] {
+    for name in [COMMON, unit] {
+        if hard_link(pinned(pins, c.output(name).unwrap()).as_str(), "{work}/{name}".as_str()) is Err(e) {
+            return Err(failed("build store: {e}".as_str()))
+        }
+    }
+    const real = match canonical(work) {
+        Ok(r) => r,
+        Err(e) => return Err(failed("build store: {e}".as_str())),
+    }
+    scanned(real.as_str(), unit, tc, cflags)
+}

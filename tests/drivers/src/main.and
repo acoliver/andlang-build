@@ -97,6 +97,19 @@ fn make_app(top: str, answer: i32) {
     write("{app}/lib/src/lib.and".as_str(), lib_text(answer, "").as_str())
 }
 
+/// A generator `bonus-tool` in `dir` whose package's bonus is `bonus`.
+fn make_tool(dir: str, bonus: i32) {
+    const file = "{dir}/bonus-tool"
+    write(file.as_str(), "#!/bin/sh\nout=$1\nmkdir -p \"$out/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$out/andlang.toml\"\necho 'pub fn bonus() -> i32 {{ {bonus} }}' > \"$out/src/lib.and\"\n".as_str())
+    set_permissions(file.as_str(), 0o755).unwrap()
+}
+
+/// `libpick.a` in `dir`, whose `pick` returns `value`.
+fn make_archive(c: Ctx, dir: str, value: i32) -> bool {
+    write("{dir}/pick.c".as_str(), "int pick(void) {{ return {value}; }}\n".as_str())
+    sh(c, dir, "cc -c pick.c -o pick.o && ar rcs libpick.a pick.o", [][..]).0 == 0
+}
+
 const REQUEST: str = "{{\"version\": 1, \"programs\": [{{\"package\": \"../app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {{\"release\": false, \"test\": false}}}}]}}\n"
 
 fn ninja_text() -> String {
@@ -264,9 +277,13 @@ fn settle() {
 
 /// A build after the clock has moved past what the last response's date
 /// can leave newer than it.
-fn quiet(c: Ctx, d: Driver, vars: [(String, String)]) {
+fn quiet(c: Ctx, mut failed: u64, d: Driver, vars: [(String, String)]) {
     settle()
-    const _ = build(c, d, vars)
+    const b = build(c, d, vars)
+    if b.0 != 0 {
+        expect(mut failed, false, "{d.kind}: a build to settle on succeeds")
+        println("{b.1}")
+    }
 }
 
 fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
@@ -280,8 +297,7 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
         println("{b1.1}")
         return
     }
-    settle()
-    const _ = build(c, d, none)
+    quiet(c, mut failed, d, none)
     const settled = requests(c)
     const b2 = build(c, d, none)
     expect(mut failed, b2.0 == 0 && requests(c) == settled, "{k}: a build with nothing changed runs no request")
@@ -313,25 +329,14 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     // response is dated two seconds back, so under make the build after
     // an edit can run the request again, all hits; that build absorbs it,
     // so what runs the request next is the change.
-    quiet(c, d, none)
-    const before_add = requests(c)
-    write("{d.top}/app/lib/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    3\n}}\n")
-    const b5 = build(c, d, none)
-    expect(mut failed, b5.0 == 0 && requests(c) != before_add, "{k}: adding a source runs the request")
-    quiet(c, d, none)
-    const before_remove = requests(c)
-    remove_file("{d.top}/app/lib/src/extra.and".as_str()).unwrap()
-    const b6 = build(c, d, none)
-    expect(mut failed, b6.0 == 0 && requests(c) != before_remove, "{k}: removing a source runs the request")
-
-    quiet(c, d, none)
+    quiet(c, mut failed, d, none)
     const before_keyed = requests(c)
     var cpath = List[(String, String)].new()
     cpath.push(("CPATH".to_string(), "/no-such-include".to_string()))
     const b7 = build(c, d, cpath[..])
     expect(mut failed, b7.0 == 0 && requests(c) != before_keyed, "{k}: a keyed variable's change runs the request")
     // In the environment of the change, so that only going back changes.
-    quiet(c, d, cpath[..])
+    quiet(c, mut failed, d, cpath[..])
     const before_back = requests(c)
     const b8 = build(c, d, none)
     expect(mut failed, b8.0 == 0 && requests(c) != before_back, "{k}: and so does its change back")
@@ -351,7 +356,7 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     write("{d.top}/app/gen/bonus.csv".as_str(), "100")
     const b13 = build(c, d, none)
     expect(mut failed, b13.0 == 0 && copy_says(c, d).as_str() == "answer 103", "{k}: after a generator's declared input changes, the copy shows it")
-    quiet(c, d, none)
+    quiet(c, mut failed, d, none)
     const before_readme = requests(c)
     write("{d.top}/app/gen/README".as_str(), "more notes\n")
     const b14 = build(c, d, none)
@@ -359,18 +364,52 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     write("{d.top}/app/gen/bonus.csv".as_str(), "0")
     const b15 = build(c, d, none)
     expect(mut failed, b15.0 == 0 && copy_says(c, d).as_str() == "answer 3", "{k}: and back")
-    // A generator that reads a variable: no depfile can name it, so every
-    // build runs the request, all hits, and the copy is not made again.
     const gen_toml = "{d.top}/app/gen/generate.toml"
     const plain_toml = fs.read_to_string(gen_toml.as_str()).unwrap()
-    write(gen_toml.as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"*.csv\"]\nenv = [\"BONUS_MODE\"]\n\n[outputs]\npackage = \"tables\"\n")
-    quiet(c, d, none)
-    const before_always = requests(c)
-    const _ = build(c, d, none)
-    const _ = build(c, d, none)
-    expect(mut failed, requests(c) == before_always + 2, "{k}: a generator that reads a variable makes every build run the request ({before_always} then {requests(c)})")
+
+    // A generator found on PATH: one installed in a directory searched
+    // earlier is used by the next build, and so is a change of PATH.
+    const first = "{d.top}/tools-first"
+    const second = "{d.top}/tools-second"
+    fs.create_dir_all(first.as_str()).unwrap()
+    make_tool(second.as_str(), 200)
+    write(gen_toml.as_str(), "[tool]\nprogram = \"bonus-tool\"\nargs = [\"{{out}}\"]\n\n[inputs]\nfiles = [\"*.csv\"]\n\n[outputs]\npackage = \"tables\"\n")
+    var tools_path = List[(String, String)].new()
+    tools_path.push(("PATH".to_string(), "{first}:{second}:{c.path}"))
+    const t1 = build(c, d, tools_path[..])
+    expect(mut failed, t1.0 == 0 && copy_says(c, d).as_str() == "answer 203", "{k}: a generator found on PATH is run")
+    quiet(c, mut failed, d, tools_path[..])
+    const before_tool = requests(c)
+    const t0 = build(c, d, tools_path[..])
+    expect(mut failed, t0.0 == 0 && requests(c) == before_tool, "{k}: with nothing changed, a generator found on PATH runs no request")
+    make_tool(first.as_str(), 300)
+    const t2 = build(c, d, tools_path[..])
+    expect(mut failed, t2.0 == 0 && copy_says(c, d).as_str() == "answer 303", "{k}: one installed earlier on PATH is run instead")
+    quiet(c, mut failed, d, tools_path[..])
+    var other_path = List[(String, String)].new()
+    other_path.push(("PATH".to_string(), "{second}:{first}:{c.path}"))
+    const t3 = build(c, d, other_path[..])
+    expect(mut failed, t3.0 == 0 && copy_says(c, d).as_str() == "answer 203", "{k}: a change of PATH that selects another is seen")
     write(gen_toml.as_str(), plain_toml.as_str())
-    quiet(c, d, none)
+    quiet(c, mut failed, d, none)
+
+    // A library added to a directory that was searched first and empty.
+    const early = "{d.top}/libs-early"
+    const late = "{d.top}/libs-late"
+    fs.create_dir_all(early.as_str()).unwrap()
+    const archived = make_archive(c, late.as_str(), 40)
+    write(lib.as_str(), "@link(\"pick\")\nextern \"C\" {{\n    @safe fn pick() -> i32\n}}\n\npub fn answer() -> i32 {{\n    pick()\n}}\n")
+    var libs = List[(String, String)].new()
+    libs.push(("LIBRARY_PATH".to_string(), "{early}:{late}"))
+    const l1 = build(c, d, libs[..])
+    expect(mut failed, archived && l1.0 == 0 && copy_says(c, d).as_str() == "answer 40", "{k}: a library is linked from the second directory searched")
+    quiet(c, mut failed, d, libs[..])
+    const before_lib = requests(c)
+    const l0 = build(c, d, libs[..])
+    expect(mut failed, l0.0 == 0 && requests(c) == before_lib, "{k}: with nothing changed, a library found by LIBRARY_PATH runs no request")
+    const added = make_archive(c, early.as_str(), 50)
+    const l2 = build(c, d, libs[..])
+    expect(mut failed, added && l2.0 == 0 && copy_says(c, d).as_str() == "answer 50", "{k}: one added to the empty first directory is linked instead")
 
     // The C compiler edits the library once while it runs: the request
     // finds the edit after linking and builds again.
@@ -385,6 +424,29 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
         println("    the copy says `{said12}`; the build printed:\n{b12.1}")
     }
     const _ = remove_file(c.marker.as_str())
+
+    // Last: CMake 3 keeps a name among its Makefile's dependencies after
+    // the depfile drops it. If no such file exists, as with a deleted source
+    // or the name that is never made, every later build runs the request.
+    quiet(c, mut failed, d, none)
+    const before_add = requests(c)
+    write("{d.top}/app/lib/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    3\n}}\n")
+    const b5 = build(c, d, none)
+    expect(mut failed, b5.0 == 0 && requests(c) != before_add, "{k}: adding a source runs the request")
+    quiet(c, mut failed, d, none)
+    const before_remove = requests(c)
+    remove_file("{d.top}/app/lib/src/extra.and".as_str()).unwrap()
+    const b6 = build(c, d, none)
+    expect(mut failed, b6.0 == 0 && requests(c) != before_remove, "{k}: removing a source runs the request")
+
+    // A generator that reads a variable: no depfile can name it, so every
+    // build runs the request, all hits, and the copy is not made again.
+    write(gen_toml.as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\", \"*.csv\"]\nenv = [\"BONUS_MODE\"]\n\n[outputs]\npackage = \"tables\"\n")
+    quiet(c, mut failed, d, none)
+    const before_always = requests(c)
+    const a1 = build(c, d, none)
+    const a2 = build(c, d, none)
+    expect(mut failed, a1.0 == 0 && a2.0 == 0 && requests(c) == before_always + 2, "{k}: a generator that reads a variable makes every build run the request ({before_always} then {requests(c)})")
 }
 
 fn version(c: Ctx, line: str) -> String {
@@ -423,7 +485,12 @@ fn main() {
     println("tools: ninja {ninja_v}; {make_v}; {cmake_v}")
     var k: usize = 0
     const only = env.get("ONLY").unwrap_or(String.new())
-    for kind in ["ninja", "make", "cmake-ninja", "cmake-make"] {
+    const kinds = ["ninja", "make", "cmake-ninja", "cmake-make"]
+    if !only.is_empty() && !kinds[..].contains(only.as_str()) {
+        println("ONLY={only} names no driver")
+        process.exit(2)
+    }
+    for kind in kinds {
         k += 1
         if !only.is_empty() && only.as_str() != kind {
             continue

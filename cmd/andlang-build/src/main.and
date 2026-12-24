@@ -19,6 +19,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
+import sys.text.{from_utf8, log_text}
 import sys.proc.{Command, Exit, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
@@ -26,19 +27,20 @@ import build.scaffold.{name_for, create, init, check_name}
 import toml.{add_key, remove_key, quote}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import json.{Value, parse}
-import store.{Store, Output, Manifest}
+import store.{Store}
 import store.location.{default_root}
 import store.gc.{Policy, Usage, Report, usage, collect, verify, collect_if_due, AUTO_INTERVAL_NS, MEMO_AGE_NS}
 import build.graph.{load}
-import build.toolchain.{detect, tool_digest, find_on_path}
+import build.toolchain.{changed_read, resolve_command, detect, detect_archive, tool_digest, find_on_path, compiler_selection, CC_KEYED, cc_and_target, dirs_searched, include_dirs, given_words, linker_words}
 import build.action.{describe, DESCRIBE_FORMAT}
-import sys.fs.{metadata as file_metadata, touch as sys_touch}
+import sys.fs.{metadata as file_metadata, touch as sys_touch, open_standard}
 import build.view.{copy_writable}
 import build.graph.{first_change}
 import build.toolchain.{file_identity}
+import build.headers.{unit_headers}
 import build.request.{parse_request, Record, record_text, parse_record, depfile_text, depfile_refusal, overlaps, normalized, REQUEST_LIMIT, RECORD_LIMIT}
 import build.kept.{key_of, key_of_text, recall, remember, tree_digest}
-import build.actions.{Library, library_search, Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
+import build.actions.{Libraries, library_search, Profile, Step, Failure, Reason, Job, emit_c, check_package, DIAGNOSTICS, units_of, compile_job, link_job, link_libraries, dsym_job, DSYM_INFO, run_jobs, parallelism, jobs_setting, pinned}
 import build.graph.{Graph}
 import build.toolchain.{Toolchain, dsymutil_identity}
 import build.cargo.{program_providers, provide, provide_together, carried_twice, ARCHIVE, Jobs, cargo_home, CargoRun, provider_reads}
@@ -46,18 +48,19 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env, load_average, Error}
-import build.cargo_export.{Part, RustDep, find_exports, compiler_revision, crate_files, read_interface, identity_rs, archive_key, without_target_dirs}
+import build.cargo_export.{check_crate_identity, crate_name, Part, RustDep, SnapFile, merge_rust_dep, refuse_external_links, native_libraries, rust_link_flags, check_provider_sources, find_exports, capture_part, compiler_revision, compiler_revision_candidates, crate_files, read_interface, identity_rs, facade_interface_id, archive_key, without_target_dirs, verify_captured_interface}
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{code_under, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
-import build.package.{plan, plan_with, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
+import build.package.{plan, plan_with_expected, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
 import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir, root_generators, generator_key, generator_reads}
 import build.archive.{foreign_names, defined_twice}
+import build.shim.{snapshot_sources, shim_archive}
 import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{CONFIG, CargoArgs, Selected, Built, State, parse_cargo_args, read_config, launch_text, provider_name, executables, local_roots, cargo_inputs, cargo_var, state_text, read_state, interface_id, copy_built, stamp}
+import build.managed.{split_report, missing_artifact, inputs_changed, begin_units, foreign_unit, Freshness, contents_digest, copy_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, executables, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -431,6 +434,9 @@ fn parse_options(args: [String]) -> Result[Options, String] {
     if o.tests && o.command.as_str() != "check" && o.command.as_str() != "explain" {
         return Err("`--tests` applies to check and explain".to_string())
     }
+    if o.export_for is Some(_) && o.command.as_str() != "package" {
+        return Err("`--for cargo` applies to package".to_string())
+    }
     Ok(o)
 }
 
@@ -487,10 +493,19 @@ fn keep_previous(dir: str) -> Result[(), String] {
     if fs.read_to_string(last.as_str()) is Ok(text) && parse(text.as_str()) is Ok(old) && old.get("failed") is None {
         match rename_file(last.as_str(), "{dir}/build.prev.json".as_str()) {
             Ok(()) => {},
+            // Another build of this package has just kept it.
+            Err(e) if e.is_not_found() => {},
             Err(e) => return Err("cannot keep the previous trace: {e}"),
         }
     }
     Ok(())
+}
+
+/// Writes `dir/build.json` whole: another build of the package can be
+/// reading or writing it.
+fn write_trace(dir: str, trace: Value) -> Result[(), Error] {
+    const last = "{dir}/build.json"
+    write_atomic_str(last.as_str(), "{last}.tmp{process.id()}".as_str(), trace.to_json().as_str())
 }
 
 fn seconds(ns: u64) -> String {
@@ -601,8 +616,13 @@ struct Linked {
     tokens: Tokens?
     cargo_run: CargoRun?
     /// The libraries the link could read, and its flags.
-    libraries: List[Library]
+    libraries: Libraries
     ldflags: List[String]
+    /// The headers the units read with their identities, and with an empty
+    /// one each place where a new header would be found first.
+    headers: List[(String, String)]
+    /// What a header tests for is unknown, so a depfile cannot show it.
+    computed: bool
 }
 
 fn mib(bytes: u64) -> String {
@@ -848,9 +868,21 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
     const common = c.output("common.h").unwrap().to_string()
     var compiles = List[Job].new()
     var unit_blobs = List[String].new()
+    const headers = unit_headers(mut st, c, u.units[..], u.cflags[..], tc, pins)?
+    var k: usize = 0
     for name in u.units {
-        compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..]))
+        const at = headers.of[k]
+        compiles.push(compile_job(name.as_str(), c.output(name.as_str()).unwrap(), common.as_str(), tc, u.cflags[..], headers.sets[at].keyed[..], headers.sets[at].reads[..]))
         unit_blobs.push(c.output(name.as_str()).unwrap().to_string())
+        k += 1
+    }
+    var header_reads = List[(String, String)].new()
+    var computed = false
+    for set in headers.sets {
+        computed = computed || set.computed
+        for r in set.reads {
+            header_reads.push((r.0.clone(), r.1.clone()))
+        }
     }
     steps.push(take c)
     // A parent make's or Cargo's jobserver limits the compiles as well as
@@ -864,7 +896,10 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
                 Ok(e) => e,
                 Err(e) => return Err(Failure { message: "jobserver: {e}", status: 2, reason: Reason.Other }),
             }
-            tokens = Some(Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()))
+            tokens = match Tokens.new(take auth, exe.as_str(), st.scratch_path(".jobserver-token").as_str()) {
+                Ok(t) => Some(take t),
+                Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
+            }
         },
         Ok(.Unavailable(why)) => {
             said.note("note: {why}".as_str())
@@ -943,11 +978,11 @@ fn run_program(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, pins: str
         Ok(l) => l,
         Err(e) => return Err(Failure { message: "cannot identify the libraries the link reads: {e}", status: 2, reason: Reason.Other }),
     }
-    links.push(link_job(objects[..], ldflags[..], libraries[..], tc))
+    links.push(link_job(objects[..], ldflags[..], libraries, tc))
     var linked = run_jobs(mut st, links[..], tc, 1, pins, origin, mut tokens)?
     const link = linked.pop().unwrap()
     said.say(step_line(link).as_str())
-    Ok(Linked { link, objects, tokens, cargo_run, libraries, ldflags })
+    Ok(Linked { link, objects, tokens, cargo_run, libraries, ldflags, headers: header_reads, computed })
 }
 
 /// `build`'s steps: the program's, then its view and, with `dsym`, its
@@ -975,12 +1010,12 @@ fn pipeline(mut st: Store, mut g: Graph, tc: Toolchain, p: Profile, exe: str, pi
         return Err(Failure { message: "--dsym is for macOS; elsewhere the linker puts the debug information in the program".to_string(), status: 2, reason: Reason.Other })
     }
     if dsym {
-        const identity = match dsymutil_identity(mut st) {
+        const (identity, reads) = match dsymutil_identity(mut st) {
             Ok(i) => i,
             Err(e) => return Err(Failure { message: e, status: 2, reason: Reason.Other }),
         }
         var dsyms = List[Job].new()
-        dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str(), tc.cc_env[..]))
+        dsyms.push(dsym_job(objects[..], l.outputs[0].digest.as_str(), identity.as_str(), take reads, tc.cc_env[..]))
         var bundled = run_jobs(mut st, dsyms[..], tc, 1, pins, origin, mut tokens)?
         const d = bundled.pop().unwrap()
         show_step(d)
@@ -1057,7 +1092,7 @@ fn build(o: Options) -> Result[String, i32] {
         }
     }
     const tc_start = Instant.now()
-    const tc = match detect(mut st) {
+    var tc = match detect(mut st) {
         Ok(t) => t,
         Err(e) => {
             eprintln("andlang-build: {e}")
@@ -1082,18 +1117,13 @@ fn build(o: Options) -> Result[String, i32] {
     // so building one never replaces the other's view or trace.
     const variant = if p.test { "{p.name()}-test" } else { p.name().to_string() }
     const relative_view = "target/andl/{variant}"
-    for pr in g.packages[0].providers {
-        if pr.is_generate() {
-            if view_dir(root, relative_view.as_str()) is Err(e) {
-                eprintln("andlang-build: {e}")
-                return Err(2)
-            }
-            break
-        }
+    if no_links_below("{root}/target".as_str(), "andl/{variant}".as_str()) is Err(m) {
+        eprintln("andlang-build: {m}")
+        return Err(2)
     }
     const dir = "{root}/{relative_view}"
     const ext = if env.target_os().as_str() == "windows" { ".exe" } else { "" }
-    const exe = "{dir}/{g.packages[0].name}{ext}"
+    var exe = "{dir}/{g.packages[0].name}{ext}"
     // This build's pins of the blobs it uses; see build.actions.pin.
     const pins = st.scratch_path(".pins")
     match fs.create_dir_all(pins.as_str()) {
@@ -1119,6 +1149,17 @@ fn build(o: Options) -> Result[String, i32] {
         eprintln("note       {what}; building again ({tries} of {BUILD_TRIES})")
         g = match load(o.package.as_str()) {
             Ok(g) => g,
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                const _ = remove_dir_all(pins.as_str())
+                return Err(2)
+            },
+        }
+        // The manifest may have changed too, and with it the name.
+        exe = "{dir}/{g.packages[0].name}{ext}"
+        // The file that changed may be one CC names.
+        tc = match detect(mut st) {
+            Ok(t) => t,
             Err(e) => {
                 eprintln("andlang-build: {e}")
                 const _ = remove_dir_all(pins.as_str())
@@ -1171,7 +1212,7 @@ fn build(o: Options) -> Result[String, i32] {
                 if keep_previous(dir.as_str()) is Err(m) {
                     eprintln("andlang-build: {m}")
                 }
-                const _ = fs.write_file("{dir}/build.json".as_str(), trace.to_json().as_str())
+                const _ = write_trace(dir.as_str(), trace)
             }
             var message = shown_text(f.message.as_str(), o.shown[..])
             if !o.doc_file.is_empty() {
@@ -1237,8 +1278,7 @@ fn build(o: Options) -> Result[String, i32] {
         eprintln("andlang-build: {m}")
         return Err(2)
     }
-    const last = "{dir}/build.json"
-    match fs.write_file(last.as_str(), trace.to_json().as_str()) {
+    match write_trace(dir.as_str(), trace) {
         Ok(()) => {},
         Err(e) => {
             eprintln("andlang-build: cannot write {dir}/build.json: {e}")
@@ -1338,7 +1378,7 @@ fn run(o: Options) -> i32 {
         Err(status) => return status,
     }
     const scratch = parent_dir(exe.as_str())
-    match status_of_new(Command.new(exe.as_str()).args(o.run_args[..]), exe.as_str(), scratch.as_str()) {
+    match status_of_new(Command.new(exe.as_str()).args(o.run_args[..]), exe.as_str(), exe.as_str(), scratch.as_str()) {
         Ok(e) => program_status(e),
         Err(e) => {
             eprintln("andlang-build: {e}")
@@ -1543,13 +1583,13 @@ fn doc_tests_of(ws: Workspace, selected: [usize]) -> Result[List[(usize, DocTest
             if !source.as_str().contains("```") {
                 continue
             }
-            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
-            if ran is Err(e) {
-                eprintln("andlang-build: cannot run {compiler}: {e}")
-                return Err(2)
+            const out_text = match parse_dump(compiler.as_str(), path.as_str(), dump.as_str()) {
+                Ok(t) => t,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return Err(2)
+                },
             }
-            const out_text = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
-            const _ = remove_file(dump.as_str())
             match doc_tests_in(source.as_str(), out_text.as_str(), f.as_str()) {
                 Ok(list) => {
                     for t in list {
@@ -1626,7 +1666,7 @@ fn run_doc_tests(o: Options, ws: Workspace, found: [(usize, DocTest)]) -> (i32, 
                     failures.push((t.name.clone(), "note: the block was expected not to compile, with {expected}, but it built\n"))
                 },
                 Err(_) => {
-                    const said = fs.read_to_string(po.doc_failure.as_str()).unwrap_or(String.new())
+                    const said = log_text(po.doc_failure.as_str())
                     const got = error_codes(said.as_str())
                     var missing = List[String].new()
                     for want in t.codes {
@@ -1725,14 +1765,14 @@ fn load_text(l: Result[f64, Error]) -> String {
 /// the exit, and how long it took.
 fn timed_run(exe: str, args: [String], out: str, scratch: str) -> Result[(Exit, u64), String] {
     const start = Instant.now()
-    const exit = status_of_new(Command.new(exe).args(args).stdin_from("/dev/null").stdout_to("{out}.stdout".as_str()).stderr_to("{out}.stderr".as_str()), exe, scratch)?
+    const exit = status_of_new(Command.new(exe).args(args).stdin_from("/dev/null").stdout_to("{out}.stdout".as_str()).stderr_to("{out}.stderr".as_str()), exe, exe, scratch)?
     Ok((exit, start.elapsed_ns()))
 }
 
 /// What a run wrote to `out.stdout` and then `out.stderr`.
 fn printed(out: str) -> String {
-    const o = fs.read_to_string("{out}.stdout".as_str()).unwrap_or(String.new())
-    const e = fs.read_to_string("{out}.stderr".as_str()).unwrap_or(String.new())
+    const o = log_text("{out}.stdout".as_str())
+    const e = log_text("{out}.stderr".as_str())
     "{o}{e}"
 }
 
@@ -2560,10 +2600,43 @@ fn clean(o: Options) -> i32 {
         ref mb = ws.members[k]
         var dirs = List[String].new()
         if o.release {
+            // The release directory behind a link is someone else's. Without
+            // `--release` only the link itself is removed.
+            if no_links_below("{mb.dir}/target".as_str(), "andl") is Err(m) {
+                eprintln("andlang-build: {m}")
+                return 2
+            }
             dirs.push("{mb.dir}/target/andl/release")
             dirs.push("{mb.dir}/target/andl/release-test")
         } else {
             dirs.push("{mb.dir}/target/andl")
+        }
+        // A command that has written nothing yet already holds its lock, so
+        // `target` alone decides. One made after this look is not deleted.
+        match is_present("{mb.dir}/target".as_str()) {
+            Ok(true) => {},
+            Ok(false) => {
+                eprintln("clean      {mb.name}: removed 0 files, 0 bytes")
+                continue
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        // In the order a managed run takes them.
+        var locks = List[Held].new()
+        const locking = !o.release
+        if locking {
+            for program in [true, false] {
+                match if program { program_lock(mb.dir.as_str()) } else { crate_lock(mb.dir.as_str()) } {
+                    Ok(l) => locks.push(take l),
+                    Err(m) => {
+                        eprintln("andlang-build: {m}")
+                        return 2
+                    },
+                }
+            }
         }
         var files: u64 = 0
         var bytes: u64 = 0
@@ -2581,7 +2654,21 @@ fn clean(o: Options) -> i32 {
                 }
             }
         }
-        if !o.release {
+        if locking {
+            // Unix deletes the lock files while they are held, so nobody
+            // takes one that is about to go. Windows cannot delete an open
+            // file, and there one that another command has open stays.
+            if env.target_os() == "windows" {
+                release(mut locks)
+            }
+            for name in [".andlang-build.lock", ".cargo-export.lock"] {
+                // andlang-build writes nothing in them, so one with text in
+                // it is someone's file.
+                const at = "{mb.dir}/target/{name}"
+                if symlink_metadata(at.as_str()) is Ok(m) && m.len == 0 {
+                    const _ = remove_file(at.as_str())
+                }
+            }
             // target/ itself only if nothing else is in it.
             const _ = fs.remove_dir("{mb.dir}/target".as_str())
         }
@@ -2852,7 +2939,7 @@ fn generated_view(root: str, name: str, step: Step, pins: str) -> Result[String,
         Ok(d) => d,
         Err(e) => return Err("{e}"),
     }
-    const dest = view_dir(base.as_str(), "target/andl/gen/{name}".as_str())?
+    const dest = view_dir("{base}/target".as_str(), "andl/gen/{name}".as_str())?
     materialize_package(step, pins, dest.as_str())?
     Ok(dest)
 }
@@ -3343,6 +3430,10 @@ fn package_command(o: Options) -> i32 {
         }
         const out_dir = "{mb.dir}/target/andl/package"
         const out = "{out_dir}/{p.name}-{p.version}.tar"
+        if no_links_below("{mb.dir}/target".as_str(), "andl/package") is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
         match fs.create_dir_all(out_dir.as_str()) {
             Ok(()) => {},
             Err(e) => {
@@ -3382,9 +3473,39 @@ fn package_command(o: Options) -> i32 {
     0
 }
 
+/// The files of the crate for `parts`, and how many exports it projects
+/// and how many it does not.
+fn crate_contents(compiler: str, rev: str, parts: [Part], rust: [RustDep], name: str, tmp: str) -> Result[(List[(String, String)], usize, usize), String] {
+    const (projected, skipped, structs) = find_exports(compiler, parts, "{tmp}/parse.out".as_str())?
+    if projected.is_empty() {
+        var why = String.new()
+        for s in skipped {
+            why.push_str("\n  `{s.name}` (`{s.c_name}`): {s.reason}")
+        }
+        return Err("{name} has no `@export` function the Rust façade can offer ({skipped.len()} not projected); the crate would offer nothing{why}")
+    }
+    const files = crate_files(parts, rust, rev, projected[..], skipped[..], structs[..])?
+    Ok((files, projected.len(), skipped.len()))
+}
+
+/// Prints the names of the files the crate for the package at `dir` would
+/// have. Writes nothing to the package.
+fn list_crate(compiler: str, rev: str, dir: str, name: str) -> Result[(), String] {
+    const (parts, rust) = export_parts(dir)?
+    check_crate_identity(parts[0].plan.name.as_str(), parts[0].plan.version.as_str())?
+    const tmp = fresh_dir()?
+    const made = crate_contents(compiler, rev, parts[..], rust[..], name, tmp.as_str())
+    const _ = remove_dir_all(tmp.as_str())
+    const (files, _, _) = made?
+    for f in files {
+        println("{f.0}")
+    }
+    Ok(())
+}
+
 /// `package --for cargo` (docs/design/cargo-export.md).
 fn cargo_package_command(o: Options) -> i32 {
-    const compiler = match env.get("ANDLANG_COMPILER") {
+    const compiler = match compiler_selection() {
         Some(c) => c,
         None => {
             eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler that reads the library's exports")
@@ -3404,6 +3525,20 @@ fn cargo_package_command(o: Options) -> i32 {
     }
     for k in selected {
         ref mb = ws.members[k]
+        if o.list {
+            if list_crate(compiler.as_str(), rev.as_str(), mb.dir.as_str(), mb.name.as_str()) is Err(m) {
+                eprintln("andlang-build: {m}")
+                return 2
+            }
+            continue
+        }
+        const _writer = match crate_lock(mb.dir.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
         const (parts, rust) = match export_parts(mb.dir.as_str()) {
             Ok(ps) => ps,
             Err(m) => {
@@ -3412,6 +3547,21 @@ fn cargo_package_command(o: Options) -> i32 {
             },
         }
         ref p = parts[0].plan
+        if check_crate_identity(p.name.as_str(), p.version.as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        const parent = "{mb.dir}/target/andl/package/cargo"
+        const leaf = "{p.name}-{p.version}"
+        const out = "{parent}/{leaf}"
+        if no_links_below("{mb.dir}/target".as_str(), "andl/package/cargo/{leaf}".as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        if restore_crate(parent.as_str(), leaf.as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
         if !p.license && !o.no_license {
             eprintln("andlang-build: {mb.name} has no license file (LICENSE*, LICENCE* or COPYING*) to put in the crate; --no-license packages it without one")
             return 2
@@ -3423,7 +3573,7 @@ fn cargo_package_command(o: Options) -> i32 {
                 return 2
             },
         }
-        const (projected, skipped, structs) = match find_exports(compiler.as_str(), mb.dir.as_str(), p.files[..], "{tmp}/parse.out".as_str()) {
+        const (files, projected, skipped) = match crate_contents(compiler.as_str(), rev.as_str(), parts[..], rust[..], mb.name.as_str(), tmp.as_str()) {
             Ok(f) => f,
             Err(m) => {
                 const _ = remove_dir_all(tmp.as_str())
@@ -3431,59 +3581,134 @@ fn cargo_package_command(o: Options) -> i32 {
                 return 2
             },
         }
-        if projected.is_empty() {
-            const _ = remove_dir_all(tmp.as_str())
-            eprintln("andlang-build: {mb.name} has no `@export` function the Rust façade can offer ({skipped.len()} not projected); the crate would offer nothing")
-            return 2
-        }
-        const files = match crate_files(parts[..], rust[..], rev.as_str(), projected[..], skipped[..], structs[..]) {
-            Ok(f) => f,
-            Err(m) => {
-                const _ = remove_dir_all(tmp.as_str())
-                eprintln("andlang-build: {m}")
-                return 2
-            },
-        }
-        const parent = "{mb.dir}/target/andl/package/cargo"
-        const out = "{parent}/{p.name}-{p.version}"
-        const staged = "{out}.stage"
-        const _ = remove_dir_all(staged.as_str())
-        for f in files {
-            const path = "{staged}/{f.0}"
-            const made = match fs.create_dir_all(parent_dir(path.as_str()).as_str()) {
-                Ok(()) => fs.write_file(path.as_str(), f.1.as_str()),
-                Err(e) => Err(e),
-            }
-            match made {
-                Ok(()) => {},
-                Err(e) => {
-                    const _ = remove_dir_all(tmp.as_str())
-                    eprintln("andlang-build: write {path}: {e}")
-                    return 2
-                },
-            }
-        }
-        const _ = remove_dir_all(out.as_str())
-        match rename_file(staged.as_str(), out.as_str()) {
-            Ok(()) => {},
-            Err(e) => {
-                const _ = remove_dir_all(tmp.as_str())
-                eprintln("andlang-build: {e}")
-                return 2
-            },
-        }
-        eprintln("package    {mb.name}: {out} (crate {p.name} {p.version}, {projected.len()} functions projected, {skipped.len()} not)")
+        // Before anything is written, so a crate that fails leaves the last
+        // good one in place.
         if !o.no_verify {
-            const status = verify_crate(out.as_str(), tmp.as_str(), files[..], p.name.as_str(), p.version.as_str())
+            const status = verify_crate(tmp.as_str(), files[..], p.name.as_str(), p.version.as_str())
             if status != 0 {
                 const _ = remove_dir_all(tmp.as_str())
                 return status
             }
+        }
+        if publish_crate(parent.as_str(), leaf.as_str(), files[..]) is Err(m) {
+            const _ = remove_dir_all(tmp.as_str())
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        eprintln("package    {mb.name}: {out} (crate {p.name} {p.version}, {projected} functions projected, {skipped} not)")
+        if !o.no_verify {
             eprintln("verified   {mb.name}: cargo package lists only the generated files, and the packaged crate builds, passes its tests and documents")
         }
         const _ = remove_dir_all(tmp.as_str())
     }
     0
+}
+
+/// Whether something is at `path`, a symlink itself included.
+fn is_present(path: str) -> Result[bool, String] {
+    match symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_not_found() => Ok(false),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Refuses `name` in `dir` when the file system finds another entry by it,
+/// as one that ignores case does for the versions `1.0.0-rc` and `1.0.0-RC`.
+fn refuse_alias(dir: str, name: str) -> Result[(), String] {
+    if symlink_metadata("{dir}/{name}".as_str()) is Err(_) {
+        return Ok(())
+    }
+    const names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for n in names {
+        if n == name {
+            return Ok(())
+        }
+    }
+    Err("this file system does not tell {name} from another entry of {dir} whose name differs only in case; move that one away first")
+}
+
+/// Finishes or undoes a replacement of the crate `parent/leaf` that was cut
+/// short. The caller holds the crate lock. `publish_crate` renames the staged
+/// crate into place, so while that is still there the new crate is not in
+/// place, and a directory at the final path is not one it wrote. A package
+/// name cannot start with a dot, so no crate has the names it uses.
+fn restore_crate(parent: str, leaf: str) -> Result[(), String] {
+    const out = "{parent}/{leaf}"
+    const replaced = "{parent}/.replaced-{leaf}"
+    refuse_alias(parent, leaf)?
+    refuse_alias(parent, ".replaced-{leaf}".as_str())?
+    if !is_present(replaced.as_str())? {
+        return Ok(())
+    }
+    const published = is_present(out.as_str())?
+    if published && is_present("{parent}/.staged-{leaf}".as_str())? {
+        return Err("an earlier run was cut short: the previous crate is in {replaced}, and {out} is not one that run wrote; remove the one you do not want")
+    }
+    if published {
+        return discard_replaced(parent, leaf)
+    }
+    match rename_file(replaced.as_str(), out.as_str()) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{replaced} is left from an earlier run and cannot be put back: {e}"),
+    }
+}
+
+/// Deletes the crate that a new one replaced. One that cannot be deleted
+/// gets a name no later run uses, so it does not stop the next replacement.
+fn discard_replaced(parent: str, leaf: str) -> Result[(), String] {
+    const replaced = "{parent}/.replaced-{leaf}"
+    const Err(e) = remove_dir_all(replaced.as_str()) else { return Ok(()) }
+    var k: usize = 1
+    while is_present("{parent}/.undeleted-{k}-{leaf}".as_str())? {
+        k += 1
+    }
+    const kept = "{parent}/.undeleted-{k}-{leaf}"
+    match rename_file(replaced.as_str(), kept.as_str()) {
+        Ok(()) => {
+            eprintln("andlang-build: the previous crate cannot be deleted and is left in {kept}: {e}")
+            Ok(())
+        },
+        Err(again) => Err("{replaced} cannot be deleted ({e}) or renamed: {again}"),
+    }
+}
+
+/// Puts the crate `files` at `parent/leaf`. The crate there before is moved
+/// aside whole and moved back if the new one cannot take its place.
+fn publish_crate(parent: str, leaf: str, files: [(String, String)]) -> Result[(), String] {
+    const out = "{parent}/{leaf}"
+    const staged = "{parent}/.staged-{leaf}"
+    const replaced = "{parent}/.replaced-{leaf}"
+    if symlink_metadata(staged.as_str()) is Ok(_) && remove_dir_all(staged.as_str()) is Err(e) {
+        return Err("{staged} is left from an earlier run and cannot be cleared: {e}")
+    }
+    for f in files {
+        const path = "{staged}/{f.0}"
+        const made = match fs.create_dir_all(parent_dir(path.as_str()).as_str()) {
+            Ok(()) => fs.write_file(path.as_str(), f.1.as_str()),
+            Err(e) => Err(e),
+        }
+        if made is Err(e) {
+            return Err("write {path}: {e}")
+        }
+    }
+    const had = symlink_metadata(out.as_str()) is Ok(_)
+    if had && rename_file(out.as_str(), replaced.as_str()) is Err(e) {
+        return Err("{e}")
+    }
+    if rename_file(staged.as_str(), out.as_str()) is Err(e) {
+        if had && rename_file(replaced.as_str(), out.as_str()) is Err(back) {
+            return Err("{e}; the previous crate is in {replaced}: {back}")
+        }
+        return Err("{e}")
+    }
+    if had && discard_replaced(parent, leaf) is Err(m) {
+        eprintln("andlang-build: the new crate is in place, but {m}")
+    }
+    Ok(())
 }
 
 /// Whether the normalized manifest `m` names a dependency.
@@ -3500,9 +3725,17 @@ fn has_dependencies(m: str) -> bool {
     false
 }
 
-/// Runs Cargo on a copy of the crate at `dir`, offline, with this program
+/// Cargo for verifying a crate as an ordinary consumer builds it. In the
+/// managed or the docs.rs mode the build script makes no archive, so a
+/// caller's own mode would let a crate that cannot link pass.
+fn verifying_cargo(exe: str, dir: str, target: str) -> Command {
+    Command.new("cargo").current_dir(dir).env("ANDLANG", exe).env("CARGO_TARGET_DIR", target).env(NESTED, "1")
+        .env_remove("ANDLANG_MANAGED").env_remove("ANDLANG_LAUNCH_MANIFEST").env_remove("DOCS_RS")
+}
+
+/// Runs Cargo on a copy of the crate `files`, offline, with this program
 /// as its Andlang toolchain.
-fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, version: str) -> i32 {
+fn verify_crate(tmp: str, files: [(String, String)], name: str, version: str) -> i32 {
     if find_on_path("cargo") is None {
         eprintln("andlang-build: verifying a crate runs cargo, and there is none on PATH; --no-verify skips it")
         return 2
@@ -3527,7 +3760,7 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
         }
     }
     const target = "{tmp}/cargo-target"
-    const list = Command.new("cargo").arg("package").arg("--list").arg("--offline").arg("--allow-dirty").current_dir(work_copy.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", target.as_str())
+    const list = verifying_cargo(exe.as_str(), work_copy.as_str(), target.as_str()).arg("package").arg("--list").arg("--offline").arg("--allow-dirty")
     const (e1, listed_raw, err1) = match captured(take list, tmp, "list") {
         Ok(r) => r,
         Err(m) => {
@@ -3574,7 +3807,7 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
         eprintln("andlang-build: cargo package would publish other files than were generated: extra [{extra.join(sep)}], missing [{missing.join(sep)}]")
         return 1
     }
-    const pack = Command.new("cargo").arg("package").arg("--offline").arg("--allow-dirty").current_dir(work_copy.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", target.as_str())
+    const pack = verifying_cargo(exe.as_str(), work_copy.as_str(), target.as_str()).arg("package").arg("--offline").arg("--allow-dirty")
     match captured(take pack, tmp, "package") {
         Ok((e, _, err)) => {
             if !e.success() {
@@ -3588,11 +3821,17 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
         },
     }
     const unpacked = "{target}/package/{name}-{version}"
-    const test = Command.new("cargo").arg("test").arg("--offline").current_dir(unpacked.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", "{tmp}/test-target".as_str())
+    const test = verifying_cargo(exe.as_str(), unpacked.as_str(), "{tmp}/test-target".as_str()).arg("test").arg("--offline")
+        .env("CARGO_TERM_QUIET", "false").env("CARGO_TERM_COLOR", "never")
     match captured(take test, tmp, "test") {
-        Ok((e, _, err)) => {
+        Ok((e, ran, err)) => {
             if !e.success() {
                 eprintln("andlang-build: the packaged crate's tests fail: {err.as_str().trim()}")
+                return 1
+            }
+            // Cargo's configuration or the Rust flags can leave it out.
+            if !ran.as_str().contains("test tests::every_export_links ... ok") {
+                eprintln("andlang-build: the packaged crate's link test, every_export_links, did not run, so nothing shows that the crate links; look for a test runner or `--cfg` in Cargo's configuration and RUSTFLAGS")
                 return 1
             }
         },
@@ -3602,10 +3841,21 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
         },
     }
     const doc_target = "{tmp}/doc-target"
-    const doc = Command.new("cargo").arg("doc").arg("--no-deps").arg("--offline").current_dir(unpacked.as_str()).env("ANDLANG", exe.as_str()).env("CARGO_TARGET_DIR", doc_target.as_str())
+    const doc = verifying_cargo(exe.as_str(), unpacked.as_str(), doc_target.as_str()).arg("doc").arg("--no-deps").arg("--offline")
     match captured(take doc, tmp, "doc") {
         Ok((e, _, err)) => {
-            if !e.success() || !fs.exists("{doc_target}/doc/{name}/index.html".as_str()).unwrap_or(false) {
+            // Cargo adds a directory named for the target when the caller
+            // chose one, in the environment or in Cargo's configuration.
+            var documented = false
+            for d in match read_dir(doc_target.as_str()) {
+                Ok(n) => n,
+                Err(_) => List[String].new(),
+            } {
+                for at in ["{doc_target}/{d}/{crate_name(name)}/index.html", "{doc_target}/{d}/doc/{crate_name(name)}/index.html"] {
+                    documented = documented || fs.exists(at.as_str()).unwrap_or(false)
+                }
+            }
+            if !e.success() || !documented {
                 eprintln("andlang-build: cargo doc fails on the packaged crate: {err.as_str().trim()}")
                 return 1
             }
@@ -3618,27 +3868,53 @@ fn verify_crate(dir: str, tmp: str, files: [(String, String)], name: str, versio
     0
 }
 
-/// The files under `dir`, relative to it, sorted.
-fn files_below(dir: str, prefix: str, mut out: List[String]) {
+/// Refuses a link at any step of the path `rel` below `dir`. Writing or
+/// deleting through one would change files this program did not make, under
+/// a lock that belongs to another directory. `dir` itself may be a link.
+fn no_links_below(dir: str, rel: str) -> Result[(), String] {
+    var p = dir.to_string()
+    for part in rel.split("/") {
+        p = "{p}/{part}"
+        match symlink_metadata(p.as_str()) {
+            Ok(m) => if m.is_symlink() {
+                return Err("{p} is a link, and what is written there may only be in {dir} itself; remove it and run this again")
+            },
+            Err(e) => {
+                if e.is_not_found() {
+                    return Ok(())
+                }
+                return Err("{e}")
+            },
+        }
+    }
+    Ok(())
+}
+
+/// The files under `dir`, relative to it, sorted; none if it is missing.
+fn files_below(dir: str, prefix: str, mut out: List[String]) -> Result[(), String] {
     var names = match read_dir(dir) {
         Ok(n) => n,
-        Err(_) => return,
+        Err(e) => {
+            if e.is_not_found() {
+                return Ok(())
+            }
+            return Err("{e}")
+        },
     }
     names.sort()
     for n in names {
         const path = "{dir}/{n}"
         const rel = if prefix.is_empty() { n.clone() } else { "{prefix}/{n}" }
         match symlink_metadata(path.as_str()) {
-            Ok(m) => if m.is_dir() { files_below(path.as_str(), rel.as_str(), mut out) } else { out.push(take rel) },
-            Err(_) => {},
+            Ok(m) => if m.is_dir() { files_below(path.as_str(), rel.as_str(), mut out)? } else { out.push(take rel) },
+            Err(e) => return Err("{e}"),
         }
     }
+    Ok(())
 }
 
 /// The Andlang packages a crate made from the library in `dir` carries:
-/// the library at `andlang`, its `src/lib.and` placed as `src/main.and`,
-/// which the compiler's `build --lib` takes as a package's root, and each
-/// package it depends on, directly or not, at `andlang-deps/NAME`, with
+/// the library at `andlang`, and each package it depends on, directly or not, at `andlang-deps/NAME`, with
 /// the paths between them rewritten.
 /// Also returns the crates from crates.io their code calls, which become
 /// the generated crate's dependencies.
@@ -3679,9 +3955,18 @@ fn export_parts(dir: str) -> Result[(List[Part], List[RustDep]), String] {
             const to = if k == 0 { "../andlang-deps/{g.packages[d.package].name}" } else { "../{g.packages[d.package].name}" }
             paths.push((d.alias.clone(), to))
         }
-        const pl = plan_with(pk.dir.as_str(), paths[..], true)?
+        const pl = plan_with_expected(pk.dir.as_str(), paths[..], true, Some(pk.manifest_digest.clone()))?
         const at = if k == 0 { "andlang".to_string() } else { "andlang-deps/{pk.name}" }
-        parts.push(Part { at, plan: pl, dir: pk.dir.clone() })
+        const part = capture_part(take at, take pl, pk.dir.as_str())?
+        if k == 0 {
+            // The build adds a root module by this name.
+            for c in part.contents {
+                if c.0.as_str() == "src/main.and" {
+                    return Err("{root.name} gained src/main.and while it was being packaged; `package --for cargo` exports a library, whose root is src/lib.and")
+                }
+            }
+        }
+        parts.push(take part)
         k += 1
     }
     // One dependency per crate: Cargo takes one entry per package name, and
@@ -3692,35 +3977,7 @@ fn export_parts(dir: str) -> Result[(List[Part], List[RustDep]), String] {
             if !pv.is_registry() {
                 continue
             }
-            var found = false
-            for d in rust {
-                if d.package == pv.package {
-                    found = true
-                    if d.version != pv.version {
-                        return Err("the crate {pv.package} is asked for as {d.version} and as {pv.version}; a generated crate takes one requirement per crate, so make them the same")
-                    }
-                }
-            }
-            if found {
-                var merged = List[RustDep].new()
-                for d in rust {
-                    if d.package == pv.package {
-                        var features = d.features.clone()
-                        for f in pv.features {
-                            if !has(features[..], f.as_str()) {
-                                features.push(f.clone())
-                            }
-                        }
-                        features.sort()
-                        merged.push(RustDep { package: d.package.clone(), version: d.version.clone(), features })
-                    } else {
-                        merged.push(RustDep { package: d.package.clone(), version: d.version.clone(), features: d.features.clone() })
-                    }
-                }
-                rust = merged
-            } else {
-                rust.push(RustDep { package: pv.package.clone(), version: pv.version.clone(), features: pv.features.clone() })
-            }
+            merge_rust_dep(mut rust, pv.package.as_str(), pv.version.as_str(), pv.features[..])?
         }
     }
     rust.sort_by(by_package)
@@ -3731,90 +3988,17 @@ fn by_package(a: RustDep, b: RustDep) -> Ordering {
     a.package.as_str().cmp(b.package.as_str())
 }
 
-/// The library's archive at `archive`, from the store under `key` if it
-/// is there, else built from `source` by `compiler` and stored. Says
-/// "hit", "waited" (another build made it meanwhile) or "built".
-fn shim_archive(mut st: Store, key: str, compiler: str, source: str, release: bool, shared: bool, archive: str, package: str, out: str) -> Result[String, (String, i32)] {
-    if place_stored(st, key, archive)? {
-        return Ok("hit".to_string())
-    }
-    const lock = match st.lock(key) {
-        Ok(l) => l,
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    if place_stored(st, key, archive)? {
-        return Ok("waited".to_string())
-    }
-    const built = st.scratch_path(if shared { ".so" } else { ".a" })
-    var build = Command.new(compiler).arg("build").arg(if shared { "--lib=shared" } else { "--lib" }).arg("--error-format=short")
-    if release {
-        build = build.arg("--release")
-    }
-    build = build.arg(source).arg("-o").arg(built.as_str())
-    match captured(take build, out, "andlang-build-lib") {
-        Ok((e, o1, e1)) => {
-            if !e.success() {
-                const _ = remove_file(built.as_str())
-                return Err(("building the Andlang library {package} failed ({e}):\n{o1}{e1}", 1))
-            }
-        },
-        Err(m) => return Err(("cannot run the compiler {compiler}: {m}", 2)),
-    }
-    const guard = match st.guard() {
-        Ok(g) => g,
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    const (digest, size) = match st.put_file(built.as_str(), false) {
-        Ok(r) => r,
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    const _ = remove_file(built.as_str())
-    var outputs = List[Output].new()
-    outputs.push(Output { name: "archive".to_string(), digest: digest.clone(), size })
-    match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
-        Ok(()) => {},
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    match materialize(st.blob_path(digest.as_str()).as_str(), archive) {
-        Ok(_) => Ok("built".to_string()),
-        Err(m) => Err(("build store: {m}", 2)),
-    }
-}
-
-/// Places the stored archive for `key` at `archive` if there is one,
-/// under the GC guard so it cannot be evicted meanwhile.
-fn place_stored(st: Store, key: str, archive: str) -> Result[bool, (String, i32)] {
-    const guard = match st.guard() {
-        Ok(g) => g,
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    const found = match st.lookup(key) {
-        Ok(l) => l,
-        Err(e) => return Err(("build store: {e}", 2)),
-    }
-    match found {
-        .Hit(m) => {
-            if m.outputs.len() != 1 {
-                return Ok(false)
-            }
-            match materialize(st.blob_path(m.outputs[0].digest.as_str()).as_str(), archive) {
-                Ok(_) => {},
-                Err(e) => return Err(("build store: {e}", 2)),
-            }
-            const _ = st.refresh(key)
-            Ok(true)
-        },
-        _ => Ok(false),
-    }
-}
-
-/// `cargo-shim`: run by a generated crate's build.rs, with Cargo's
-/// variables, to build the Andlang library and tell Cargo how to link it.
 /// Writes the crate `files` into `dir`, touching only the files whose
 /// bytes change, and removes Andlang sources it no longer carries. An
 /// unchanged file keeps its bytes and modification time, so Cargo sees
 /// nothing new.
 fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
+    for f in files {
+        no_links_below(dir, f.0.as_str())?
+    }
+    for sub in ["andlang", "andlang-deps"] {
+        no_links_below(dir, sub)?
+    }
     var changed: usize = 0
     var wanted = List[String].new()
     for f in files {
@@ -3836,7 +4020,7 @@ fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
     }
     for sub in ["andlang", "andlang-deps"] {
         var present = List[String].new()
-        files_below("{dir}/{sub}".as_str(), sub, mut present)
+        files_below("{dir}/{sub}".as_str(), sub, mut present)?
         for f in present {
             if !has(wanted[..], f.as_str()) {
                 match remove_file("{dir}/{f}".as_str()) {
@@ -3851,19 +4035,27 @@ fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
     Ok(changed)
 }
 
-/// The managed provider of the crate at `crate_dir`: its library built as
-/// a shared library by the shared store, linked into `providers` under a
-/// name unique to its bytes. Returns how it was got, its digest and path.
-fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str, library: str, package: str, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
-    var sources = List[String].new()
-    files_below("{crate_dir}/andlang".as_str(), "andlang", mut sources)
-    files_below("{crate_dir}/andlang-deps".as_str(), "andlang-deps", mut sources)
+fn shim_archive_key(mut st: Store, tc: Toolchain, snap: [SnapFile], release: bool, shared: bool, library: str, tools: [String]) -> Result[(String, List[(String, String)]), String] {
+    const action = if shared { "managed-provider 3" } else { "cargo-shim-archive 4" }
     var key_in = Value.object()
-    key_in.set("action", Value.str("managed-provider 1"))
+    key_in.set("action", Value.str(action))
     key_in.set("library", Value.str(library))
     key_in.set("os", Value.str(env.target_os().as_str()))
+    key_in.set("compiler_path", Value.str(tc.compiler.as_str()))
     key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
     key_in.set("cc", Value.str(tc.cc_identity.as_str()))
+    key_in.set("ld_identity", Value.str(tc.ld_identity.as_str()))
+    var files = Value.array()
+    var reads = List[(String, String)].new()
+    for path in tools {
+        match file_metadata(path.as_str()) {
+            Ok(m) => reads.push((path.clone(), file_identity(m))),
+            Err(e) => return Err("{path}: {e}"),
+        }
+        const digest = tool_digest(mut st, path.as_str())?
+        files.push(Value.str("{path} {digest}".as_str()))
+    }
+    key_in.set("archive_tools", take files)
     if !tc.target.is_empty() {
         key_in.set("target", Value.str(tc.target.as_str()))
     }
@@ -3874,37 +4066,93 @@ fn managed_provider(mut st: Store, tc: Toolchain, compiler: str, crate_dir: str,
     key_in.set("cc_env", take cc_env)
     key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
     var inputs = Value.array()
-    for f in sources {
-        match read_bytes("{crate_dir}/{f}".as_str()) {
-            Ok(b) => inputs.push(Value.str("{f} {sha256_hex(b[..])}".as_str())),
-            Err(e) => return Err("{e}"),
-        }
+    for f in snap {
+        inputs.push(Value.str("{f.rel} {f.digest}".as_str()))
     }
     key_in.set("sources", take inputs)
-    const key = archive_key(key_in.to_json().as_str())
+    for list in [tc.compiler_files.clone(), tc.ld_files.clone(), tc.cc_files.clone()] {
+        for r in list {
+            reads.push((r.0.clone(), r.1.clone()))
+        }
+    }
+    // The static archive is linked too, with `cc -r`, which copies in what
+    // it takes from an archive that `-l` in CC names.
+    var libraries = Value.array()
+    const linked = link_libraries(mut st, tc, [][..])?
+    for l in linked.found {
+        libraries.push(Value.str("{l.name} {l.digest}".as_str()))
+        reads.push((l.path.clone(), l.identity.clone()))
+    }
+    for a in linked.absent {
+        reads.push((a.0.clone(), a.1.clone()))
+    }
+    key_in.set("libraries", take libraries)
+    Ok((archive_key(key_in.to_json().as_str()), reads))
+}
+
+/// The managed provider of the crate at `crate_dir`: its library built as
+/// a shared library by the shared store, linked into `providers` under a
+/// name unique to its bytes. Returns how it was got, its digest and path.
+fn managed_provider(mut st: Store, tc: Toolchain, files: [(String, String)], checked: [(String, String)], crate_dir: str, library: str, package: str, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
+    // One snapshot, keyed and then built from, so an edit between the
+    // key and the build cannot leave the provider under a stale digest.
+    const snap = match snapshot_sources(crate_dir) {
+        Ok(s) => s,
+        Err(e) => return Err("{e}"),
+    }
+    check_provider_sources(files, snap[..])?
+    refuse_external_links(tc.compiler.as_str(), snap[..], release, "{work}/parse.out".as_str())?
+    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, true, library, [][..]) {
+        Ok(k) => k,
+        Err(m) => return Err(m),
+    }
     const incoming = "{providers}/.incoming-{process.id()}"
     const _ = remove_file(incoming.as_str())
-    const outcome = match shim_archive(mut st, key.as_str(), compiler, "{crate_dir}/andlang".as_str(), release, true, incoming.as_str(), package, work) {
+    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], crate_dir, release, true, incoming.as_str(), package, work, checked) {
         Ok(o) => o,
-        Err((m, _)) => return Err(m),
+        Err((m, _)) => {
+            const _ = remove_file(incoming.as_str())
+            return Err(m)
+        },
     }
     const digest = match read_bytes(incoming.as_str()) {
         Ok(b) => sha256_hex(b[..]),
-        Err(e) => return Err("{e}"),
+        Err(e) => {
+            const _ = remove_file(incoming.as_str())
+            return Err("{e}")
+        },
     }
     const final_path = "{providers}/{provider_name(library, digest.as_str(), env.target_os().as_str())}"
     if symlink_metadata(final_path.as_str()).is_ok() {
-        const _ = remove_file(incoming.as_str())
+        match read_bytes(final_path.as_str()) {
+            Ok(existing) if sha256_hex(existing[..]) == digest => {
+                const _ = remove_file(incoming.as_str())
+            },
+            // Damaged under a name that promises these bytes.
+            Ok(_) | Err(_) => {
+                match rename_file(incoming.as_str(), final_path.as_str()) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        const _ = remove_file(incoming.as_str())
+                        return Err("{e}")
+                    },
+                }
+            },
+        }
     } else {
         match rename_file(incoming.as_str(), final_path.as_str()) {
             Ok(()) => {},
-            Err(e) => return Err("{e}"),
+            Err(e) => {
+                const _ = remove_file(incoming.as_str())
+                return Err("{e}")
+            },
         }
     }
     Ok((outcome, digest, final_path))
 }
 
 /// Removes provider files beyond the current ones and the seven newest.
+/// Anything else in the directory is not this program's to delete.
 fn prune_providers(providers: str, keep: [String]) {
     var names = match read_dir(providers) {
         Ok(n) => n,
@@ -3913,10 +4161,10 @@ fn prune_providers(providers: str, keep: [String]) {
     var dated = List[(i64, String)].new()
     for n in names {
         const p = "{providers}/{n}"
-        if has(keep, p.as_str()) || n.as_str().starts_with(".") {
+        if has(keep, p.as_str()) || !is_provider_name(n.as_str(), env.target_os().as_str()) {
             continue
         }
-        if symlink_metadata(p.as_str()) is Ok(m) {
+        if symlink_metadata(p.as_str()) is Ok(m) && m.is_file() {
             dated.push((m.modified_ns, p))
         }
     }
@@ -4072,10 +4320,12 @@ struct Refused {
     /// The program's entry, when it ran: its steps, and the compiler's
     /// diagnostics for reason `diagnostics`.
     program: Value?
+    /// False when the failure response's own path is refused.
+    answer: bool
 }
 
 fn refused(reason: str, message: str) -> Refused {
-    Refused { reason: reason.to_string(), message: message.to_string(), status: 2, program: None }
+    Refused { reason: reason.to_string(), message: message.to_string(), status: 2, program: None, answer: true }
 }
 
 fn reason_word(r: Reason) -> str {
@@ -4150,21 +4400,21 @@ fn strings_value(items: [String]) -> Value {
 /// Why this toolchain cannot serve a request in version 1, or `None`: the
 /// compiler decides `@cfg` for the host, and the emit-c key names no
 /// target, so a C compiler for another one would be given C for this one.
-fn foreign_target(tc: Toolchain) -> String? {
+fn foreign_target(cc: [String], target: str) -> String? {
     const os = env.target_os()
     if os.as_str() != "macos" && os.as_str() != "linux" {
         return Some("version 1 of the action protocol runs on macOS and Linux, not {os}")
     }
-    for w in tc.cc {
+    for w in linker_words(given_words(cc)[..]) {
         if w.as_str() == "-arch" || w.as_str() == "--target" || w.as_str().starts_with("--target=") || w.as_str() == "-target" {
             return Some("CC passes `{w}`; version 1 of the action protocol builds for the host only")
         }
     }
-    if tc.target.is_empty() {
+    if target.is_empty() {
         return None
     }
     var arch = String.new()
-    for part in tc.target.as_str().split("-") {
+    for part in target.split("-") {
         arch = part.to_string()
         break
     }
@@ -4172,9 +4422,9 @@ fn foreign_target(tc: Toolchain) -> String? {
         arch = "aarch64".to_string()
     }
     const host_arch = if env.target_arch().as_str() == "arm64" { "aarch64".to_string() } else { env.target_arch() }
-    const os_matches = if os.as_str() == "macos" { tc.target.as_str().contains("darwin") || tc.target.as_str().contains("apple") } else { tc.target.as_str().contains("linux") }
+    const os_matches = if os.as_str() == "macos" { target.contains("darwin") || target.contains("apple") } else { target.contains("linux") }
     if arch != host_arch || !os_matches {
-        return Some("the C compiler builds for `{tc.target}`, not for this host; version 1 of the action protocol builds for the host only")
+        return Some("the C compiler builds for `{target}`, not for this host; version 1 of the action protocol builds for the host only")
     }
     None
 }
@@ -4418,10 +4668,22 @@ fn read_under(dir: str, mut out: List[String]) {
     }
 }
 
+/// The absolute path `p`, or its nearest ancestor that exists, resolved.
+fn existing_ancestor(p: str) -> String {
+    var at = p.to_string()
+    while file_metadata(at.as_str()) is Err(_) {
+        match path.parent(at.as_str()) {
+            Some(up) => { at = if up.is_empty() { "/".to_string() } else { up.to_string() } },
+            None => break,
+        }
+    }
+    canonical(at.as_str()).unwrap_or(at.clone())
+}
+
 /// What a request read, for the response and the depfile: the packages'
-/// manifests and sources, the link's libraries, and, for each library
-/// directory searched that does not exist, its nearest existing ancestor,
-/// whose time changes when it is made.
+/// manifests and sources, the units' headers, the link's libraries, and,
+/// for each library directory or earlier place for a header that does not
+/// exist, its nearest existing ancestor, whose time changes when it is made.
 fn read_list(g: Graph, linked: Linked, tc: Toolchain) -> List[String] {
     var out = List[String].new()
     for pk in g.packages {
@@ -4429,12 +4691,22 @@ fn read_list(g: Graph, linked: Linked, tc: Toolchain) -> List[String] {
         const src = "{pk.dir}/src"
         read_under(src.as_str(), mut out)
     }
-    for l in linked.libraries {
+    for l in linked.libraries.found {
         out.push(l.path.clone())
     }
     var (dirs, _) = library_search(tc, linked.ldflags[..])
     for d in tc.library_dirs {
         dirs.push(d.clone())
+    }
+    for a in linked.libraries.absent {
+        dirs.push(a.0.clone())
+    }
+    for h in linked.headers {
+        if file_metadata(h.0.as_str()) is Ok(_) {
+            out.push(h.0.clone())
+        } else {
+            dirs.push(h.0.clone())
+        }
     }
     for d in dirs {
         // Only a path can be searched; the user's are checked to be
@@ -4442,15 +4714,8 @@ fn read_list(g: Graph, linked: Linked, tc: Toolchain) -> List[String] {
         if !is_absolute(d.as_str()) {
             continue
         }
-        var at = d.clone()
-        while file_metadata(at.as_str()) is Err(_) {
-            match path.parent(at.as_str()) {
-                Some(p) => { at = if p.is_empty() { "/".to_string() } else { p.to_string() } },
-                None => break,
-            }
-        }
-        if at != d {
-            out.push(canonical(at.as_str()).unwrap_or(take at))
+        if file_metadata(d.as_str()) is Err(_) {
+            out.push(existing_ancestor(d.as_str()))
         }
     }
     out.sort()
@@ -4488,11 +4753,15 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     if req_meta.len > REQUEST_LIMIT {
         return Err(refused("bad-request", "the request is {req_meta.len} bytes, more than {REQUEST_LIMIT}".as_str()))
     }
-    const req_text = match fs.read_to_string(own.request.as_str()) {
-        Ok(t) => t,
+    const req_bytes = match read_bytes(own.request.as_str()) {
+        Ok(b) => b,
         Err(e) => return Err(refused("bad-request", "cannot read the request: {e}".as_str())),
     }
-    const req_digest = sha256_hex(read_bytes(own.request.as_str()).unwrap_or(List.new())[..])
+    const req_digest = sha256_hex(req_bytes[..])
+    const req_text = match from_utf8(req_bytes[..]) {
+        Some(t) => t,
+        None => return Err(refused("bad-request", "the request is not UTF-8")),
+    }
     const req = match parse_request(req_text.as_str()) {
         Ok(r) => r,
         Err(e) => return Err(refused("bad-request", e.as_str())),
@@ -4510,6 +4779,15 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     const rust = match program_providers(g) {
         Ok(p) => p,
         Err(e) => return Err(refused("bad-request", e.as_str())),
+    }
+    // Digested before they are read, so that no edit falls between.
+    var declared = List[(String, String)].new()
+    for pv in g.packages[0].providers {
+        if pv.is_generate() {
+            const file = "{pv.dir}/generate.toml"
+            const digest = file_text_digest(file.as_str())
+            declared.push((file, digest))
+        }
     }
     const generators = match root_generators(g) {
         Ok(gs) => gs,
@@ -4537,9 +4815,14 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     }
     const tc = match detect(mut st) {
         Ok(t) => t,
-        Err(e) => return Err(refused("toolchain", e.as_str())),
+        Err(e) => {
+            if cc_and_target(mut st) is Ok(named) && foreign_target(named.0[..], named.1.as_str()) is Some(why) {
+                return Err(refused("unsupported", why.as_str()))
+            }
+            return Err(refused("toolchain", e.as_str()))
+        },
     }
-    if foreign_target(tc) is Some(why) {
+    if foreign_target(tc.cc[..], tc.target.as_str()) is Some(why) {
         return Err(refused("unsupported", why.as_str()))
     }
     const me = match self_identity(mut st) {
@@ -4626,18 +4909,33 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
     if canonical(tc.runtime_dir.as_str()) is Ok(r) {
         guarded.push(("the runtime".to_string(), r))
     }
+    var answer = true
+    for m in mine {
+        if m.0 != "the failure response" && overlaps(m.1.as_str(), own.failed.as_str()) {
+            answer = false
+        }
+    }
+    for gp in guarded {
+        if overlaps(gp.1.as_str(), own.failed.as_str()) {
+            answer = false
+        }
+    }
     var i: usize = 0
     while i < mine.len() {
         var j = i + 1
         while j < mine.len() {
             if overlaps(mine[i].1.as_str(), mine[j].1.as_str()) {
-                return Err(refused("bad-request", "{mine[i].0}, {mine[i].1}, and {mine[j].0}, {mine[j].1}, are the same or one holds the other".as_str()))
+                var r = refused("bad-request", "{mine[i].0}, {mine[i].1}, and {mine[j].0}, {mine[j].1}, are the same or one holds the other".as_str())
+                r.answer = answer
+                return Err(take r)
             }
             j += 1
         }
         for gp in guarded {
             if overlaps(mine[i].1.as_str(), gp.1.as_str()) {
-                return Err(refused("bad-request", "{mine[i].0}, {mine[i].1}, overlaps {gp.0}, {gp.1}; a request writes nothing there".as_str()))
+                var r = refused("bad-request", "{mine[i].0}, {mine[i].1}, overlaps {gp.0}, {gp.1}; a request writes nothing there".as_str())
+                r.answer = answer
+                return Err(take r)
             }
         }
         i += 1
@@ -4690,7 +4988,7 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
                 entry.set("diagnostics", Value.str(absolute_diagnostics(f.message.as_str(), g.packages[0].dir.as_str()).as_str()))
             }
             entry.set("steps", steps_value(steps[..]))
-            return Err(Refused { reason: reason_word(f.reason).to_string(), message: f.message.clone(), status: f.status, program: Some(take entry) })
+            return Err(Refused { reason: reason_word(f.reason).to_string(), message: f.message.clone(), status: f.status, program: Some(take entry), answer: true })
         },
     }
     var read = read_list(g, linked, tc)
@@ -4708,10 +5006,23 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
         if !gr.cache {
             always.push("the generator of `{gr.package}` sets `cache = false`, so its inputs are not declared")
         }
+        if !gr.program.as_str().contains("/") {
+            for d in dirs_searched(gr.program.as_str()) {
+                const at = existing_ancestor(d.as_str())
+                if own.depfile is Some(_) && depfile_refusal(at.as_str()) is Some(_) {
+                    always.push("the generator of `{gr.package}` runs `{gr.program}` from PATH, and a depfile cannot name `{at}`, where another one may come first")
+                } else {
+                    read.push(take at)
+                }
+            }
+        }
         if !gr.env.is_empty() {
             const names = gr.env.join(", ")
             always.push("the generator of `{gr.package}` reads {names}, which a depfile cannot name")
         }
+    }
+    if linked.computed {
+        always.push("a C header names a header it tests for through a macro, so no depfile can show when that one appears".to_string())
     }
     var aliases = List[String].new()
     for pr in rust {
@@ -4804,14 +5115,20 @@ fn request_once(own: Own, diagnostics_json: bool, mut notes: List[String]) -> Re
             Err(e) => { changed_what = Some("the generator of `{gr.package}` changed while the request ran: {e}") },
         }
     }
-    for l in linked.libraries {
-        const now = match file_metadata(l.path.as_str()) {
-            Ok(m) => file_identity(m),
-            Err(_) => String.new(),
+    for f in declared {
+        if changed_what.is_none() && file_text_digest(f.0.as_str()) != f.1 {
+            changed_what = Some("{f.0} changed while the request ran")
         }
-        if now != l.identity && changed_what.is_none() {
-            changed_what = Some("`{l.path}` changed while the request ran")
-        }
+    }
+    var library_reads = linked.libraries.absent.clone()
+    for l in linked.libraries.found {
+        library_reads.push((l.path.clone(), l.identity.clone()))
+    }
+    if changed_what.is_none() && changed_read(library_reads[..]) is Some(file) {
+        changed_what = Some("`{file}` changed while the request ran")
+    }
+    if changed_what.is_none() && changed_read(linked.headers[..]) is Some(file) {
+        changed_what = Some("`{file}` changed while the request ran")
     }
     if changed_what.is_none() {
         if file_text_digest(own.request.as_str()) != req_digest {
@@ -5033,6 +5350,9 @@ fn action_request(request_arg: str, response_arg: str, expect: String?, diagnost
                 } else {
                     eprint(message)
                 }
+                if !r.answer {
+                    return r.status
+                }
                 match write_dated(own.failed.as_str(), "{response.to_json()}\n".as_str(), 0) {
                     Ok(()) => {},
                     Err(e) => {
@@ -5045,6 +5365,39 @@ fn action_request(request_arg: str, response_arg: str, expect: String?, diagnost
         }
     }
     2
+}
+
+fn projection_matches(files: [(String, String)]) -> bool {
+    for f in files {
+        if file_text_digest(f.0.as_str()) != f.1 {
+            eprintln("andlang-build: {f.0} changed after projection; nothing was launched")
+            return false
+        }
+    }
+    true
+}
+
+/// The text of the program's list of managed libraries, and the list.
+fn managed_libraries(program: str) -> Result[(String, List[String]), String] {
+    const text = match fs.read_to_string("{program}/{CONFIG}".as_str()) {
+        Ok(t) => t,
+        Err(e) => {
+            if file_metadata("{program}/{CONFIG}".as_str()) is Err(m) && m.is_not_found() {
+                return Err("there is no {CONFIG} in {program}; it names the Andlang libraries this Rust program uses in managed mode, as `libraries = [\"../mylib\"]`")
+            }
+            return Err("{program}/{CONFIG}: {e}")
+        },
+    }
+    const list = read_config(text.as_str())?
+    Ok((text, list))
+}
+
+fn selection_matches(program: str, text: str) -> bool {
+    if fs.read_to_string("{program}/{CONFIG}".as_str()) is Ok(now) && now.as_str() == text {
+        return true
+    }
+    eprintln("andlang-build: {CONFIG} changed after its libraries were selected; nothing was launched")
+    false
 }
 
 fn cargo_command(args: [String]) -> i32 {
@@ -5068,38 +5421,31 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         },
     }
-    const config_text = match fs.read_to_string("{program}/{CONFIG}".as_str()) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln("andlang-build: there is no {CONFIG} in {program}; it names the Andlang libraries this Rust program uses in managed mode, as `libraries = [\"../mylib\"]`")
-            return 2
-        },
-    }
-    const libraries = match read_config(config_text.as_str()) {
-        Ok(l) => l,
-        Err(m) => {
-            eprintln("andlang-build: {m}")
-            return 2
-        },
-    }
-    const compiler = match env.get("ANDLANG_COMPILER") {
-        Some(c) => c,
-        None => {
-            eprintln("andlang-build: ANDLANG_COMPILER is not set: it names the compiler that builds the libraries")
-            return 2
-        },
-    }
-    const rev = match compiler_revision(compiler.as_str()) {
-        Ok(r) => r,
-        Err(m) => {
-            eprintln("andlang-build: {m}")
-            return 2
-        },
+    // Before anything is created: the directory may not be a program at all.
+    if managed_libraries(program.as_str()) is Err(m) {
+        eprintln("andlang-build: {m}")
+        return 2
     }
     const managed = "{program}/target/andl/managed"
     const providers = "{managed}/providers"
     const runs = "{managed}/runs"
-    const work = "{managed}/work"
+    // Concurrent runs must not share Cargo reports.
+    const work = "{managed}/work-{process.id()}-{wall_ns()}"
+    const _scratch = ScratchGuard { path: work.to_string() }
+    // Serialize facade updates and publication for this program.
+    var launch_lock = match program_lock(program.as_str()) {
+        Ok(f) => f,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    for d in ["providers", "runs"] {
+        if no_links_below("{program}/target".as_str(), "andl/managed/{d}".as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+    }
     for d in [providers.as_str(), runs.as_str(), work.as_str()] {
         match fs.create_dir_all(d) {
             Ok(()) => {},
@@ -5108,6 +5454,14 @@ fn cargo_command(args: [String]) -> i32 {
                 return 2
             },
         }
+    }
+    // An edit made while this waited selects the libraries.
+    const (config_text, libraries) = match managed_libraries(program.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
     }
     const no_flag: String? = None
     const store_root = match default_root(no_flag) {
@@ -5124,8 +5478,17 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         },
     }
-    const tc = match detect(mut st) {
+    const tc = match detect_archive(mut st, None, ca.release) {
         Ok(t) => t,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    // The compiler is resolved once by detect; the revision, the
+    // export read and the provider build all use tc.compiler.
+    const rev = match compiler_revision(tc.compiler.as_str()) {
+        Ok(r) => r,
         Err(m) => {
             eprintln("andlang-build: {m}")
             return 2
@@ -5134,6 +5497,7 @@ fn cargo_command(args: [String]) -> i32 {
     // 1 and 2: each crate brought up to date, and its provider built.
     var selected = List[Selected].new()
     var crates = List[String].new()
+    var projected_files = List[(String, String)].new()
     var skip = List[String].new()
     var keep = List[String].new()
     for lib in libraries {
@@ -5144,7 +5508,22 @@ fn cargo_command(args: [String]) -> i32 {
                 return 2
             },
         }
-        skip.push(dir.clone())
+        if skip.contains(dir) {
+            eprintln("andlang-build: {CONFIG}: duplicate library {dir}")
+            return 2
+        }
+        skip.push(take dir)
+    }
+    // Different consumers can share generated crates. Lock all writers
+    // and keep the facade fixed through the Rust build.
+    var writers = match crate_locks(skip[..]) {
+        Ok(held) => held,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    for dir in skip {
         const (parts, rust) = match export_parts(dir.as_str()) {
             Ok(r) => r,
             Err(m) => {
@@ -5153,7 +5532,15 @@ fn cargo_command(args: [String]) -> i32 {
             },
         }
         ref p = parts[0].plan
-        const (projected, skipped, structs) = match find_exports(compiler.as_str(), dir.as_str(), p.files[..], "{work}/parse.out".as_str()) {
+        if check_crate_identity(p.name.as_str(), p.version.as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        if !rust.is_empty() {
+            eprintln("andlang-build: managed provider {p.name} cannot link Cargo dependency {rust[0].package}; use the static Cargo export")
+            return 2
+        }
+        const (projected, skipped, structs) = match find_exports(tc.compiler.as_str(), parts[..], "{work}/parse.out".as_str()) {
             Ok(f) => f,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -5171,13 +5558,31 @@ fn cargo_command(args: [String]) -> i32 {
                 return 2
             },
         }
-        var iface_text = String.new()
+        const crates_dir = "{dir}/target/andl/package/cargo"
+        const leaf = "{p.name}-{p.version}"
+        if no_links_below("{dir}/target".as_str(), "andl/package/cargo/{leaf}".as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        if restore_crate(crates_dir.as_str(), leaf.as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
+        const crate_dir = "{crates_dir}/{leaf}"
+        var checked = List[(String, String)].new()
+        var interface = String.new()
         for f in files {
-            if f.0.as_str() == "andlang-interface.json" {
-                iface_text = f.1.clone()
+            for rel in CRATE_RUST_FILES {
+                if f.0.as_str() == rel {
+                    const digest = interface_id(f.1.as_str())
+                    if rel == "andlang-interface.json" {
+                        interface = digest.clone()
+                    }
+                    projected_files.push(("{crate_dir}/{rel}", digest.clone()))
+                    checked.push((f.0.clone(), digest))
+                }
             }
         }
-        const crate_dir = "{dir}/target/andl/package/cargo/{p.name}-{p.version}"
         const changed = match sync_crate(crate_dir.as_str(), files[..]) {
             Ok(n) => n,
             Err(m) => {
@@ -5187,7 +5592,7 @@ fn cargo_command(args: [String]) -> i32 {
         }
         crates.push(crate_dir.clone())
         const library = "andlang_{p.name}"
-        const (outcome, digest, file) = match managed_provider(mut st, tc, compiler.as_str(), crate_dir.as_str(), library.as_str(), p.name.as_str(), ca.release, providers.as_str(), work.as_str()) {
+        const (outcome, digest, file) = match managed_provider(mut st, tc, files[..], checked[..], crate_dir.as_str(), library.as_str(), p.name.as_str(), ca.release, providers.as_str(), work.as_str()) {
             Ok(r) => r,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -5197,27 +5602,38 @@ fn cargo_command(args: [String]) -> i32 {
         const short = digest[0..16]
         eprintln("provider   {p.name}: {outcome} {short} ({changed} crate files changed)")
         keep.push(file.clone())
-        selected.push(Selected { name: p.name.clone(), interface: interface_id(iface_text.as_str()), digest, path: file })
+        selected.push(Selected { name: p.name.clone(), interface, digest, path: file })
+    }
+    // Two selected libraries with the same package name would be
+    // indistinguishable in the launch manifest.
+    var seen_names = List[String].new()
+    for s in selected[..] {
+        if seen_names.contains(s.name) {
+            eprintln("andlang-build: {CONFIG}: two libraries are named {s.name}")
+            return 2
+        }
+        seen_names.push(s.name.clone())
     }
     // 3: Cargo, only if something it reads changed.
     const tests = ca.sub.as_str() == "test"
     const profile = if ca.release { "release" } else { "debug" }
-    var which = if tests { "test-{profile}" } else {
-        match ca.bin {
-            Some(b) => "run-{profile}-{b}",
-            None => "run-{profile}",
-        }
+    var which = if tests { "test-{profile}" } else { "run-{profile}" }
+    // Lengths keep a binary named p-foo distinct from package foo.
+    var selection = String.new()
+    if ca.bin is Some(b) {
+        selection.push_str("bin:{b.len()}:{b}".as_str())
     }
-    // A different selection builds different executables, so it keeps a
-    // record of its own.
     for name in ca.packages {
-        which.push_str("-p-{name}".as_str())
+        selection.push_str("pkg:{name.len()}:{name}".as_str())
     }
     if ca.lib {
-        which.push_str("-lib")
+        selection.push_str("lib")
+    }
+    if !selection.is_empty() {
+        which.push_str("-{archive_key(selection.as_str())}".as_str())
     }
     const state_path = "{managed}/state-{which}.txt"
-    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str())
+    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
     // The local packages, as `cargo metadata` last named them for any
     // kind of run.
     const roots_path = "{managed}/roots.txt"
@@ -5225,46 +5641,196 @@ fn cargo_command(args: [String]) -> i32 {
         Some(c) if !c.is_empty() => c,
         _ => "cargo".to_string(),
     }
-    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str())
+    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
     // Older state records did not identify the workspace.
     const discover = saved.workspace.is_empty() || saved.roots.is_empty()
-    const (workspace, roots) = if discover {
-        cargo_roots(cargo.as_str(), program.as_str(), work.as_str())
-    } else {
-        (saved.workspace.clone(), saved.roots.clone())
+    // The saved target, when known, is locked before any hash, so an
+    // edit made while waiting cannot launch a stale program.
+    var workspace = saved.workspace.clone()
+    var roots = saved.roots.clone()
+    var initial_meta = String.new()
+    var output_locks = List[Held].new()
+    var locked_target = String.new()
+    var locked_build = String.new()
+    // Only a skip needs the saved target. Cargo may have another by now, and
+    // the saved one may be gone.
+    if !discover && !ca.force && file_metadata(before.target_dir.as_str()) is Ok(m) && m.is_dir() {
+        if lock_outputs(before.target_dir.as_str(), before.build_dir.as_str()) is Ok(held) {
+            output_locks = take held
+            locked_target = before.target_dir.clone()
+            locked_build = before.build_dir.clone()
+        }
+    }
+    if discover {
+        match cargo_metadata(cargo.as_str(), program.as_str(), work.as_str()) {
+            Ok(found) => {
+                workspace = take found.0
+                roots = take found.1
+                initial_meta = take found.2
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was built or launched")
+                return 2
+            },
+        }
+    }
+    const andlang = match env.get("ANDLANG") {
+        Some(v) if !v.is_empty() => v,
+        _ => match current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                eprintln("andlang-build: cannot find this program's own path: {e}")
+                return 2
+            },
+        },
     }
     var vars = List[(String, String)].new()
-    for kv in environment() {
-        match kv.as_str().find("=") {
-            Some(at) => {
-                const name = kv.as_str()[0..at]
-                if cargo_var(name) {
-                    vars.push((name.to_string(), kv.as_str()[at + 1..kv.len()].to_string()))
-                }
-            },
-            None => {},
+    var seen = List[(String, String)].new()
+    seen.push(("ANDLANG".to_string(), andlang.clone()))
+    const captured = match environment() {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    for kv in captured {
+        if kv.as_str().find("=") is Some(at) {
+            const name = env_name(kv.as_str()[0..at])
+            const value = kv.as_str()[at + 1..kv.len()].to_string()
+            if cargo_var(name.as_str()) {
+                vars.push((name, value))
+            } else if name.as_str() != "ANDLANG" {
+                seen.push((name, value))
+            }
         }
     }
     vars.sort_by(by_name)
-    const inputs = match cargo_inputs(program.as_str(), workspace.as_str(), roots[..], crates[..], skip[..], vars[..]) {
-        Ok(d) => d,
+    var workspace_before = workspace.clone()
+    var roots_before = roots.clone()
+    var target = locked_target.clone()
+    var build_dir = locked_build.clone()
+    var excluded: List[String] = List.new()
+    if !before.target_dir.is_empty() {
+        excluded.push(before.target_dir.clone())
+    }
+    if !before.build_dir.is_empty() && !excluded.contains(before.build_dir) {
+        excluded.push(before.build_dir.clone())
+    }
+    // A warm run hashes once, under the lock on the saved target.
+    var evidence: Result[(String, List[String], String?), String] = Err("cargo metadata failed".to_string())
+    var reuse = false
+    if !output_locks.is_empty() {
+        const saved_evidence = cargo_inputs(program.as_str(), workspace.as_str(), roots[..], crates[..], skip[..], excluded[..], vars[..])
+        if !ca.force && saved_evidence is Ok(current) {
+            const inputs = combined_digest_seen(current.0.as_str(), before.tracked[..], seen[..])
+            reuse = !inputs.is_empty() && before.inputs == inputs && current.2 is None
+        }
+        evidence = take saved_evidence
+        var all_there = !before.built.is_empty()
+        for b in before.built {
+            if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
+                all_there = false
+            }
+        }
+        for o in before.outputs[..] {
+            const same = match contents_digest(o.path.as_str()) {
+                Ok(d) => d == o.stamp,
+                Err(_) => false,
+            }
+            if !same {
+                all_there = false
+            }
+        }
+        reuse = reuse && all_there
+    }
+    // Rediscovery can change the workspace, its lockfile and the target
+    // directory. Capture what Cargo will read once its target is locked.
+    var build_meta = String.new()
+    if !reuse {
+        if discover {
+            build_meta = initial_meta.clone()
+        } else {
+            match cargo_metadata(cargo.as_str(), program.as_str(), work.as_str()) {
+                Ok(found) => {
+                    workspace_before = take found.0
+                    roots_before = take found.1
+                    build_meta = take found.2
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {m}; nothing was built or launched")
+                    return 2
+                },
+            }
+        }
+        target = target_directory(build_meta.as_str())
+        build_dir = build_directory(build_meta.as_str())
+        // Cargo's configuration can name other directories while this waits.
+        while target != locked_target || build_dir != locked_build || output_locks.is_empty() {
+            while !output_locks.is_empty() {
+                const _ = output_locks.pop()
+            }
+            match lock_outputs(target.as_str(), build_dir.as_str()) {
+                Ok(held) => { output_locks = take held },
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
+            }
+            locked_target = target.clone()
+            locked_build = build_dir.clone()
+            match cargo_metadata(cargo.as_str(), program.as_str(), work.as_str()) {
+                Ok(found) => {
+                    workspace_before = take found.0
+                    roots_before = take found.1
+                    build_meta = take found.2
+                },
+                Err(m) => {
+                    eprintln("andlang-build: {m}; nothing was built or launched")
+                    return 2
+                },
+            }
+            target = target_directory(build_meta.as_str())
+            build_dir = build_directory(build_meta.as_str())
+        }
+        excluded = excluded_dirs(build_meta.as_str())
+        evidence = cargo_inputs(program.as_str(), workspace_before.as_str(), roots_before[..], crates[..], skip[..], excluded[..], vars[..])
+    }
+    var base = String.new()
+    var inventory = List[String].new()
+    var no_skip: String? = None
+    match take evidence {
+        Ok(triple) => { base = take triple.0; inventory = take triple.1; no_skip = take triple.2 },
+        // Without them an edit during the build would go unseen.
         Err(m) => {
-            eprintln("cargo      cannot skip: {m}")
-            String.new()
+            eprintln("andlang-build: cannot read what Cargo reads: {m}; nothing was built or launched")
+            return 2
         },
     }
-    var all_there = !before.built.is_empty()
-    for b in before.built {
-        if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
-            all_there = false
-        }
+    // The first crate may have changed while we built another provider
+    // or waited for the target. Keep the writers until Cargo is done.
+    if !projection_matches(projected_files[..]) || !selection_matches(program.as_str(), config_text.as_str()) {
+        return 2
     }
     var built = copy_built(before.built[..])
-    if ca.force || discover || inputs.is_empty() || before.inputs != inputs || !all_there {
+    var chosen = List[Built].new()
+    if !reuse {
+        var identity = List[(String, String)].new()
+        var ci: usize = 0
+        while ci < selected.len() {
+            identity.push((selected[ci].name.clone(), crates[ci].clone()))
+            ci += 1
+        }
+        if check_library_identity(build_meta.as_str(), identity[..]) is Err(m) {
+            eprintln("andlang-build: {m}; nothing was published or launched")
+            return 2
+        }
         const messages = "{work}/cargo-messages.json"
         var cmd = Command.new(cargo.as_str())
         cmd = if tests { cmd.arg("test").arg("--no-run") } else { cmd.arg("build") }
         cmd = cmd.arg("--message-format=json-render-diagnostics")
+        // Build only into the target this driver has locked.
+        cmd = cmd.arg("--target-dir").arg(target.as_str())
         if ca.release {
             cmd = cmd.arg("--release")
         }
@@ -5277,19 +5843,107 @@ fn cargo_command(args: [String]) -> i32 {
         if ca.lib {
             cmd = cmd.arg("--lib")
         }
-        // The crates' build scripts run `andlang cargo-shim`. Name this
-        // program, as verification does, unless ANDLANG is set already:
-        // `andlang` need not be on PATH when the driver was started by path.
-        if env.get("ANDLANG") is None {
-            match current_exe() {
-                Ok(exe) => { cmd = cmd.env("ANDLANG", exe.as_str()) },
-                Err(e) => {
-                    eprintln("andlang-build: cannot find this program's own path: {e}")
-                    return 2
-                },
+        cmd = cmd.env("ANDLANG", andlang.as_str()).env(NESTED, "1")
+        const (run_note, began) = match begin_units(build_meta.as_str(), "{process.id()}-{wall_ns()}".as_str()) {
+            Ok(pair) => pair,
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was built or launched")
+                return 2
+            },
+        }
+        // Cargo can outlive a killed driver and still write the target.
+        for i in 0..output_locks.len() {
+            if output_locks[i].inherit() is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
             }
         }
-        const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
+        if launch_lock.inherit() is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        for i in 0..writers.len() {
+            if writers[i].inherit() is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
+            }
+        }
+        const ran = cmd.current_dir(program.as_str()).env("ANDLANG_MANAGED", "1").env_remove("DOCS_RS").stdin_from("/dev/null").stdout_to(messages.as_str()).status()
+        // A Cargo that was killed can leave a build script or a compiler
+        // writing. They keep the locks until they end.
+        const cut_short = match ran {
+            Ok(e) => e.signal is Some(_) || (e.code is Some(code) && code > 128),
+            Err(_) => true,
+        }
+        if cut_short {
+            launch_lock.leave()
+            for i in 0..output_locks.len() {
+                output_locks[i].leave()
+            }
+            for i in 0..writers.len() {
+                writers[i].leave()
+            }
+        }
+        // The program is not to hold them open.
+        if launch_lock.disinherit() is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        for i in 0..output_locks.len() {
+            if output_locks[i].disinherit() is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
+            }
+        }
+        for i in 0..writers.len() {
+            if writers[i].disinherit() is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
+            }
+        }
+        const report = fs.read_to_string(messages.as_str())
+        const _ = remove_file(messages.as_str())
+        const (messages_text, printed) = match report {
+            Ok(text) => split_report(text.as_str()),
+            Err(e) => {
+                eprintln("andlang-build: read {messages}: {e}")
+                return 2
+            },
+        }
+        if !printed.is_empty() {
+            eprint("{printed}")
+        }
+        // Also after a failure: the units Cargo finished stay for the next
+        // build.
+        var foreign: String? = None
+        var possible: String? = None
+        var unknown: String? = None
+        var untold: String? = None
+        const missing = missing_artifact(messages_text.as_str(), build_meta.as_str(), program.as_str(), ca)
+        // A unit the report leaves out gets no note, so the run's note has
+        // to stay and tell whose it is. A failed build leaves out the units
+        // it did not finish.
+        const left_out = ran is Ok(e) && e.success() && !(missing is Ok(None))
+        match foreign_unit(messages_text.as_str(), build_meta.as_str()) {
+            Ok(owners) => {
+                if owners.foreign is Some(owner) {
+                    foreign = Some(owner.clone())
+                }
+                if owners.possible is Some(owner) {
+                    possible = Some(owner.clone())
+                }
+                if owners.unknown is Some(package) {
+                    unknown = Some(package.clone())
+                }
+                if owners.why is Some(m) {
+                    eprintln("cargo      cannot tell which workspace built what: {m}")
+                }
+                if !cut_short && !left_out && owners.noted {
+                    const _ = remove_file(run_note.as_str())
+                }
+            },
+            Err(m) => { untold = Some(take m) },
+        }
         match ran {
             Ok(e) => if !e.success() {
                 eprintln("andlang-build: cargo failed ({e}); nothing was published or launched")
@@ -5300,63 +5954,422 @@ fn cargo_command(args: [String]) -> i32 {
                 return 2
             },
         }
-        built = executables(fs.read_to_string(messages.as_str()).unwrap_or(String.new()).as_str(), tests)
+        if foreign is Some(owner) {
+            eprintln("andlang-build: Cargo kept what it built for {owner}, which also builds in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}; give each checkout a directory of its own with CARGO_TARGET_DIR, or CARGO_BUILD_BUILD_DIR if that is set. Nothing was published or launched")
+            return 2
+        }
+        if possible is Some(owner) {
+            eprintln("andlang-build: Cargo may have kept what it built for {owner}, which also builds in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}; give each checkout a directory of its own with CARGO_TARGET_DIR, or CARGO_BUILD_BUILD_DIR if that is set. Nothing was published or launched")
+            return 2
+        }
+        if unknown is Some(package) {
+            eprintln("andlang-build: Cargo kept a build of `{package}` in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}, which is outside this workspace, and there is no record of which checkout it was built for; run `cargo clean -p {package}` and try again, or give each checkout a directory of its own. Nothing was published or launched")
+            return 2
+        }
+        if untold is Some(m) {
+            eprintln("andlang-build: cannot tell which workspace built what: {m}; nothing was published or launched")
+            return 2
+        }
+        built = match executables(messages_text.as_str(), tests) {
+            Ok(list) => list,
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
+        match missing {
+            Ok(None) => {},
+            Ok(Some(t)) => {
+                eprintln("andlang-build: Cargo did not report the {t}; nothing was published or launched")
+                return 2
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
+        var libraries_built = List[String].new()
+        for s in selected[..] {
+            libraries_built.push("andlang_{s.name}")
+        }
+        match static_library(messages_text.as_str(), libraries_built[..]) {
+            Ok(None) => {},
+            Ok(Some(l)) => {
+                eprintln("andlang-build: Cargo linked {l} into the program instead of leaving it to the launch; remove ANDLANG_MANAGED from `[env]` in Cargo's configuration. Nothing was published or launched")
+                return 2
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
         var k: usize = 0
         while k < built.len() {
             built[k].stamp = stamp(built[k].path.as_str())
             k += 1
         }
-        const (new_workspace, new_roots) = cargo_roots(cargo.as_str(), program.as_str(), work.as_str())
-        // Taken before Cargo ran, so an edit made meanwhile is seen next
-        // time; unusable if the packages it covered were not all of them.
-        const recorded = if new_workspace == workspace && new_roots == roots { inputs.clone() } else { String.new() }
-        const roots_text = state_text(State { inputs: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new() })
-        if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp".as_str(), roots_text.as_str()) is Err(e) {
+        var empty_stamp: String? = None
+        for b in built[..] {
+            if b.stamp.is_empty() && empty_stamp is None {
+                empty_stamp = Some(b.path.clone())
+            }
+        }
+        if empty_stamp is Some(path) {
+            eprintln("andlang-build: built executable {path} has an empty stamp; nothing was published or launched")
+            return 2
+        }
+        // Before the state is saved, so a refused build is not reused.
+        chosen = match launch_list(built[..], tests) {
+            Ok(l) => l,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
+        // Without it, which crates the program uses is not known.
+        const (new_workspace, new_roots, new_meta) = match cargo_metadata(cargo.as_str(), program.as_str(), work.as_str()) {
+            Ok(found) => found,
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
+        // A known change invalidates this launch, even when dep-info
+        // cannot support a skip.
+        if !projection_matches(projected_files[..]) {
+            return 2
+        }
+        const new_target = target_directory(new_meta.as_str())
+        const new_build = build_directory(new_meta.as_str())
+        if check_library_identity(new_meta.as_str(), identity[..]) is Err(m) {
+            eprintln("andlang-build: {m}; nothing was published or launched")
+            return 2
+        }
+        match unlisted_provider(messages_text.as_str(), new_meta.as_str(), crates[..]) {
+            Ok(None) => {},
+            Ok(Some(dir)) => {
+                eprintln("andlang-build: the program uses the generated crate {dir}, but {CONFIG} does not list its library; nothing was published or launched")
+                return 2
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
+        if new_workspace != workspace_before || new_roots != roots_before || new_target != target || new_build != build_dir {
+            eprintln("andlang-build: Cargo workspace or target changed during the build; nothing was published or launched")
+            return 2
+        }
+        var tracked = List[String].new()
+        var recorded = String.new()
+        var recorded_outputs = List[Output].new()
+        var fresh = Freshness.new(program.as_str(), copy_sources(before.sources[..]))
+        fresh.began = began
+        // Cargo may have kept a stale unit whether or not the next run can
+        // skip it.
+        const read = tracked_inputs(messages_text.as_str(), new_meta.as_str(), inventory[..], skip[..], mut fresh)
+        match cargo_inputs(program.as_str(), workspace_before.as_str(), roots_before[..], crates[..], skip[..], excluded[..], vars[..]) {
+            Ok(after) if !inputs_changed(base.as_str(), after.0.as_str(), fresh) => {},
+            Ok(_) => {
+                eprintln("andlang-build: Cargo inputs changed during the build; nothing was published or launched")
+                return 2
+            },
+            // These inputs were readable before Cargo ran.
+            Err(m) => {
+                eprintln("andlang-build: Cargo inputs changed during the build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
+        if !fresh.stale.is_empty() {
+            eprintln("andlang-build: {fresh.stale[0]} changed after Cargo last used it, and Cargo did not rebuild, because its modification time is old; `touch` it and run again; nothing was published or launched")
+            return 2
+        }
+        if !fresh.unsure.is_empty() {
+            eprintln("andlang-build: {fresh.unsure[0]} or its permissions changed after Cargo last used it, Cargo did not rebuild, and there is no record of what Cargo read; `touch` it and run again; nothing was published or launched")
+            return 2
+        }
+        if !fresh.unread.is_empty() {
+            eprintln("andlang-build: {fresh.unread[0]}; Cargo may have kept what it made from other contents; nothing was published or launched")
+            return 2
+        }
+        if fresh.unchecked is Some(unit) {
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `cargo clean -p {unit.0}` and try again; nothing was published or launched")
+            return 2
+        }
+        if no_skip is Some(reason) {
+            eprintln("cargo      cannot record a skip: {reason}")
+        } else {
+            match take read {
+                Ok(pair) => {
+                    tracked = take pair.0
+                    recorded_outputs = take pair.1
+                    recorded = combined_digest_seen(base.as_str(), tracked[..], seen[..])
+                },
+                Err(m) => eprintln("cargo      cannot record inputs: {m}"),
+            }
+        }
+        const roots_text = state_text(State { program: program.clone(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), sources: List.new() })
+        if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { inputs: recorded, workspace: String.new(), roots: List.new(), built: copy_built(built[..]) })
-        if write_atomic_str(state_path.as_str(), "{state_path}.tmp".as_str(), text.as_str()) is Err(e) {
+        const text = state_text(State { program: program.clone(), inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), sources: copy_sources(fresh.now[..]) })
+        if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("cargo      ran: {built.len()} executables")
     } else {
+        chosen = match launch_list(built[..], tests) {
+            Ok(l) => l,
+            Err(m) => {
+                eprintln("andlang-build: {m}")
+                return 2
+            },
+        }
         eprintln("cargo      skipped: nothing Cargo reads has changed")
     }
-    // The executables to start.
-    var chosen = List[Built].new()
-    if tests {
-        chosen = copy_built(built[..])
-    } else if built.len() == 1 {
-        chosen = copy_built(built[..])
-    } else {
-        eprintln("andlang-build: Cargo built {built.len()} binaries; name one with `--bin`")
+    if !selection_matches(program.as_str(), config_text.as_str()) {
         return 2
     }
+    // No generated file is read after this point.
+    while !writers.is_empty() {
+        const _ = writers.pop()
+    }
+    if tests && !ca.lib {
+        for b in chosen {
+            if b.doctests {
+                eprintln("doctests   of {b.name} are not run here; `cargo test --doc` in {b.dir} runs them")
+            }
+        }
+    }
+    // The last one is released first, so the program's own lock goes last.
+    var locks = List[Held].new()
+    locks.push(take launch_lock)
+    for l in take output_locks {
+        locks.push(take l)
+    }
     var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], ca.args[..], mut retained)
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], tests, ca.args[..], mut retained, mut locks)
     // This also releases a partial selection if a later link failed.
     for r in retained {
         const _ = remove_file(r.path.as_str())
     }
+    // A process a harness left running can still have these files open.
+    release(mut locks)
     status
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], args: [String], mut retained: List[Selected]) -> i32 {
+/// The executables of `built` to start: every harness of a test run, and
+/// the one program of any other.
+fn launch_list(built: [Built], tests: bool) -> Result[List[Built], String] {
+    var chosen = List[Built].new()
+    for b in built {
+        if b.launch {
+            chosen.push(Built { name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
+        }
+    }
+    if chosen.is_empty() {
+        return Err("no launchable executables in the Cargo report; nothing was published or launched".to_string())
+    }
+    if !tests && chosen.len() != 1 {
+        return Err("Cargo built {chosen.len()} launchable binaries; name one with `--bin`")
+    }
+    Ok(chosen)
+}
+
+/// A lock a managed command holds. Programs it starts can hold the file
+/// open too, so the end of the command unlocks it and does not only close
+/// it. A killed command does neither, and the lock lasts as long as they do.
+struct Held {
+    file: File
+    /// Closed without unlocking, for what a killed Cargo left running.
+    left: bool
+}
+
+impl Held {
+    fn inherit(mut self) -> Result[(), Error] {
+        self.file.inherit()
+    }
+
+    fn disinherit(mut self) -> Result[(), Error] {
+        self.file.disinherit()
+    }
+
+    fn leave(mut self) {
+        self.left = true
+    }
+}
+
+impl Drop for Held {
+    fn drop(mut self) {
+        if !self.left {
+            const _ = self.file.unlock()
+        }
+    }
+}
+
+/// Unlocks `locks`, the last first. None is left to unlock again.
+fn release(mut locks: List[Held]) {
+    while !locks.is_empty() {
+        const _ = locks.pop()
+    }
+}
+
+/// Set for every Cargo run under the locks, whose configuration can change
+/// ANDLANG_MANAGED for build scripts: a command that Cargo, a wrapper of it
+/// or a build script starts must not wait for a lock held for them.
+const NESTED: str = "ANDLANG_LOCKS_HELD"
+
+/// Held while the crates in `dir/target/andl/package` are written or read.
+/// The file is outside `target/andl`, which `clean` deletes.
+fn crate_lock(dir: str) -> Result[Held, String] {
+    managed_lock("{dir}/target".as_str(), CRATE_LOCK)
+}
+
+const CRATE_LOCK: str = ".cargo-export.lock"
+
+/// The crate locks of the libraries in `dirs`. Their `target` directories
+/// can be links to one directory, which has one lock.
+fn crate_locks(dirs: [String]) -> Result[List[Held], String] {
+    var targets = List[String].new()
+    for dir in dirs {
+        targets.push("{dir}/target")
+    }
+    lock_each(targets[..], CRATE_LOCK)
+}
+
+/// Held while `program/target/andl/managed` is in use.
+fn program_lock(program: str) -> Result[Held, String] {
+    managed_lock("{program}/target".as_str(), ".andlang-build.lock")
+}
+
+/// Locks the directories Cargo writes: `target`, and `build` when Cargo
+/// keeps its units in another one.
+fn lock_outputs(target: str, build: str) -> Result[List[Held], String] {
+    var dirs = List[String].new()
+    for dir in [target, build] {
+        if !dir.is_empty() {
+            dirs.push(dir.to_string())
+        }
+    }
+    lock_each(dirs[..], ".andlang-launch.lock")
+}
+
+/// Locks `name` in each of `dirs`. Drivers can share any of them, so all
+/// lock in the order of the resolved paths, and a directory with two
+/// spellings once.
+fn lock_each(dirs: [String], name: str) -> Result[List[Held], String] {
+    loop {
+        const resolved = real_dirs(dirs)?
+        var held = List[Held].new()
+        for dir in resolved {
+            held.push(managed_lock(dir.as_str(), name)?)
+        }
+        // A link among them can name another directory after a wait.
+        const now = real_dirs(dirs)?
+        var same = now.len() == resolved.len()
+        for dir in now {
+            same = same && resolved.contains(dir)
+        }
+        if same {
+            return Ok(held)
+        }
+    }
+}
+
+/// The directories `dirs` name, resolved and sorted, each once. Creates
+/// those that are missing.
+fn real_dirs(dirs: [String]) -> Result[List[String], String] {
+    var resolved = List[String].new()
+    for dir in dirs {
+        if fs.create_dir_all(dir.as_str()) is Err(e) {
+            return Err("cannot create {dir}: {e}")
+        }
+        match canonical(dir.as_str()) {
+            Ok(d) => if !resolved.contains(d) { resolved.push(take d) },
+            Err(e) => return Err("{e}"),
+        }
+    }
+    resolved.sort()
+    Ok(resolved)
+}
+
+fn managed_lock(dir: str, name: str) -> Result[Held, String] {
+    const path = "{dir}/{name}"
+    var told = false
+    loop {
+        if fs.create_dir_all(dir) is Err(e) {
+            return Err("cannot create {dir}: {e}")
+        }
+        var f = match File.append(path.as_str()) {
+            Ok(f) => f,
+            // `clean` removed the directory just now.
+            Err(e) => if symlink_metadata(dir) is Err(_) { continue } else { return Err("{e}") },
+        }
+        match f.try_lock_exclusive() {
+            Ok(true) => {},
+            // Cargo's build scripts and the launched harnesses inherit
+            // different markers. Neither can wait for a lock its parent holds.
+            Ok(false) if env.get("ANDLANG_LAUNCH_MANIFEST") is Some(_) || env.get(NESTED) is Some(_) => return Err("a nested managed command cannot wait for {path}"),
+            Ok(false) => {
+                if !told {
+                    eprintln("waiting    for {path}")
+                    told = true
+                }
+                if f.lock_exclusive() is Err(e) {
+                    return Err("cannot lock {dir}: {e}")
+                }
+            },
+            Err(e) => return Err("cannot lock {dir}: {e}"),
+        }
+        // The holder this waited for can have been `clean`, which deletes
+        // the file: a lock on a deleted file excludes nobody.
+        const mine = match f.metadata() {
+            Ok(m) => m,
+            Err(e) => return Err("cannot lock {dir}: {e}"),
+        }
+        if file_metadata(path.as_str()) is Ok(now) && now.dev == mine.dev && now.ino == mine.ino {
+            return Ok(Held { file: take f, left: false })
+        }
+    }
+}
+
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], tests: bool, args: [String], mut retained: List[Selected], mut locks: List[Held]) -> i32 {
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
+    // Without a value `cargo run` would set, the program can do something else.
+    const (settings, left_out) = launch_env(program)
+    if !left_out.is_empty() {
+        for why in left_out {
+            eprintln("andlang-build: cannot tell what Cargo's `[env]` sets: {why}")
+        }
+        eprintln("andlang-build: nothing was published or launched")
+        return 2
+    }
     // A program may first load a library after pruning has removed its
     // published name. Keep a private name through the last test executable.
-    const stamp = wall_ns()
+    const began = wall_ns()
     for s in selected {
         const name = provider_name(s.name.as_str(), s.digest.as_str(), env.target_os().as_str())
-        const link = "{runs}/{process.id()}-{stamp}-{retained.len()}-{name}"
+        const link = "{runs}/{process.id()}-{began}-{retained.len()}-{name}"
         if hard_link(s.path.as_str(), link.as_str()) is Err(e) {
             eprintln("andlang-build: cannot retain {s.path} for this run: {e}")
             return 2
         }
-        retained.push(Selected { name: s.name.clone(), interface: s.interface.clone(), digest: s.digest.clone(), path: link })
+        retained.push(Selected { name: s.name.clone(), interface: s.interface.clone(), digest: s.digest.clone(), path: link.clone() })
+        // Build scripts ran since the provider was selected.
+        match read_bytes(link.as_str()) {
+            Ok(b) if sha256_hex(b[..]) == s.digest => {},
+            Ok(_) => {
+                eprintln("andlang-build: the provider {s.path} changed during the build; nothing was published or launched")
+                return 2
+            },
+            Err(e) => {
+                eprintln("andlang-build: {e}")
+                return 2
+            },
+        }
     }
     // 4: publish, after everything succeeded.
     const launch = launch_text(selected)
@@ -5368,15 +6381,49 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
     prune_providers("{managed}/providers".as_str(), keep)
     // 5: each program gets a manifest of its own.
     const private_launch = launch_text(retained[..])
+    // A harness can outlive a killed driver and still start the binaries
+    // Cargo built. It holds both locks, so no other driver replaces them.
+    if tests {
+        for i in 0..locks.len() {
+            if locks[i].inherit() is Err(e) {
+                eprintln("andlang-build: {e}")
+                return 2
+            }
+        }
+    }
     var status = 0
     for b in chosen {
+        // Plain Cargo does not take the driver's locks.
+        if stamp(b.path.as_str()) != b.stamp {
+            eprintln("andlang-build: {b.path} was replaced after this run built it, so it was not launched; another Cargo build may be using the same target directory")
+            return 2
+        }
         const mine = "{runs}/{process.id()}-{wall_ns()}.launch"
         if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), private_launch.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("launch     {b.path}")
-        const ran = Command.new(b.path.as_str()).args(args).current_dir(program).env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).status()
+        const cwd = if tests && !b.dir.is_empty() { b.dir.as_str() } else { program }
+        var cmd = Command.new(b.path.as_str()).args(args).current_dir(cwd)
+        for kv in settings {
+            cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
+        }
+        if !b.dir.is_empty() {
+            cmd = cmd.env("CARGO_MANIFEST_DIR", b.dir.as_str())
+        }
+        const started = cmd.env("ANDLANG_LAUNCH_MANIFEST", mine.as_str()).spawn()
+        // A harness can still start a Cargo binary by path after spawn.
+        if !tests {
+            release(mut locks)
+        }
+        const ran = match take started {
+            Ok(child) => {
+                var process = take child
+                process.wait()
+            },
+            Err(e) => Err(e),
+        }
         const _ = remove_file(mine.as_str())
         match ran {
             Ok(e) => {
@@ -5396,23 +6443,58 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
     status
 }
 
-/// Without a workspace and local package list, no build can be skipped.
-fn cargo_roots(cargo: str, program: str, work: str) -> (String, List[String]) {
-    const meta_out = "{work}/cargo-metadata.json"
-    const meta = Command.new(cargo).arg("metadata").arg("--format-version").arg("1").arg("--offline").current_dir(program).env("ANDLANG_MANAGED", "1").stdin_from("/dev/null").stdout_to(meta_out.as_str()).stderr_to("{work}/cargo-metadata.err".as_str()).status()
-    if !(meta is Ok(e) && e.success()) {
-        return (String.new(), List.new())
+/// Removes the per-invocation scratch directory when the managed run
+/// ends, on every return path. The directory is unique to this process,
+/// so no other invocation can still be using it.
+struct ScratchGuard {
+    path: String
+}
+
+impl Drop for ScratchGuard {
+    fn drop(mut self) {
+        const _ = remove_dir_all(self.path.as_str())
     }
-    match local_roots(fs.read_to_string(meta_out.as_str()).unwrap_or(String.new()).as_str()) {
-        Ok(r) => r,
-        Err(_) => (String.new(), List.new()),
+}
+
+/// The workspace, the local packages and the text of `cargo metadata` for
+/// `program`. Cargo's cache can lack a package that only another platform
+/// uses even after a good build, so a failure offline is tried again as the
+/// build itself would run.
+fn cargo_metadata(cargo: str, program: str, work: str) -> Result[(String, List[String], String), String] {
+    const base = "{work}/cargo-metadata-{process.id()}-{wall_ns()}"
+    const (out, err) = ("{base}.json", "{base}.err")
+    var cmd = Command.new(cargo).arg("metadata").arg("--format-version").arg("1").arg("--offline")
+    var last = metadata_run(take cmd, program, out.as_str(), err.as_str())
+    if last is Ok(e) && !e.success() {
+        cmd = Command.new(cargo).arg("metadata").arg("--format-version").arg("1")
+        last = metadata_run(take cmd, program, out.as_str(), err.as_str())
     }
+    match last {
+        Ok(e) if e.success() => {},
+        Ok(e) => return Err("`{cargo} metadata` failed: {e}: {log_text(err.as_str()).as_str().trim()}"),
+        Err(e) => return Err("cannot run `{cargo} metadata`: {e}"),
+    }
+    const text = match fs.read_to_string(out.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {out}: {e}"),
+    }
+    const r = local_roots(text.as_str())?
+    if target_directory(text.as_str()).is_empty() {
+        return Err("`{cargo} metadata` names no target directory")
+    }
+    Ok((r.0, r.1, text))
+}
+
+fn metadata_run(take cmd: Command, program: str, out: str, err: str) -> Result[Exit, Error] {
+    cmd.current_dir(program).env("ANDLANG_MANAGED", "1").env(NESTED, "1").stdin_from("/dev/null").stdout_to(out).stderr_to(err).status()
 }
 
 fn by_name(a: (String, String), b: (String, String)) -> Ordering {
     a.0.as_str().cmp(b.0.as_str())
 }
 
+/// `cargo-shim`: run by a generated crate's build.rs, with Cargo's
+/// variables, to build the Andlang library and tell Cargo how to link it.
 fn cargo_shim() -> i32 {
     var vars = List[String].new()
     for name in ["CARGO_MANIFEST_DIR", "OUT_DIR", "TARGET", "HOST"] {
@@ -5439,12 +6521,24 @@ fn cargo_shim() -> i32 {
     }
     println("cargo:rustc-check-cfg=cfg(andlang_managed)")
     println("cargo:rerun-if-env-changed=ANDLANG_MANAGED")
+    // This program is the build policy, so a new one runs again.
+    match current_exe() {
+        Ok(exe) => println("cargo:rerun-if-changed={exe}"),
+        Err(e) => {
+            eprintln("andlang-build: cannot find this program's own path: {e}")
+            return 2
+        },
+    }
+    // So is what build.rs started, which may be a launcher for this one.
+    const launcher = env.get("ANDLANG").unwrap_or("andlang".to_string())
+    if resolve_command(launcher.as_str()) is Some(path) {
+        println("cargo:rerun-if-changed={path}")
+    }
     // Managed mode (docs/design/cargo-andlang.md): `andlang cargo` builds
     // the library as a provider chosen at launch, so nothing here depends
     // on its sources, and no digest of them reaches Rust.
     if env.get("ANDLANG_MANAGED") is Some(m) && m.as_str() == "1" {
-        const ident = "/// Empty in managed mode: the library is chosen when the program starts,\n/// and checked against `ANDLANG_INTERFACE` then.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"\";\n"
-        if fs.write_file("{out}/andlang_identity.rs".as_str(), ident) is Err(e) {
+        if fs.write_file("{out}/andlang_identity.rs".as_str(), MANAGED_IDENTITY) is Err(e) {
             eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
             return 2
         }
@@ -5452,31 +6546,15 @@ fn cargo_shim() -> i32 {
         println("cargo:rustc-cfg=andlang_managed")
         return 0
     }
-    const compiler = match env.get("ANDLANG_COMPILER") {
-        Some(c) => c,
-        None => {
-            eprintln("andlang-build: ANDLANG_COMPILER is not set; run cargo-shim through the `andlang` command, which sets it")
-            return 2
-        },
-    }
-    const rev = match compiler_revision(compiler.as_str()) {
-        Ok(r) => r,
-        Err(m) => {
-            eprintln("andlang-build: {m}")
-            return 2
-        },
-    }
-    if rev != iface.compiler {
-        eprintln("andlang-build: the crate {iface.package} was made for the Andlang compiler {iface.compiler}, and the installed toolchain has {rev}. Install the toolchain with that compiler, or make the crate again with `andlang package --for cargo` from this one")
-        return 1
-    }
+    // The compiler is resolved once by detect below; the revision
+    // check, the key, the watch and the build all use tc.compiler.
     // The compiler and the C tools it runs get the same environment in
-    // every consumer, and the archive's key records it.
-    if env.get("LD_LIBRARY_PATH") is Some(v) {
-        if set_env("LD_LIBRARY_PATH", without_target_dirs(v.as_str(), out.as_str()).as_str()) is Err(e) {
-            eprintln("andlang-build: {e}")
-            return 2
-        }
+    // every consumer, and the archive's key records it. The normalized
+    // value is passed explicitly to the compiler by shim_archive, so
+    // detection and the build see the same LD_LIBRARY_PATH.
+    const ld_library_path: String? = match env.get("LD_LIBRARY_PATH") {
+        Some(v) => Some(without_target_dirs(v.as_str(), out.as_str())),
+        None => None,
     }
     // The archive is made by the compiler's `build --lib` with gcc's
     // tools, which MSVC's linker cannot use (cargo-export.md, "On
@@ -5487,10 +6565,17 @@ fn cargo_shim() -> i32 {
         return 1
     }
     const archive = "{out}/lib{iface.library}.a"
-    var sources = List[String].new()
-    // The library, and the Andlang packages it depends on.
-    files_below("{manifest}/andlang".as_str(), "andlang", mut sources)
-    files_below("{manifest}/andlang-deps".as_str(), "andlang-deps", mut sources)
+    // One snapshot of the library and the Andlang packages it depends on,
+    // keyed and then built from, so an edit between the key and the
+    // build cannot leave the archive under a stale digest. The
+    // crate-relative paths keep the key the same for every consumer.
+    const snap = match snapshot_sources(manifest.as_str()) {
+        Ok(s) => s,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
     const release = env.get("PROFILE") is Some(pr) && pr.as_str() == "release"
     // The archive is an action of the shared store (#20): every crate,
     // consumer and target directory that builds this library with this
@@ -5510,41 +6595,62 @@ fn cargo_shim() -> i32 {
             return 2
         },
     }
-    const tc = match detect(mut st) {
+    const tc = match detect_archive(mut st, match ld_library_path {
+        Some(v) => if env.target_os().as_str() == "linux" { Some(v.clone()) } else { None },
+        None => None,
+    }, release) {
         Ok(t) => t,
         Err(m) => {
             eprintln("andlang-build: {m}")
             return 2
         },
     }
-    var key_in = Value.object()
-    key_in.set("action", Value.str("cargo-shim-archive 2"))
-    key_in.set("library", Value.str(iface.library.as_str()))
-    key_in.set("compiler", Value.str(tc.compiler_identity.as_str()))
-    key_in.set("cc", Value.str(tc.cc_identity.as_str()))
-    if !tc.target.is_empty() {
-        key_in.set("target", Value.str(tc.target.as_str()))
+    const rev = match compiler_revision(tc.compiler.as_str()) {
+        Ok(r) => r,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
     }
-    var cc_env = Value.array()
-    for kv in tc.cc_env {
-        cc_env.push(Value.str("{kv.0}={kv.1}".as_str()))
+    if rev != iface.compiler {
+        eprintln("andlang-build: the crate {iface.package} was made for the Andlang compiler {iface.compiler}, and the installed toolchain has {rev}. Install the toolchain with that compiler, or make the crate again with `andlang package --for cargo` from this one")
+        return 1
     }
-    key_in.set("cc_env", take cc_env)
-    key_in.set("profile", Value.str(if release { "release" } else { "debug" }))
-    var inputs = Value.array()
-    for f in sources {
-        const d = match read_bytes("{manifest}/{f}".as_str()) {
-            Ok(b) => sha256_hex(b[..]),
-            Err(e) => {
-                eprintln("andlang-build: {e}")
-                return 2
-            },
+    const checked = match verify_captured_interface(tc.compiler.as_str(), snap[..], iface, manifest.as_str(), "{out}/parse.out".as_str()) {
+        Ok(files) => files,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    // The archive holds only Andlang code, so Cargo links what it calls.
+    const native = match native_libraries(tc.compiler.as_str(), snap[..], release, "{out}/parse.out".as_str()) {
+        Ok(l) => l,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    // The pinned compiler invokes these by name, not through the C driver.
+    var tools = List[String].new()
+    for tool in ["ar", "objcopy"] {
+        if tool == "objcopy" && env.target_os().as_str() == "macos" {
+            continue
         }
-        inputs.push(Value.str("{f} {d}".as_str()))
+        const Some(path) = find_on_path(tool) else {
+            eprintln("andlang-build: cannot find {tool} on PATH for the static archive")
+            return 2
+        }
+        tools.push(take path)
     }
-    key_in.set("sources", take inputs)
-    const key = archive_key(key_in.to_json().as_str())
-    const outcome = match shim_archive(mut st, key.as_str(), compiler.as_str(), "{manifest}/andlang".as_str(), release, false, archive.as_str(), iface.package.as_str(), out.as_str()) {
+    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, false, iface.library.as_str(), tools[..]) {
+        Ok(k) => k,
+        Err(m) => {
+            eprintln("andlang-build: {m}")
+            return 2
+        },
+    }
+    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], manifest.as_str(), release, false, archive.as_str(), iface.package.as_str(), out.as_str(), checked[..]) {
         Ok(o) => o,
         Err((m, status)) => {
             eprintln("andlang-build: {m}")
@@ -5556,7 +6662,7 @@ fn cargo_shim() -> i32 {
         eprintln("andlang-build: write {out}/andlang-build.txt: {e}")
         return 2
     }
-    const ident = match identity_rs(archive.as_str()) {
+    const ident = match identity_rs(archive.as_str(), facade_interface_id(iface).as_str()) {
         Ok(t) => t,
         Err(m) => {
             eprintln("andlang-build: {m}")
@@ -5567,15 +6673,92 @@ fn cargo_shim() -> i32 {
         eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
         return 2
     }
-    for f in sources {
-        println("cargo:rerun-if-changed={manifest}/{f}")
+    // Roots only, when they exist: files under a watched directory
+    // need no watch, and Cargo treats an absent path as always changed.
+    for root in ["andlang", "andlang-deps"] {
+        const p = "{manifest}/{root}"
+        if symlink_metadata(p.as_str()) is Ok(_) {
+            println("cargo:rerun-if-changed={p}")
+        }
     }
+    println("cargo:rerun-if-changed={manifest}/Cargo.toml")
+    println("cargo:rerun-if-changed={manifest}/src/lib.rs")
     println("cargo:rerun-if-changed={manifest}/andlang-interface.json")
-    for v in ["ANDLANG_COMPILER", "ANDLANG_STD_DIR", "ANDLANG_RUNTIME_DIR", "CC"] {
+    for v in ["ANDLANG_COMPILER", "ANDLANG_STD_DIR", "ANDLANG_RUNTIME_DIR", "CC", "PATH", "HOME"] {
         println("cargo:rerun-if-env-changed={v}")
     }
+    for v in CC_KEYED {
+        println("cargo:rerun-if-env-changed={v}")
+    }
+    for p in [tc.compiler.clone(), tc.std_dir.clone(), tc.runtime_dir.clone()] {
+        if !p.is_empty() && symlink_metadata(p.as_str()) is Ok(_) {
+            println("cargo:rerun-if-changed={p}")
+        }
+    }
+    for candidate in compiler_revision_candidates(tc.compiler.as_str()) {
+        if symlink_metadata(candidate.as_str()) is Ok(_) {
+            println("cargo:rerun-if-changed={candidate}")
+        }
+    }
+    println("cargo:rerun-if-changed={tc.cc[0]}")
+    // Cargo would run this every time for a path that is not there. The
+    // directories below are watched for those.
+    for read in reads {
+        if !read.1.is_empty() {
+            println("cargo:rerun-if-changed={read.0}")
+        }
+    }
+    for path in tc.cc_beside {
+        println("cargo:rerun-if-changed={path}")
+    }
+    if tc.cc_computed {
+        println("cargo:rerun-if-changed={out}/unknown-header")
+    }
+    for path in tools {
+        println("cargo:rerun-if-changed={path}")
+    }
+    for path in tc.ld_paths {
+        println("cargo:rerun-if-changed={path}")
+    }
+    // A library or header new in one of these can be taken instead of the
+    // one hashed for the key. An absent directory runs this every time,
+    // since nothing else would show that it appeared.
+    const (search, _) = library_search(tc, [][..])
+    for path in search {
+        println("cargo:rerun-if-changed={path}")
+    }
+    for path in include_dirs(tc.cc[..]) {
+        println("cargo:rerun-if-changed={path}")
+    }
+    // Cargo links the `@link` libraries into the program, and does not see
+    // when one of them is replaced.
+    if !native.is_empty() {
+        var (dirs, flags) = rust_link_flags(env.get("CARGO_ENCODED_RUSTFLAGS").unwrap_or(String.new()).as_str())
+        for l in native {
+            flags.push("-l{l}")
+        }
+        const (more, _) = library_search(tc, flags[..])
+        for path in more {
+            dirs.push(path.clone())
+        }
+        for path in dirs {
+            // rustc resolves a relative one where the program is linked,
+            // which this script is not told. A path that is never there
+            // runs the script every time.
+            if is_absolute(path.as_str()) {
+                println("cargo:rerun-if-changed={path}")
+            } else {
+                println("cargo:rerun-if-changed={out}/relative-library-path")
+            }
+        }
+    }
     println("cargo:rustc-link-search=native={out}")
-    println("cargo:rustc-link-lib=static={iface.library}")
+    // Whole, so that two crates exporting one C name fail to link. Taken
+    // member by member, the linker would give both the first one's function.
+    println("cargo:rustc-link-lib=static:+whole-archive={iface.library}")
+    for l in native {
+        println("cargo:rustc-link-lib={l}")
+    }
     0
 }
 
@@ -5869,15 +7052,45 @@ fn self_identity(mut st: Store) -> Result[String, String] {
     tool_digest(mut st, exe.as_str())
 }
 
+/// What `compiler parse` prints for the file at `path`: its tree, or a line
+/// with its syntax error. A parser that fails in any other way is an error,
+/// not an empty file. `dump` is a scratch file.
+fn parse_dump(compiler: str, path: str, dump: str) -> Result[String, String] {
+    const errors = "{dump}.err"
+    const ran = Command.new(compiler).arg("parse").arg(path).stdout_to(dump).stderr_to(errors.as_str()).status()
+    const text = fs.read_to_string(dump)
+    const said = log_text(errors.as_str())
+    const _ = remove_file(dump)
+    const _ = remove_file(errors.as_str())
+    const exit = match ran {
+        Ok(e) => e,
+        Err(e) => return Err("cannot run {compiler}: {e}"),
+    }
+    const out = match take text {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read what {compiler} said of {path}: {e}"),
+    }
+    const whole = out.as_str().ends_with("\n")
+    const answered = match read_dump(out.as_str()) {
+        Ok(nodes) => whole && exit.success() && !nodes.is_empty() && nodes[0].kind.as_str() == "file",
+        // 1 is the parser's status for a file with errors. Any other status,
+        // or a last line without its newline, means that it stopped early.
+        Err((code, _)) => exit.code == Some(1) && code.as_str().starts_with("E") && whole,
+    }
+    if !answered {
+        return Err("`{compiler} parse` failed on {path}: {exit}: {said.as_str().trim()}")
+    }
+    Ok(out)
+}
+
 /// Measures the file at `path` with `compiler parse`, as the text kept in
 /// the store: its functions, or where it does not parse.
 fn measure_path(compiler: str, path: str, dump: str) -> Result[String, String] {
-    const ran = Command.new(compiler).arg("parse").arg(path).stdout_to(dump).stderr_to("/dev/null").status()
-    if ran is Err(e) {
-        return Err("cannot run {compiler}: {e}")
+    const source = match fs.read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {path}: {e}"),
     }
-    const source = fs.read_to_string(path).unwrap_or(String.new())
-    const out = fs.read_to_string(dump).unwrap_or(String.new())
+    const out = parse_dump(compiler, path, dump)?
     match read_dump(out.as_str()) {
         Ok(nodes) => Ok(kept_measured_text(measure_file(source.as_str(), nodes[..])[..])),
         Err((code, at)) => {
@@ -5912,7 +7125,10 @@ fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, St
     const out = "{work}/{name}.out"
     const err = "{work}/{name}.err"
     match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
-        Ok(e) => Ok((e, fs.read_to_string(out.as_str()).unwrap_or(String.new()), fs.read_to_string(err.as_str()).unwrap_or(String.new()))),
+        Ok(e) => match fs.read_to_string(out.as_str()) {
+            Ok(text) => Ok((e, text, log_text(err.as_str()))),
+            Err(why) => Err("cannot read {out}: {why}"),
+        },
         Err(e) => Err("{e}"),
     }
 }
@@ -6176,13 +7392,13 @@ fn doc_command(o: Options) -> i32 {
                     return 2
                 },
             }
-            const ran = Command.new(compiler.as_str()).arg("parse").arg(path.as_str()).stdout_to(dump.as_str()).stderr_to("/dev/null").status()
-            if ran is Err(e) {
-                eprintln("andlang-build: cannot run {compiler}: {e}")
-                return 2
+            const text = match parse_dump(compiler.as_str(), path.as_str(), dump.as_str()) {
+                Ok(t) => t,
+                Err(m) => {
+                    eprintln("andlang-build: {m}")
+                    return 2
+                },
             }
-            const text = fs.read_to_string(dump.as_str()).unwrap_or(String.new())
-            const _ = remove_file(dump.as_str())
             const nodes = match read_dump(text.as_str()) {
                 Ok(n) => n,
                 Err(e) => {
@@ -6202,6 +7418,10 @@ fn doc_command(o: Options) -> i32 {
         const (html, count) = page(mb.name.as_str(), version.as_str(), files[..])
         const out_dir = "{mb.dir}/target/andl/doc/{mb.name}"
         const out = "{out_dir}/index.html"
+        if no_links_below("{mb.dir}/target".as_str(), "andl/doc/{mb.name}".as_str()) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
         match fs.create_dir_all(out_dir.as_str()) {
             Ok(()) => {},
             Err(e) => {
@@ -6599,6 +7819,10 @@ fn lint_in(o: Options, sg: str, lint_dir: str, parser: str, work: str) -> i32 {
 const PROTOCOLS: [str; 1] = ["1"]
 
 fn main() {
+    if open_standard() is Err(e) {
+        eprintln("andlang-build: {e}")
+        process.exit(2)
+    }
     // Started by a dispatcher from another installation: its request may
     // not mean what this program would take it to mean.
     if env.get("ANDLANG_PROTOCOL") is Some(p) {

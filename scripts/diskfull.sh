@@ -4,8 +4,14 @@
 # tmpfs, which needs sudo, as on CI runners.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/build-driver.sh"
 "$root/scripts/andlang" build --release --error-format=short "$root/tests/diskfull" -o "$root/out/bin/diskfull"
+
+src="$root/third_party/andlang"
+ANDLANG_COMPILER="$root/out/bin/andlang"
+. "$(dirname "$0")/compiler-layout.sh"
+resolve_layout "$src" diskfull
+export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-diskfull.XXXXXX")
 vol="$work/vol"
@@ -23,9 +29,10 @@ Darwin)
     cleanup() { hdiutil detach -quiet "$vol" || hdiutil detach -quiet -force "$vol"; rm -rf "$work"; }
     ;;
 Linux)
+    cleanup() { sudo -n umount "$vol" && rm -rf "$work"; }
     sudo -n mount -t tmpfs -o size=32m tmpfs "$vol"
+    trap cleanup EXIT
     sudo -n chown "$(id -u):$(id -g)" "$vol"
-    cleanup() { sudo -n umount "$vol"; rm -rf "$work"; }
     ;;
 *)
     echo "diskfull: no small-volume support on $(uname -s)" >&2
@@ -40,9 +47,4 @@ printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2027"\n\n[depende
 printf 'import lib.{answer}\n\nfn main() {\n    println("answer {answer()}")\n}\n' > "$app/src/main.and"
 printf '[package]\nname = "lib"\nversion = "0.1.0"\nedition = "2027"\n' > "$app/lib/andlang.toml"
 
-src="$root/third_party/andlang"
-ANDLANG_COMPILER="$root/out/bin/andlang"
-. "$(dirname "$0")/compiler-layout.sh"
-resolve_layout "$src" diskfull
-export ANDLANG_COMPILER ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
 "$root/out/bin/diskfull" "$root/out/bin/andlang-build" "$vol" "$app"

@@ -1,0 +1,613 @@
+// The process environment, checked from the child side. This fixture
+// cannot live in pkgs/sys/test: that package's tests do not build on
+// Windows, but the environment block is exactly what Windows changes.
+// Each child runs this program again with a subcommand and checks
+// sys.proc.environment() itself, so the checks see the block as the
+// child received it, not as the parent wrote it. The parent checks only
+// exit statuses, and the redirected files it reads back.
+//
+//   process-env
+//
+// No arguments runs every check. A subcommand checks one shape of
+// environment in this process and exits 0 only if it is as expected.
+// The Windows case checks run only on Windows: env_name_equal is exact
+// elsewhere, so their case pairs name distinct variables there. On
+// Windows the fold is simple Unicode case mapping, so `ß` and `SS`
+// stay distinct names; only single-character case pairs collide.
+
+import std.env
+import std.fs
+import std.io
+import std.io.{Error}
+import std.path
+import std.process
+import sys.dirs.{current_exe}
+import sys.fs.{read_bytes, remove_dir_all, remove_file, symlink_metadata, write_bytes}
+import sys.os.{set_env}
+import sys.proc.{Command, env_name_equal, environment}
+import sys.text.{from_utf8}
+import sys.time.{sleep_ns, wall_ns}
+
+fn fail(what: str) -> Never {
+    eprintln("process-env: {what}")
+    process.exit(1)
+}
+
+fn check(ok: bool, what: str) {
+    if !ok {
+        fail(what)
+    }
+}
+
+fn entries() -> List[String] {
+    environment().unwrap()
+}
+
+fn has_entry(name: str, value: str) -> bool {
+    for entry in entries() {
+        if entry.as_str() == "{name}={value}" {
+            return true
+        }
+    }
+    false
+}
+
+fn entry_name(entry: str) -> str {
+    if entry.starts_with("=") {
+        match entry[1..].find("=") {
+            Some(at) => entry[..at + 1],
+            None => entry,
+        }
+    } else {
+        match entry.find("=") {
+            Some(at) => entry[0..at],
+            None => entry,
+        }
+    }
+}
+
+fn has_name(name: str) -> bool {
+    for entry in entries() {
+        if entry_name(entry.as_str()) == name { return true }
+    }
+    false
+}
+
+fn has_name_ci(name: str) -> bool {
+    for entry in entries() {
+        if env_name_equal(entry_name(entry.as_str()), name) { return true }
+    }
+    false
+}
+
+fn has_entry_ci(name: str, value: str) -> bool {
+    for entry in entries() {
+        const s = entry.as_str()
+        if env_name_equal(entry_name(s), name) {
+            match s.find("=") {
+                Some(at) => if s[at + 1..] == value { return true },
+                None => {},
+            }
+        }
+    }
+    false
+}
+
+fn count_name_ci(name: str) -> usize {
+    var n: usize = 0
+    for entry in entries() {
+        if env_name_equal(entry_name(entry.as_str()), name) { n += 1 }
+    }
+    n
+}
+
+fn run_child(cmd: Command, what: str) {
+    match cmd.status() {
+        Ok(e) => check(e.success(), "{what}: {e}"),
+        Err(e) => fail("{what}: {e}"),
+    }
+}
+
+fn exe() -> String {
+    match current_exe() {
+        Ok(e) => e,
+        Err(_) => fail("current_exe failed"),
+    }
+}
+
+fn unicode_child() {
+    check(has_entry("Grüße", "héllo"), "unicode name and value are present")
+    check(has_entry("ANDLANG_EMOJI", "😀"), "supplementary value is present")
+    check(has_entry("😀NAME", "supplementary-name"), "supplementary name is present")
+    check(!has_name("PATH"), "cleared environment has no inherited PATH")
+}
+
+fn inherited_child() {
+    check(has_entry("ANDLANG_MARKER", "from-parent"), "inherited entry is present")
+    check(has_entry("Grüße", "héllo"), "unicode entry inherited from the parent is present")
+}
+
+fn empty_child() {
+    // Windows (and wine) may add entries of its own, such as SystemRoot,
+    // to an empty block. Nothing of the parent's may arrive anywhere.
+    check(!has_name_ci("ANDLANG_CLEARED") && !has_name_ci("PATH"), "env_clear passes nothing of the parent's")
+    if env.target_os().as_str() != "windows" {
+        check(entries().is_empty(), "env_clear gives an empty environment")
+    }
+}
+
+fn redirect_child() {
+    // Stdin comes from a file, stdout and stderr go to other files.
+    // Echo what was read, marked on stderr only, so the parent can
+    // tell the three streams apart by content.
+    var text = String.new()
+    match io.stdin().read_to_string(mut text) {
+        Ok(_) => {},
+        Err(_) => fail("redirect child could not read stdin"),
+    }
+    check(!text.is_empty(), "redirect child read empty stdin")
+    match io.stdout().write_str(text.as_str()) {
+        Ok(()) => {},
+        Err(_) => fail("redirect child could not write stdout"),
+    }
+    match io.stderr().write_str("stderr: {text}") {
+        Ok(()) => {},
+        Err(_) => fail("redirect child could not write stderr"),
+    }
+}
+
+fn win_override_child() {
+    check(has_entry_ci("PATH", "two"), "overridden entry has the later value")
+    check(count_name_ci("PATH") == 1, "overridden entry appears once")
+    check(!has_name_ci("ComSpec"), "removed entry is absent")
+    check_block_order()
+    check_drive_entries_survive()
+}
+
+// Windows' own comparison, so the check does not rest on the code that
+// sorted the block.
+@cfg(target_os = "windows")
+extern "C" {
+    fn CompareStringOrdinal(a: *u16, a_len: i32, b: *u16, b_len: i32, ignore_case: i32) -> i32
+}
+
+@cfg(target_os = "windows")
+fn wide(text: str) -> List[u16] {
+    var out = List[u16].new()
+    for c in text.chars() {
+        const u = c as u32
+        if u >= 0x10000 {
+            out.push((0xd800 + ((u - 0x10000) >> 10)) as! u16)
+            out.push((0xdc00 + ((u - 0x10000) & 0x3ff)) as! u16)
+        } else {
+            out.push(u as! u16)
+        }
+    }
+    out
+}
+
+@cfg(target_os = "windows")
+fn sorts_after(a: str, b: str) -> bool {
+    const (x, y) = (wide(a), wide(b))
+    const order = unsafe { CompareStringOrdinal(x[..].as_ptr(), x.len() as! i32, y[..].as_ptr(), y.len() as! i32, 1) }
+    check(order != 0, "`{a}` and `{b}` can be compared")
+    order == 3
+}
+
+@cfg(not(target_os = "windows"))
+fn sorts_after(a: str, b: str) -> bool { false }
+
+// A Windows block must arrive in ordinal order by name, ignoring case.
+// `environment()` hands back the block as the child received it, so a
+// pairwise check over the entries sees what the parent sorted. Only the
+// entries `run_windows` sets count: the system may append its own after
+// them, as wine does.
+fn check_block_order() {
+    if env.target_os().as_str() != "windows" {
+        return
+    }
+    var previous: String? = None
+    for entry in entries() {
+        const name = entry_name(entry.as_str()).to_string()
+        if name.as_str() != "=C:" && !name.as_str().starts_with("ANDLANG_") && !env_name_equal(name.as_str(), "PATH") {
+            continue
+        }
+        match previous {
+            Some(p) => check(!sorts_after(p.as_str(), name.as_str()), "child block is in ordinal order: `{p}` comes before `{name}`"),
+            None => {},
+        }
+        previous = Some(name)
+    }
+}
+
+// Hidden drive entries (`=C:=C:\...`) are kept as entries with their own
+// names. Removing a drive letter's entry must not be confused with
+// removing the drive itself, and a drive entry must survive a spawn that
+// changes other variables.
+fn check_drive_entries_survive() {
+    if env.target_os().as_str() != "windows" {
+        return
+    }
+    const first = entries()
+    check(has_name("=C:"), "hidden drive entry for C: survives")
+    var present = false
+    for entry in first {
+        if entry.as_str().starts_with("=C:=") {
+            present = true
+        }
+    }
+    check(present, "hidden drive entry keeps its =C:= form")
+    check(!has_name_ci("C:"), "hidden drive entry is not mistaken for a C: entry")
+}
+
+fn win_drive_child() {
+    check(has_entry("ANDLANG_OTHER", "1"), "the unrelated variable is set")
+    check(has_entry("=Q:", "Q:\\seeded"), "an inherited drive entry arrives with its value")
+}
+
+fn win_mixed_child() {
+    check(has_entry_ci("ANDLANG_MIXED", "second"), "mixed-case set has the later value")
+    check(count_name_ci("ANDLANG_MIXED") == 1, "mixed-case set appears once")
+    check(!has_entry_ci("ANDLANG_MIXED", "first"), "the earlier mixed-case value is gone")
+    check(has_entry_ci("ANDLANG_MIXED2", "second"), "mixed-case override has the later value")
+    check(count_name_ci("ANDLANG_MIXED2") == 1, "mixed-case override appears once")
+}
+
+fn win_unicode_child() {
+    check(has_entry_ci("GRÜßE", "second"), "non-ASCII override has the later value")
+    check(count_name_ci("GRÜßE") == 1, "non-ASCII name appears once")
+    check(!has_entry_ci("Grüße", "first"), "the earlier non-ASCII value is gone")
+    check(has_entry_ci("GRÜSSE", "distinct"), "ß and SS stay distinct names")
+    check(count_name_ci("GRÜSSE") == 1, "the SS spelling appears once")
+    check(has_entry_ci("\u{1F600}NAME", "second"), "supplementary override has the later value")
+    check(count_name_ci("\u{1F600}NAME") == 1, "supplementary name appears once")
+    check(!has_entry_ci("\u{1F600}NAME", "first"), "the earlier supplementary value is gone")
+    check(!has_name_ci("ÉLOIGNÉ"), "non-ASCII removal took the mixed-case entry")
+    // By its bytes too, not only by the comparison the removal used.
+    for entry in entries() {
+        check(!entry.as_str().starts_with("Éloigné=") && !entry.as_str().starts_with("ÉLOIGNÉ="), "the removed entry is absent as it was written")
+    }
+    check(has_entry_ci("ÉLOIGNÉ2", "kept"), "removing one non-ASCII name keeps another")
+}
+
+fn run_unicode() {
+    run_child(Command.new(exe().as_str()).arg("--check-unicode").env_clear()
+        .env("Grüße", "héllo").env("ANDLANG_EMOJI", "😀").env("😀NAME", "supplementary-name"), "unicode child failed")
+}
+
+fn run_inherited() {
+    // The first child spawns a second one with no environment changes of
+    // its own, so the nested child sees only what the first inherited.
+    run_child(Command.new(exe().as_str()).arg("--spawn-nested")
+        .env("ANDLANG_MARKER", "from-parent").env("Grüße", "héllo"), "nested child failed")
+}
+
+fn run_set() {
+    // set_env changes what later children inherit, both for a variable
+    // that was there at startup and for a new one.
+    const before = env.get("PATH").unwrap_or(String.new())
+    set_parent("PATH", "set-by-parent")
+    set_parent("ANDLANG_SET", "new")
+    run_child(Command.new(exe().as_str()).arg("--check-set").env("ANDLANG_OTHER", "1"), "child does not see what the parent set")
+    // Later checks find programs on PATH.
+    set_parent("PATH", before.as_str())
+}
+
+fn set_child() {
+    check(has_entry_ci("PATH", "set-by-parent"), "a variable the parent replaced has its new value")
+    check(has_entry("ANDLANG_SET", "new"), "a variable the parent added is present")
+}
+
+fn run_empty() {
+    set_parent("ANDLANG_CLEARED", "from-parent")
+    run_child(Command.new(exe().as_str()).arg("--check-empty").env_clear(), "empty child failed")
+}
+
+fn set_parent(name: str, value: str) {
+    match set_env(name, value) {
+        Ok(()) => {},
+        Err(e) => fail("set parent {name}: {e}"),
+    }
+}
+
+fn run_windows() {
+    run_child(Command.new(exe().as_str()).arg("--spawn-drive").env("=Q:", "Q:\\seeded"), "drive child failed")
+    // The removal is only a check if the variable was there to remove.
+    const shell = env.get("ComSpec").unwrap_or(String.new())
+    set_parent("ComSpec", "removed-by-fixture")
+    run_child(Command.new(exe().as_str()).arg("--check-override")
+        .env("PATH", "one").env("Path", "two").env_remove("comspec")
+        // A shell sets its drive entries; a service or CI runner may not.
+        .env("=C:", "C:\\")
+        // `_` sorts between the cases: after `Z`, before `a`.
+        .env("ANDLANG_a", "1").env("ANDLANG__", "2").env("ANDLANG_Z", "3"), "override child failed")
+    set_parent("ComSpec", shell.as_str())
+    run_child(Command.new(exe().as_str()).arg("--check-mixed")
+        .env("ANDLANG_MIXED", "first").env("andlang_mixed", "second")
+        .env("andlang_mixed2", "first").env("ANDLANG_MIXED2", "second"), "mixed-case child failed")
+    run_child(Command.new(exe().as_str()).arg("--check-unicode-case").env_clear()
+        .env("Grüße", "first").env("GRÜßE", "second").env("GRÜSSE", "distinct")
+        .env("\u{1F600}NAME", "first").env("\u{1F600}name", "second")
+        .env("Éloigné", "gone").env_remove("ÉLOIGNÉ")
+        .env("ÉLOIGNÉ2", "kept"), "unicode-case child failed")
+    run_quoted_path()
+    run_unsearchable_path()
+    run_junction()
+}
+
+fn made(r: Result[(), Error], what: str) {
+    if r is Err(e) {
+        fail("{what}: {e}")
+    }
+}
+
+// A quoted `PATH` entry may hold a `;`. The later entry has a file of the
+// same name that does not start, so choosing it fails.
+fn run_quoted_path() {
+    const dir = scratch_dir()
+    made(fs.create_dir_all("{dir}/a;b".as_str()), "create the quoted directory")
+    made(fs.create_dir_all("{dir}/later".as_str()), "create the later directory")
+    const program = match read_bytes(exe().as_str()) {
+        Ok(b) => b,
+        Err(e) => fail("read this program: {e}"),
+    }
+    if write_bytes("{dir}/a;b/chosen.exe".as_str(), program[..]) is Err(e) {
+        fail("copy this program: {e}")
+    }
+    made(fs.write_file("{dir}/later/chosen.exe".as_str(), "not a program"), "write the later file")
+    const before = env.get("PATH").unwrap_or(String.new())
+    set_parent("PATH", "\"{dir}/a;b\";{dir}/later")
+    run_child(Command.new("chosen").arg("--write-both"), "the program in a quoted PATH entry failed")
+    set_parent("PATH", before.as_str())
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+// Windows refuses a `|` in a name, so that entry cannot be searched, which
+// is not the same as the program being absent.
+fn run_unsearchable_path() {
+    const dir = scratch_dir()
+    const before = env.get("PATH").unwrap_or(String.new())
+    set_parent("PATH", "{dir}/none")
+    match Command.new("andlang-absent").status() {
+        Ok(_) => fail("an absent program started"),
+        Err(e) => check(e.is_not_found(), "an absent program: {e}"),
+    }
+    set_parent("PATH", "{dir}/none;{dir}/bad|name")
+    match Command.new("andlang-absent").status() {
+        Ok(_) => fail("an absent program started"),
+        Err(e) => check(!e.is_not_found(), "a PATH entry that cannot be searched: {e}"),
+    }
+    set_parent("PATH", before.as_str())
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+// Removing a tree removes a junction in it, and not what it leads to.
+fn run_junction() {
+    const dir = scratch_dir()
+    made(fs.create_dir_all("{dir}/kept".as_str()), "create the junction's target")
+    made(fs.create_dir_all("{dir}/tree".as_str()), "create the tree")
+    made(fs.write_file("{dir}/kept/file.txt".as_str(), "kept"), "write the kept file")
+    run_child(Command.new("powershell").arg("-NoProfile").arg("-Command")
+        .arg("$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:ANDLANG_LINK -Target $env:ANDLANG_KEPT | Out-Null")
+        // Not in the script, where a quote in the path would end the string.
+        .env("ANDLANG_LINK", "{dir}/tree/link").env("ANDLANG_KEPT", "{dir}/kept"), "make a junction")
+    check(symlink_metadata("{dir}/tree/link/file.txt".as_str()) is Ok(_), "the junction leads to its target")
+    if remove_dir_all("{dir}/tree".as_str()) is Err(e) {
+        fail("remove a tree holding a junction: {e}")
+    }
+    check(symlink_metadata("{dir}/tree".as_str()) is Err(e) && e.is_not_found(), "the tree is gone")
+    check(read_checked("{dir}/kept/file.txt".as_str(), "the kept file").as_str() == "kept", "the junction's target is kept")
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+fn nonempty_env(name: str) -> String? {
+    match env.get(name) {
+        Some(t) => if t.is_empty() { None } else { Some(t) },
+        None => None,
+    }
+}
+
+fn scratch_dir() -> String {
+    // Windows has no TMPDIR; TEMP and TMP name its temporary directory,
+    // and the working directory is the last resort there. Unix uses
+    // TMPDIR, falling back to /tmp.
+    const base = if env.target_os().as_str() == "windows" {
+        match nonempty_env("TEMP") {
+            Some(t) => t,
+            None => match nonempty_env("TMP") {
+                Some(t) => t,
+                None => ".".to_string(),
+            },
+        }
+    } else {
+        match nonempty_env("TMPDIR") {
+            Some(t) => t,
+            None => "/tmp".to_string(),
+        }
+    }
+    const dir = path.join(base.as_str(), "andlang-process-env-{process.id()}-{wall_ns()}")
+    check(symlink_metadata(dir.as_str()) is Err(e) && e.is_not_found(), "the scratch dir is new")
+    match fs.create_dir_all(dir.as_str()) {
+        Ok(()) => dir,
+        Err(e) => fail("create scratch dir: {e}"),
+    }
+}
+
+fn read_checked(path: str, what: str) -> String {
+    // std's reader opens a non-ASCII Windows path in the C locale's encoding.
+    match read_bytes(path) {
+        Ok(b) => match from_utf8(b[..]) {
+            Some(t) => t,
+            None => fail("read {what}: not UTF-8"),
+        },
+        Err(e) => fail("read {what}: {e}"),
+    }
+}
+
+fn run_redirect_unicode() {
+    const dir = scratch_dir()
+    // A Unicode parent directory, created before the child starts, and
+    // three distinct files under it: one for each stream.
+    const sub = path.join(dir.as_str(), "Grüße \u{1F600}")
+    match fs.create_dir_all(sub.as_str()) {
+        Ok(()) => {},
+        Err(e) => fail("create redirect parent: {e}"),
+    }
+    const stdin_path = path.join(sub.as_str(), "in-ß.txt")
+    const stdout_path = path.join(sub.as_str(), "out-ß.txt")
+    const stderr_path = path.join(sub.as_str(), "err-ß.txt")
+    check(stdin_path.as_str() != stdout_path.as_str() && stdin_path.as_str() != stderr_path.as_str() && stdout_path.as_str() != stderr_path.as_str(), "redirect paths are distinct")
+    const input = "héllo 😀\n"
+    match fs.write_file(stdin_path.as_str(), input) {
+        Ok(()) => {},
+        Err(e) => fail("write redirect stdin: {e}"),
+    }
+    run_child(Command.new(exe().as_str()).arg("--check-redirect")
+        .env_clear().stdin_from(stdin_path.as_str()).stdout_to(stdout_path.as_str()).stderr_to(stderr_path.as_str()), "redirect child failed")
+    check(read_checked(stdin_path.as_str(), "redirect stdin").as_str() == input, "redirected stdin file kept its content")
+    check(read_checked(stdout_path.as_str(), "redirect stdout").as_str() == input, "stdout echoes the stdin content")
+    check(read_checked(stderr_path.as_str(), "redirect stderr").as_str() == "stderr: {input}", "stderr carries the marked content")
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+    check(symlink_metadata(dir.as_str()) is Err(e) && e.is_not_found(), "the scratch dir is gone")
+}
+
+// Windows passes one command line, which the child splits again.
+const ARGS: [str; 7] = ["", "two words", "back\\slash", "ends in \\", "ends in two \\\\", "a \"quoted\" word", "\\\""]
+
+fn run_args() {
+    var cmd = Command.new(exe().as_str()).arg("--check-args")
+    for a in ARGS {
+        cmd = cmd.arg(a)
+    }
+    run_child(cmd.arg("last"), "argument child failed")
+}
+
+fn args_child(args: [String]) {
+    check(args.len() == ARGS.len() + 1, "every argument arrives, the empty one too: {args.len()}")
+    for k in 0..ARGS.len() {
+        check(args[k].as_str() == ARGS[k], "argument {k} arrives as given: `{args[k]}`")
+    }
+    check(args[ARGS.len()].as_str() == "last", "the last argument arrives as given")
+}
+
+// Opened twice, each stream would write from the file's start.
+fn run_merged() {
+    const dir = scratch_dir()
+    const both = path.join(dir.as_str(), "both.txt")
+    run_child(Command.new(exe().as_str()).arg("--write-both").stdout_to(both.as_str()).stderr_to(both.as_str()), "merged output child failed")
+    const text = read_checked(both.as_str(), "merged output")
+    check(text.as_str().contains("to stdout\n") && text.as_str().contains("to stderr\n") && text.len() == 20, "one file holds what both streams wrote: `{text}`")
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+fn both_child() {
+    println("to stdout")
+    eprintln("to stderr")
+}
+
+@cfg(target_os = "windows")
+extern "C" {
+    fn CreateFileW(name: *u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
+    fn CloseHandle(h: usize) -> i32
+}
+
+// A file opened with no sharing cannot be removed while any process has
+// it open. So once this process has closed it, removing it shows whether
+// the child, still running, was given the handle.
+@cfg(target_os = "windows")
+fn run_handles() {
+    const dir = scratch_dir()
+    const held = path.join(dir.as_str(), "held.txt")
+    const go = path.join(dir.as_str(), "go.txt")
+    var name = wide(held.as_str())
+    name.push(0)
+    const h = unsafe { CreateFileW(name[..].as_ptr(), 0x40000000, 0, 0, 2, 0, 0) }
+    check(h != 0xffffffffffffffff, "the held file opens")
+    check(unsafe { SetHandleInformation(h, 1, 1) } != 0, "the held file's handle is inheritable")
+    // A redirected stream makes the child inherit handles at all.
+    var child = match Command.new(exe().as_str()).arg("--wait-for").arg(go.as_str()).stdin_from("/dev/null").spawn() {
+        Ok(c) => c,
+        Err(e) => fail("start the waiting child: {e}"),
+    }
+    check(remove_file(held.as_str()) is Err(e) && e.is_denied(), "an open file with no sharing cannot be removed")
+    check(unsafe { CloseHandle(h) } != 0, "the held file closes")
+    const removed = remove_file(held.as_str())
+    match fs.write_file(go.as_str(), "") {
+        Ok(()) => {},
+        Err(e) => fail("write the go file: {e}"),
+    }
+    const id = child.id()
+    match child.wait() {
+        Ok(e) => check(e.success(), "waiting child failed: {e}"),
+        Err(e) => fail("wait for the waiting child: {e}"),
+    }
+    check(id != 0 && child.id() == id, "a child keeps its process id after it ends: {id}, {child.id()}")
+    if removed is Err(e) {
+        fail("a child gets no handle but its streams: {e}")
+    }
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+@cfg(not(target_os = "windows"))
+fn run_handles() {}
+
+fn wait_child(go: str) {
+    for _ in 0..600 {
+        if symlink_metadata(go) is Ok(_) { return }
+        sleep_ns(100_000_000)
+    }
+    fail("waited a minute for {go}")
+}
+
+fn main() {
+    const args = env.args()
+    if args.len() == 1 {
+        run_unicode()
+        run_inherited()
+        run_empty()
+        run_redirect_unicode()
+        run_args()
+        run_merged()
+        run_handles()
+        run_set()
+        if env.target_os().as_str() == "windows" {
+            run_windows()
+        }
+        println("process-env: all checks passed")
+        return
+    }
+    match args[1].as_str() {
+        "--check-unicode" => unicode_child(),
+        "--check-inherited" => inherited_child(),
+        "--check-empty" => empty_child(),
+        "--check-set" => set_child(),
+        "--check-redirect" => redirect_child(),
+        "--check-args" => args_child(args[2..]),
+        "--write-both" => both_child(),
+        "--wait-for" => wait_child(args[2].as_str()),
+        "--check-override" => win_override_child(),
+        "--check-mixed" => win_mixed_child(),
+        "--check-unicode-case" => win_unicode_child(),
+        "--check-drive" => win_drive_child(),
+        "--spawn-nested" => run_child(Command.new(exe().as_str()).arg("--check-inherited"), "nested child failed"),
+        // The drive entry is only inherited here; another variable changes.
+        "--spawn-drive" => run_child(Command.new(exe().as_str()).arg("--check-drive").env("ANDLANG_OTHER", "1"), "drive grandchild failed"),
+        _ => {
+            eprintln("process-env: unknown subcommand {args[1]}")
+            process.exit(2)
+        },
+    }
+}

@@ -2,9 +2,10 @@
 // directory listings, byte I/O, exclusive creation, hard links, clones,
 // durable writes, advisory locks and free space.
 
+import std.env
 import std.fs as std_fs
 import self.os
-import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EIO, EAGAIN, EILSEQ}
+import self.os.{Error, last_error, cpath, clear_errno, errno, read_u64, read_i64, read_u32, read_u16, STRUCT_WORDS, ENOTSUP, EINTR, EPIPE, EAGAIN, EILSEQ, EINVAL, ENOTDIR, ELOOP}
 
 extern "C" {
     fn stat(path: *u8, out: *mut u64) -> i32
@@ -24,18 +25,71 @@ extern "C" {
     fn fsync(fd: i32) -> i32
     fn flock(fd: i32, op: i32) -> i32
     fn readlink(path: *u8, buf: *mut u8, size: usize) -> isize
+    fn faccessat(dir: i32, path: *u8, mode: i32, flags: i32) -> i32
+    fn unlink(path: *u8) -> i32
+    fn rmdir(path: *u8) -> i32
+    // Variadic only for the mode of a file it creates, which is not used.
+    fn open(path: *u8, flags: i32) -> i32
+    fn close(fd: i32) -> i32
+    fn fdopen(fd: i32, mode: *u8) -> *mut u8
 }
+
+@cfg(not(target_os = "windows"))
+extern "C" {
+    // Variadic as `open` is.
+    fn openat(dir: i32, path: *u8, flags: i32) -> i32
+    fn unlinkat(dir: i32, path: *u8, flags: i32) -> i32
+    fn fdopendir(fd: i32) -> usize
+    fn readdir(stream: usize) -> *u8
+    fn closedir(stream: usize) -> i32
+}
+
+// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+@cfg(target_os = "macos")
+const OPEN_DIRECTORY: i32 = 0x0110_0100
+@cfg(all(target_os = "linux", target_arch = "x86_64"))
+const OPEN_DIRECTORY: i32 = 0x000b_0000
+@cfg(all(target_os = "linux", target_arch = "aarch64"))
+const OPEN_DIRECTORY: i32 = 0x0008_c000
+
+// AT_REMOVEDIR.
+@cfg(target_os = "macos")
+const REMOVE_DIR: i32 = 0x80
+@cfg(target_os = "linux")
+const REMOVE_DIR: i32 = 0x200
+
+// Where d_name is in struct dirent.
+@cfg(target_os = "macos")
+const ENTRY_NAME: usize = 21
+@cfg(target_os = "linux")
+const ENTRY_NAME: usize = 19
+
+// O_RDWR | O_NONBLOCK | O_CLOEXEC.
+@cfg(target_os = "macos")
+const OPEN_POLLED: i32 = 0x0100_0006
+@cfg(target_os = "linux")
+const OPEN_POLLED: i32 = 0x0008_0802
 
 extern "C" {
     fn link(from: *u8, to: *u8) -> i32
     fn symlink(target: *u8, path: *u8) -> i32
-    fn unlink(path: *u8) -> i32
-    fn rmdir(path: *u8) -> i32
     fn utimes(path: *u8, times: *u64) -> i32
     fn rename(from: *u8, to: *u8) -> i32
     fn read(fd: i32, buf: *mut u8, count: usize) -> isize
     fn write(fd: i32, buf: *u8, count: usize) -> isize
 }
+
+// Variadic like ioctl below, so only for commands without an argument.
+@cfg(not(target_os = "windows"))
+extern "C" {
+    fn fcntl(fd: i32, command: i32) -> i32
+}
+
+// The same on macOS and Linux. O_RDONLY is 0.
+@cfg(not(target_os = "windows"))
+const F_GETFL: i32 = 3
+@cfg(not(target_os = "windows"))
+const O_ACCMODE: i32 = 3
 
 // poll's descriptor count is `nfds_t`: unsigned int on macOS, unsigned
 // long on Linux.
@@ -70,8 +124,12 @@ extern "C" {
 
 @cfg(target_os = "macos")
 const FIOCLEX: u64 = 0x20006601
+@cfg(target_os = "macos")
+const FIONCLEX: u64 = 0x20006602
 @cfg(target_os = "linux")
 const FIOCLEX: u64 = 0x5451
+@cfg(target_os = "linux")
+const FIONCLEX: u64 = 0x5450
 
 /// Marks `fd` close-on-exec.
 @cfg(target_os = "macos")
@@ -79,6 +137,18 @@ fn close_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIOCLEX) } }
 
 @cfg(target_os = "linux")
 fn close_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIOCLEX, 0) } }
+
+/// Undoes `close_on_exec`.
+@cfg(target_os = "macos")
+fn open_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIONCLEX) } }
+
+@cfg(target_os = "linux")
+fn open_on_exec(fd: i32) -> i32 { unsafe { ioctl(fd, FIONCLEX, 0) } }
+
+// A Windows lock belongs to the process that took it, so a child holding
+// the handle would not keep it.
+@cfg(target_os = "windows")
+fn open_on_exec(fd: i32) -> i32 { 0 }
 
 @cfg(target_os = "linux")
 extern "C" {
@@ -97,8 +167,9 @@ const S_IFMT: u32 = 0o170000
 const S_IFDIR: u32 = 0o040000
 const S_IFREG: u32 = 0o100000
 const S_IFLNK: u32 = 0o120000
+const S_IFIFO: u32 = 0o010000
 
-pub copy enum Kind { File, Dir, Symlink, Other }
+pub copy enum Kind { File, Dir, Symlink, Pipe, Other }
 
 /// What `stat` reports, in the same units on every target.
 pub copy struct Metadata {
@@ -116,12 +187,17 @@ pub copy struct Metadata {
     pub blocks: u64
     /// Last modification, in nanoseconds since the Unix epoch.
     pub modified_ns: i64
+    /// Last change of the contents or the metadata, in the same unit. A
+    /// program can set the modification time back, but not this one.
+    pub changed_ns: i64
 }
 
 impl Metadata {
     pub fn is_dir(self) -> bool { self.kind is .Dir }
     pub fn is_file(self) -> bool { self.kind is .File }
     pub fn is_symlink(self) -> bool { self.kind is .Symlink }
+    /// Whether it is a named pipe.
+    pub fn is_pipe(self) -> bool { self.kind is .Pipe }
 
     /// Bytes the filesystem allocated, which can differ from `len`.
     pub fn allocated_bytes(self) -> u64 { self.blocks * 512 }
@@ -129,10 +205,10 @@ impl Metadata {
 
 fn kind_of(mode: u32) -> Kind {
     const t = mode & S_IFMT
-    if t == S_IFREG { Kind.File } else if t == S_IFDIR { Kind.Dir } else if t == S_IFLNK { Kind.Symlink } else { Kind.Other }
+    if t == S_IFREG { Kind.File } else if t == S_IFDIR { Kind.Dir } else if t == S_IFLNK { Kind.Symlink } else if t == S_IFIFO { Kind.Pipe } else { Kind.Other }
 }
 
-fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, uid: u32, size: i64, blocks: i64, sec: i64, nsec: i64) -> Metadata {
+fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, uid: u32, size: i64, blocks: i64, modified_ns: i64, changed_ns: i64) -> Metadata {
     Metadata {
         kind: kind_of(mode),
         len: size as! u64,
@@ -142,32 +218,39 @@ fn metadata_of(mode: u32, dev: u64, ino: u64, nlink: u64, uid: u32, size: i64, b
         nlink,
         uid,
         blocks: blocks as! u64,
-        modified_ns: sec * 1_000_000_000 + nsec,
+        modified_ns,
+        changed_ns,
     }
 }
 
+// The struct timespec at byte `at`, in nanoseconds.
+@cfg(not(target_os = "windows"))
+unsafe fn read_time(b: *u64, at: usize) -> i64 {
+    read_i64(b, at) * 1_000_000_000 + read_i64(b, at + 8)
+}
+
 // struct stat: dev i32 @0, mode u16 @4, nlink u16 @6, ino @8, uid u32
-// @16, mtimespec @48, size @96, blocks @104.
+// @16, mtimespec @48, ctimespec @64, size @96, blocks @104.
 @cfg(target_os = "macos")
 unsafe fn decode_stat(b: *u64) -> Metadata {
     metadata_of(read_u16(b, 4) as u32, read_u32(b, 0) as u64, read_u64(b, 8), read_u16(b, 6) as u64, read_u32(b, 16),
-        read_i64(b, 96), read_i64(b, 104), read_i64(b, 48), read_i64(b, 56))
+        read_i64(b, 96), read_i64(b, 104), read_time(b, 48), read_time(b, 64))
 }
 
 // struct stat: dev @0, ino @8, nlink u64 @16, mode u32 @24, uid u32 @28,
-// size @48, blocks @64, st_mtim @88.
+// size @48, blocks @64, st_mtim @88, st_ctim @104.
 @cfg(all(target_os = "linux", target_arch = "x86_64"))
 unsafe fn decode_stat(b: *u64) -> Metadata {
     metadata_of(read_u32(b, 24), read_u64(b, 0), read_u64(b, 8), read_u64(b, 16), read_u32(b, 28),
-        read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
+        read_i64(b, 48), read_i64(b, 64), read_time(b, 88), read_time(b, 104))
 }
 
 // The generic Linux layout: dev @0, ino @8, mode u32 @16, nlink u32 @20,
-// uid u32 @24, size @48, blocks @64, st_mtim @88.
+// uid u32 @24, size @48, blocks @64, st_mtim @88, st_ctim @104.
 @cfg(all(target_os = "linux", target_arch = "aarch64"))
 unsafe fn decode_stat(b: *u64) -> Metadata {
     metadata_of(read_u32(b, 16), read_u64(b, 0), read_u64(b, 8), read_u32(b, 20) as u64, read_u32(b, 24),
-        read_i64(b, 48), read_i64(b, 64), read_i64(b, 88), read_i64(b, 96))
+        read_i64(b, 48), read_i64(b, 64), read_time(b, 88), read_time(b, 104))
 }
 
 @cfg(not(target_os = "windows"))
@@ -247,6 +330,27 @@ fn open_stream(path: str, mode: str, what: str) -> Result[*mut u8, Error] {
     Ok(unsafe { _wfopen(c[..].as_ptr(), m[..].as_ptr()) })
 }
 
+/// Opens `/dev/null` in place of each standard descriptor this process was
+/// started without. A file opened later would get that number, and lose
+/// its lock when a child's standard streams are set up. Call it before any
+/// file is opened.
+@cfg(not(target_os = "windows"))
+pub fn open_standard() -> Result[(), Error] {
+    loop {
+        const fp = open_stream("/dev/null", "r+b", "open")?
+        if fp.is_null() {
+            return Err(last_error("open /dev/null"))
+        }
+        if unsafe { fileno(fp) } > 2 {
+            unsafe { fclose(fp) }
+            return Ok(())
+        }
+    }
+}
+
+@cfg(target_os = "windows")
+pub fn open_standard() -> Result[(), Error] { Ok(()) }
+
 fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
     const fp = open_stream(path, mode, what)?
     if fp.is_null() {
@@ -263,6 +367,31 @@ fn open_with(path: str, mode: str, what: str) -> Result[File, Error] {
         return Err(e)
     }
     Ok(File { fp, path: path.to_string() })
+}
+
+/// Opens the existing named pipe `path` for reading and writing, so that
+/// `read_byte` returns None when it is empty. Only this open file is
+/// non-blocking, not other processes' ends of the pipe.
+@cfg(not(target_os = "windows"))
+pub fn open_polled(path: str) -> Result[File, Error] {
+    const c = cpath(path, "open")?
+    const mode = cpath("r+b", "open")?
+    const fd = unsafe { open(c.as_ptr(), OPEN_POLLED) }
+    if fd < 0 {
+        return Err(last_error("open {path}"))
+    }
+    const fp = unsafe { fdopen(fd, mode.as_ptr()) }
+    if fp.is_null() {
+        const e = last_error("open {path}")
+        unsafe { close(fd) }
+        return Err(e)
+    }
+    Ok(File { fp, path: path.to_string() })
+}
+
+@cfg(target_os = "windows")
+pub fn open_polled(path: str) -> Result[File, Error] {
+    Err(Error.new(ENOTSUP, "open {path}: a POSIX named pipe"))
 }
 
 impl File {
@@ -289,6 +418,12 @@ impl File {
     /// another process creates it at the same moment.
     pub fn create_new(path: str) -> Result[File, Error] {
         open_with(path, "wbx", "create_new")
+    }
+
+    /// Opens the existing file `path` for reading and writing. On a named
+    /// pipe this does not wait for another process to open it.
+    pub fn open_both(path: str) -> Result[File, Error] {
+        open_with(path, "r+b", "open")
     }
 
     /// Opens `path` for appending, creating it if needed.
@@ -352,6 +487,24 @@ impl File {
             Ok(()) => Ok(true),
             Err(e) => if e.would_block() { Ok(false) } else { Err(e) },
         }
+    }
+
+    /// Leaves the file open in the programs this process starts from now on.
+    /// Its lock then lasts until each of them has closed it too, or until
+    /// one holder unlocks it. On Windows this does nothing.
+    pub fn inherit(mut self) -> Result[(), Error] {
+        if open_on_exec(self.fd()) != 0 {
+            return Err(last_error("inherit {self.path}"))
+        }
+        Ok(())
+    }
+
+    /// Undoes `inherit` for the programs this process starts from now on.
+    pub fn disinherit(mut self) -> Result[(), Error] {
+        if close_on_exec(self.fd()) != 0 {
+            return Err(last_error("disinherit {self.path}"))
+        }
+        Ok(())
     }
 
     pub fn unlock(mut self) -> Result[(), Error] {
@@ -503,6 +656,7 @@ pub fn rename_file(from: str, to: str) -> Result[(), Error] {
     Ok(())
 }
 
+@cfg(not(target_os = "windows"))
 pub fn remove_file(path: str) -> Result[(), Error] {
     const c = cpath(path, "unlink")?
     if unsafe { unlink(c.as_ptr()) } != 0 {
@@ -513,11 +667,22 @@ pub fn remove_file(path: str) -> Result[(), Error] {
 
 /// A second name for the file at `from`. Fails with EXDEV across
 /// filesystems and EEXIST if `to` exists.
+@cfg(not(target_os = "windows"))
 pub fn hard_link(from: str, to: str) -> Result[(), Error] {
     const a = cpath(from, "link")?
     const b = cpath(to, "link")?
     if unsafe { link(a.as_ptr(), b.as_ptr()) } != 0 {
         return Err(last_error("link {from} to {to}"))
+    }
+    Ok(())
+}
+
+@cfg(target_os = "windows")
+pub fn hard_link(from: str, to: str) -> Result[(), Error] {
+    const a = os.wpath(from, "link")?
+    const b = os.wpath(to, "link")?
+    if unsafe { CreateHardLinkW(b[..].as_ptr(), a[..].as_ptr(), 0) } == 0 {
+        return Err(os.win_error(os.win_code(), "link {from} to {to}"))
     }
     Ok(())
 }
@@ -641,6 +806,7 @@ pub fn available_space(path: str) -> Result[u64, Error] {
 }
 
 /// Removes the empty directory `path`.
+@cfg(not(target_os = "windows"))
 pub fn remove_dir(path: str) -> Result[(), Error] {
     const c = cpath(path, "rmdir")?
     if unsafe { rmdir(c.as_ptr()) } != 0 {
@@ -649,18 +815,219 @@ pub fn remove_dir(path: str) -> Result[(), Error] {
     Ok(())
 }
 
-/// Removes `path` and everything under it. Symbolic links are removed, not
-/// followed. Stops at the first error.
-pub fn remove_dir_all(path: str) -> Result[(), Error] {
-    const m = symlink_metadata(path)?
-    if !m.is_dir() {
-        return remove_file(path)
+/// `path` without its trailing separators, if by the rules of `os` its last
+/// part names a directory entry. A drive or share root, `.` and `..` do
+/// not. Windows drops dots and spaces at the end of a name, so there a part
+/// of nothing else counts as `.`.
+pub fn entry_for(os: str, path: str) -> str? {
+    const windows = os == "windows"
+    var end = path.len()
+    while end > 0 && separates(path.byte_at(end - 1), windows) {
+        end -= 1
     }
-    for name in read_dir(path)? {
-        remove_dir_all("{path}/{name}".as_str())?
+    var start = end
+    while start > 0 && !separates(path.byte_at(start - 1), windows) {
+        start -= 1
     }
-    remove_dir(path)
+    if !windows {
+        const name = path[start..end]
+        return if name.is_empty() || name == "." || name == ".." { None } else { Some(path[0..end]) }
+    }
+    if start == 0 && end >= 2 && path.byte_at(1) == 0x3a {
+        start = 2
+    }
+    var named = false
+    for i in start..end {
+        if path.byte_at(i) != 0x2e && path.byte_at(i) != 0x20 {
+            named = true
+        }
+    }
+    if !named {
+        return None
+    }
+    if end >= 2 && separates(path.byte_at(0), true) && separates(path.byte_at(1), true) {
+        // `//host/share`, `//?/C:` and `//?/UNC/host/share` are roots.
+        var parts = List[str].new()
+        var from: usize = 2
+        for i in 2..end + 1 {
+            if i == end || separates(path.byte_at(i), true) {
+                if i > from {
+                    parts.push(path[from..i])
+                }
+                from = i + 1
+            }
+        }
+        const device = !parts.is_empty() && (parts[0] == "?" || parts[0] == ".")
+        const unc = device && parts.len() > 1 && (parts[1] == "UNC" || parts[1] == "unc")
+        if parts.len() <= (if unc { 4 } else { 2 }) {
+            return None
+        }
+    }
+    Some(path[0..end])
 }
+
+fn separates(b: u8, windows: bool) -> bool {
+    b == 0x2f || (windows && b == 0x5c)
+}
+
+/// Removes `path` and everything under it. Symbolic links are removed, not
+/// followed, also when `path` ends in `/`, which would make the system
+/// follow a link, and when another process puts a link in the place of a
+/// directory being removed. Stops at the first error.
+pub fn remove_dir_all(path: str) -> Result[(), Error] {
+    // Refused before anything is removed: the last step could not remove
+    // a directory under these names.
+    const target = env.target_os()
+    const entry = match entry_for(target.as_str(), path) {
+        Some(p) => p,
+        None => return Err(Error.new(EINVAL, "remove {path}: names no directory entry")),
+    }
+    // Only a directory, or a link, has a name that ends in a separator.
+    if entry.len() < path.len() {
+        const m = symlink_metadata(entry)?
+        if !m.is_dir() && !m.is_symlink() {
+            return Err(Error.new(ENOTDIR, "remove {path}"))
+        }
+    }
+    remove_tree(entry)
+}
+
+@cfg(not(target_os = "windows"))
+fn remove_tree(path: str) -> Result[(), Error] {
+    remove_at(EFFECTIVE_ACCESS.0, path, path)
+}
+
+/// Removes the entry `name` of the open directory `dir` and everything
+/// under it. Each directory is opened once and its entries are named
+/// relative to that, so one moved away meanwhile is not looked up again.
+/// This holds one descriptor per level. `shown` is for errors.
+@cfg(not(target_os = "windows"))
+fn remove_at(dir: i32, name: str, shown: str) -> Result[(), Error] {
+    const c = cpath(name, "remove")?
+    const fd = unsafe { openat(dir, c.as_ptr(), OPEN_DIRECTORY) }
+    if fd < 0 {
+        // ELOOP is a link on macOS.
+        if errno() != ENOTDIR && errno() != ELOOP {
+            return Err(last_error("open directory {shown}"))
+        }
+        if unsafe { unlinkat(dir, c.as_ptr(), 0) } != 0 {
+            return Err(last_error("unlink {shown}"))
+        }
+        return Ok(())
+    }
+    const emptied = remove_entries(fd, shown)
+    unsafe { close(fd) }
+    emptied?
+    if unsafe { unlinkat(dir, c.as_ptr(), REMOVE_DIR) } != 0 {
+        return Err(last_error("rmdir {shown}"))
+    }
+    Ok(())
+}
+
+@cfg(not(target_os = "windows"))
+fn remove_entries(fd: i32, shown: str) -> Result[(), Error] {
+    for name in names_in(fd, shown)? {
+        remove_at(fd, name.as_str(), "{shown}/{name}".as_str())?
+    }
+    Ok(())
+}
+
+/// The names in the open directory `fd`, sorted, without `.` and `..`.
+@cfg(not(target_os = "windows"))
+fn names_in(fd: i32, shown: str) -> Result[List[String], Error] {
+    // The stream closes the descriptor it reads, so it gets its own.
+    const here = cpath(".", "read directory")?
+    const own = unsafe { openat(fd, here.as_ptr(), OPEN_DIRECTORY) }
+    if own < 0 {
+        return Err(last_error("read directory {shown}"))
+    }
+    const stream = unsafe { fdopendir(own) }
+    if stream == 0 {
+        const e = last_error("read directory {shown}")
+        unsafe { close(own) }
+        return Err(e)
+    }
+    var names = List[String].new()
+    var failed: Error? = None
+    loop {
+        clear_errno()
+        const entry = unsafe { readdir(stream) }
+        if entry.is_null() {
+            if errno() != 0 {
+                failed = Some(last_error("read directory {shown}"))
+            }
+            break
+        }
+        match unsafe { CStr.from_ptr(entry.add(ENTRY_NAME)) }.to_string() {
+            Some(n) => {
+                if n.as_str() != "." && n.as_str() != ".." {
+                    names.push(n.clone())
+                }
+            },
+            None => {
+                failed = Some(Error.new(EILSEQ, "read directory {shown}"))
+                break
+            },
+        }
+    }
+    unsafe { closedir(stream) }
+    if failed is Some(_) {
+        return Err(failed.take_out().unwrap())
+    }
+    names.sort()
+    Ok(names)
+}
+
+/// As on Unix, but a directory is held open without sharing deletion while
+/// its entries are removed, so that no other process can move it away.
+@cfg(target_os = "windows")
+fn remove_tree(path: str) -> Result[(), Error] {
+    const c = os.wpath(path, "remove")?
+    // FILE_LIST_DIRECTORY; sharing reads and writes; the entry itself, not
+    // what a link leads to.
+    const h = unsafe { CreateFileW(c[..].as_ptr(), 1, 3, 0, 3, 0x02200000, 0) }
+    if h == 0xffffffffffffffff {
+        return Err(os.win_error(os.win_code(), "open {path}"))
+    }
+    var info = [0u32; 13]
+    if unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) } == 0 {
+        const err = os.win_error(os.win_code(), "metadata {path}")
+        unsafe { CloseHandle(h) }
+        return Err(err)
+    }
+    const dir = (info[0] & 16) != 0
+    // A link to a directory is itself removed as a directory.
+    const emptied = if dir && (info[0] & 1024) == 0 { remove_entries(path) } else { Ok(()) }
+    unsafe { CloseHandle(h) }
+    emptied?
+    if dir { remove_dir(path) } else { remove_file(path) }
+}
+
+@cfg(target_os = "windows")
+fn remove_entries(path: str) -> Result[(), Error] {
+    for name in read_dir(path)? {
+        remove_tree("{path}/{name}".as_str())?
+    }
+    Ok(())
+}
+
+// AT_FDCWD and AT_EACCESS.
+@cfg(target_os = "macos")
+const EFFECTIVE_ACCESS: (i32, i32) = (-2, 0x10)
+@cfg(target_os = "linux")
+const EFFECTIVE_ACCESS: (i32, i32) = (-100, 0x200)
+
+/// Whether this process may execute `path`, as its effective user. An
+/// execute bit alone may be another user's.
+@cfg(not(target_os = "windows"))
+pub fn may_execute(path: str) -> bool {
+    const Ok(c) = cpath(path, "faccessat") else { return false }
+    unsafe { faccessat(EFFECTIVE_ACCESS.0, c.as_ptr(), 1, EFFECTIVE_ACCESS.1) == 0 }
+}
+
+/// Windows has no execute permission bit; the name decides.
+@cfg(target_os = "windows")
+pub fn may_execute(path: str) -> bool { metadata(path) is Ok(_) }
 
 /// Sets the permission bits (`0o7777` and below) of `path`.
 @cfg(not(target_os = "windows"))
@@ -718,7 +1085,7 @@ pub fn read_byte(fd: i32) -> Result[u8?, Error] {
             return Ok(Some(b[0]))
         }
         if n == 0 {
-            return Err(Error.new(EIO, "read descriptor {fd}: end of file"))
+            return Err(Error.new(EPIPE, "read descriptor {fd}: end of file"))
         }
         const code = errno()
         if code == EAGAIN {
@@ -746,8 +1113,34 @@ pub fn readable(fd: i32, timeout_ms: i32) -> Result[bool, Error] {
     Ok(n > 0)
 }
 
-/// Writes one byte to `fd`.
+@cfg(not(target_os = "windows"))
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize
+}
+
+@cfg(not(target_os = "windows"))
+const SIGPIPE: i32 = 13
+@cfg(not(target_os = "windows"))
+const SIG_IGN: usize = 1
+
+/// Writes one byte to `fd`. A pipe nobody reads is an error, not a signal
+/// that ends the process.
+@cfg(not(target_os = "windows"))
 pub fn write_byte(fd: i32, byte: u8) -> Result[(), Error] {
+    // Only for this write: a program started later would inherit it.
+    const before = unsafe { signal(SIGPIPE, SIG_IGN) }
+    const wrote = write_one(fd, byte)
+    const _ = unsafe { signal(SIGPIPE, before) }
+    wrote
+}
+
+/// Writes one byte to `fd`.
+@cfg(target_os = "windows")
+pub fn write_byte(fd: i32, byte: u8) -> Result[(), Error] {
+    write_one(fd, byte)
+}
+
+fn write_one(fd: i32, byte: u8) -> Result[(), Error] {
     const b = [byte; 1]
     loop {
         const n = unsafe { write(fd, b.as_ptr(), 1) }
@@ -765,6 +1158,33 @@ pub fn is_open(fd: i32) -> bool {
     fd >= 0 && metadata("/dev/fd/{fd}".as_str()) is Ok(_)
 }
 
+/// Whether `fd` was opened for reading. A read of no bytes takes nothing
+/// from a pipe, and fails on a descriptor open only for writing.
+pub fn can_read(fd: i32) -> bool {
+    var b = [0u8; 1]
+    unsafe { read(fd, b.as_mut_ptr(), 0) == 0 }
+}
+
+/// Whether `fd` was opened for writing. Nothing is written to find out: on
+/// macOS even a write of no bytes raises SIGPIPE on a pipe nobody reads.
+@cfg(not(target_os = "windows"))
+pub fn can_write(fd: i32) -> bool {
+    const flags = unsafe { fcntl(fd, F_GETFL) }
+    flags >= 0 && (flags & O_ACCMODE) != 0
+}
+
+/// Whether `fd` was opened for writing, asked by writing no bytes.
+@cfg(target_os = "windows")
+pub fn can_write(fd: i32) -> bool {
+    const b = [0u8; 1]
+    unsafe { write(fd, b.as_ptr(), 0) == 0 }
+}
+
+/// Whether `fd` is an open pipe in this process.
+pub fn is_open_pipe(fd: i32) -> bool {
+    fd >= 0 && file_metadata(fd, "descriptor {fd}".as_str()) is Ok(m) && m.is_pipe()
+}
+
 // Win64 handles are pointer sized. File information comes from the handle,
 // including the volume and file index used to distinguish hard links.
 @cfg(target_os = "windows")
@@ -772,21 +1192,27 @@ extern "C" {
     fn _wfopen(path: *u16, mode: *u16) -> *mut u8
     fn CreateFileW(path: *u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
     fn GetFileInformationByHandle(h: usize, info: *mut u32) -> i32
+    fn GetFileInformationByHandleEx(h: usize, class: i32, info: *mut i64, size: u32) -> i32
     fn CloseHandle(h: usize) -> i32
-    fn GetDiskFreeSpaceExA(path: *u8, free: *mut u64, total: usize, avail: usize) -> i32
-    fn MoveFileExA(src: *u8, dst: *u8, flags: u32) -> i32
+    fn GetDiskFreeSpaceExW(path: *u16, free: *mut u64, total: usize, avail: usize) -> i32
+    fn DeleteFileW(path: *u16) -> i32
+    fn RemoveDirectoryW(path: *u16) -> i32
+    fn MoveFileExW(src: *u16, dst: *u16, flags: u32) -> i32
+    fn CreateHardLinkW(path: *u16, existing: *u16, security: usize) -> i32
     fn _get_osfhandle(fd: i32) -> usize
     fn _commit(fd: i32) -> i32
     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
     fn LockFileEx(h: usize, flags: u32, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
     fn UnlockFileEx(h: usize, reserved: u32, low: u32, high: u32, at: *mut u64) -> i32
-    fn GetLastError() -> u32
     fn _utime64(path: *u8, times: *i64) -> i32
 }
 
 @cfg(target_os = "windows")
 fn close_on_exec(fd: i32) -> i32 {
-    if unsafe { SetHandleInformation(_get_osfhandle(fd), 1, 0) } != 0 { 0 } else { -1 }
+    if unsafe { SetHandleInformation(_get_osfhandle(fd), 1, 0) } != 0 { return 0 }
+    // The caller reads errno, which this call does not set.
+    os.set_errno(os.win_errno(os.win_code()))
+    -1
 }
 
 @cfg(target_os = "windows")
@@ -804,8 +1230,7 @@ fn flock(fd: i32, op: i32) -> i32 {
         else { LockFileEx(h, flags, 0, 1, 0, at.as_mut_ptr()) }
     }
     if ok != 0 { return 0 }
-    const code = unsafe { GetLastError() }
-    os.set_errno(if code == 33 { EAGAIN } else { EIO })
+    os.set_errno(os.win_errno(os.win_code()))
     -1
 }
 
@@ -814,35 +1239,46 @@ fn win_info(path: str, follow: bool) -> Result[Metadata, Error] {
     const c = os.wpath(path, "metadata")?
     const flags: u32 = if follow { 0x02000000 } else { 0x02200000 }
     const h = unsafe { CreateFileW(c[..].as_ptr(), 0, 7, 0, 3, flags, 0) }
-    if h == 0xffffffffffffffff { return Err(os.win_error("metadata {path}")) }
+    if h == 0xffffffffffffffff { return Err(os.win_error(os.win_code(), "metadata {path}")) }
     var info = [0u32; 13]
     if unsafe { GetFileInformationByHandle(h, info.as_mut_ptr()) } == 0 {
-        const err = os.win_error("metadata {path}")
+        const err = os.win_error(os.win_code(), "metadata {path}")
+        unsafe { CloseHandle(h) }
+        return Err(err)
+    }
+    var basic = [0i64; 5]
+    if unsafe { GetFileInformationByHandleEx(h, 0, basic.as_mut_ptr(), 40) } == 0 {
+        const err = os.win_error(os.win_code(), "metadata {path}")
         unsafe { CloseHandle(h) }
         return Err(err)
     }
     unsafe { CloseHandle(h) }
-    Ok(decode_win_info(info[..], follow))
+    Ok(decode_win_info(info[..], basic[3], follow))
 }
 
 @cfg(target_os = "windows")
 fn file_metadata(fd: i32, path: str) -> Result[Metadata, Error] {
     var info = [0u32; 13]
     if unsafe { GetFileInformationByHandle(_get_osfhandle(fd), info.as_mut_ptr()) } == 0 {
-        return Err(os.win_error("metadata {path}"))
+        return Err(os.win_error(os.win_code(), "metadata {path}"))
     }
-    Ok(decode_win_info(info[..], true))
+    var basic = [0i64; 5]
+    if unsafe { GetFileInformationByHandleEx(_get_osfhandle(fd), 0, basic.as_mut_ptr(), 40) } == 0 {
+        return Err(os.win_error(os.win_code(), "metadata {path}"))
+    }
+    Ok(decode_win_info(info[..], basic[3], true))
 }
 
 @cfg(target_os = "windows")
-fn decode_win_info(info: [u32], follow: bool) -> Metadata {
+fn decode_win_info(info: [u32], changed: i64, follow: bool) -> Metadata {
     const kind = if !follow && (info[0] & 1024) != 0 { Kind.Symlink }
-        else if (info[0] & 16) != 0 { Kind.Dir } else { Kind.File }
+    else if (info[0] & 16) != 0 { Kind.Dir } else { Kind.File }
     const len = (info[8] as u64) << 32 | info[9] as u64
     const ino = (info[11] as u64) << 32 | info[12] as u64
     const ticks = (info[6] as u64) << 32 | info[5] as u64
     const modified_ns = ((ticks as! i64) - 116444736000000000).wrapping_mul(100)
-    Metadata { kind, len, ino, modified_ns, dev: info[7] as u64, nlink: info[10] as u64,
+    const changed_ns = (changed - 116444736000000000).wrapping_mul(100)
+    Metadata { kind, len, ino, modified_ns, changed_ns, dev: info[7] as u64, nlink: info[10] as u64,
         blocks: (len + 511) / 512, permissions: 0, uid: 0 }
 }
 @cfg(target_os = "windows")
@@ -852,10 +1288,26 @@ pub fn symlink_metadata(path: str) -> Result[Metadata, Error] { win_info(path, f
 
 @cfg(target_os = "windows")
 pub fn rename_file(from: str, to: str) -> Result[(), Error] {
-    const a = cpath(from, "rename")?
-    const b = cpath(to, "rename")?
-    if unsafe { MoveFileExA(a.as_ptr(), b.as_ptr(), 1) } == 0 {
-        return Err(os.win_error("rename {from} to {to}"))
+    const a = os.wpath(from, "rename")?
+    const b = os.wpath(to, "rename")?
+    if unsafe { MoveFileExW(a[..].as_ptr(), b[..].as_ptr(), 1) } == 0 {
+        return Err(os.win_error(os.win_code(), "rename {from} to {to}"))
+    }
+    Ok(())
+}
+@cfg(target_os = "windows")
+pub fn remove_file(path: str) -> Result[(), Error] {
+    const c = os.wpath(path, "unlink")?
+    if unsafe { DeleteFileW(c[..].as_ptr()) } == 0 {
+        return Err(os.win_error(os.win_code(), "unlink {path}"))
+    }
+    Ok(())
+}
+@cfg(target_os = "windows")
+pub fn remove_dir(path: str) -> Result[(), Error] {
+    const c = os.wpath(path, "rmdir")?
+    if unsafe { RemoveDirectoryW(c[..].as_ptr()) } == 0 {
+        return Err(os.win_error(os.win_code(), "rmdir {path}"))
     }
     Ok(())
 }
@@ -877,10 +1329,10 @@ pub fn set_modified(path: str, seconds: u64) -> Result[(), Error] {
 }
 @cfg(target_os = "windows")
 pub fn available_space(path: str) -> Result[u64, Error] {
-    const c = cpath(path, "available space")?
+    const c = os.wpath(path, "available space")?
     var free: u64 = 0
-    if unsafe { GetDiskFreeSpaceExA(c.as_ptr(), std.ptr.addr_of_mut(mut free), 0, 0) } == 0 {
-        return Err(os.win_error("available space {path}"))
+    if unsafe { GetDiskFreeSpaceExW(c[..].as_ptr(), std.ptr.addr_of_mut(mut free), 0, 0) } == 0 {
+        return Err(os.win_error(os.win_code(), "available space {path}"))
     }
     Ok(free)
 }
@@ -899,6 +1351,10 @@ pub fn clone_file(from: str, to: str) -> Result[(), Error] {
 @cfg(target_os = "windows")
 pub fn symlink_to(target: str, path: str) -> Result[(), Error] {
     Err(Error.new(ENOTSUP, "symlink {path}"))
+}
+@cfg(target_os = "windows")
+pub fn read_link(path: str) -> Result[String, Error] {
+    Err(Error.new(ENOTSUP, "readlink {path}"))
 }
 @cfg(target_os = "windows")
 pub fn readable(fd: i32, timeout_ms: i32) -> Result[bool, Error] {

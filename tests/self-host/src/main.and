@@ -7,10 +7,11 @@ import sys.fs.{rename_file}
 import sys.proc.{Command}
 
 // Source package, executable in its release view, installed name.
-const TOOLS: [(str, str, str); 3] = [
+const TOOLS: [(str, str, str); 4] = [
     ("compiler", "andlang", "lib/andlang/compiler"),
     ("cmd/andlang-build", "andlang_build", "lib/andlang/andlang-build"),
     ("cmd/andlang", "andlang", "bin/andlang"),
+    ("cmd/cargo-andlang", "cargo_andlang", "bin/cargo-andlang"),
 ]
 
 fn fail(reason: str) -> Never {
@@ -40,7 +41,7 @@ fn rebuild(work: str, generation: str) {
             .arg("build").arg("--release")
         run(cmd, tool.0)
     }
-    // Only switch after all three builds, so each uses the same tools.
+    // Only switch after all the builds, so each uses the same tools.
     // Moving the executables out of the views leaves no stale program
     // in place that could pass for the next generation's output.
     for tool in TOOLS {
@@ -48,13 +49,26 @@ fn rebuild(work: str, generation: str) {
         rename_file(from.as_str(), "{work}/prefix/{tool.2}".as_str()).unwrap()
     }
 
-    // Exercise all three new executables before trusting this generation.
+    // Exercise the new compiler, driver and dispatcher before trusting this generation.
     const out = "{work}/{generation}.stdout"
     const cmd = installed(work, "{work}/{generation}-smoke".as_str()).current_dir("{work}/hello".as_str())
         .arg("run").stdout_to(out.as_str())
     run(cmd, "run hello")
     if fs.read_to_string(out.as_str()).unwrap().as_str() != "Hello, world!\n" {
         fail("{generation} produced unexpected output from hello".as_str())
+    }
+
+    // The rebuilt plugin, finding the rebuilt dispatcher on PATH alone. The
+    // driver refuses the option by name before it needs Cargo.
+    const path = env.get("PATH").unwrap_or(String.new())
+    const said = "{work}/{generation}.stderr"
+    const plugin = Command.new("{work}/prefix/bin/cargo-andlang".as_str()).current_dir("{work}/hello".as_str())
+        .env_remove("ANDLANG").env("PATH", "{work}/prefix/bin:{path}".as_str())
+        .arg("andlang").arg("test").arg("--bogus").stderr_to(said.as_str())
+    const exit = plugin.status().unwrap()
+    const refusal = fs.read_to_string(said.as_str()).unwrap()
+    if "{exit}" != "exit status 2" || !refusal.as_str().contains("`andlang cargo test` does not take `--bogus`") {
+        fail("{generation} cargo-andlang: {exit}: {refusal}".as_str())
     }
 
     // Match the compiler's bootstrap check. Native executables can

@@ -3,12 +3,17 @@
 // built, and the digest of what Cargo reads.
 
 import std.env
+import std.fs
 import std.path
-import sys.dirs.{canonical}
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes}
+import sys.dirs.{canonical, is_absolute, current_exe}
+import sys.proc.{env_name_equal}
+import sys.text.{from_utf8}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic_str, File}
 import json.{Value, parse as parse_json}
 import toml.{parse as parse_toml}
 import self.package.{sha256_hex}
+import self.toolchain.{resolve_command}
+import self.cargo.{dep_info_files, config_files, rustup_home, cargo_home}
 import sha256.{digest_str, hex}
 
 /// The configuration file, in the Rust program's directory.
@@ -186,9 +191,33 @@ pub fn read_launch(text: str) -> Result[List[Selected], String] {
 /// The provider file's name: unique to its bytes, so it is never written
 /// twice or replaced in place.
 pub fn provider_name(library: str, digest: str, os: str) -> String {
-    const ext = if os == "macos" { "dylib" } else if os == "windows" { "dll" } else { "so" }
     const head = digest[0..16]
-    "{library}-{head}.{ext}"
+    "{library}-{head}.{library_ext(os)}"
+}
+
+fn library_ext(os: str) -> str {
+    if os == "macos" { "dylib" } else if os == "windows" { "dll" } else { "so" }
+}
+
+/// Whether `name` is one `provider_name` gives an exported library.
+pub fn is_provider_name(name: str, os: str) -> bool {
+    const end = ".{library_ext(os)}"
+    const tail = end.len() + 17
+    const lib = "andlang_"
+    if !name.starts_with(lib) || !name.ends_with(end.as_str()) || name.len() <= lib.len() + tail {
+        return false
+    }
+    const dash = name.len() - tail
+    if name.byte_at(dash) != 0x2d {
+        return false
+    }
+    for i in dash + 1..dash + 17 {
+        const b = name.byte_at(i)
+        if !(b >= 0x30 && b <= 0x39 || b >= 0x61 && b <= 0x66) {
+            return false
+        }
+    }
+    true
 }
 
 /// The interface ID of a crate: the SHA-256 of its interface file, which
@@ -200,11 +229,33 @@ pub fn interface_id(interface_text: str) -> String {
 /// One executable Cargo built: its target's name, path, and the stamp
 /// of the file then.
 pub struct Built {
+    /// A test may start a binary through CARGO_BIN_EXE even though the
+    /// driver only starts harnesses. Both must keep their build stamps.
+    pub launch: bool
     pub name: String
     pub path: String
+    /// The package directory from the artifact's manifest, the working
+    /// directory of a test harness. Empty for runs, which use the
+    /// invoking directory.
+    pub dir: String
     /// Modification time, size and inode, as `stamp` gives them, so a
     /// program another build replaced (plain `cargo run` builds it
     /// statically) is not launched as the managed one.
+    pub stamp: String
+    /// The unit tests of a library whose documentation Cargo also tests.
+    /// No executable holds those tests, so the driver does not run them.
+    pub doctests: bool
+}
+
+/// What the generated crate's build script writes to `andlang_identity.rs`
+/// in managed mode.
+pub const MANAGED_IDENTITY: str = "/// Empty in managed mode: the library is chosen when the program starts,\n/// and checked against `ANDLANG_INTERFACE` then.\npub const ANDLANG_LIBRARY_DIGEST: &str = \"\";\n"
+
+/// A build-script output file rustc's dep-info named. Reuse requires the
+/// same contents: a tool can write the file and set its old time again.
+pub struct Output {
+    pub path: String
+    /// `contents_digest` of the file.
     pub stamp: String
 }
 
@@ -216,42 +267,198 @@ pub fn stamp(p: str) -> String {
     }
 }
 
-/// The executables in Cargo's JSON messages `lines`: binaries, or test
-/// programs when `tests`.
-pub fn executables(lines: str, tests: bool) -> List[Built] {
+/// The program that generated build scripts start, if `ANDLANG` names it by
+/// an absolute path. They resolve a relative one from their own directory.
+fn launcher() -> String? {
+    match env.get("ANDLANG") {
+        Some(named) if !named.is_empty() => match resolve_command(named.as_str()) {
+            Some(file) if is_absolute(file.as_str()) => Some(forward_slashes(file.as_str())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Splits what Cargo printed into its own messages and the rest. Cargo
+/// passes on what a procedural macro prints, a line at a time. Its own
+/// messages are objects with a `reason`. A line that starts as one and
+/// cannot be read stays with them, so the report is refused.
+pub fn split_report(report: str) -> (String, String) {
+    var messages = String.new()
+    var other = String.new()
+    for line in report.lines() {
+        const own = line.starts_with("{{\"reason\":") || (line.starts_with("{{") && parse_json(line) is Ok(v) && v.get("reason") is Some(r) && r.as_str() is Some(_))
+        if own {
+            messages.push_str("{line}\n")
+        } else if !line.is_empty() {
+            other.push_str("{line}\n")
+        }
+    }
+    (messages, other)
+}
+
+/// Cargo builds examples during `test` but only runs test harnesses.
+/// Reject a partial report before the driver publishes any selection.
+pub fn executables(lines: str, tests: bool) -> Result[List[Built], String] {
     var out = List[Built].new()
+    var finished = false
     for line in lines.lines() {
-        if !line.starts_with("{{") {
+        if line.is_empty() {
+            continue
+        }
+        if finished {
+            return Err("message after Cargo build-finished".to_string())
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
+        }
+        const reason = message_field(v, "reason")?
+        if reason.as_str() == "build-finished" {
+            if !(v.get("success") is Some(ok) && ok.as_bool() is Some(b) && b) {
+                return Err("Cargo build did not finish successfully".to_string())
+            }
+            finished = true
+        }
+        if reason.as_str() != "compiler-artifact" {
+            continue
+        }
+        const exe = match v.get("executable") {
+            Some(e) if e.is_null() => continue,
+            Some(e) => match e.as_str() {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => return Err("Cargo artifact has a malformed `executable`".to_string()),
+            },
+            None => return Err("Cargo artifact names no `executable`".to_string()),
+        }
+        const Some(target) = v.get("target") else { return Err("missing Cargo target".to_string()) }
+        const name = message_field(target, "name")?
+        const is_test = if v.get("profile") is Some(p) && p.get("test") is Some(t) && t.as_bool() is Some(b) {
+            b
+        } else {
+            return Err("missing or invalid Cargo profile.test".to_string())
+        }
+        var dir = String.new()
+        if tests && v.get("manifest_path") is Some(mp) && mp.as_str() is Some(mps) {
+            dir = match path.parent(forward_slashes(mps).as_str()) {
+                Some(d) if !d.is_empty() => d.to_string(),
+                _ => return Err("Cargo artifact names no manifest directory".to_string()),
+            }
+        }
+        const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
+        out.push(Built { name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+    }
+    if !finished {
+        return Err("missing Cargo build-finished".to_string())
+    }
+    Ok(out)
+}
+
+// What Cargo calls a target when it chooses what to build. Every library
+// type counts as "lib".
+fn target_class(target: Value) -> Result[String, String] {
+    if target.get("kind") is Some(k) && k.as_array() is Some(kinds) {
+        for kind in kinds {
+            if kind.as_str() is Some(s) {
+                for other in ["bin", "example", "test", "bench", "custom-build"] {
+                    if s == other {
+                        return Ok(s.to_string())
+                    }
+                }
+                return Ok("lib".to_string())
+            }
+        }
+    }
+    Err("Cargo target has no kind".to_string())
+}
+
+/// A target that `ca` asks Cargo to build in `program` and that its report
+/// `lines` does not have. A target with `required-features` is left out,
+/// because Cargo skips it when they are off. So is a package that `-p` gives
+/// as a URL or a pattern.
+pub fn missing_artifact(lines: str, metadata: str, program: str, ca: CargoArgs) -> Result[String?, String] {
+    const meta = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const tests = ca.sub.as_str() == "test"
+    var reported = List[String].new()
+    for line in lines.lines() {
+        if line.is_empty() {
             continue
         }
         const v = match parse_json(line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
         }
-        if !(v.get("reason") is Some(r) && r.as_str() is Some(rs) && rs == "compiler-artifact") {
+        const reason = message_field(v, "reason")?
+        if reason.as_str() != "compiler-artifact" {
             continue
         }
-        const exe = match v.get("executable") {
-            Some(e) => match e.as_str() {
-                Some(s) => s.to_string(),
-                None => continue,
-            },
-            None => continue,
+        const Some(target) = v.get("target") else { return Err("missing Cargo target".to_string()) }
+        const harness = v.get("profile") is Some(p) && p.get("test") is Some(t) && t.as_bool() == Some(true)
+        if harness == tests && v.get("executable") is Some(e) && e.as_str() is Some(_) {
+            const id = message_field(v, "package_id")?
+            const class = target_class(target)?
+            const name = message_field(target, "name")?
+            reported.push("{id} {class} {name}")
         }
-        var is_test = false
-        if v.get("profile") is Some(p) && p.get("test") is Some(t) && t.as_bool() is Some(b) {
-            is_test = b
-        }
-        if is_test != tests {
-            continue
-        }
-        var name = String.new()
-        if v.get("target") is Some(t) && t.get("name") is Some(n) && n.as_str() is Some(s) {
-            name = s.to_string()
-        }
-        out.push(Built { name, path: exe, stamp: String.new() })
     }
-    out
+    const Some(ps) = meta.get("packages") else { return Err("`cargo metadata` names no packages".to_string()) }
+    const Some(items) = ps.as_array() else { return Err("`cargo metadata` names no packages".to_string()) }
+    // Without `-p`, Cargo takes the default members in the workspace's own
+    // directory, even one with a package, and elsewhere the package there.
+    const here = match canonical(program) { Ok(d) => d, Err(e) => return Err("{e}") }
+    const root = message_field(meta, "workspace_root")?
+    const at_root = canonical(root.as_str()) is Ok(r) && r == here
+    var members = List[String].new()
+    if ca.packages.is_empty() && !at_root {
+        for info in items {
+            const manifest = message_field(info, "manifest_path")?
+            if path.parent(forward_slashes(manifest.as_str()).as_str()) is Some(dir) && canonical(dir) is Ok(d) && d == here {
+                members.push(message_field(info, "id")?)
+            }
+        }
+    }
+    if members.is_empty() {
+        const group = if ca.packages.is_empty() { "workspace_default_members" } else { "workspace_members" }
+        const Some(g) = meta.get(group) else { return Err("`cargo metadata` names no {group}") }
+        const Some(ids) = g.as_array() else { return Err("`cargo metadata` names no {group}") }
+        for id in ids {
+            if id.as_str() is Some(s) {
+                members.push(s.to_string())
+            }
+        }
+    }
+    for info in items {
+        const id = message_field(info, "id")?
+        const package = message_field(info, "name")?
+        var chosen = ca.packages.is_empty()
+        for p in ca.packages {
+            chosen = chosen || p == package || p.as_str().starts_with("{package}@".as_str())
+        }
+        if !chosen || !members.contains(id) {
+            continue
+        }
+        const Some(ts) = info.get("targets") else { return Err("`cargo metadata` names no targets of {package}") }
+        const Some(targets) = ts.as_array() else { return Err("`cargo metadata` names no targets of {package}") }
+        for target in targets {
+            const class = target_class(target)?
+            const name = message_field(target, "name")?
+            if target.get("required-features") is Some(f) && f.as_array() is Some(fs) && fs.len() > 0 {
+                continue
+            }
+            const wanted = if tests {
+                target.get("test") is Some(t) && t.as_bool() == Some(true) && (!ca.lib || class.as_str() == "lib")
+            } else {
+                class.as_str() == "bin" && (ca.bin is None || ca.bin is Some(b) && b == name)
+            }
+            if wanted && !reported.contains("{id} {class} {name}") {
+                return Ok(Some("{class} `{name}` of {package}"))
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// `p` with each backslash written as `/`, on Windows only, where Cargo
@@ -318,67 +525,178 @@ fn contains(list: [String], s: str) -> bool {
 }
 
 /// Adds `path digest` for every file under `dir` to `out`, skipping
-/// `target`, `.git` and the directories in `skip`.
-fn hash_tree(dir: str, skip: [String], mut out: List[String]) -> Result[(), String] {
+/// `.git`, the directories in `skip`, those in `excluded` (Cargo's
+/// target and build directories, wherever they are) and a `target`
+/// beside a `Cargo.toml`. That one holds this driver's own state when
+/// Cargo's target is elsewhere, and Cargo looks for no sources in it.
+/// Any other `target` can be a module or a test, as `tests/target` is.
+/// `files` and `dirs` get the paths. What cannot be tracked is left out of
+/// them, and `why` gets the first reason; the rest is still listed.
+fn hash_tree(dir: str, skip: [String], excluded: [String], mut out: List[String], mut files: List[String], mut dirs: List[String], mut why: String?) {
     var names = match read_dir(dir) {
         Ok(n) => n,
-        Err(e) => return Err("{e}"),
+        Err(e) => {
+            untracked(dir, "{e}", mut out, mut why)
+            return
+        },
     }
     names.sort()
+    const package = contains(names[..], "Cargo.toml")
     for name in names {
         const p = "{dir}/{name}"
-        if name.as_str() == "target" || name.as_str() == ".git" || contains(skip, p.as_str()) {
+        if (package && name.as_str() == "target") || name.as_str() == ".git" || contains(skip, p.as_str()) || contains(excluded, p.as_str()) {
             continue
         }
         const m = match symlink_metadata(p.as_str()) {
             Ok(m) => m,
-            Err(e) => return Err("{e}"),
+            Err(e) => {
+                untracked(p.as_str(), "{e}", mut out, mut why)
+                continue
+            },
         }
         if m.is_dir() {
-            hash_tree(p.as_str(), skip, mut out)?
-        } else if m.is_symlink() {
+            hash_tree(p.as_str(), skip, excluded, mut out, mut files, mut dirs, mut why)
+            dirs.push(take p)
+            continue
+        }
+        var link = String.new()
+        if m.is_symlink() {
             // A linked module can change without the link changing. Do
             // not descend into linked directories: they can loop.
             const target = match canonical(p.as_str()) {
                 Ok(t) => t,
-                Err(e) => return Err("{e}"),
+                Err(e) => {
+                    untracked(p.as_str(), "{e}", mut out, mut why)
+                    continue
+                },
             }
             if !(metadata(target.as_str()) is Ok(info) && info.is_file()) {
-                return Err("cannot track a link to a non-file: {p}")
+                untracked(p.as_str(), "cannot track a link to a non-file: {p} to {target}", mut out, mut why)
+                continue
             }
-            match read_bytes(target.as_str()) {
-                Ok(b) => out.push("{p} link {target} {sha256_hex(b[..])}"),
-                Err(e) => return Err("{e}"),
-            }
-        } else {
-            match read_bytes(p.as_str()) {
-                Ok(b) => out.push("{p} {sha256_hex(b[..])}"),
-                Err(e) => return Err("{e}"),
-            }
+            link = "link {target} "
+        } else if !m.is_file() {
+            untracked(p.as_str(), "cannot track non-file {p}", mut out, mut why)
+            continue
         }
+        match read_bytes(p.as_str()) {
+            Ok(b) => out.push("{p} {link}{sha256_hex(b[..])}"),
+            Err(e) => {
+                untracked(p.as_str(), "{e}", mut out, mut why)
+                continue
+            },
+        }
+        files.push(take p)
     }
-    Ok(())
+}
+
+fn untracked(p: str, take reason: String, mut out: List[String], mut why: String?) {
+    out.push("{p} untracked: {reason}")
+    if why is None {
+        why = Some(reason)
+    }
 }
 
 /// The files of a managed crate that Cargo reads in managed mode: not its
 /// Andlang sources, which only the provider is built from.
 pub const CRATE_RUST_FILES: [str; 4] = ["Cargo.toml", "build.rs", "src/lib.rs", "andlang-interface.json"]
 
-/// The digest of what Cargo reads, as far as the driver can name it:
+// The TOML reader has no arrays of tables. Give each Cargo target
+// a distinct table for this parse only. Callers hash the original
+// manifest, never this rewrite.
+fn parse_cargo_manifest(text: str) -> Result[Value, String] {
+    var tables = String.new()
+    for line in text.lines() {
+        // A target header may carry inner spaces and a trailing comment.
+        var header = match line.find("#") {
+            Some(at) => line[0..at].trim().to_string(),
+            None => line.trim().to_string(),
+        }
+        var compact = String.new()
+        for c in header.chars() {
+            if c != ' ' && c != '\t' { compact.push(c) }
+        }
+        header = take compact
+        if header == "[[bin]]" || header == "[[example]]" || header == "[[test]]" || header == "[[bench]]" {
+            const at = tables.len()
+            tables.push_str("[cargo-target-{at}]\n".as_str())
+        } else {
+            tables.push_str(line)
+            tables.push('\n')
+        }
+    }
+    match parse_toml(tables.as_str()) {
+        Ok(v) => Ok(v),
+        Err(e) => Err("{e}"),
+    }
+}
+
+// A new match would be missing from the previous metadata's roots.
+fn fixed_members(workspace: str) -> Result[(), String] {
+    const text = match fs.read_to_string("{workspace}/Cargo.toml") {
+        Ok(t) => t,
+        Err(e) => return Err("{e}"),
+    }
+    const doc = match parse_cargo_manifest(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("{workspace}/Cargo.toml: {e}"),
+    }
+    if doc.get("workspace") is Some(ws) && ws.get("members") is Some(members) {
+        const Some(items) = members.as_array() else { return Err("invalid workspace members".to_string()) }
+        for item in items {
+            const Some(entry) = item.as_str() else { return Err("invalid workspace member".to_string()) }
+            if entry.contains("*") || entry.contains("?") || entry.contains("[") {
+                return Err("Cargo must expand workspace members matching `{entry}`")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What Cargo reads, as far as the driver can name it, a line with a
+/// digest for each:
 /// every file of the local packages `roots`, the Rust side of the managed
 /// crates `crates`, the Cargo and toolchain settings in `program` and
 /// above, and `vars`. `skip` are directories under the roots that Cargo
-/// does not read, such as Andlang packages.
-pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [String], skip: [String], vars: [(String, String)]) -> Result[String, String] {
+/// does not read, such as Andlang packages. `excluded` are Cargo's
+/// target and build directories, wherever they are; a warm run reuses
+/// the ones saved in State. The third field names why this
+/// cannot justify a skip, when it cannot, instead of failing: the
+/// driver still compares readable inputs across a build, but records
+/// no reusable digest. Inputs that cannot be read still error.
+pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [String], skip: [String], excluded: [String], vars: [(String, String)]) -> Result[(String, List[String], String?), String] {
     if workspace.is_empty() || roots.is_empty() {
         return Err("Cargo did not identify the local packages and workspace".to_string())
     }
+    var no_skip: String? = None
+    match fixed_members(workspace) {
+        Ok(()) => {},
+        Err(e) => { no_skip = Some(e) },
+    }
+    const outputs = every_name(excluded, roots)
+    // Cargo finds targets in these by itself, and what is excluded is not
+    // looked at.
+    for root in roots {
+        for sub in ["src", "tests", "examples", "benches"] {
+            for e in outputs {
+                if under_dir(e.as_str(), "{root}/{sub}".as_str()) {
+                    no_skip = Some("Cargo's output directory {e} is where Cargo looks for targets")
+                }
+            }
+        }
+    }
     var lines = List[String].new()
+    var files = List[String].new()
+    var dirs = List[String].new()
     if !contains(roots, workspace) {
         for f in ["Cargo.toml", "Cargo.lock"] {
             const p = "{workspace}/{f}"
             match read_bytes(p.as_str()) {
-                Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
+                Ok(b) => {
+                    lines.push("{p} {sha256_hex(b[..])}")
+                    files.push(take p)
+                },
+                Err(e) if f == "Cargo.lock" && e.is_not_found() => lines.push("{p} absent"),
                 Err(e) => return Err("{e}"),
             }
         }
@@ -387,66 +705,1815 @@ pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [Stri
         if contains(crates, root.as_str()) {
             continue
         }
-        hash_tree(root.as_str(), skip, mut lines)?
+        hash_tree(root.as_str(), skip, outputs[..], mut lines, mut files, mut dirs, mut no_skip)
+        // With a Cargo.toml beside it `hash_tree` takes `target` for
+        // output, but here Cargo takes one with a main.rs for a target.
+        for sub in ["tests", "examples", "benches", "src/bin"] {
+            const p = "{root}/{sub}/target/main.rs"
+            if contains(files[..], p.as_str()) {
+                continue
+            }
+            match read_bytes(p.as_str()) {
+                Ok(b) => {
+                    lines.push("{p} {sha256_hex(b[..])}")
+                    files.push(take p)
+                },
+                Err(e) if e.is_not_found() => {},
+                Err(e) => { no_skip = Some("{e}") },
+            }
+        }
     }
     for c in crates {
         for f in CRATE_RUST_FILES {
             const p = "{c}/{f}"
             match read_bytes(p.as_str()) {
-                Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
-                Err(_) => lines.push("{p} absent"),
+                Ok(b) => {
+                    lines.push("{p} {sha256_hex(b[..])}")
+                    files.push(take p)
+                },
+                Err(e) => return Err("{e}"),
+            }
+        }
+    }
+    // A path dependency can inherit its version, features or dependencies
+    // from a different workspace. Its parent manifest is outside its tree.
+    var ancestors = List[String].new()
+    for root in roots {
+        var parent = path.parent(root.as_str())
+        while parent is Some(d) && !d.is_empty() {
+            if contains(ancestors[..], d) { break }
+            ancestors.push(d.to_string())
+            if d == "/" { break }
+            parent = path.parent(d)
+        }
+    }
+    for d in ancestors {
+        if d.as_str() == workspace || contains(roots, d.as_str()) { continue }
+        const p = "{d}/Cargo.toml"
+        match read_bytes(p.as_str()) {
+            Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
+            Err(e) if e.is_not_found() => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    // A package may name a workspace outside its own tree with
+    // `package.workspace`: the value is relative to the package
+    // directory and may climb above it. That manifest is not an
+    // ancestor, so hash it outright, and fold in its Cargo.lock.
+    // A package with no `workspace` key, or one whose named
+    // workspace is already hashed above, adds nothing.
+    var named = List[String].new()
+    for root in roots {
+        const manifest = "{root}/Cargo.toml"
+        const text = match read_bytes(manifest.as_str()) {
+            Ok(b) => match from_utf8(b[..]) {
+                Some(t) => t,
+                None => return Err("{manifest}: invalid encoding"),
+            },
+            Err(e) if e.is_not_found() => continue,
+            Err(e) => return Err("{e}"),
+        }
+        const doc = match parse_cargo_manifest(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{manifest}: {e}"),
+        }
+        if doc.get("package") is Some(p) && p.get("workspace") is Some(w) && w.as_str() is Some(s) {
+            const target = s.to_string()
+            if target.is_empty() {
+                return Err("{manifest}: empty `package.workspace`")
+            }
+            if is_absolute(target.as_str()) {
+                named.push(take target)
+                continue
+            }
+            var parts = List[String].new()
+            for piece in root.split("/") {
+                if !piece.is_empty() {
+                    parts.push(piece.to_string())
+                }
+            }
+            for piece in target.split("/") {
+                if piece.is_empty() || piece == "." {
+                    continue
+                } else if piece == ".." {
+                    if parts.is_empty() {
+                        return Err("{manifest}: `package.workspace` climbs above the filesystem root")
+                    }
+                    const _ = parts.pop()
+                } else {
+                    parts.push(piece.to_string())
+                }
+            }
+            const folded = parts.join("/")
+            named.push(if root.starts_with("/") { "/{folded}" } else { folded })
+        }
+    }
+    var seen = List[String].new()
+    for dir in named {
+        if contains(seen[..], dir.as_str()) {
+            continue
+        }
+        seen.push(dir.clone())
+        if dir.as_str() == workspace || contains(roots, dir.as_str()) || contains(ancestors[..], dir.as_str()) {
+            continue
+        }
+        for f in ["Cargo.toml", "Cargo.lock"] {
+            const p = "{dir}/{f}"
+            match read_bytes(p.as_str()) {
+                Ok(b) => {
+                    lines.push("{p} {sha256_hex(b[..])}")
+                    files.push(take p)
+                },
+                Err(e) if f == "Cargo.lock" && e.is_not_found() => lines.push("{p} absent"),
+                Err(e) if f == "Cargo.toml" && e.is_not_found() => return Err("named workspace {dir} has no Cargo.toml"),
+                Err(e) => return Err("{e}"),
             }
         }
     }
     var dir: str? = Some(program)
     while dir is Some(d) {
-        for f in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
+        for f in ["rust-toolchain", "rust-toolchain.toml"] {
             const p = "{d}/{f}"
-            if read_bytes(p.as_str()) is Ok(b) {
-                lines.push("{p} {sha256_hex(b[..])}")
+            match read_bytes(p.as_str()) {
+                Ok(b) => lines.push("{p} {sha256_hex(b[..])}"),
+                Err(e) if e.is_not_found() => {},
+                Err(e) => return Err("{e}"),
             }
         }
         dir = if d == "/" || d.is_empty() { None } else { path.parent(d) }
     }
+    var home_raw: String? = env.get("RUSTUP_HOME")
     for v in vars {
-        lines.push("env {v.0}={v.1}")
+        if v.0.as_str() == "RUSTUP_HOME" {
+            home_raw = Some(v.1.clone())
+        }
+    }
+    // Changing the default or a directory override need not change PATH.
+    match rustup_home(program, take home_raw) {
+        Some(home) => {
+            const settings = "{home}/settings.toml"
+            match read_bytes(settings.as_str()) {
+                Ok(b) => lines.push("{settings} {sha256_hex(b[..])}"),
+                Err(e) if e.is_not_found() => lines.push("{settings} absent"),
+                Err(e) => return Err("{e}"),
+            }
+        },
+        None => lines.push("rustup-home absent".to_string()),
+    }
+    for config in config_files(program) {
+        const text = match fs.read_to_string(config.0.as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("{e}"),
+        }
+        const doc = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(_) => return Err("cannot track Cargo configuration {config.0}"),
+        }
+        if doc.get("include") is Some(_) && no_skip is None {
+            no_skip = Some("{config.0} includes other Cargo configuration".to_string())
+        }
+        lines.push("{config.0} {hex(digest_str(text.as_str())[..])}")
+    }
+    if cargo_home() is None && no_skip is None {
+        no_skip = Some("Cargo's home cannot be determined; Cargo falls back to the OS account's home".to_string())
+    }
+    // Each generated build script watches this program.
+    const driver = match current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return Err("cannot find this program's own path: {e}"),
+    }
+    const driver_stamp = stamp(driver.as_str())
+    if driver_stamp.is_empty() {
+        return Err("cannot read this program, {driver}")
+    }
+    lines.push("driver {driver} {driver_stamp}")
+    // And what `ANDLANG` names, which may be a launcher for it, or a link.
+    if launcher() is Some(named) {
+        match canonical(named.as_str()) {
+            Ok(file) => lines.push("launcher {named} {file} {stamp(file.as_str())}"),
+            Err(e) => return Err("cannot find {named}, which ANDLANG names: {e}"),
+        }
+    }
+    for v in vars {
+        lines.push("env {hex(digest_str(v.0.as_str())[..])}={hex(digest_str(v.1.as_str())[..])}")
     }
     const sep = "\n"
-    Ok(hex(digest_str(lines.join(sep).as_str())[..]))
+    Ok((lines.join(sep), files, no_skip))
 }
 
-/// Whether the variable `name` can change what Cargo builds: `PATH`, and
-/// the `CARGO*` and `RUST*` ones, but not rustup's own bookkeeping, which
-/// differs between `cargo andlang` and `andlang cargo` without choosing
-/// anything.
+/// Only Windows treats `Path` and `PATH` as the same input.
+pub fn env_name(name: str) -> String {
+    if env.target_os().as_str() != "windows" {
+        return name.to_string()
+    }
+    var out = String.new()
+    for c in name.chars() {
+        out.push(if c >= 'a' && c <= 'z' { ((c as u32) - 32) as! u8 as char } else { c })
+    }
+    out
+}
+
 pub fn cargo_var(name: str) -> bool {
-    if name == "RUST_RECURSION_COUNT" || name == "RUSTUP_TOOLCHAIN_SOURCE" {
+    const key = env_name(name)
+    if key.as_str() == "RUST_RECURSION_COUNT" || key.as_str() == "RUSTUP_TOOLCHAIN_SOURCE" {
         return false
     }
-    name == "PATH" || name.starts_with("CARGO") || name.starts_with("RUST")
+    key.as_str() == "PATH" || key.starts_with("CARGO") || key.starts_with("RUST")
+}
+
+fn add_name(mut names: List[String], name: str) {
+    if name.is_empty() || cargo_var(name) {
+        return
+    }
+    const key = env_name(name)
+    if key.as_str() == "ANDLANG_MANAGED" {
+        return
+    }
+    var dup = false
+    for n in names[..] {
+        if env_name_equal(n.as_str(), key.as_str()) {
+            dup = true
+            break
+        }
+    }
+    if !dup {
+        names.push(take key)
+    }
+}
+
+fn normalized(name: str) -> String {
+    var out = String.new()
+    for c in name.chars() {
+        out.push(if c == '-' { '_' } else { c })
+    }
+    out
+}
+
+fn last_dash(s: str) -> usize? {
+    var i: usize = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte_at(i) == 0x2d {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Whether two names are one file. Cargo links what it promotes where it can.
+fn one_file(a: str, b: str) -> bool {
+    metadata(a) is Ok(am) && metadata(b) is Ok(bm) && am.ino != 0 && am.dev == bm.dev && am.ino == bm.ino
+}
+
+fn same_file(a: str, b: str) -> Result[bool, String] {
+    const am = match metadata(a) { Ok(m) => m, Err(e) => return Err("{e}") }
+    const bm = match metadata(b) { Ok(m) => m, Err(e) => return Err("{e}") }
+    if am.len != bm.len {
+        return Ok(false)
+    }
+    // Cargo may hard-link the executable or copy it.
+    if am.ino != 0 && am.dev == bm.dev && am.ino == bm.ino {
+        return Ok(true)
+    }
+    if am.len == 0 {
+        return Ok(true)
+    }
+    // Fall back to a bounded streamed comparison, one window at a time.
+    var fa = match File.open(a) { Ok(f) => f, Err(e) => return Err("{e}") }
+    var fb = match File.open(b) { Ok(f) => f, Err(e) => return Err("{e}") }
+    var buf_a = [0u8; 8192]
+    var buf_b = [0u8; 8192]
+    loop {
+        const na = match fa.read(mut buf_a[..]) { Ok(n) => n, Err(e) => return Err("{e}") }
+        const nb = match fb.read(mut buf_b[..]) { Ok(n) => n, Err(e) => return Err("{e}") }
+        if na != nb {
+            return Ok(false)
+        }
+        if na == 0 {
+            return Ok(true)
+        }
+        var i: usize = 0
+        while i < na {
+            if buf_a[i] != buf_b[i] {
+                return Ok(false)
+            }
+            i += 1
+        }
+    }
+}
+
+// Only the first '=' separates the name from the value. rustc doubles
+// backslashes. A name with a line break cannot go in the state file.
+fn env_dep_name(rest: str) -> Result[String, String] {
+    const end = rest.find("=").unwrap_or(rest.len())
+    var name = String.new()
+    var escaped = false
+    for c in rest[0..end].chars() {
+        if escaped && c != '\\' {
+            return Err("unsupported env-dep escape".to_string())
+        }
+        if !escaped && c == '\\' {
+            escaped = true
+        } else {
+            name.push(c)
+            escaped = false
+        }
+    }
+    if name.is_empty() || escaped {
+        return Err("incomplete env-dep name".to_string())
+    }
+    Ok(name)
+}
+
+/// Whether Cargo holds the files of a package from `source` fixed for its
+/// entry in Cargo.lock: a registry's version, or a Git revision.
+pub fn fixed_source(source: str) -> bool {
+    source.starts_with("registry+") || source.starts_with("sparse+") || source.starts_with("git+")
+}
+
+// The package's directory, and whether its source is fixed.
+fn origin_of(meta: Value, message: Value) -> Result[(String, bool), String] {
+    const id = message_field(message, "package_id")?
+    if meta.get("packages") is Some(ps) && ps.as_array() is Some(items) {
+        for pkg_info in items {
+            if pkg_info.get("id") is Some(v) && v.as_str() is Some(s) && s == id.as_str() {
+                const manifest = message_field(pkg_info, "manifest_path")?
+                if path.parent(manifest.as_str()) is Some(root) && !root.is_empty() {
+                    const fixed = pkg_info.get("source") is Some(src) && src.as_str() is Some(url) && fixed_source(url)
+                    return Ok((root.to_string(), fixed))
+                }
+            }
+        }
+    }
+    Err("no Cargo metadata for {id}")
+}
+
+// Cargo names a package's directory of units after the package.
+fn package_name(meta: Value, message: Value) -> Result[String, String] {
+    const id = message_field(message, "package_id")?
+    if meta.get("packages") is Some(ps) && ps.as_array() is Some(items) {
+        for pkg_info in items {
+            if pkg_info.get("id") is Some(v) && v.as_str() is Some(s) && s == id.as_str() {
+                return message_field(pkg_info, "name")
+            }
+        }
+    }
+    Err("no Cargo metadata for {id}")
+}
+
+fn under_dir(file: str, dir: str) -> bool {
+    file == dir || file.starts_with("{dir}/".as_str())
+}
+
+// Cargo can preserve repeated separators in OUT_DIR. Compare both
+// sides alike. A `..` after a symbolic link does not lead back to where
+// the link is, so it is folded only if both paths are the same file.
+fn input_path(raw: str) -> Result[String, String] {
+    var parts = List[String].new()
+    var folded = false
+    for piece in raw.split("/") {
+        if piece == ".." {
+            if parts.pop() is None {
+                return Err("untracked input {raw}")
+            }
+            folded = true
+        } else if !piece.is_empty() && piece != "." {
+            parts.push(piece.to_string())
+        }
+    }
+    const prefix = if raw.starts_with("/") { "/" } else { "" }
+    const joined = parts.join("/")
+    const path = "{prefix}{joined}"
+    if folded {
+        const same = match (canonical(raw), canonical(path.as_str())) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+        if !same {
+            return Err("untracked input {raw}")
+        }
+    }
+    Ok(path)
+}
+
+fn check_input(raw: str, base: str, origin: (String, bool), skip: [String], outputs: [(String, String)], inventory: [String]) -> Result[(), String] {
+    const name = forward_slashes(raw)
+    const joined = if is_absolute(name.as_str()) { name } else { "{base}/{name}" }
+    const file = input_path(joined.as_str())?
+    if contains(inventory, file.as_str()) {
+        match metadata(joined.as_str()) {
+            Ok(m) if m.is_file() => return Ok(()),
+            _ => return Err("missing input {joined}"),
+        }
+    }
+    for dir in skip {
+        if under_dir(file.as_str(), dir.as_str()) || under_dir(dir.as_str(), file.as_str()) {
+            return Err("untracked package input {file}")
+        }
+    }
+    if origin.1 && under_dir(file.as_str(), origin.0.as_str()) {
+        // Cargo.lock is an input and fixes this tree, so it needs no
+        // inventory entry.
+        return Ok(())
+    }
+    for output in outputs {
+        if output.0 == origin.0 && under_dir(file.as_str(), output.1.as_str()) {
+            return Ok(())
+        }
+    }
+    match metadata(joined.as_str()) {
+        Err(_) => Err("missing input {joined}"),
+        Ok(m) if m.is_dir() => Err("untracked directory input {joined}"),
+        Ok(_) => Err("untracked input {joined}"),
+    }
+}
+
+fn collect_dep(p: str, mut names: List[String], mut files: List[String]) -> Result[(), String] {
+    const text = match fs.read_to_string(p) {
+        Ok(t) => t,
+        Err(e) => return Err("dep-info {p}: {e}"),
+    }
+    if !text.ends_with("\n") {
+        return Err("incomplete dep-info {p}")
+    }
+    var rule = false
+    const prefix = "# env-dep:"
+    for line in text.lines() {
+        if line.starts_with("# env-dep") {
+            if !line.starts_with(prefix) {
+                return Err("malformed env-dep in {p}")
+            }
+            const rest = line[prefix.len()..line.len()]
+            const name = match env_dep_name(rest) {
+                Ok(n) => n,
+                Err(e) => return Err("malformed env-dep in {p}: {e}"),
+            }
+            add_name(mut names, name.as_str())
+        } else if !line.starts_with("#") && line.contains(": ") {
+            for file in dep_info_files(line) {
+                rule = true
+                files.push(file.clone())
+            }
+        }
+    }
+    if !rule {
+        return Err("missing dep-info rule in {p}")
+    }
+    Ok(())
+}
+
+// Since 1.100 Cargo gives each unit a directory of its own,
+// `build/PACKAGE/HASH/out`, and leaves the hash out of an executable's
+// name. Earlier versions put the units of all packages in `deps`.
+fn unit_out(dir: str) -> bool {
+    if !dir.ends_with("/out") {
+        return false
+    }
+    const Some(unit) = path.parent(dir) else { return false }
+    const Some(package) = path.parent(unit) else { return false }
+    const Some(units) = path.parent(package) else { return false }
+    units.ends_with("/build")
+}
+
+// The dep-info of the executable `filename` among the units in `units`,
+// or None when no unit there made it.
+fn unit_executable(filename: str, units: str, name: str, suffix: str, mut several: bool) -> Result[String?, String] {
+    const entries = match read_dir(units) {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    }
+    var found: String? = None
+    for entry in entries {
+        const file = "{units}/{entry}/out/{name}{suffix}"
+        if one_file(filename, file.as_str()) {
+            several = false
+            return Ok(Some("{units}/{entry}/out/{name}.d"))
+        }
+        if symlink_metadata(file.as_str()) is Ok(m) && m.is_file() && same_file(filename, file.as_str())? {
+            several = several || found.is_some()
+            found = Some("{units}/{entry}/out/{name}.d")
+        }
+    }
+    if several { Err("ambiguous dep-info for {filename}") } else { Ok(found) }
+}
+
+// Cargo promotes the binary without its hash. Its top-level .d lists
+// sources only. Match the actual executable in deps, not a stale test
+// or another feature selection with the same target name. On Windows
+// MSVC the promoted binary may instead be un-hashed in deps, with an
+// un-hashed dep-info beside it; accept that exact file when it is
+// byte-identical, and scan no other candidate.
+fn promoted_dep(filename: str, name: str, package: str, target_dir: str, build_dir: str, mut several: bool) -> Result[String, String] {
+    if !filename.starts_with("{target_dir}/".as_str()) {
+        return Err("executable outside Cargo target directory: {filename}")
+    }
+    const moved = "{build_dir}{filename[target_dir.len()..filename.len()]}"
+    const dir = match path.parent(moved.as_str()) {
+        Some(d) => d.to_string(),
+        None => return Err("executable names no directory: {filename}"),
+    }
+    const suffix = if filename.ends_with(".exe") { ".exe" } else { "" }
+    const example = dir.ends_with("/examples")
+    const profile = if example { dir[0..dir.len() - "/examples".len()].to_string() } else { dir.clone() }
+    if unit_executable(filename, "{profile}/build/{package}".as_str(), name, suffix, mut several)? is Some(dep) {
+        return Ok(dep)
+    }
+    const deps = if example { dir } else { "{dir}/deps" }
+    // MSVC may omit the hash. An example in the default layout is
+    // already in this directory; its own promoted .d is not rustc's.
+    const plain = "{deps}/{name}{suffix}"
+    if suffix == ".exe" && plain.as_str() != filename && symlink_metadata(plain.as_str()) is Ok(m) && m.is_file() && same_file(filename, plain.as_str())? {
+        return Ok("{deps}/{name}.d")
+    }
+    const entries = match read_dir(deps.as_str()) {
+        Ok(e) => e,
+        Err(e) => return Err("{e}"),
+    }
+    const prefix = "{name}-"
+    var found = String.new()
+    for entry in entries {
+        const file = entry.as_str()
+        if !file.starts_with(prefix.as_str()) || !file.ends_with(suffix) || file[0..file.len() - suffix.len()].contains(".") {
+            continue
+        }
+        const candidate = "{deps}/{file}"
+        const info = "{deps}/{file[0..file.len() - suffix.len()]}.d"
+        if candidate.as_str() != filename && one_file(filename, candidate.as_str()) {
+            several = false
+            return Ok(info)
+        }
+        if same_file(filename, candidate.as_str())? {
+            several = several || !found.is_empty()
+            found = info
+        }
+    }
+    if several {
+        return Err("ambiguous dep-info for {filename}")
+    }
+    if found.is_empty() {
+        return Err("no matching executable for {filename} in {deps}")
+    }
+    Ok(found)
+}
+
+// A compiled build script carries the hash in its parent directory.
+// For tests and libraries Cargo reports the hashed filename directly.
+// `several` tells that more than one unit made the reported file.
+fn unit_dep(v: Value, package: str, target_dir: str, build_dir: str, mut several: bool) -> Result[String, String] {
+    const Some(target) = v.get("target") else { return Err("missing Cargo target".to_string()) }
+    const target_name = message_field(target, "name")?
+    const name = normalized(target_name.as_str())
+    const Some(files) = v.get("filenames") else { return Err("missing Cargo filenames".to_string()) }
+    const Some(items) = files.as_array() else { return Err("invalid Cargo filenames".to_string()) }
+    var script = false
+    if target.get("kind") is Some(k) && k.as_array() is Some(kinds) {
+        for kind in kinds {
+            if kind.as_str() is Some(s) && s == "custom-build" {
+                script = true
+            }
+        }
+    }
+    for item in items {
+        const Some(file) = item.as_str() else { continue }
+        const filename = forward_slashes(file)
+        const Some(dir) = path.parent(filename.as_str()) else { continue }
+        if script && !unit_out(dir) {
+            // A compiled build script is reported under its hashed
+            // name, in a hashed directory of its own. The dep-info
+            // stem is the directory's name, not the target's.
+            if path.file_stem(dir) is Some(stem) && last_dash(stem) is Some(cut) {
+                return Ok("{dir}/{name}{stem[cut..stem.len()]}.d")
+            }
+            continue
+        }
+        if dir.ends_with("/deps") || unit_out(dir) {
+            // Hashed `name-HASH[.exe]` and the Windows MSVC
+            // un-hashed `name[.exe]` both carry a matching `.d`.
+            if path.file_stem(filename.as_str()) is Some(stem) {
+                if last_dash(stem) is Some(cut) {
+                    return Ok("{dir}/{name}{stem[cut..stem.len()]}.d")
+                } else if stem == name.as_str() {
+                    return Ok("{dir}/{stem}.d")
+                }
+            }
+        }
+    }
+    if v.get("executable") is Some(e) && e.as_str() is Some(exe) {
+        return promoted_dep(forward_slashes(exe).as_str(), name.as_str(), package, target_dir, build_dir, mut several)
+    }
+    // The units of a library's crate types can be told apart by any one
+    // type whose file only one of them made.
+    for item in items {
+        const Some(file) = item.as_str() else { continue }
+        const deps = promoted_library(forward_slashes(file).as_str(), name.as_str(), package, target_dir, build_dir)?
+        if deps.len() == 1 {
+            several = false
+            return Ok(deps[0].clone())
+        }
+        several = several || deps.len() > 1
+    }
+    if several { Err("ambiguous dep-info for {name}") } else { Err("no dep-info for {name}") }
+}
+
+// The dep-info of every unit that has the library `filename`. Of a library
+// with a `cdylib`, `dylib` or `staticlib` type Cargo reports only the
+// promoted files. The unit's own have the hash or not, by type and version.
+fn promoted_library(filename: str, name: str, package: str, target_dir: str, build_dir: str) -> Result[List[String], String] {
+    var found = List[String].new()
+    if !filename.starts_with("{target_dir}/".as_str()) {
+        return Ok(found)
+    }
+    const moved = "{build_dir}{filename[target_dir.len()..filename.len()]}"
+    const (Some(dir), Some(stem)) = (path.parent(moved.as_str()), path.file_stem(moved.as_str())) else { return Ok(found) }
+    const file = moved[dir.len() + 1..moved.len()]
+    const ext = file[stem.len()..file.len()]
+    const example = dir.ends_with("/examples")
+    const profile = if example { dir[0..dir.len() - "/examples".len()] } else { dir }
+    const units = "{profile}/build/{package}"
+    var places = List[(String, String)].new()
+    if read_dir(units.as_str()) is Ok(entries) {
+        for entry in entries {
+            places.push(("{units}/{entry}/out/{file}", "{units}/{entry}/out/{name}.d"))
+            places.push(("{units}/{entry}/out/{stem}-{entry}{ext}", "{units}/{entry}/out/{name}-{entry}.d"))
+        }
+    }
+    const deps = if example { dir.to_string() } else { "{dir}/deps" }
+    if read_dir(deps.as_str()) is Ok(entries) {
+        const prefix = "{stem}-"
+        for entry in entries {
+            const e = entry.as_str()
+            if e == file {
+                places.push(("{deps}/{e}", "{deps}/{name}.d"))
+            } else if e.len() > prefix.len() + ext.len() && e.starts_with(prefix.as_str()) && e.ends_with(ext) {
+                places.push(("{deps}/{e}", "{deps}/{name}-{e[prefix.len()..e.len() - ext.len()]}.d"))
+            }
+        }
+    }
+    for p in places {
+        if p.0.as_str() != filename && one_file(filename, p.0.as_str()) {
+            found.push(p.1.clone())
+            return Ok(found)
+        }
+    }
+    for p in places {
+        if p.0.as_str() != filename && symlink_metadata(p.0.as_str()) is Ok(m) && m.is_file() && same_file(filename, p.0.as_str())? {
+            found.push(p.1.clone())
+        }
+    }
+    Ok(found)
+}
+
+// When Cargo started rustc for the unit whose dep-info is `dep`. Cargo
+// touches this file first and calls an input stale if it is newer.
+fn unit_started(dep: str, package: str) -> Result[i64, String] {
+    const Some(dir) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
+    const Some(parent) = path.parent(dir) else { return Err("dep-info names no directory: {dep}") }
+    var above = parent
+    // An older Cargo keeps a build script in `build/PACKAGE-HASH`.
+    if !unit_out(dir) && !dir.ends_with("/deps") && !dir.ends_with("/examples") {
+        const Some(profile) = path.parent(parent) else { return Err("dep-info names no directory: {dep}") }
+        above = profile
+    }
+    var file = "{above}/fingerprint/invoked.timestamp"
+    if !unit_out(dir) {
+        const Some(stem) = path.file_stem(dep) else { return Err("dep-info names no unit: {dep}") }
+        const Some(cut) = last_dash(stem) else { return Err("dep-info names no unit: {dep}") }
+        file = "{above}/.fingerprint/{package}{stem[cut..stem.len()]}/invoked.timestamp"
+    }
+    match metadata(file.as_str()) {
+        Ok(m) => Ok(m.modified_ns),
+        Err(e) => Err("no start time for {dep}: {e}"),
+    }
+}
+
+// The latest time at which a source of the unit whose dep-info is `dep`
+// can have changed and still be what rustc read. An MSVC name has no hash
+// to find the start by; an edit while that unit compiled changes the
+// inputs' digest, so the end of the compilation serves.
+fn compiled_since(dep: str, package: str) -> Result[i64, String] {
+    const Some(dir) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
+    if !unit_out(dir) && path.file_stem(dep) is Some(stem) && last_dash(stem) is None {
+        return match metadata(dep) {
+            Ok(m) => Ok(m.modified_ns),
+            Err(e) => Err("{e}"),
+        }
+    }
+    unit_started(dep, package)
+}
+
+// The time Cargo noted in the file `began` before it ran a build script.
+fn script_started(began: str) -> Result[i64, String] {
+    match metadata(began) {
+        Ok(m) => Ok(m.modified_ns),
+        Err(e) => Err("no start time for a build script: {e}"),
+    }
+}
+
+/// Whether two results of `cargo_inputs`, from before and after a build,
+/// differ in more than what its build scripts may have written: files they
+/// watch that changed while they ran. `check_unchanged` still compares each
+/// of those with the start of any rustc that read it. Cargo itself reads the
+/// manifests, before any script runs.
+pub fn inputs_changed(before: str, after: str, fresh: Freshness) -> bool {
+    if before == after {
+        return false
+    }
+    var old = List[String].new()
+    for line in before.lines() {
+        old.push(line.to_string())
+    }
+    var new = List[String].new()
+    for line in after.lines() {
+        new.push(line.to_string())
+    }
+    for line in old {
+        if !new.contains(line) && !script_wrote(line.as_str(), fresh) {
+            return true
+        }
+    }
+    for line in new {
+        if !old.contains(line) && !script_wrote(line.as_str(), fresh) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether `line` of `cargo_inputs` is a file a script may have written.
+fn script_wrote(line: str, fresh: Freshness) -> bool {
+    // The path, a space and a SHA-256 in hexadecimal.
+    if line.len() <= 65 || line.byte_at(line.len() - 65) != 0x20 {
+        return false
+    }
+    const file = line[0..line.len() - 65]
+    if file.ends_with("/Cargo.toml") || file.ends_with("/Cargo.lock") {
+        return false
+    }
+    const Ok(m) = metadata(file) else { return false }
+    for s in fresh.scripts {
+        // Linux gives files written within one clock tick the same time.
+        if under_dir(file, s.0.as_str()) && m.changed_ns >= s.1 && m.changed_ns <= s.2 {
+            return true
+        }
+    }
+    false
+}
+
+/// The contents of an input when a unit read it.
+pub struct Source {
+    /// A digest of the unit's path and of when Cargo started it.
+    pub unit: String
+    pub digest: String
+    pub path: String
+}
+
+/// What is known about the inputs of the units Cargo kept or built.
+pub struct Freshness {
+    /// The program's directory. Paths below it are recorded relative to
+    /// it, so the records still hold in a copy of the checkout.
+    pub program: String
+    /// What the last recorded build read.
+    pub before: List[Source]
+    /// What this one read.
+    pub now: List[Source]
+    /// The inputs whose contents are not what their unit read.
+    pub stale: List[String]
+    /// The inputs that changed in some way since their unit read them,
+    /// with no record of what it read.
+    pub unsure: List[String]
+    /// Why inputs that are there could not be read. Cargo compares only
+    /// their times, so it may have kept what it made from other contents.
+    pub unread: List[String]
+    /// A package whose unit Cargo kept, and why what that unit read cannot
+    /// be told. Its sources are not checked.
+    pub unchecked: (String, String)?
+    /// When this build began. A build script that started later did not
+    /// come from an earlier one.
+    pub began: i64
+    /// What the build scripts of this build watch, and when each started
+    /// and ended.
+    pub scripts: List[(String, i64, i64)]
+}
+
+impl Freshness {
+    pub fn new(program: str, take before: List[Source]) -> Freshness {
+        Freshness { program: program.to_string(), before, now: List.new(), stale: List.new(), unsure: List.new(), unread: List.new(), unchecked: None, began: 9223372036854775807, scripts: List.new() }
+    }
+}
+
+pub fn copy_sources(ss: [Source]) -> List[Source] {
+    var out = List[Source].new()
+    for s in ss {
+        out.push(Source { unit: s.unit.clone(), digest: s.digest.clone(), path: s.path.clone() })
+    }
+    out
+}
+
+/// The digest of a file's bytes, or of a directory's names.
+pub fn contents_digest(file: str) -> Result[String, String] {
+    match metadata(file) {
+        Ok(m) if m.is_dir() => {
+            var names = match read_dir(file) {
+                Ok(n) => n,
+                Err(e) => return Err("missing input {file}: {e}"),
+            }
+            names.sort()
+            const sep = "\n"
+            Ok(hex(digest_str(names.join(sep).as_str())[..]))
+        },
+        Ok(_) => match read_bytes(file) {
+            Ok(b) => Ok(sha256_hex(b[..])),
+            Err(e) => Err("missing input {file}: {e}"),
+        },
+        Err(e) => Err("missing input {file}: {e}"),
+    }
+}
+
+// Whether a link in the path `file` was made after `since`.
+fn link_changed(file: str, since: i64) -> bool {
+    var at = file
+    while !at.is_empty() {
+        if symlink_metadata(at) is Ok(m) && m.is_symlink() && m.changed_ns > since {
+            return true
+        }
+        match path.parent(at) {
+            Some(p) if p.len() < at.len() => { at = p },
+            _ => return false,
+        }
+    }
+    false
+}
+
+// `file` relative to `dir`, or as it is when it is not below it.
+fn below(file: str, dir: str) -> str {
+    if !dir.is_empty() && file.len() > dir.len() + 1 && under_dir(file, dir) { file[dir.len() + 1..file.len()] } else { file }
+}
+
+// Cargo compares modification times, which an edit can set back and a link
+// to another old file does not move. It then keeps what it made from the old
+// contents. So the contents must be the ones recorded for the same unit.
+// With no record, a later change time is all there is to go by. It cannot
+// be set back, but a change of permissions moves it too.
+fn check_unchanged(file: str, since: i64, unit: str, mut fresh: Freshness) -> Result[(), String] {
+    // Read before the time is, so an edit in between shows in the time.
+    const digest = match contents_digest(file) {
+        Ok(d) => d,
+        Err(m) => {
+            // Cargo builds again for a missing one, but not for this.
+            if !(metadata(file) is Err(e) && e.is_absent()) {
+                fresh.unread.push(m.clone())
+            }
+            return Err(m)
+        },
+    }
+    const changed = match metadata(file) {
+        Ok(m) => m.changed_ns > since || link_changed(file, since),
+        Err(e) => return Err("missing input {file}: {e}"),
+    }
+    const key = hex(digest_str("{since} {below(unit, fresh.program.as_str())}".as_str())[..])
+    const name = below(file, fresh.program.as_str()).to_string()
+    var known = false
+    var same = false
+    for s in fresh.before {
+        if s.unit == key && s.path == name {
+            known = true
+            same = s.digest == digest
+        }
+    }
+    if known && !same {
+        fresh.stale.push(file.to_string())
+        return Ok(())
+    }
+    if !known && changed {
+        fresh.unsure.push(file.to_string())
+        return Ok(())
+    }
+    fresh.now.push(Source { unit: key, digest, path: name })
+    Ok(())
+}
+
+fn collect_output(out_dir: str, mut names: List[String], mut watches: List[String]) -> Result[bool, String] {
+    const parent = match path.parent(out_dir) {
+        Some(d) if !d.is_empty() => d,
+        _ => return Err("build script out_dir names no directory: {out_dir}"),
+    }
+    const file = if unit_out(out_dir) { "{parent}/run/stdout" } else { "{parent}/output" }
+    const bytes = match read_bytes(file.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err("build script output {file}: {e}"),
+    }
+    var declared = false
+    var start: usize = 0
+    while start < bytes.len() {
+        var end = start
+        while end < bytes.len() && bytes[end] != 0x0a {
+            end += 1
+        }
+        const text = from_utf8(bytes[start..end])
+        start = end + 1
+        // Cargo ignores a line that is not UTF-8.
+        const Some(raw) = text else { continue }
+        // Cargo trims the line before it reads a directive, so a
+        // directive may be indented and a value may end in blanks or
+        // a carriage return. It does not trim the value's start: a
+        // name with a leading blank is a different variable.
+        const line = raw.trim()
+        for p in ["cargo:rerun-if-changed=", "cargo::rerun-if-changed="] {
+            if line.starts_with(p) {
+                declared = true
+                watches.push(line[p.len()..line.len()].to_string())
+            }
+        }
+        var prefix: str? = None
+        if line.starts_with("cargo::rerun-if-env-changed=") {
+            prefix = Some("cargo::rerun-if-env-changed=")
+        } else if line.starts_with("cargo:rerun-if-env-changed=") {
+            prefix = Some("cargo:rerun-if-env-changed=")
+        }
+        if prefix is Some(p) {
+            declared = true
+            add_name(mut names, line[p.len()..line.len()])
+        }
+    }
+    Ok(declared)
+}
+
+fn message_field(v: Value, key: str) -> Result[String, String] {
+    match v.get(key) {
+        Some(d) => match d.as_str() {
+            Some(s) if !s.is_empty() => Ok(forward_slashes(s)),
+            _ => Err("missing Cargo field {key}"),
+        },
+        None => Err("missing Cargo field {key}"),
+    }
+}
+
+/// The first of `libraries` that a build script told Cargo to link into
+/// the program. Cargo configuration can override ANDLANG_MANAGED for build
+/// scripts, and the program then carries the library and ignores the
+/// provider selected for it.
+pub fn static_library(messages: str, libraries: [String]) -> Result[String?, String] {
+    for line in messages.lines() {
+        if line.is_empty() {
+            continue
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
+        }
+        const reason = message_field(v, "reason")?
+        if reason.as_str() != "build-script-executed" {
+            continue
+        }
+        const Some(linked) = v.get("linked_libs") else { return Err("missing Cargo field linked_libs".to_string()) }
+        const Some(items) = linked.as_array() else { return Err("malformed Cargo field linked_libs".to_string()) }
+        for item in items {
+            for library in libraries {
+                if item.as_str() is Some(l) && (l == "static={library}" || l.starts_with("static:") && l.ends_with("={library}".as_str())) {
+                    return Ok(Some(library.clone()))
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the package of `message` has the `links` of a generated crate.
+fn is_generated(meta: Value, message: Value) -> Result[bool, String] {
+    const id = message_field(message, "package_id")?
+    if meta.get("packages") is Some(ps) && ps.as_array() is Some(items) {
+        for pkg_info in items {
+            if pkg_info.get("id") is Some(v) && v.as_str() is Some(s) && s == id.as_str() {
+                const name = message_field(pkg_info, "name")?
+                return Ok(pkg_info.get("links") is Some(l) && l.as_str() is Some(links) && links == "andlang_{name}")
+            }
+        }
+    }
+    Err("no Cargo metadata for {id}")
+}
+
+/// The directory of a generated crate that Cargo built in managed mode
+/// without being one of `crates`. The program would start and then find no
+/// provider for it.
+pub fn unlisted_provider(messages: str, metadata: str, crates: [String]) -> Result[String?, String] {
+    const meta = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    var listed = List[String].new()
+    for c in crates {
+        match canonical(c.as_str()) {
+            Ok(d) => listed.push(take d),
+            Err(e) => return Err("{e}"),
+        }
+    }
+    for line in messages.lines() {
+        if line.is_empty() {
+            continue
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
+        }
+        const reason = message_field(v, "reason")?
+        if reason.as_str() != "build-script-executed" {
+            continue
+        }
+        const Some(cfgs) = v.get("cfgs") else { return Err("missing Cargo field cfgs".to_string()) }
+        const Some(items) = cfgs.as_array() else { return Err("malformed Cargo field cfgs".to_string()) }
+        for item in items {
+            // A program can have a cfg of this name for itself.
+            if item.as_str() is Some(c) && c == "andlang_managed" && is_generated(meta, v)? {
+                const origin = origin_of(meta, v)?
+                const dir = match canonical(origin.0.as_str()) {
+                    Ok(d) => d,
+                    Err(e) => return Err("{e}"),
+                }
+                if !contains(listed[..], dir.as_str()) {
+                    return Ok(Some(dir))
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One variable of Cargo's `[env]`, merged from the files that name it.
+struct Setting {
+    name: String
+    /// The text, and the directory a relative path starts from.
+    value: (String, String)?
+    force: bool?
+    relative: bool?
+}
+
+/// The variables Cargo's `[env]` tables give a program started from
+/// `program`, and why any table was left out. As in Cargo, the nearest file
+/// that has a field of a variable decides that field. A variable the caller
+/// set stays, unless the entry has `force`.
+pub fn launch_env(program: str) -> (List[(String, String)], List[String]) {
+    var left_out = List[String].new()
+    var settings = List[Setting].new()
+    for config in config_files(program) {
+        const file = config.0.as_str()
+        const text = match fs.read_to_string(file) {
+            Ok(t) => t,
+            Err(e) => {
+                left_out.push("{e}")
+                continue
+            },
+        }
+        const doc = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => {
+                left_out.push("{file}:{e.line}: {e.message}")
+                continue
+            },
+        }
+        if doc.get("include") is Some(_) {
+            left_out.push("{file} includes other Cargo configuration".to_string())
+        }
+        const Some(table) = doc.get("env") else { continue }
+        const Some(entries) = table.as_object() else { continue }
+        // Cargo starts a relative path at the directory that holds `.cargo`.
+        var base = String.new()
+        if path.parent(file) is Some(dir) && path.parent(dir) is Some(above) {
+            base = above.to_string()
+        }
+        for e in entries {
+            const name = env_name(e.key.as_str())
+            var at: usize = 0
+            while at < settings.len() && settings[at].name != name {
+                at += 1
+            }
+            if at == settings.len() {
+                settings.push(Setting { name, value: None, force: None, relative: None })
+            }
+            if settings[at].value is None {
+                if e.value.as_str() is Some(text) {
+                    settings[at].value = Some((text.to_string(), base.clone()))
+                } else if e.value.get("value") is Some(v) && v.as_str() is Some(text) {
+                    settings[at].value = Some((text.to_string(), base.clone()))
+                }
+            }
+            if settings[at].force is None && e.value.get("force") is Some(f) {
+                settings[at].force = f.as_bool()
+            }
+            if settings[at].relative is None && e.value.get("relative") is Some(r) {
+                settings[at].relative = r.as_bool()
+            }
+        }
+    }
+    var out = List[(String, String)].new()
+    for s in settings {
+        if s.value is None {
+            left_out.push("`env.{s.name}` has no string value")
+            continue
+        }
+        if s.force != Some(true) && env.get(s.name.as_str()) is Some(_) {
+            continue
+        }
+        if s.value is Some(value) {
+            const from_base = s.relative == Some(true) && !is_absolute(value.0.as_str()) && !value.1.is_empty()
+            out.push((s.name.clone(), if from_base { "{value.1}/{value.0}" } else { value.0.clone() }))
+        }
+    }
+    (out, left_out)
+}
+
+pub fn target_directory(metadata: str) -> String {
+    match parse_json(metadata) {
+        Ok(meta) => message_field(meta, "target_directory").unwrap_or(String.new()),
+        Err(_) => String.new(),
+    }
+}
+
+pub fn build_directory(metadata: str) -> String {
+    match parse_json(metadata) {
+        Ok(meta) => message_field(meta, "build_directory").unwrap_or(String.new()),
+        Err(_) => String.new(),
+    }
+}
+
+/// The excluded directories Cargo reads under, for `cargo_inputs`:
+/// its target and build directories, when metadata names them.
+pub fn excluded_dirs(metadata: str) -> List[String] {
+    var out = List[String].new()
+    const t = target_directory(metadata)
+    if !t.is_empty() {
+        out.push(take t)
+    }
+    const b = build_directory(metadata)
+    if !b.is_empty() && !contains(out[..], b.as_str()) {
+        out.push(take b)
+    }
+    every_name(out[..], [][..])
+}
+
+/// `dirs` as given, resolved, and as each of `roots` names them. Cargo
+/// keeps the target directory as the user wrote it, which can go through
+/// a link, and resolves the package that holds it, or the reverse. One
+/// that does not exist has nothing in it to exclude.
+fn every_name(dirs: [String], roots: [String]) -> List[String] {
+    var out = List[String].new()
+    for dir in dirs {
+        if !contains(out[..], dir.as_str()) {
+            out.push(dir.clone())
+        }
+        const Ok(real) = canonical(dir.as_str()) else { continue }
+        for root in roots {
+            const Ok(top) = canonical(root.as_str()) else { continue }
+            if real.as_str().starts_with("{top}/".as_str()) {
+                const name = "{root}{real.as_str()[top.len()..real.len()]}"
+                if !contains(out[..], name.as_str()) {
+                    out.push(take name)
+                }
+            }
+        }
+        if !contains(out[..], real.as_str()) {
+            out.push(take real)
+        }
+    }
+    out
+}
+
+/// Refuse a local package whose `links` claims a selected library
+/// but whose manifest is not the generated crate for it. Names
+/// both paths, comparing canonical paths.
+pub fn check_library_identity(metadata: str, selected: [(String, String)]) -> Result[(), String] {
+    const v = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const Some(pkgs) = v.get("packages") else { return Ok(()) }
+    const Some(items) = pkgs.as_array() else { return Ok(()) }
+    for pkg_info in items {
+        if pkg_info.get("source") is Some(src) && src.as_str() is Some(_) {
+            continue
+        }
+        const Some(name_v) = pkg_info.get("name") else { continue }
+        const Some(name) = name_v.as_str() else { continue }
+        const Some(links_v) = pkg_info.get("links") else { continue }
+        const Some(links) = links_v.as_str() else { continue }
+        if links != "andlang_{name}" {
+            continue
+        }
+        for sel in selected {
+            if sel.0.as_str() == name {
+                const Some(mp_v) = pkg_info.get("manifest_path") else { continue }
+                const Some(mp) = mp_v.as_str() else { continue }
+                const mp_fwd = forward_slashes(mp)
+                const Some(found_dir) = path.parent(mp_fwd.as_str()) else { continue }
+                // Cargo keeps a linked spelling that the driver resolves.
+                const found = match canonical(found_dir) { Ok(p) => p, Err(e) => return Err("{e}") }
+                const expected = match canonical(sel.1.as_str()) { Ok(p) => p, Err(e) => return Err("{e}") }
+                if found != expected {
+                    return Err("package {name} with links andlang_{name} is in {found}, not the generated crate {expected}; another package claims this library")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Where the drivers that share a build directory note whose units it holds.
+fn notes_dir(meta: Value) -> Result[String, String] {
+    const build_dir = match message_field(meta, "build_directory") {
+        Ok(d) => d,
+        Err(_) => message_field(meta, "target_directory")?,
+    }
+    const notes = "{build_dir}/.andlang-units"
+    if fs.create_dir_all(notes.as_str()) is Err(e) {
+        return Err("cannot create {notes}: {e}")
+    }
+    match canonical(notes.as_str()) {
+        Ok(d) => Ok(d),
+        Err(e) => Err("{e}"),
+    }
+}
+
+fn workspace_of(meta: Value) -> Result[String, String] {
+    const root = message_field(meta, "workspace_root")?
+    match canonical(root.as_str()) {
+        Ok(d) => Ok(d),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Notes that this workspace is about to run Cargo, and returns the note's
+/// path and time. The caller deletes it once `foreign_unit` has noted every
+/// unit. One that a killed driver leaves tells whose units have no note.
+pub fn begin_units(metadata_text: str, id: str) -> Result[(String, i64), String] {
+    const meta = match parse_json(metadata_text) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const workspace = workspace_of(meta)?
+    const note = "{notes_dir(meta)?}/{RUN_NOTE}{id}"
+    if write_atomic_str(note.as_str(), "{note}.tmp".as_str(), workspace.as_str()) is Err(e) {
+        return Err("{e}")
+    }
+    match metadata(note.as_str()) {
+        Ok(m) => Ok((note, m.modified_ns)),
+        Err(e) => Err("{e}"),
+    }
+}
+
+const RUN_NOTE: str = "run-"
+
+// The runs in `notes` that did not finish: when each began, and for which
+// workspace.
+fn unfinished_runs(notes: str) -> Result[List[(i64, String)], String] {
+    const names = match read_dir(notes) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    var runs = List[(i64, String)].new()
+    for name in names {
+        if !name.as_str().starts_with(RUN_NOTE) || name.as_str().ends_with(".tmp") {
+            continue
+        }
+        const file = "{notes}/{name}"
+        match (metadata(file.as_str()), fs.read_to_string(file.as_str())) {
+            (Ok(m), Ok(owner)) => runs.push((m.modified_ns, take owner)),
+            _ => return Err("cannot read {file}"),
+        }
+    }
+    Ok(runs)
+}
+
+/// Whose units Cargo kept or built.
+pub struct Owners {
+    /// Another workspace that built a unit Cargo kept for this one.
+    pub foreign: String?
+    /// Another workspace that built here, when Cargo kept a unit and who
+    /// built that one is not known.
+    pub possible: String?
+    /// A package whose kept unit has no known builder, in a build directory
+    /// outside the workspace, where another checkout can build too.
+    pub unknown: String?
+    /// Why the builder of a unit is not known.
+    pub why: String?
+    /// Whether every unit Cargo just compiled has a note.
+    pub noted: bool
+}
+
+/// Finds the workspaces that built the units Cargo used. Cargo names a
+/// package under the workspace root by its path from there, so two checkouts
+/// that share a build directory share units, and only modification times tell
+/// their sources apart. This notes the workspace of each unit Cargo just
+/// compiled. A unit with no note belongs to the last unfinished run that
+/// began before it. If there is none, Cargo built it without the driver: it
+/// counts as this workspace's only in a build directory inside the workspace.
+pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
+    const meta = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const workspace = workspace_of(meta)?
+    const notes = notes_dir(meta)?
+    const unfinished = unfinished_runs(notes.as_str())?
+    const own_dir = under_dir(notes.as_str(), workspace.as_str())
+    var o = Owners { foreign: None, possible: None, unknown: None, why: None, noted: true }
+    for line in messages.lines() {
+        if line.is_empty() {
+            continue
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
+        }
+        const reason = message_field(v, "reason")?
+        if reason.as_str() != "compiler-artifact" {
+            continue
+        }
+        const kept = v.get("fresh") is Some(f) && f.as_bool() == Some(true)
+        // One unit that cannot be told says nothing about the others.
+        match unit_owner(meta, v, workspace.as_str(), notes.as_str(), unfinished[..], kept) {
+            Ok(Some(owner)) => if owner != workspace && o.foreign is None {
+                o.foreign = Some(owner)
+            },
+            Ok(None) => if !own_dir && o.unknown is None {
+                o.unknown = Some(package_name(meta, v)?)
+            },
+            Err(m) => {
+                if o.why is None {
+                    o.why = Some(m)
+                }
+                if !kept {
+                    o.noted = false
+                } else if o.possible is None {
+                    o.possible = other_workspace(notes.as_str(), workspace.as_str())?
+                }
+                if kept && !own_dir && o.unknown is None {
+                    o.unknown = Some(package_name(meta, v)?)
+                }
+            },
+        }
+    }
+    Ok(o)
+}
+
+// The workspace that built the unit of the message `v`, if that is known.
+// Notes it if that was just now.
+fn unit_owner(meta: Value, v: Value, workspace: str, notes: str, unfinished: [(i64, String)], kept: bool) -> Result[String?, String] {
+    const root = message_field(meta, "workspace_root")?
+    const target_dir = message_field(meta, "target_directory")?
+    const build_dir = match message_field(meta, "build_directory") {
+        Ok(d) => d,
+        Err(_) => target_dir.clone(),
+    }
+    const origin = origin_of(meta, v)?
+    if origin.1 || !under_dir(origin.0.as_str(), root.as_str()) {
+        return Ok(Some(workspace.to_string()))
+    }
+    const package = package_name(meta, v)?
+    var several = false
+    const named = unit_dep(v, package.as_str(), target_dir.as_str(), build_dir.as_str(), mut several)?
+    const since = compiled_since(named.as_str(), package.as_str())?
+    const dep = match canonical(named.as_str()) {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    // Named by its path in the build directory, which can be renamed.
+    const Some(held) = path.parent(notes) else { return Err("{notes} is in no directory") }
+    const inside = "{held}/"
+    const unit = if dep.as_str().starts_with(inside.as_str()) { dep[inside.len()..dep.len()] } else { dep.as_str() }
+    const note = "{notes}/{hex(digest_str(unit)[..])}"
+    const place = hex(digest_str(held)[..])
+    if !kept {
+        return match write_atomic_str(note.as_str(), "{note}.tmp".as_str(), "{since} {place} {workspace}".as_str()) {
+            Ok(()) => Ok(Some(workspace.to_string())),
+            Err(e) => Err("{e}"),
+        }
+    }
+    // A note with another time is about an earlier build of it. One written
+    // when the directory was elsewhere came with a rename or a copy. Only a
+    // rename leaves the unit with the workspace it was built for.
+    const prefix = "{since} "
+    if fs.read_to_string(note.as_str()) is Ok(text) && text.as_str().starts_with(prefix.as_str()) {
+        const owner = noted_workspace(text.as_str())
+        if owner == workspace || text[prefix.len()..text.len()].starts_with(place.as_str()) {
+            return Ok(Some(owner.to_string()))
+        }
+    }
+    var owner: String? = None
+    var latest: i64 = 0
+    for run in unfinished {
+        if run.0 <= since && run.0 > latest {
+            latest = run.0
+            owner = Some(run.1.clone())
+        }
+    }
+    Ok(owner)
+}
+
+// The workspace in the text of a unit's note, after the time and the place.
+fn noted_workspace(text: str) -> str {
+    var rest = text
+    for _ in 0..2 {
+        if rest.find(" ") is Some(at) {
+            rest = rest[at + 1..rest.len()]
+        }
+    }
+    rest
+}
+
+// A workspace other than `workspace` that a note in `notes` names.
+fn other_workspace(notes: str, workspace: str) -> Result[String?, String] {
+    const names = match read_dir(notes) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    for name in names {
+        if name.as_str().ends_with(".tmp") {
+            continue
+        }
+        const text = match fs.read_to_string("{notes}/{name}".as_str()) {
+            Ok(t) => t,
+            Err(e) => return Err("{e}"),
+        }
+        const owner = if name.as_str().starts_with(RUN_NOTE) { text.as_str() } else { noted_workspace(text.as_str()) }
+        if owner != workspace {
+            return Ok(Some(owner.to_string()))
+        }
+    }
+    Ok(None)
+}
+
+/// What Cargo's report says its units read.
+struct Reading {
+    names: List[String]
+    /// Each build script's package and OUT_DIR.
+    outputs: List[(String, String)]
+    out_files: List[Output]
+    /// The first reason these inputs cannot justify a skip.
+    why: String?
+}
+
+impl Reading {
+    fn cannot(mut self, take reason: String) {
+        if self.why is None {
+            self.why = Some(reason)
+        }
+    }
+}
+
+/// The environment names and OUT_DIR files that Cargo's report depends on.
+/// `fresh` gets each local source that changed after Cargo last used it
+/// and that Cargo did not rebuild for, and the first unit it kept whose
+/// sources cannot be told. Every unit is checked, also when the result is an
+/// error. An error alone, such as a build script that names no input, means
+/// only that the next run cannot skip Cargo. `fresh.unchecked` means more:
+/// Cargo may have kept something stale, so nothing may be launched.
+pub fn tracked_inputs(messages: str, metadata: str, inventory: [String], skip: [String], mut fresh: Freshness) -> Result[(List[String], List[Output]), String] {
+    const meta = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
+    const workspace = message_field(meta, "workspace_root")?
+    const target_dir = message_field(meta, "target_directory")?
+    const build_dir = match message_field(meta, "build_directory") {
+        Ok(d) => d,
+        Err(_) => target_dir.clone(),
+    }
+    const driver = match current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return Err("cannot find this program's own path: {e}"),
+    }
+    const excluded = excluded_dirs(metadata)
+    var r = Reading { names: List.new(), outputs: List.new(), out_files: List.new(), why: None }
+    var units: usize = 0
+    for line in messages.lines() {
+        if line.is_empty() {
+            continue
+        }
+        const v = match parse_json(line) {
+            Ok(v) => v,
+            Err(_) => return Err("invalid Cargo build message".to_string()),
+        }
+        const reason = message_field(v, "reason")?
+        const read = if reason.as_str() == "build-script-executed" {
+            const origin = origin_of(meta, v)?
+            const script = script_inputs(meta, v, driver.as_str(), inventory, skip, excluded[..], mut r, mut fresh)
+            if script is Err(m) && fresh.unchecked is None && !origin.1 {
+                fresh.unchecked = Some((package_name(meta, v)?, m.clone()))
+            }
+            script
+        } else if reason.as_str() == "compiler-artifact" {
+            units += 1
+            artifact_inputs(meta, v, workspace.as_str(), target_dir.as_str(), build_dir.as_str(), inventory, skip, mut r, mut fresh)
+        } else {
+            Ok(())
+        }
+        if take read is Err(m) {
+            r.cannot(take m)
+        }
+    }
+    if units == 0 {
+        return Err("no Cargo artifacts".to_string())
+    }
+    if r.why is Some(m) {
+        return Err(m.clone())
+    }
+    var names = take r.names
+    names.sort()
+    Ok((names, take r.out_files))
+}
+
+fn script_inputs(meta: Value, v: Value, driver: str, inventory: [String], skip: [String], excluded: [String], mut r: Reading, mut fresh: Freshness) -> Result[(), String] {
+    const origin = origin_of(meta, v)?
+    const out = message_field(v, "out_dir")?
+    r.outputs.push((origin.0.clone(), input_path(out.as_str())?))
+    var names = List[String].new()
+    var reported = List[String].new()
+    const named = collect_output(out.as_str(), mut names, mut reported)?
+    for name in names {
+        add_name(mut r.names, name.as_str())
+    }
+    // Only rustc dep-info can treat OUT_DIR files as products.
+    var watches = List[String].new()
+    for watch in reported {
+        // `cargo_inputs` records the stamps of this program and its
+        // launcher. An installer can give a new one an old time, and the
+        // user may not own it to `touch` it, so neither is held to
+        // `check_unchanged`.
+        const watched = forward_slashes(watch.as_str())
+        if watched == driver || (launcher() is Some(named) && watched == named) {
+            continue
+        }
+        if check_input(watch.as_str(), origin.0.as_str(), origin, skip, [][..], inventory) is Err(m) {
+            r.cannot(take m)
+        }
+        watches.push(watch.clone())
+    }
+    if origin.1 {
+        return Ok(())
+    }
+    // Cargo defaults to a recursive package watch. Our local
+    // walk omits managed sources, unlike the registry's fixed tree.
+    // The files it does have are still compared with the start time below.
+    if !named {
+        r.cannot("build script at {origin.0} names no rerun-if input; Cargo must check the package")
+    }
+    if named && watches.is_empty() {
+        return Ok(())
+    }
+    const Some(unit) = path.parent(out.as_str()) else { return Err("build script out_dir names no directory: {out}") }
+    const began = if unit_out(out.as_str()) { "{unit}/run/invoked.timestamp" } else { "{unit}/invoked.timestamp" }
+    const since = script_started(began.as_str())?
+    // Cargo saves what a script printed once it has ended. It sets the
+    // modification time of that file back to the start.
+    const printed = if unit_out(out.as_str()) { "{unit}/run/stdout" } else { "{unit}/output" }
+    const ended = match metadata(printed.as_str()) {
+        Ok(m) => m.changed_ns,
+        Err(e) => return Err("no end time for a build script: {e}"),
+    }
+    for watch in watches {
+        const name = forward_slashes(watch.as_str())
+        const file = if is_absolute(name.as_str()) { name } else { "{origin.0}/{name}" }
+        // The script may write what it watches. It ran just now, so
+        // nothing stale was kept, but what it read is not known.
+        if since >= fresh.began {
+            fresh.scripts.push((input_path(file.as_str()).unwrap_or(file.clone()), since, ended))
+        }
+        if since >= fresh.began && metadata(file.as_str()) is Ok(m) && m.changed_ns >= since {
+            if !m.is_dir() && m.changed_ns > ended {
+                fresh.unsure.push(file.clone())
+            }
+            r.cannot("{file} changed after its build script started")
+            continue
+        }
+        if check_unchanged(file.as_str(), since, began.as_str(), mut fresh) is Err(m) {
+            r.cannot(take m)
+        }
+        // Cargo compares the times of everything below a directory.
+        if metadata(file.as_str()) is Ok(m) && m.is_dir() {
+            var lines = List[String].new()
+            var inside = List[String].new()
+            var dirs = List[String].new()
+            var why: String? = None
+            hash_tree(file.as_str(), skip, excluded, mut lines, mut inside, mut dirs, mut why)
+            if take why is Some(reason) {
+                r.cannot(take reason)
+            }
+            check_older(inside[..], since, began.as_str(), mut r, mut fresh)
+            // A file removed from one leaves nothing else to compare.
+            check_older(dirs[..], since, began.as_str(), mut r, mut fresh)
+        }
+    }
+    if !named {
+        if since >= fresh.began {
+            fresh.scripts.push((origin.0.clone(), since, ended))
+        }
+        var inside = List[String].new()
+        for file in inventory {
+            if under_dir(file.as_str(), origin.0.as_str()) {
+                inside.push(file.clone())
+            }
+        }
+        check_older(inside[..], since, began.as_str(), mut r, mut fresh)
+    }
+    Ok(())
+}
+
+// Checks the `files` in a directory that a build script watches. Cargo runs
+// the script again for a newer time by itself, and the script may write there.
+fn check_older(files: [String], since: i64, unit: str, mut r: Reading, mut fresh: Freshness) {
+    for file in files {
+        if metadata(file.as_str()) is Ok(m) && m.modified_ns <= since {
+            if check_unchanged(file.as_str(), since, unit, mut fresh) is Err(e) {
+                r.cannot(take e)
+            }
+        }
+    }
+}
+
+fn artifact_inputs(meta: Value, v: Value, workspace: str, target_dir: str, build_dir: str, inventory: [String], skip: [String], mut r: Reading, mut fresh: Freshness) -> Result[(), String] {
+    const origin = origin_of(meta, v)?
+    const package = package_name(meta, v)?
+    const kept = v.get("fresh") is Some(f) && f.as_bool() == Some(true)
+    var several = false
+    const dep = match unit_dep(v, package.as_str(), target_dir, build_dir, mut several) {
+        Ok(d) => d,
+        Err(m) => {
+            if several && kept && !origin.1 && fresh.unchecked is None {
+                fresh.unchecked = Some((package.clone(), m.clone()))
+            }
+            return Err(m)
+        },
+    }
+    var names = List[String].new()
+    var files = List[String].new()
+    const listed = collect_dep(dep.as_str(), mut names, mut files)
+    const started = if origin.1 { Ok(0) } else { compiled_since(dep.as_str(), package.as_str()) }
+    if kept && !origin.1 && fresh.unchecked is None {
+        if listed is Err(m) {
+            fresh.unchecked = Some((package.clone(), m.clone()))
+        } else if started is Err(m) {
+            fresh.unchecked = Some((package.clone(), m.clone()))
+        }
+    }
+    listed?
+    const since = started?
+    for name in names {
+        add_name(mut r.names, name.as_str())
+    }
+    for file in files {
+        // Cargo runs rustc at the workspace root. A nested
+        // crate's .d already names its prefix.
+        if check_input(file.as_str(), workspace, origin, skip, r.outputs[..], inventory) is Err(m) {
+            r.cannot(take m)
+        }
+        const joined = if is_absolute(file.as_str()) { file.clone() } else { "{workspace}/{file}".to_string() }
+        // Its contents are checked under either name.
+        const real = match input_path(joined.as_str()) {
+            Ok(f) => f,
+            Err(m) => {
+                r.cannot(take m)
+                joined.clone()
+            },
+        }
+        var product = false
+        for output in r.outputs {
+            if under_dir(real.as_str(), output.1.as_str()) {
+                product = true
+            }
+        }
+        const read = if product {
+            product_input(joined.as_str(), dep.as_str(), package.as_str(), mut r, mut fresh)
+        } else if !origin.1 {
+            check_unchanged(joined.as_str(), since, dep.as_str(), mut fresh)
+        } else {
+            Ok(())
+        }
+        if take read is Err(m) {
+            r.cannot(take m)
+        }
+    }
+    Ok(())
+}
+
+/// Files under OUT_DIR are rustc products accepted by prefix alone; records
+/// their contents, and refuses a symlink, which could name a different file.
+fn product_input(file: str, dep: str, package: str, mut r: Reading, mut fresh: Freshness) -> Result[(), String] {
+    const m = match symlink_metadata(file) {
+        Ok(m) => m,
+        Err(e) => return Err("missing input {file}: {e}"),
+    }
+    if m.is_symlink() {
+        return Err("dep-info names a symlink under OUT_DIR: {file}")
+    }
+    if !m.is_file() {
+        return Ok(())
+    }
+    const since = unit_started(dep, package)?
+    // Cargo sees this one too, and rebuilds the next time.
+    if m.modified_ns > since {
+        return Err("{file} changed after rustc started")
+    }
+    check_unchanged(file, since, dep, mut fresh)?
+    // A plain `cargo check` writes the static text here and leaves the
+    // managed program alone. The program's own stamp shows if it was replaced.
+    if file.ends_with("/andlang_identity.rs") && fs.read_to_string(file) is Ok(text) && text.as_str() == MANAGED_IDENTITY {
+        return Ok(())
+    }
+    for existing in r.out_files {
+        if existing.path.as_str() == file {
+            return Ok(())
+        }
+    }
+    r.out_files.push(Output { path: file.to_string(), stamp: contents_digest(file)? })
+    Ok(())
+}
+
+pub fn combined_digest(inputs: str, names: [String]) -> String {
+    var seen: List[(String, String)] = List.new()
+    for name in names {
+        match env.get(name.as_str()) {
+            Some(value) => seen.push((name.to_string(), take value)),
+            None => {},
+        }
+    }
+    combined_digest_seen(inputs, names, seen[..])
+}
+
+/// `combined_digest` over values already captured, so a call after
+/// Cargo runs folds the same values Cargo saw, not whatever the
+/// environment holds then.
+pub fn combined_digest_seen(inputs: str, names: [String], seen: [(String, String)]) -> String {
+    if inputs.is_empty() {
+        return String.new()
+    }
+    var lines = List[String].new()
+    // Older records missed workspaces inherited by path dependencies.
+    lines.push("tracked-v8".to_string())
+    for name in names {
+        const key = env_name(name.as_str())
+        var value: String? = None
+        for kv in seen {
+            if env_name_equal(kv.0.as_str(), key.as_str()) { value = Some(kv.1.clone()) }
+        }
+        match value {
+            Some(v) => lines.push("{hex(digest_str(key.as_str())[..])}={hex(digest_str(v.as_str())[..])}"),
+            None => lines.push("{hex(digest_str(key.as_str())[..])}=absent"),
+        }
+    }
+    const sep = "\n"
+    hex(digest_str("{inputs}{sep}{lines.join(sep)}".as_str())[..])
 }
 
 /// What the driver recorded after the last successful Cargo build of one
 /// kind: the digest of Cargo's inputs then, the local packages, and the
 /// executables.
 pub struct State {
+    /// The directory of the Rust program this was recorded for. A
+    /// copied checkout carries the file, and its paths name the original.
+    pub program: String
     pub inputs: String
+    pub tracked: List[String]
+    pub target_dir: String
+    pub build_dir: String
     pub workspace: String
     pub roots: List[String]
     pub built: List[Built]
+    pub outputs: List[Output]
+    pub sources: List[Source]
 }
 
 /// A copy of `bs`.
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { name: b.name.clone(), path: b.path.clone(), stamp: b.stamp.clone() })
+        out.push(Built { launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
     }
     out
 }
 
+pub fn copy_outputs(os: [Output]) -> List[Output] {
+    var out = List[Output].new()
+    for o in os {
+        out.push(Output { path: o.path.clone(), stamp: o.stamp.clone() })
+    }
+    out
+}
+
+/// The first word of every state file this version writes.
+const STATE_FORMAT: str = "andlang-state-5"
+
+/// The text of a state file: a line with the digest of the rest, then
+/// one record a line.
 pub fn state_text(s: State) -> String {
-    var out = "inputs {s.inputs}\n".to_string()
+    var out = "program {s.program}\ninputs {s.inputs}\n".to_string()
+    for name in s.tracked {
+        out.push_str("tracked {name}\n")
+    }
+    if !s.target_dir.is_empty() {
+        out.push_str("target {s.target_dir}\n")
+    }
+    if !s.build_dir.is_empty() {
+        out.push_str("build {s.build_dir}\n")
+    }
     if !s.workspace.is_empty() {
         out.push_str("workspace {s.workspace}\n")
     }
@@ -454,34 +2521,109 @@ pub fn state_text(s: State) -> String {
         out.push_str("root {r}\n")
     }
     for b in s.built {
-        out.push_str("exe {b.name} {b.stamp} {b.path}\n")
+        const kind = if b.launch { "exe" } else { "aux" }
+        out.push_str("{kind} {b.name} {b.stamp} {b.path}\n")
+        if !b.dir.is_empty() {
+            out.push_str("dir {b.dir}\n")
+        }
+        if b.doctests {
+            out.push_str("doctests\n")
+        }
     }
-    out
+    for o in s.outputs {
+        out.push_str("output {o.stamp} {o.path}\n")
+    }
+    for i in s.sources {
+        out.push_str("source {i.unit} {i.digest} {i.path}\n")
+    }
+    "{STATE_FORMAT} {hex(digest_str(out.as_str())[..])}\n{out}"
 }
 
-pub fn read_state(text: str) -> State {
-    var s = State { inputs: String.new(), workspace: String.new(), roots: List.new(), built: List.new() }
-    for line in text.lines() {
-        if line.starts_with("inputs ") {
+fn empty_state() -> State {
+    State { program: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), sources: List.new() }
+}
+
+/// The state `text` records for `program`, or an empty one, which makes
+/// the driver ask Cargo. A damaged file, another format and another
+/// program's file all count as empty: dropping only the bad record
+/// could drop a test. Of another program's file the sources are kept:
+/// each names the start time of the unit that read it, which a copied
+/// target directory keeps too.
+pub fn read_state(text: str, program: str) -> State {
+    const Some(first) = text.find("\n") else { return empty_state() }
+    const body = text[first + 1..text.len()]
+    if text[0..first] != "{STATE_FORMAT} {hex(digest_str(body)[..])}" {
+        return empty_state()
+    }
+    match parse_state(body) {
+        Some(s) if s.program.as_str() == program => s,
+        Some(s) => {
+            var other = empty_state()
+            other.sources = copy_sources(s.sources[..])
+            other
+        },
+        None => empty_state(),
+    }
+}
+
+/// The records in `body`, or None if any line is not one.
+fn parse_state(body: str) -> State? {
+    var s = empty_state()
+    for line in body.lines() {
+        if line.starts_with("program ") {
+            s.program = line[8..line.len()].to_string()
+        } else if line.starts_with("inputs ") {
             s.inputs = line[7..line.len()].to_string()
+        } else if line.starts_with("tracked ") {
+            s.tracked.push(line[8..line.len()].to_string())
+        } else if line.starts_with("target ") {
+            s.target_dir = line[7..line.len()].to_string()
+        } else if line.starts_with("build ") {
+            s.build_dir = line[6..line.len()].to_string()
         } else if line.starts_with("workspace ") {
             s.workspace = line[10..line.len()].to_string()
         } else if line.starts_with("root ") {
             s.roots.push(line[5..line.len()].to_string())
-        } else if line.starts_with("exe ") {
+        } else if line.starts_with("dir ") {
+            if s.built.is_empty() {
+                return None
+            }
+            const last = s.built.len() - 1
+            s.built[last].dir = line[4..line.len()].to_string()
+        } else if line == "doctests" {
+            if s.built.is_empty() {
+                return None
+            }
+            const last = s.built.len() - 1
+            s.built[last].doctests = true
+        } else if line.starts_with("exe ") || line.starts_with("aux ") {
             const rest = line[4..line.len()]
             match rest.find(" ") {
                 Some(at) => {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { name, path: tail[at2 + 1..tail.len()].to_string(), stamp: tail[0..at2].to_string() }),
-                        None => {},
+                        Some(at2) => s.built.push(Built { launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        None => return None,
                     }
                 },
-                None => {},
+                None => return None,
             }
+        } else if line.starts_with("output ") {
+            const rest = line[7..line.len()]
+            match rest.find(" ") {
+                Some(at) => s.outputs.push(Output { path: rest[at + 1..rest.len()].to_string(), stamp: rest[0..at].to_string() }),
+                None => return None,
+            }
+        } else if line.starts_with("source ") {
+            const rest = line[7..line.len()]
+            const Some(at) = rest.find(" ") else { return None }
+            const tail = rest[at + 1..rest.len()]
+            const Some(at2) = tail.find(" ") else { return None }
+            s.sources.push(Source { unit: rest[0..at].to_string(), digest: tail[0..at2].to_string(), path: tail[at2 + 1..tail.len()].to_string() })
+        } else {
+            return None
         }
     }
-    s
+    Some(s)
 }

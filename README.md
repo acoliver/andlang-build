@@ -16,7 +16,7 @@ repository; this repository consumes a pinned revision of it.
 git clone --recurse-submodules https://github.com/acoliver/andlang-build
 cd andlang-build
 scripts/test.sh
-scripts/self-host.sh      # rebuild the compiler and both tools twice with andlang-build (#19)
+scripts/self-host.sh      # rebuild the compiler and the tools twice with andlang-build (#19)
 scripts/first-result.sh   # the #18 first reviewable result, end to end
 scripts/worktrees.sh 20   # 20 concurrent worktrees against one store (#20)
 scripts/variants.sh       # the variant matrix: repositories, versions, flags, CPU, toolchain, environment (#20)
@@ -46,23 +46,27 @@ daily job, against Andlang main. The check needs only the same tools as
 the [C seed bootstrap](https://github.com/acoliver/andlang/blob/main/bootstrap/README.md)
 and the system shell utilities.
 
-The first installation comes from `scripts/install.sh`. In a temporary
-copy of each source package, the installed dispatcher runs
-`andlang build --release` with no path argument. This routes the build
-through `andlang-build`. It builds the compiler, the build tool and the
-dispatcher before replacing any of them. The rebuilt tools repeat the
+The first installation comes from `scripts/install.sh`. In a temporary copy
+of each source package, the installed dispatcher runs `andlang build
+--release` with no path argument. This routes the build through
+`andlang-build`. It builds the compiler, the build tool, the dispatcher and
+`cargo-andlang` before replacing any of them. The rebuilt tools repeat the
 entire build with an empty store.
 
 Each generation builds and runs a Hello World package. The check compares
-the C emitted by the two rebuilt compilers for all three packages byte
+the C emitted by the two rebuilt compilers for all four packages byte
 for byte, so differences in native linker metadata do not affect it.
 All installations, lockfiles and build views used by the check are
 temporary. To keep a development installation, use `scripts/install.sh PREFIX`.
+Each install replaces `PREFIX` whole, so give it a directory of its own. An
+install is refused if `PREFIX` holds anything the toolchain does not put
+there, including an `andlang-NAME` extension; move such files out first.
+`scripts/install-lint.sh` has to be run again after an install.
 
 ## Layout
 
 ```
-cmd/          executables: andlang (the dispatcher) and andlang-build
+cmd/          executables: andlang (the dispatcher), andlang-build, cargo-andlang and distribute (release archives)
 pkgs/         Andlang packages; each has its tests in pkgs/NAME/test
 tests/        end-to-end checks: first-result (#18), worktrees and diskfull (#20), cli (#19)
 scripts/      bootstrap, the compiler wrapper and the test runner
@@ -137,11 +141,13 @@ andlang build --release
 Pop-Location
 ```
 
-Keep the installed bin and lib directories together. For pure Andlang
-packages run `andlang build` or `andlang run` inside the package directory.
-Use a private cache under LOCALAPPDATA. Windows support currently covers
-local paths in the system code page. MSVC, network shares, Windows Cargo
-integration and process group cancellation are outside this test.
+This is a subset of the release archive, which also holds
+`cargo-andlang.exe`. Keep the installed bin and lib directories together.
+For pure Andlang packages run `andlang build` or `andlang run` inside the
+package directory. Use a private cache under LOCALAPPDATA. Windows support
+currently covers local paths in the system code page. MSVC, network shares,
+Windows Cargo integration and process group cancellation are outside this
+test.
 
 ## Build store location
 
@@ -151,8 +157,10 @@ The shared store (#20) defaults to the platform's per-user cache directory:
 |---|---|
 | macOS | `~/Library/Caches/andlang` |
 | Linux and BSD | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
-| Windows | `%LOCALAPPDATA%\andlang\cache` |
+| Windows | `%LOCALAPPDATA%\andlang` |
 
 `--cache-dir`, then `ANDLANG_CACHE_DIR`, then `dir` in the `[store]` table
-of `~/.config/andlang/config.toml` override it, in that order.
+of `~/.config/andlang/config.toml` (`$XDG_CONFIG_HOME/andlang/config.toml`
+if that is set to an absolute path, and on Windows
+`%APPDATA%\andlang\config.toml`) override it, in that order.
 `andlang-build cache status` says which one chose the store.

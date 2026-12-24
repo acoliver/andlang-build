@@ -3,8 +3,7 @@
 # (tests/variants) against andlang-build and prints its report.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Builds andlang-build and checks it starts; its usage message goes nowhere.
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/build-driver.sh"
 "$root/scripts/andlang" build --error-format=short "$root/tests/variants" -o "$root/out/bin/variants"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"

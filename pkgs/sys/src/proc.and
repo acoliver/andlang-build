@@ -7,16 +7,19 @@
 // (`usize`): the self-hosted compiler cannot yet dereference a pointer to a
 // pointer, and the C ABI is the same.
 
-import std.fs
+import std.env
 import std.process
+import self.dirs.{path_dirs}
+import self.fs
 import self.os
-import self.os.{Error, last_error, cpath, errno, read_i64, STRUCT_WORDS, EINTR, EINVAL, EPERM, ENOTSUP}
+import self.os.{Error, last_error, cpath, errno, read_i64, check_env_name, STRUCT_WORDS, EINTR, EINVAL, EPERM, EACCES, ENOENT, ENOTDIR, ENAMETOOLONG, ELOOP, ENOTSUP, EILSEQ}
 
 @cfg(not(target_os = "windows"))
 extern "C" {
     fn posix_spawnp(pid: *mut i32, file: *u8, actions: *u64, attr: *u64, argv: *usize, envp: *usize) -> i32
     fn posix_spawn_file_actions_init(actions: *mut u64) -> i32
     fn posix_spawn_file_actions_destroy(actions: *mut u64) -> i32
+    fn posix_spawn_file_actions_adddup2(actions: *mut u64, from: i32, to: i32) -> i32
     fn posix_spawn_file_actions_addchdir_np(actions: *mut u64, path: *u8) -> i32
     fn posix_spawnattr_init(attr: *mut u64) -> i32
     fn posix_spawnattr_destroy(attr: *mut u64) -> i32
@@ -36,6 +39,29 @@ extern "C" {
 @cfg(target_os = "linux")
 extern "C" {
     fn posix_spawn_file_actions_addopen(actions: *mut u64, fd: i32, path: *u8, flags: i32, mode: u32) -> i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn dlsym(handle: usize, name: *u8) -> usize
+}
+
+@cfg(target_os = "macos")
+unsafe fn environ_array() -> Result[*usize, Error] {
+    Ok(*_NSGetEnviron() as *usize)
+}
+
+// An extern block cannot declare the variable `environ`, so look it up.
+// /proc/self/environ is the block at startup, without later `set_env`s.
+// `dlsym` is in libc from glibc 2.34; before that a program needs `-ldl`.
+@cfg(target_os = "linux")
+unsafe fn environ_array() -> Result[*usize, Error] {
+    const name = cpath("environ", "dlsym")?
+    const at = dlsym(0, name.as_ptr())
+    if at == 0 {
+        return Err(Error.new(EINVAL, "libc has no `environ`"))
+    }
+    Ok(*(at as *usize) as *usize)
 }
 
 const O_RDONLY: i32 = 0
@@ -66,42 +92,33 @@ const MAXRSS_UNIT: u64 = 1
 @cfg(target_os = "linux")
 const MAXRSS_UNIT: u64 = 1024
 
-/// The environment this process started with, as `NAME=value` strings.
-@cfg(target_os = "macos")
-pub fn environment() -> List[String] {
+/// The environment of this process as it is now, as `NAME=value` strings.
+/// A snapshot that cannot be read faithfully is an error, not an empty
+/// or partial list: a caller that rebuilds a child block from it would
+/// silently lose variables. On Windows, a null `GetEnvironmentStringsW`
+/// result or an entry with an unpaired surrogate is reported here.
+@cfg(not(target_os = "windows"))
+pub fn environment() -> Result[List[String], Error] {
     var out = List[String].new()
     unsafe {
-        const envp = *_NSGetEnviron() as *usize
+        const envp = environ_array()?
+        if envp.is_null() {
+            return Ok(out)
+        }
         var i: usize = 0
         loop {
             const entry = *envp.add(i)
             if entry == 0 {
                 break
             }
-            if CStr.from_ptr(entry as *u8).to_string() is Some(s) {
-                out.push(take s)
+            match CStr.from_ptr(entry as *u8).to_string() {
+                Some(s) => out.push(take s),
+                None => return Err(Error.new(EILSEQ, "environment entry {i} is not UTF-8")),
             }
             i += 1
         }
     }
-    out
-}
-
-// glibc exposes the environment only as the variable `environ`, which an
-// extern block cannot declare; the kernel's copy has the same contents.
-@cfg(target_os = "linux")
-pub fn environment() -> List[String] {
-    var out = List[String].new()
-    const text = match fs.read_to_string("/proc/self/environ") {
-        Ok(t) => t,
-        Err(_) => return out,
-    }
-    for entry in text.as_str().split("\0") {
-        if !entry.is_empty() {
-            out.push(entry.to_string())
-        }
-    }
-    out
+    Ok(out)
 }
 
 /// How a process ended and what it used.
@@ -112,7 +129,8 @@ pub copy struct Exit {
     pub signal: i32?
     pub user_ns: u64
     pub system_ns: u64
-    /// Peak resident memory in bytes.
+    /// Peak resident memory in bytes. Zero on Windows, where it is not
+    /// measured.
     pub max_rss_bytes: u64
 }
 
@@ -159,8 +177,8 @@ pub struct Command {
     args: List[String]
     dir: String?
     clear_env: bool
-    env_set: List[(String, String)]
-    env_removed: List[String]
+    // In the order they were made; None removes the name.
+    env_edits: List[(String, String?)]
     stdin: String?
     stdout: String?
     stderr: String?
@@ -168,32 +186,214 @@ pub struct Command {
     own_group: bool
 }
 
-fn without_set(list: [(String, String)], name: str) -> List[(String, String)] {
-    var out = List[(String, String)].new()
-    for kv in list {
-        if kv.0.as_str() != name {
-            out.push((kv.0.clone(), kv.1.clone()))
-        }
+/// Windows compares environment names without regard to case. A failed
+/// comparison is not equality here; a `Command` uses `names_equal`, which
+/// reports the failure.
+@cfg(target_os = "windows")
+pub fn env_name_equal(a: str, b: str) -> bool {
+    match os.compare_name_fold(a, b) {
+        Ok(o) => o == Ordering.Equal,
+        Err(_) => false,
     }
-    out
 }
 
-fn without_name(list: [String], name: str) -> List[String] {
-    var out = List[String].new()
-    for n in list {
-        if n.as_str() != name {
-            out.push(n.clone())
+@cfg(not(target_os = "windows"))
+pub fn env_name_equal(a: str, b: str) -> bool { a == b }
+
+@cfg(target_os = "windows")
+fn names_equal(a: str, b: str) -> Result[bool, Error] {
+    match os.compare_name_fold(a, b) {
+        Ok(o) => Ok(o == Ordering.Equal),
+        Err(e) => Err(e),
+    }
+}
+
+@cfg(not(target_os = "windows"))
+fn names_equal(a: str, b: str) -> Result[bool, Error] {
+    Ok(a == b)
+}
+
+// What a Command's edits come to: the last one for each name.
+struct Edits {
+    set: List[(String, String)]
+    removed: List[String]
+}
+
+// Names are compared here and not as each edit is made, so that a failed
+// comparison stops the start of the program.
+fn settled_edits(c: Command) -> Result[Edits, Error] {
+    for e in c.env_edits {
+        check_env_name(e.0.as_str())?
+    }
+    var out = Edits { set: List.new(), removed: List.new() }
+    for i in 0..c.env_edits.len() {
+        const name = c.env_edits[i].0.as_str()
+        var last = true
+        for j in i + 1..c.env_edits.len() {
+            if names_equal(c.env_edits[j].0.as_str(), name)? {
+                last = false
+            }
+        }
+        if last {
+            match c.env_edits[i].1 {
+                Some(v) => out.set.push((name.to_string(), v.clone())),
+                None => out.removed.push(name.to_string()),
+            }
         }
     }
-    out
+    Ok(out)
+}
+
+/// The name part of a `NAME=value` entry. Windows drive entries
+/// (`=C:=...`, `=D:=...`) keep the leading `=` and the drive letter,
+/// so their name is `=C:` or `=D:` rather than the drive letter alone.
+fn entry_name(entry: str) -> str {
+    if entry.starts_with("=") {
+        match entry[1..].find("=") {
+            Some(i) => entry[..i + 1],
+            None => entry,
+        }
+    } else {
+        match entry.find("=") {
+            Some(i) => entry[0..i],
+            None => entry,
+        }
+    }
+}
+
+// The entries of this process's environment the child keeps, as the C
+// strings they are, so that one that is not UTF-8 is passed on too.
+@cfg(not(target_os = "windows"))
+fn kept_entries(c: Command, edits: Edits) -> Result[List[usize], Error] {
+    var out = List[usize].new()
+    if c.clear_env {
+        return Ok(out)
+    }
+    unsafe {
+        const envp = environ_array()?
+        if envp.is_null() {
+            return Ok(out)
+        }
+        var i: usize = 0
+        loop {
+            const entry = *envp.add(i)
+            if entry == 0 {
+                break
+            }
+            var keep = true
+            for name in edits.removed {
+                if entry_is_named(entry, name.as_str()) {
+                    keep = false
+                }
+            }
+            for kv in edits.set {
+                if entry_is_named(entry, kv.0.as_str()) {
+                    keep = false
+                }
+            }
+            if keep {
+                out.push(entry)
+            }
+            i += 1
+        }
+    }
+    Ok(out)
+}
+
+@cfg(not(target_os = "windows"))
+unsafe fn entry_is_named(entry: usize, name: str) -> bool {
+    const p = entry as *u8
+    var i: usize = 0
+    for b in name.bytes() {
+        if *p.add(i) != b {
+            return false
+        }
+        i += 1
+    }
+    *p.add(i) == 0x3d || *p.add(i) == 0
+}
+
+// A snapshot is needed only when the command changes the environment.
+// With no change the caller passes no block and Windows inherits the
+// parent's block, so a snapshot that cannot be read faithfully never
+// loses variables by being rebuilt here.
+@cfg(target_os = "windows")
+fn environment_for(c: Command) -> Result[List[String]?, Error] {
+    if !c.clear_env && c.env_edits.is_empty() {
+        return Ok(None)
+    }
+    var out = environment_entries(c)?
+    sort_entries(mut out)?
+    Ok(Some(out))
+}
+
+@cfg(target_os = "windows")
+fn environment_entries(c: Command) -> Result[List[String], Error] {
+    const edits = settled_edits(c)?
+    var base = if c.clear_env {
+        List[String].new()
+    } else {
+        environment()?
+    }
+    var out = List[String].new()
+    for entry in base {
+        const name = entry_name(entry.as_str())
+        var keep = true
+        for r in edits.removed {
+            if names_equal(r.as_str(), name)? {
+                keep = false
+            }
+        }
+        for kv in edits.set {
+            if names_equal(kv.0.as_str(), name)? {
+                keep = false
+            }
+        }
+        if keep {
+            out.push(entry.clone())
+        }
+    }
+    for kv in edits.set {
+        out.push("{kv.0}={kv.1}")
+    }
+    Ok(out)
+}
+
+// Insertion sort by `entry_order`; the block is small, and a failure
+// while comparing two names must stop the spawn, not reorder silently.
+@cfg(target_os = "windows")
+fn sort_entries(mut entries: List[String]) -> Result[(), Error] {
+    var i: usize = 1
+    while i < entries.len() {
+        var j = i
+        while j > 0 {
+            match entry_order(entries[j].clone(), entries[j - 1].clone()) {
+                Ok(Ordering.Less) => {
+                    entries.swap(j, j - 1)
+                    j -= 1
+                },
+                Ok(_) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        i += 1
+    }
+    Ok(())
+}
+
+@cfg(target_os = "windows")
+fn entry_order(a: String, b: String) -> Result[Ordering, Error] {
+    os.compare_name_fold(entry_name(a.as_str()), entry_name(b.as_str()))
 }
 
 impl Command {
-    /// Runs `program`, found on PATH if it has no `/`.
+    /// Runs `program`. If it has no `/` it is looked for on this process's
+    /// PATH: a PATH set with `env` is for the child and does not choose the
+    /// program.
     pub fn new(program: str) -> Command {
         Command {
             program: program.to_string(), args: List.new(), dir: None, clear_env: false,
-            env_set: List.new(), env_removed: List.new(), stdin: None, stdout: None, stderr: None,
+            env_edits: List.new(), stdin: None, stdout: None, stderr: None,
             append: false, own_group: false,
         }
     }
@@ -203,7 +403,6 @@ impl Command {
         c.args.push(a.to_string())
         c
     }
-
     pub fn args(take self, list: [String]) -> Command {
         var c = self
         for a in list {
@@ -227,21 +426,20 @@ impl Command {
     }
 
     /// Sets `name` for the child. Setting it again replaces the value, and
-    /// a later `env_remove` removes it.
+    /// a later `env_remove` removes it. On Windows the name is matched
+    /// without regard to Unicode case, so `Path` and `PATH` are one.
     pub fn env(take self, name: str, value: str) -> Command {
         var c = self
-        c.env_set = without_set(c.env_set[..], name)
-        c.env_removed = without_name(c.env_removed[..], name)
-        c.env_set.push((name.to_string(), value.to_string()))
+        c.env_edits.push((name.to_string(), Some(value.to_string())))
         c
     }
 
     /// Removes `name` from the child's environment, including a value set
-    /// earlier with `env`; a later `env` sets it again.
+    /// earlier with `env`; a later `env` sets it again. On Windows the
+    /// name is matched without regard to Unicode case.
     pub fn env_remove(take self, name: str) -> Command {
         var c = self
-        c.env_set = without_set(c.env_set[..], name)
-        c.env_removed.push(name.to_string())
+        c.env_edits.push((name.to_string(), None))
         c
     }
 
@@ -274,52 +472,35 @@ impl Command {
         c
     }
 
-    /// Puts the child in a new process group, so `Child.kill_group` also
-    /// reaches whatever it starts (a compiler and its C compiler).
+    /// Puts the child in a new process group, so `Child.kill` also reaches
+    /// whatever it starts (a compiler and its C compiler). On Windows
+    /// `Child.kill` ends the child alone, with or without this.
     pub fn own_process_group(take self) -> Command {
         var c = self
         c.own_group = true
         c
     }
+}
 
-    fn environment_for(self) -> List[String] {
-        var base = if self.clear_env { List[String].new() } else { environment() }
-        var out = List[String].new()
-        for entry in base {
-            const name = match entry.as_str().find("=") {
-                Some(i) => entry.as_str()[0..i],
-                None => entry.as_str(),
-            }
-            var keep = true
-            for r in self.env_removed {
-                if r.as_str() == name {
-                    keep = false
-                }
-            }
-            for kv in self.env_set {
-                if kv.0.as_str() == name {
-                    keep = false
-                }
-            }
-            if keep {
-                out.push(entry.clone())
-            }
-        }
-        for kv in self.env_set {
-            out.push("{kv.0}={kv.1}")
-        }
-        out
+@cfg(not(target_os = "windows"))
+fn optional_cpath(path: String?, what: str) -> Result[CString?, Error] {
+    match path {
+        Some(p) => Ok(Some(cpath(p.as_str(), what)?)),
+        None => Ok(None),
     }
-
 }
 
 @cfg(not(target_os = "windows"))
 impl Command {
     /// Replaces this process with the program, keeping its process id,
     /// standard streams, working directory and signal state. Its exit
-    /// status becomes this process's. `program` must be a path; the
-    /// working directory, stream redirections and process group of this
-    /// `Command` do not apply. Returns only on failure.
+    /// status becomes this process's. `program` is found on PATH if it
+    /// has no `/`, as for `spawn`; the working directory, stream
+    /// redirections and process group of this `Command` do not apply. So a
+    /// relative directory on PATH is looked up here, and for `spawn` on Linux
+    /// in the child's working directory. A PATH entry that is a loop of links
+    /// is passed over here; glibc's `posix_spawnp` stops at one.
+    /// Returns only on failure.
     pub fn exec(self) -> Error {
         var strings = List[CString].new()
         match cpath(self.program.as_str(), "exec") {
@@ -333,14 +514,25 @@ impl Command {
             }
         }
         const argc = strings.len()
-        for e in self.environment_for() {
-            match cpath(e.as_str(), "exec {self.program}") {
+        const edits = match settled_edits(self) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+        const kept = match kept_entries(self, edits) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+        for kv in edits.set {
+            match cpath("{kv.0}={kv.1}".as_str(), "exec {self.program}") {
                 Ok(c) => strings.push(take c),
                 Err(err) => return err,
             }
         }
         var argv = List[usize].new()
         var envp = List[usize].new()
+        for e in kept {
+            envp.push(e)
+        }
         var k: usize = 0
         while k < strings.len() {
             const addr = unsafe { strings[k].as_ptr() as usize }
@@ -349,8 +541,38 @@ impl Command {
         }
         argv.push(0)
         envp.push(0)
-        unsafe { execve(strings[0].as_ptr(), argv[..].as_ptr(), envp[..].as_ptr()) }
-        last_error("exec {self.program}")
+        if self.program.as_str().contains("/") {
+            unsafe { execve(strings[0].as_ptr(), argv[..].as_ptr(), envp[..].as_ptr()) }
+            return last_error("exec {self.program}")
+        }
+        // macOS has no exec call that both searches PATH and takes an
+        // environment. As a shell does, go on past a file that may not be
+        // run, and report it only if no later one runs.
+        // With no PATH, search where posix_spawnp does.
+        const search = env.get("PATH").unwrap_or("/usr/bin:/bin".to_string())
+        var reason = ENOENT
+        var problem = String.new()
+        for dir in path_dirs("unix", search.as_str()) {
+            const candidate = "{dir}/{self.program}"
+            const file = match cpath(candidate.as_str(), "exec") {
+                Ok(c) => c,
+                Err(e) => return e,
+            }
+            unsafe { execve(file.as_ptr(), argv[..].as_ptr(), envp[..].as_ptr()) }
+            const code = errno()
+            if code == ENOENT || code == ENOTDIR {
+                continue
+            }
+            const e = Error.new(code, "exec {candidate}")
+            if code != EACCES && code != ENAMETOOLONG && code != ELOOP {
+                return e
+            }
+            if reason == ENOENT || (code == EACCES && reason != EACCES) {
+                reason = code
+                problem = "; {e}"
+            }
+        }
+        Error.new(reason, "exec {self.program}, looked for on PATH{problem}")
     }
 
     pub fn spawn(self) -> Result[Child, Error] {
@@ -360,11 +582,16 @@ impl Command {
             strings.push(cpath(a.as_str(), "spawn {self.program}")?)
         }
         const argc = strings.len()
-        for e in self.environment_for() {
-            strings.push(cpath(e.as_str(), "spawn {self.program}")?)
+        const edits = settled_edits(self)?
+        const kept = kept_entries(self, edits)?
+        for kv in edits.set {
+            strings.push(cpath("{kv.0}={kv.1}".as_str(), "spawn {self.program}")?)
         }
         var argv = List[usize].new()
         var envp = List[usize].new()
+        for e in kept {
+            envp.push(e)
+        }
         var k: usize = 0
         while k < strings.len() {
             const addr = unsafe { strings[k].as_ptr() as usize }
@@ -374,31 +601,39 @@ impl Command {
         argv.push(0)
         envp.push(0)
 
-        var paths = List[CString].new()
+        // Every path is converted before the C objects exist, so a bad one
+        // leaves nothing to release.
+        const input = optional_cpath(self.stdin, "spawn stdin")?
+        const output = optional_cpath(self.stdout, "spawn stdout")?
+        const error = if self.one_output() { None } else { optional_cpath(self.stderr, "spawn stderr")? }
+        const cwd = optional_cpath(self.dir, "spawn dir")?
         var actions = [0u64; STRUCT_WORDS]
         var attr = [0u64; STRUCT_WORDS]
         var pid: i32 = 0
-        var code: i32 = 0
-        unsafe {
-            posix_spawn_file_actions_init(actions.as_mut_ptr())
-            posix_spawnattr_init(attr.as_mut_ptr())
+        var code = unsafe { posix_spawn_file_actions_init(actions.as_mut_ptr()) }
+        if code != 0 {
+            return Err(Error.new(code, "spawn {self.program}"))
+        }
+        code = unsafe { posix_spawnattr_init(attr.as_mut_ptr()) }
+        if code != 0 {
+            unsafe { posix_spawn_file_actions_destroy(actions.as_mut_ptr()) }
+            return Err(Error.new(code, "spawn {self.program}"))
         }
         const out_flags = O_WRONLY | O_CREAT | (if self.append { O_APPEND } else { O_TRUNC })
-        if self.stdin is Some(p) {
-            paths.push(cpath(p.as_str(), "spawn stdin")?)
-            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 0, paths[paths.len() - 1].as_ptr(), O_RDONLY, 0) }
+        if input is Some(p) {
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 0, p.as_ptr(), O_RDONLY, 0) }
         }
-        if code == 0 && self.stdout is Some(p) {
-            paths.push(cpath(p.as_str(), "spawn stdout")?)
-            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 1, paths[paths.len() - 1].as_ptr(), out_flags, 0o644) }
+        if code == 0 && output is Some(p) {
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 1, p.as_ptr(), out_flags, 0o644) }
         }
-        if code == 0 && self.stderr is Some(p) {
-            paths.push(cpath(p.as_str(), "spawn stderr")?)
-            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 2, paths[paths.len() - 1].as_ptr(), out_flags, 0o644) }
+        if code == 0 && self.one_output() {
+            code = unsafe { posix_spawn_file_actions_adddup2(actions.as_mut_ptr(), 1, 2) }
         }
-        if code == 0 && self.dir is Some(d) {
-            paths.push(cpath(d.as_str(), "spawn dir")?)
-            code = unsafe { posix_spawn_file_actions_addchdir_np(actions.as_mut_ptr(), paths[paths.len() - 1].as_ptr()) }
+        if code == 0 && error is Some(p) {
+            code = unsafe { posix_spawn_file_actions_addopen(actions.as_mut_ptr(), 2, p.as_ptr(), out_flags, 0o644) }
+        }
+        if code == 0 && cwd is Some(d) {
+            code = unsafe { posix_spawn_file_actions_addchdir_np(actions.as_mut_ptr(), d.as_ptr()) }
         }
         if code == 0 && self.own_group {
             code = unsafe { posix_spawnattr_setflags(attr.as_mut_ptr(), POSIX_SPAWN_SETPGROUP) }
@@ -418,12 +653,17 @@ impl Command {
         if code != 0 {
             return Err(Error.new(code, "spawn {self.program}"))
         }
-        Ok(Child { pid, group: self.own_group, exit: None })
+        Ok(Child { pid, id: pid, group: self.own_group, exit: None })
     }
-
 }
 
 impl Command {
+    // Two opens of one file have separate positions, and each stream
+    // would overwrite what the other wrote.
+    fn one_output(self) -> bool {
+        if self.stdout is Some(o) && self.stderr is Some(e) { o == e } else { false }
+    }
+
     /// Runs the program to completion.
     pub fn status(self) -> Result[Exit, Error] {
         var child = self.spawn()?
@@ -433,13 +673,16 @@ impl Command {
 
 /// A started process. It is not killed or waited for when dropped.
 pub struct Child {
+    // The process id, or on Windows the process handle, which `reap`
+    // closes; `id` stays valid after that.
     pid: i32
+    id: i32
     group: bool
     exit: Exit?
 }
 
 impl Child {
-    pub fn id(self) -> i32 { child_id(self.pid) }
+    pub fn id(self) -> i32 { self.id }
 
     /// The exit, if the process has ended; does not block.
     pub fn try_wait(mut self) -> Result[Exit?, Error] {
@@ -466,16 +709,20 @@ impl Child {
             None => Err(Error.new(EINVAL, "wait {self.pid}: no status")),
         }
     }
+}
 
+@cfg(not(target_os = "windows"))
+impl Child {
     /// Records the exit that `wait_any` reported for this child.
     pub fn set_exit(mut self, e: Exit) {
         self.exit = Some(e)
     }
 
-}
+    /// After a failed `try_wait` or `wait`: whether the process is known to
+    /// have ended. A wait for one child fails only when there is no such
+    /// child any more. Its id may be in use again, so nothing is killed.
+    pub fn settle(self) -> bool { true }
 
-@cfg(not(target_os = "windows"))
-impl Child {
     /// Sends `signal` to the process, or to its whole group if it was
     /// started with `own_process_group`.
     pub fn kill(self, signal: i32) -> Result[(), Error] {
@@ -510,7 +757,8 @@ fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
 
 /// Blocks until any child of this process ends, and returns its process id
 /// and exit. It reaps any child, including ones this module did not start;
-/// pass the result to that child's `set_exit`.
+/// pass the result to that child's `set_exit`. Windows has no such call.
+@cfg(not(target_os = "windows"))
 pub fn wait_any() -> Result[(i32, Exit), Error] {
     match reap(-1, 0)? {
         Some(r) => Ok(r),
@@ -532,47 +780,58 @@ pub fn is_alive(pid: i32) -> bool {
     errno() == EPERM
 }
 
-@cfg(not(target_os = "windows"))
-fn child_id(pid: i32) -> i32 { pid }
-
 // Windows x64. CreateProcess takes a single mutable command line,
 // a double-NUL environment block and STARTUPINFO with stream handles.
 @cfg(target_os = "windows")
 extern "C" {
-    fn GetEnvironmentStringsA() -> *u8
-    fn FreeEnvironmentStringsA(p: *u8) -> i32
+    fn GetEnvironmentStringsW() -> *u16
+    fn FreeEnvironmentStringsW(p: *u16) -> i32
     fn GetStdHandle(which: u32) -> usize
     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
     fn CloseHandle(h: usize) -> i32
-    fn CreateFileA(name: *u8, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
-    fn CreateProcessW(app: usize, args: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, envp: *u8, cwd: *u16, si: *u64, pi: *mut u64) -> i32
+    fn GetCurrentProcess() -> usize
+    fn DuplicateHandle(from: usize, h: usize, to: usize, out: *mut usize, access: u32, inherit: i32, options: u32) -> i32
+    fn CreateFileW(name: *u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn CreateProcessW(app: usize, args: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, envp: *u16, cwd: *u16, si: *u64, pi: *mut u64) -> i32
+    fn InitializeProcThreadAttributeList(list: *mut u64, count: u32, flags: u32, size: *mut usize) -> i32
+    fn UpdateProcThreadAttribute(list: *mut u64, flags: u32, attribute: usize, value: *u64, size: usize, previous: usize, returned: usize) -> i32
+    fn DeleteProcThreadAttributeList(list: *mut u64)
     fn WaitForSingleObject(h: usize, timeout: u32) -> u32
     fn GetExitCodeProcess(h: usize, code: *mut i32) -> i32
-    fn GetProcessId(h: usize) -> i32
     fn OpenProcess(access: u32, inherit: i32, pid: i32) -> usize
     fn TerminateProcess(h: usize, code: u32) -> i32
     fn GetProcessTimes(h: usize, start: *mut u64, end: *mut u64, kernel: *mut u64, user: *mut u64) -> i32
-    fn OpenSemaphoreA(access: u32, inherit: i32, name: *u8) -> usize
+    fn OpenSemaphoreW(access: u32, inherit: i32, name: *u16) -> usize
     fn ReleaseSemaphore(h: usize, count: i32, previous: *mut i32) -> i32
 }
 
 @cfg(target_os = "windows")
-pub fn environment() -> List[String] {
+pub fn environment() -> Result[List[String], Error] {
     var vars = List[String].new()
     unsafe {
-        const block = GetEnvironmentStringsA()
-        if block.is_null() { return vars }
+        const block = GetEnvironmentStringsW()
+        if block.is_null() {
+            return Err(os.win_error(os.win_code(), "GetEnvironmentStringsW"))
+        }
         var i: usize = 0
         while *block.add(i) != 0 {
-            if CStr.from_ptr(block.add(i)).to_string() is Some(entry) {
-                vars.push(entry.clone())
+            var units = List[u16].new()
+            while *block.add(i) != 0 {
+                units.push(*block.add(i))
+                i += 1
             }
-            while *block.add(i) != 0 { i += 1 }
+            match os.from_utf16(units[..]) {
+                Some(entry) => vars.push(take entry),
+                None => {
+                    FreeEnvironmentStringsW(block)
+                    return Err(Error.new(EILSEQ, "environment entry has an unpaired surrogate"))
+                },
+            }
             i += 1
         }
-        FreeEnvironmentStringsA(block)
+        FreeEnvironmentStringsW(block)
     }
-    vars
+    Ok(vars)
 }
 
 @cfg(target_os = "windows")
@@ -607,20 +866,64 @@ impl Drop for Stream {
     }
 }
 
+// The parent's own stream may not be inheritable, so the child gets an
+// inheritable duplicate. A parent without the stream passes none.
+@cfg(target_os = "windows")
+fn inherited_stream(fd: u32) -> Result[Stream, Error] {
+    const own = unsafe { GetStdHandle(0xfffffff6 - fd) }
+    if own == 0xffffffffffffffff { return Err(os.win_error(os.win_code(), "standard stream {fd}")) }
+    if own == 0 { return Ok(Stream { h: 0, owned: false }) }
+    var h: usize = 0
+    // DUPLICATE_SAME_ACCESS
+    if unsafe { DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), std.ptr.addr_of_mut(mut h), 0, 1, 2) } == 0 {
+        return Err(os.win_error(os.win_code(), "duplicate standard stream {fd}"))
+    }
+    Ok(Stream { h, owned: true })
+}
+
 @cfg(target_os = "windows")
 fn stream(path: String?, fd: u32, append: bool) -> Result[Stream, Error] {
     const p = match path {
-        None => return Ok(Stream { h: unsafe { GetStdHandle(0xfffffff6 - fd) }, owned: false }),
+        None => return inherited_stream(fd),
         Some(s) => if s.as_str() == "/dev/null" { "NUL" } else { s.as_str() },
     }
-    const c = cpath(p, "redirect")?
+    const c = os.wpath(p, "redirect")?
     const access: u32 = if fd == 0 { 0x80000000 } else if append { 4 } else { 0x40000000 }
     const how: u32 = if fd == 0 || p == "NUL" { 3 } else if append { 4 } else { 2 }
-    const h = unsafe { CreateFileA(c.as_ptr(), access, 7, 0, how, 0, 0) }
-    if h == 0xffffffffffffffff { return Err(os.win_error("redirect {p}")) }
+    const h = unsafe { CreateFileW(c[..].as_ptr(), access, 7, 0, how, 0, 0) }
+    if h == 0xffffffffffffffff { return Err(os.win_error(os.win_code(), "redirect {p}")) }
     const file = Stream { h, owned: true }
-    if unsafe { SetHandleInformation(h, 1, 1) } == 0 { return Err(os.win_error("inherit {p}")) }
+    if unsafe { SetHandleInformation(h, 1, 1) } == 0 { return Err(os.win_error(os.win_code(), "inherit {p}")) }
     Ok(file)
+}
+
+// CreateProcessW looks for a bare name beside this program, in the working
+// directory and in the system directories before PATH. Only PATH is meant
+// here, as on Unix. A directory that could not be searched does not stop the
+// search, but if no later one has the program, the first such error is the
+// result: the program may be there.
+@cfg(target_os = "windows")
+fn program_file(program: str) -> Result[String, Error] {
+    var dot = false
+    for b in program.bytes() {
+        if b == 0x2f || b == 0x5c || b == 0x3a { return Ok(program.to_string()) }
+        if b == 0x2e { dot = true }
+    }
+    const name = if dot { program.to_string() } else { "{program}.exe" }
+    const search = env.get("PATH").unwrap_or(String.new())
+    var code = ENOENT
+    var problem = String.new()
+    for dir in path_dirs("windows", search.as_str()) {
+        const file = "{dir}/{name}"
+        match fs.metadata(file.as_str()) {
+            Ok(m) => if m.is_file() { return Ok(file) },
+            Err(e) => if !e.is_not_found() && code == ENOENT {
+                code = e.code()
+                problem = "; {e}"
+            },
+        }
+    }
+    Err(Error.new(code, "start {program}, looked for on PATH{problem}"))
 }
 
 @cfg(target_os = "windows")
@@ -634,57 +937,102 @@ impl Command {
 
     pub fn spawn(self) -> Result[Child, Error] {
         var line = String.new()
-        quote_arg(mut line, self.program.as_str())
+        const file = program_file(self.program.as_str())?
+        quote_arg(mut line, file.as_str())
         for arg in self.args { quote_arg(mut line, arg.as_str()) }
-        // CreateProcessW may write to the command line. The environment
-        // stays a byte block since CREATE_UNICODE_ENVIRONMENT is unset.
+        // CreateProcessW may write to the command line.
         var args = os.wpath(line.as_str(), "command")?
-        var vars = List[u8].new()
-        for entry in self.environment_for() {
-            const _ = cpath(entry.as_str(), "environment")?
-            for b in entry.as_str().bytes() { vars.push(b) }
+        // With no environment change, pass no block and let Windows
+        // inherit; otherwise a sorted, double-NUL UTF-16 block.
+        var vars = List[u16].new()
+        var env_ptr: *u16 = std.ptr.null[u16]()
+        var flags: u32 = if self.own_group { 512 } else { 0 }
+        if environment_for(self)? is Some(entries) {
+            for entry in entries {
+                for unit in os.utf16(entry.as_str(), "environment")? {
+                    vars.push(unit)
+                }
+                vars.push(0)
+            }
+            if vars.is_empty() { vars.push(0) }
             vars.push(0)
+            env_ptr = vars[..].as_ptr()
+            // CREATE_UNICODE_ENVIRONMENT
+            flags = flags | 0x400
         }
-        vars.push(0)
-        vars.push(0)
         const cwd = os.wpath(match self.dir { Some(d) => d.as_str(), None => "." }, "cwd")?
         const input = stream(self.stdin, 0, false)?
         const output = stream(self.stdout, 1, self.append)?
-        const error = stream(self.stderr, 2, self.append)?
-        var si = [0u64; 13]
-        si[0] = 104
+        const error = if self.one_output() { Stream { h: output.h, owned: false } } else { stream(self.stderr, 2, self.append)? }
+        // Only these handles reach the child. Without the list it would also
+        // get every inheritable handle another part of this process, or the
+        // process that started it, left open. No handle may appear twice.
+        var handles = List[u64].new()
+        for h in [input.h as u64, output.h as u64, error.h as u64] {
+            if h != 0 && !handles.contains(h) { handles.push(h) }
+        }
+        var room: usize = 0
+        // This call fails by design: it only reports the size.
+        unsafe { InitializeProcThreadAttributeList(std.ptr.null[u64](), 1, 0, std.ptr.addr_of_mut(mut room)) }
+        var list = List[u64].new()
+        for _ in 0..(room / 8 + 1) { list.push(0) }
+        if unsafe { InitializeProcThreadAttributeList(std.ptr.addr_of_mut(mut list[0]), 1, 0, std.ptr.addr_of_mut(mut room)) } == 0 {
+            return Err(os.win_error(os.win_code(), "start {self.program}: attribute list"))
+        }
+        // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+        if !handles.is_empty() && unsafe { UpdateProcThreadAttribute(std.ptr.addr_of_mut(mut list[0]), 0, 0x20002, handles[..].as_ptr(), handles.len() * 8, 0, 0) } == 0 {
+            const failed = os.win_error(os.win_code(), "start {self.program}: handle list")
+            unsafe { DeleteProcThreadAttributeList(std.ptr.addr_of_mut(mut list[0])) }
+            return Err(failed)
+        }
+        const inherit: i32 = if handles.is_empty() { 0 } else { 1 }
+        // STARTUPINFOEXW: a STARTUPINFOW, then the list's address.
+        // EXTENDED_STARTUPINFO_PRESENT
+        flags = flags | 0x80000
+        var si = [0u64; 14]
+        si[0] = 112
+        si[13] = unsafe { std.ptr.addr_of_mut(mut list[0]) as usize } as u64
         si[7] = 0x10000000000
         si[10] = input.h as u64
         si[11] = output.h as u64
         si[12] = error.h as u64
         var pi = [0u64; 3]
-        const flags: u32 = if self.own_group { 512 } else { 0 }
-        const ok = unsafe { CreateProcessW(0, std.ptr.addr_of_mut(mut args[0]), 0, 0, 1, flags, vars[..].as_ptr(), cwd[..].as_ptr(), si.as_ptr(), pi.as_mut_ptr()) }
-        if ok == 0 { return Err(os.win_error("start {self.program}")) }
+        const ok = unsafe { CreateProcessW(0, std.ptr.addr_of_mut(mut args[0]), 0, 0, inherit, flags, env_ptr, cwd[..].as_ptr(), si.as_ptr(), pi.as_mut_ptr()) }
+        const code = os.win_code()
+        unsafe { DeleteProcThreadAttributeList(std.ptr.addr_of_mut(mut list[0])) }
+        if ok == 0 { return Err(os.win_error(code, "start {self.program}")) }
         unsafe { CloseHandle(pi[1] as! usize) }
         // Windows kernel handles fit in 32 bits even on 64-bit hosts.
-        Ok(Child { pid: pi[0] as! i32, group: self.own_group, exit: None })
+        // dwProcessId is the low half of the third word.
+        Ok(Child { pid: pi[0] as! i32, id: (pi[2] & 0xffff_ffff) as! i32, group: self.own_group, exit: None })
+    }
+}
+
+// `reap` closes the process handle when it returns an exit. A child that
+// was never waited for, or whose wait failed, still holds it.
+@cfg(target_os = "windows")
+impl Drop for Child {
+    fn drop(mut self) {
+        if self.exit is None { unsafe { CloseHandle(self.pid as! usize) } }
     }
 }
 
 @cfg(target_os = "windows")
-fn child_id(pid: i32) -> i32 { unsafe { GetProcessId(pid as! usize) } }
-
-@cfg(target_os = "windows")
 fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
-    if pid == -1 { return Err(Error.new(EINVAL, "wait_any requires POSIX")) }
     const h = pid as! usize
     const timeout: u32 = if options == WNOHANG { 0 } else { 0xffffffff }
     const r = unsafe { WaitForSingleObject(h, timeout) }
     if r == 258 { return Ok(None) }
-    if r != 0 { return Err(os.win_error("wait")) }
+    if r != 0 { return Err(os.win_error(os.win_code(), "wait")) }
     var status: i32 = 0
     var times = [0u64; 4]
     unsafe {
         if GetExitCodeProcess(h, std.ptr.addr_of_mut(mut status)) == 0 {
-            return Err(os.win_error("exit status"))
+            return Err(os.win_error(os.win_code(), "exit status"))
         }
-        GetProcessTimes(h, times.as_mut_ptr(), times.as_mut_ptr().add(1), times.as_mut_ptr().add(2), times.as_mut_ptr().add(3))
+        if GetProcessTimes(h, times.as_mut_ptr(), times.as_mut_ptr().add(1), times.as_mut_ptr().add(2), times.as_mut_ptr().add(3)) == 0 {
+            return Err(os.win_error(os.win_code(), "process times"))
+        }
         CloseHandle(h)
     }
     Ok(Some((pid, Exit { code: Some(status), signal: None, user_ns: times[3] * 100, system_ns: times[2] * 100, max_rss_bytes: 0 })))
@@ -692,9 +1040,25 @@ fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
 
 @cfg(target_os = "windows")
 impl Child {
+    /// After a failed `try_wait` or `wait`: ends the process if it still
+    /// runs, and says whether it is known to have ended.
+    pub fn settle(self) -> bool {
+        if self.exit is Some(_) {
+            return true
+        }
+        const h = self.pid as! usize
+        unsafe {
+            // Refused for a process that has ended, which the wait shows.
+            TerminateProcess(h, 1)
+            WaitForSingleObject(h, 0xffffffff) == 0
+        }
+    }
+
+    /// Ends the process with exit status `signal`. Processes it started
+    /// keep running, also after `own_process_group`.
     pub fn kill(self, signal: i32) -> Result[(), Error] {
         if self.exit is None && unsafe { TerminateProcess(self.pid as! usize, signal as! u32) } == 0 {
-            return Err(os.win_error("terminate child"))
+            return Err(os.win_error(os.win_code(), "terminate child"))
         }
         Ok(())
     }
@@ -709,10 +1073,10 @@ const SEMAPHORE_ACCESS: u32 = 0x0010_0002
 
 @cfg(target_os = "windows")
 fn open_semaphore(name: str) -> Result[usize, Error] {
-    const c = cpath(name, "open semaphore")?
-    const h = unsafe { OpenSemaphoreA(SEMAPHORE_ACCESS, 0, c.as_ptr()) }
+    const units = os.wpath(name, "open semaphore")?
+    const h = unsafe { OpenSemaphoreW(SEMAPHORE_ACCESS, 0, units[..].as_ptr()) }
     if h == 0 {
-        return Err(os.win_error("open semaphore {name}"))
+        return Err(os.win_error(os.win_code(), "open semaphore {name}"))
     }
     Ok(h)
 }
@@ -735,7 +1099,7 @@ pub fn semaphore_wait(name: str) -> Result[(), Error] {
     const h = open_semaphore(name)?
     const r = unsafe { WaitForSingleObject(h, 0xffffffff) }
     if r != 0 {
-        const e = os.win_error("wait for semaphore {name}")
+        const e = os.win_error(os.win_code(), "wait for semaphore {name}")
         unsafe { CloseHandle(h) }
         return Err(e)
     }
@@ -750,7 +1114,7 @@ pub fn semaphore_release(name: str) -> Result[(), Error] {
     var previous: i32 = 0
     const ok = unsafe { ReleaseSemaphore(h, 1, std.ptr.addr_of_mut(mut previous)) }
     if ok == 0 {
-        const e = os.win_error("release semaphore {name}")
+        const e = os.win_error(os.win_code(), "release semaphore {name}")
         unsafe { CloseHandle(h) }
         return Err(e)
     }
@@ -780,8 +1144,11 @@ pub fn semaphore_release(name: str) -> Result[(), Error] {
 pub fn is_alive(pid: i32) -> bool {
     if pid <= 0 { return false }
     const h = unsafe { OpenProcess(0x100000, 0, pid) }
-    if h == 0 { return false }
-    const alive = unsafe { WaitForSingleObject(h, 0) == 258 }
+    // ERROR_INVALID_PARAMETER: no such process. Any other failure, such as
+    // access denied, is of a process that exists.
+    if h == 0 { return os.win_code() != 87 }
+    // Only WAIT_OBJECT_0 says that it has ended.
+    const ended = unsafe { WaitForSingleObject(h, 0) == 0 }
     unsafe { CloseHandle(h) }
-    alive
+    !ended
 }

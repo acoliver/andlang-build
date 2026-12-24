@@ -1,0 +1,491 @@
+// The Cargo shim: a crate's Andlang sources snapshotted, staged and
+// built into a stored archive. The snapshot and its staging live here,
+// apart from the symbol-index reader in `build.archive`.
+
+import std.fs
+import sys.fs.{read_bytes, symlink_metadata, read_dir, create_new, remove_dir_all, remove_file}
+import sys.dirs.{current_dir}
+import sys.proc.{Command, Exit}
+import sys.text as sys_text
+import sys.time.{wall_ns}
+import toml.{parse as parse_toml}
+import store.{Store, Output, Manifest}
+import self.cargo_export.{SnapFile, snapshot_fold}
+import self.package.{sha256_hex}
+import self.toolchain.{Toolchain, archive_cc, with_cc_environment, changed_read}
+import self.view.{materialize}
+
+// A snapshot of a crate's Andlang sources under `andlang/` and, when
+// present, `andlang-deps/`, read once as bytes with a digest. Symlinks
+// and non-regular files are refused, so a walk never follows a link
+// outside the crate. Captured manifests are validated from the
+// captured bytes only. `SnapFile` lives in `build.cargo_export`, the
+// module that parses captured bytes; this module only reads and
+// stages snapshots, so there is no import cycle between them.
+
+fn parent_dir(p: str) -> String {
+    var cut: usize = 0
+    var i: usize = 0
+    for b in p.bytes() {
+        if b == 0x2f {
+            cut = i
+        }
+        i += 1
+    }
+    p[0..cut].to_string()
+}
+
+fn ascii_lower(s: str) -> String {
+    var out = String.new()
+    for b in s.bytes() {
+        out.push((if b >= 65 && b <= 90 { b + 32 } else { b }) as char)
+    }
+    out
+}
+
+fn by_rel(a: SnapFile, b: SnapFile) -> Ordering {
+    a.rel.as_str().cmp(b.rel.as_str())
+}
+
+/// The crate-relative sources under `crate_dir`: `andlang/` always,
+/// `andlang-deps/` when present, discovered fresh on every call.
+/// Sorted by `rel`. A missing optional `andlang-deps/` root
+/// contributes nothing; other errors propagate.
+pub fn snapshot_sources(crate_dir: str) -> Result[List[SnapFile], String] {
+    const andlang = "{crate_dir}/andlang"
+    const deps = "{crate_dir}/andlang-deps"
+    var deps_present = false
+    for top in [andlang.clone(), deps.clone()] {
+        const optional = top.as_str() == deps.as_str()
+        match symlink_metadata(top.as_str()) {
+            Ok(m) => {
+                if !m.is_dir() {
+                    return Err("{top} is not a directory; the snapshot takes regular files under real directories only")
+                }
+                if optional {
+                    deps_present = true
+                }
+            },
+            Err(e) => if optional && e.is_not_found() {
+            } else {
+                return Err("{e}")
+            },
+        }
+    }
+    var tops = List[String].new()
+    tops.push(andlang.clone())
+    if deps_present {
+        tops.push(deps.clone())
+    }
+    var files = List[SnapFile].new()
+    for top in tops {
+        var names = List[String].new()
+        match snapshot_below(top.as_str(), "", mut names) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+        for n in names {
+            match symlink_metadata("{top}/{n}".as_str()) {
+                Ok(m) => if !m.is_file() {
+                    return Err("{top}/{n} is not a regular file; the snapshot takes regular files only")
+                },
+                Err(e) => return Err("{e}"),
+            }
+            const bytes = match read_bytes("{top}/{n}".as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err("{e}"),
+            }
+            const digest = sha256_hex(bytes[..])
+            files.push(SnapFile { rel: "{top[crate_dir.len() + 1..top.len()]}/{n}".to_string(), bytes, digest })
+        }
+    }
+    files.sort_by(by_rel)
+    match validate_captured_manifests(files[..]) {
+        Ok(()) => {},
+        Err(e) => return Err("{e}"),
+    }
+    Ok(files)
+}
+
+/// The files under `dir`, relative to it, sorted. Only regular files
+/// are taken: a symlink, fifo, socket or other non-file is refused,
+/// never followed.
+fn snapshot_below(dir: str, prefix: str, mut out: List[String]) -> Result[(), String] {
+    var names = match read_dir(dir) {
+        Ok(n) => n,
+        Err(e) => return Err("{e}"),
+    }
+    names.sort()
+    for n in names {
+        const path = "{dir}/{n}"
+        const rel = if prefix.is_empty() { n.clone() } else { "{prefix}/{n}" }
+        match symlink_metadata(path.as_str()) {
+            Ok(m) => if m.is_dir() {
+                snapshot_below(path.as_str(), rel.as_str(), mut out)?
+            } else if m.is_file() {
+                out.push(take rel)
+            } else if m.is_symlink() {
+                return Err("{path} is a symbolic link; a snapshot takes regular files only")
+            } else {
+                return Err("{path} is not a regular file; a snapshot takes regular files only")
+            },
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Writes the snapshot into a fresh tree under `dest`, keeping its
+/// crate-relative paths. Each file is created exclusively.
+pub fn write_snapshot(files: [SnapFile], dest: str) -> Result[(), String] {
+    for f in files {
+        const path = "{dest}/{f.rel}"
+        match fs.create_dir_all(parent_dir(path.as_str()).as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err("create {parent_dir(path.as_str())}: {e}"),
+        }
+        match create_new(path.as_str(), f.bytes[..]) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(())
+}
+
+/// The first path that differs between `snap` and the crate now on
+/// disk, re-discovered fresh, or `None` when they match. The
+/// snapshot is walked in order, so the name reported is the
+/// snapshot path that differs, never a position in the other list
+/// when an insertion or removal shifted it.
+pub fn snapshot_changed(snap: [SnapFile], crate_dir: str) -> Result[String?, String] {
+    const now = snapshot_sources(crate_dir)?
+    var i: usize = 0
+    while i < snap.len() {
+        if i >= now.len() {
+            return Ok(Some(snap[i].rel.clone()))
+        }
+        if snap[i].rel != now[i].rel {
+            return Ok(Some(if now[i].rel.as_str() < snap[i].rel.as_str() { now[i].rel.clone() } else { snap[i].rel.clone() }))
+        }
+        if snap[i].digest != now[i].digest {
+            return Ok(Some(snap[i].rel.clone()))
+        }
+        i += 1
+    }
+    if now.len() > snap.len() {
+        return Ok(Some(now[snap.len()].rel.clone()))
+    }
+    Ok(None)
+}
+
+fn is_manifest(rel: str) -> bool {
+    if rel == "andlang/andlang.toml" {
+        return true
+    }
+    if rel.starts_with("andlang-deps/") && rel.ends_with("/andlang.toml") {
+        return true
+    }
+    if rel.starts_with("andlang/") && rel.ends_with("/andlang.toml") {
+        return true
+    }
+    false
+}
+
+fn base_name(rel: str) -> String {
+    const dir = parent_dir(rel)
+    if dir.is_empty() { rel.to_string() } else { rel[dir.len() + 1..rel.len()].to_string() }
+}
+
+/// Every captured `andlang.toml` in `files` names only `path`
+/// dependencies that stay inside the crate: each `path` is folded
+/// from the manifest's crate-relative directory, and the folded
+/// destination's `andlang.toml` must be captured. The manifest
+/// name is matched exactly; a differently cased name is refused,
+/// and a `provider` entry with a `path` is refused. Only the
+/// captured bytes are read.
+pub fn validate_captured_manifests(files: [SnapFile]) -> Result[(), String] {
+    var root_captured = false
+    for f in files {
+        if f.rel.as_str() == "andlang/andlang.toml" {
+            root_captured = true
+            break
+        }
+    }
+    if !root_captured {
+        return Err("andlang/andlang.toml is not in the snapshot; the snapshot takes the manifest under its exact name".to_string())
+    }
+    for f in files {
+        const base = base_name(f.rel.as_str())
+        if base.as_str() != "andlang.toml" && ascii_lower(base.as_str()) == "andlang.toml" {
+            return Err("{f.rel}: the manifest name must be exactly `andlang.toml`; a differently cased name is an alias, and a case-insensitive filesystem would read it as the manifest")
+        }
+        if !is_manifest(f.rel.as_str()) {
+            continue
+        }
+        const text = match sys_text.from_utf8(f.bytes[..]) {
+            Some(t) => t,
+            None => return Err("{f.rel}: the manifest is not UTF-8"),
+        }
+        const doc = match parse_toml(text.as_str()) {
+            Ok(v) => v,
+            Err(e) => return Err("{f.rel}: {e}"),
+        }
+        var paths = List[(String, String)].new()
+        match doc.get("dependencies") {
+            Some(d) => match d.as_object() {
+                Some(m) => for mm in m {
+                    match mm.value.as_object() {
+                        Some(fields) => {
+                            var provider = false
+                            var has_path = false
+                            for field in fields {
+                                if field.key.as_str() == "provider" {
+                                    provider = true
+                                }
+                                if field.key.as_str() == "path" {
+                                    has_path = true
+                                }
+                            }
+                            if provider {
+                                if has_path {
+                                    return Err("{f.rel}: dependency `{mm.key}` has a `provider` and a `path`; a staged crate's Andlang dependencies are plain `path` entries, and a provider entry is not a captured Andlang package")
+                                }
+                                continue
+                            }
+                            for field in fields {
+                                if field.key.as_str() == "path" {
+                                    match field.value.as_str() {
+                                        Some(s) => paths.push((mm.key.clone(), s.to_string())),
+                                        None => return Err("{f.rel}: the `path` of `{mm.key}` is not a string"),
+                                    }
+                                }
+                            }
+                        },
+                        None => {},
+                    }
+                },
+                None => return Err("{f.rel}: `dependencies` must be a table"),
+            },
+            None => continue,
+        }
+        for path in paths {
+            const from = parent_dir(f.rel.as_str())
+            const dest = match snapshot_fold(from.as_str(), path.1.as_str()) {
+                Ok(d) => d,
+                Err(e) => return Err("{f.rel}: the `path` `{path.1}` of `{path.0}` {e}; a crate made by `package --for cargo` keeps its dependencies inside andlang-deps"),
+            }
+            var captured = false
+            for g in files {
+                if g.rel.as_str() == "{dest}/andlang.toml" {
+                    captured = true
+                    break
+                }
+            }
+            if !captured {
+                return Err("{f.rel}: the `path` `{path.1}` of `{path.0}` names `{dest}`, whose `andlang.toml` is not in the snapshot; a crate made by `package --for cargo` keeps its dependencies inside andlang-deps")
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes the staged snapshot and the built archive.
+fn discard_staged(staged_root: str, built: str) {
+    const _ = remove_dir_all(staged_root)
+    const _ = remove_file(built)
+}
+
+/// Runs `cmd` with stdout and stderr captured to files under `work`.
+fn captured(take cmd: Command, work: str, name: str) -> Result[(Exit, String, String), String] {
+    const out = "{work}/{name}.out"
+    const err = "{work}/{name}.err"
+    match cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status() {
+        Ok(e) => Ok((e, sys_text.log_text(out.as_str()), sys_text.log_text(err.as_str()))),
+        Err(e) => Err("{e}"),
+    }
+}
+
+// The Rust side is not staged or part of the native key, but it must
+// still be the interface we checked before compiling or waiting.
+fn crate_changed(snap: [SnapFile], crate_dir: str, checked: [(String, String)]) -> Result[String?, String] {
+    if snapshot_changed(snap, crate_dir)? is Some(first) {
+        return Ok(Some(first))
+    }
+    for file in checked {
+        const bytes = match read_bytes("{crate_dir}/{file.0}".as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err("{file.0}: {e}"),
+        }
+        if sha256_hex(bytes[..]) != file.1 {
+            return Ok(Some(file.0.clone()))
+        }
+    }
+    Ok(None)
+}
+
+/// The program root staged beside a library's own `src/lib.and`.
+const LIBRARY_ROOT: str = "import self.lib\n"
+
+/// Reuse an archive or compile the captured bytes under the producer lock.
+/// The child gets the same tool paths and environment that detection keyed.
+pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, String)], snap: [SnapFile], crate_dir: str, release: bool, shared: bool, archive: str, package: str, out: str, checked: [(String, String)]) -> Result[String, (String, i32)] {
+    if place_stored(st, key, archive, reads, snap, crate_dir, checked)? {
+        return Ok("hit".to_string())
+    }
+    const lock = match st.lock(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    if place_stored(st, key, archive, reads, snap, crate_dir, checked)? {
+        return Ok("waited".to_string())
+    }
+    const staged_root = st.scratch_path("")
+    const built = st.scratch_path(if shared { ".so" } else { ".a" })
+    match write_snapshot(snap[..], staged_root.as_str()) {
+        Ok(()) => {},
+        Err(m) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("cannot stage the snapshot for {package}: {m}", 2))
+        },
+    }
+    // `build --lib` takes a package only by a `src/main.and`. The library
+    // keeps its own root, which its other modules may import.
+    var root_module = List[u8].new()
+    for b in LIBRARY_ROOT.bytes() {
+        root_module.push(b)
+    }
+    match create_new("{staged_root}/andlang/src/main.and".as_str(), root_module[..]) {
+        Ok(()) => {},
+        Err(e) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("cannot stage the root module for {package}: {e}", 2))
+        },
+    }
+    const cwd = match current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("cannot find the working directory: {e}", 2))
+        },
+    }
+    const cc = match archive_cc(tc.cc[..], cwd.as_str()) {
+        Ok(c) => c,
+        Err(m) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err((m, 2))
+        },
+    }
+    const compiler = tc.compiler.as_str()
+    var build = with_cc_environment(Command.new(compiler), tc.cc_env[..])
+    build = build.env("ANDLANG_STD_DIR", tc.std_dir.as_str()).env("ANDLANG_RUNTIME_DIR", tc.runtime_dir.as_str())
+    build = build.arg("build").arg(if shared { "--lib=shared" } else { "--lib" }).arg("--error-format=short")
+    if release {
+        build = build.arg("--release")
+    }
+    build = build.env("CC", cc.as_str())
+    build = build.arg("{staged_root}/andlang").arg("-o").arg(built.as_str())
+    match captured(take build, out, "andlang-build-lib") {
+        Ok((e, o1, e1)) => {
+            if !e.success() {
+                discard_staged(staged_root.as_str(), built.as_str())
+                return Err(("building the Andlang library {package} failed ({e}):\n{o1}{e1}", 1))
+            }
+        },
+        Err(m) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("cannot run the compiler {compiler}: {m}", 2))
+        },
+    }
+    match crate_changed(snap, crate_dir, checked) {
+        Ok(None) => {},
+        Ok(Some(first)) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("{first} changed while the compiler was running; the archive for {package} was not stored", 2))
+        },
+        Err(m) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("cannot re-read the sources of {package}: {m}", 2))
+        },
+    }
+    if changed_read(reads) is Some(p) {
+        discard_staged(staged_root.as_str(), built.as_str())
+        return Err(("{p} changed while the library was built; the archive for {package} was not stored", 2))
+    }
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("build store: {e}", 2))
+        },
+    }
+    // The blob already there may be the damaged one this build replaces.
+    const (digest, size) = match st.replace_file(built.as_str()) {
+        Ok(r) => r,
+        Err(e) => {
+            discard_staged(staged_root.as_str(), built.as_str())
+            return Err(("build store: {e}", 2))
+        },
+    }
+    discard_staged(staged_root.as_str(), built.as_str())
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "archive".to_string(), digest: digest.clone(), size })
+    match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
+        Ok(()) => {},
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match materialize(st.blob_path(digest.as_str()).as_str(), archive) {
+        Ok(_) => Ok("built".to_string()),
+        Err(m) => Err(("build store: {m}", 2)),
+    }
+}
+
+/// Places the stored archive for `key` at `archive` if there is one. A
+/// damaged one is a miss, and the producer replaces it.
+fn place_stored(st: Store, key: str, archive: str, reads: [(String, String)], snap: [SnapFile], crate_dir: str, checked: [(String, String)]) -> Result[bool, (String, i32)] {
+    const guard = match st.guard() {
+        Ok(g) => g,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    const found = match st.lookup(key) {
+        Ok(l) => l,
+        Err(e) => return Err(("build store: {e}", 2)),
+    }
+    match found {
+        .Hit(m) => {
+            if m.outputs.len() != 1 {
+                return Ok(false)
+            }
+            // A consumer may have waited behind the producer while its own crate changed.
+            match crate_changed(snap, crate_dir, checked) {
+                Ok(None) => {},
+                Ok(Some(first)) => return Err(("{first} changed before archive reuse", 2)),
+                Err(m) => return Err(("cannot re-read the sources of {crate_dir}: {m}", 2)),
+            }
+            if changed_read(reads) is Some(p) {
+                return Err(("{p} changed before archive reuse", 2))
+            }
+            // A lookup checks only the size.
+            const blob = st.blob_path(m.outputs[0].digest.as_str())
+            const stored = match read_bytes(blob.as_str()) {
+                Ok(b) => sha256_hex(b[..]),
+                Err(e) => {
+                    // Removed by hand after the lookup.
+                    if e.is_not_found() {
+                        return Ok(false)
+                    }
+                    return Err(("build store: {e}", 2))
+                },
+            }
+            if stored != m.outputs[0].digest {
+                return Ok(false)
+            }
+            match materialize(blob.as_str(), archive) {
+                Ok(_) => {},
+                Err(e) => return Err(("build store: {e}", 2)),
+            }
+            const _ = st.refresh(key)
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}

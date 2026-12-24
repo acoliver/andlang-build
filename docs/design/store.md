@@ -338,22 +338,37 @@ spellings. Until this was read, every build under Cargo or `make -j` on
 Windows failed with status 2 (`cannot read the jobserver`).
 
 - **Tokens:** the first compile running needs no token. Each further one
-  holds a token, and returns it, byte for byte, when the compile ends.
+  holds a token, and returns the byte it read when the compile ends. There
+  are two exceptions, and in both the number of tokens stays right. If a
+  helper (below) took a token but could not report its value, the last byte
+  read goes back in its place, or `+` if there was none. The same byte is
+  lent at the end of a pass, and the helper's own is not returned then.
   Tokens taken for jobs that turned out not to need them go back at the end
   of the same pass.
-- **Not blocking:** reading a token blocks, so a helper process
-  (`andlang-build __jobserver-take`) reads one byte, unbuffered, and
-  reports it on exit. The build polls it like any other child. A helper is
-  never killed, since one killed between its read and its report would
-  lose the token for the whole make.
+- **Not blocking:** a named pipe is opened once, non-blocking, and tokens
+  are read from and returned to that open file, whatever is at its path
+  later. Inherited descriptors share their blocking mode with the parent,
+  so for them, and for a semaphore, a helper process
+  (`andlang-build __jobserver-take`) takes one token, unbuffered, and
+  reports it on exit. Its status says that it took one, and its output the
+  token's value; if the value cannot be written, as on a full disk, the
+  token still counts. The build polls it like any other child. A helper is
+  not killed while tokens can be returned, since one killed between its
+  read and its report would lose the token for the whole make.
 - **Finishing:** with `make -j2` and two builds, make holds its only token
   itself to run the second build, so a waiting helper never gets one. A
   pass that has finished runs nothing, so its own implicit job is free; it
   lends one token to the pipe and then waits for its helper, whose token
-  repays the loan.
+  repays the loan. If the helper fails instead, the build takes a token
+  back itself and reports the failure. A helper that something else killed
+  may or may not have taken one, so then the build takes none. If no token
+  can be lent, because the pipe to return them on is broken, the build ends
+  its helper, which would otherwise outlive it and take one more.
 - **Not passed down:** make passes the descriptors only to recipes it knows
-  run make, such as lines starting with `+`. If they are not open,
-  andlang-build says so and runs one tool at a time, as make itself does.
+  run make, such as lines starting with `+`. If they are not open, or are
+  not pipes because the recipe opened something else at those numbers, or
+  cannot be read or written, andlang-build says so and runs one tool at a
+  time, as make itself does.
 
 `tests/cli` checks these:
 
@@ -363,6 +378,15 @@ Windows failed with status 2 (`cannot read the jobserver`).
 | Two builds under `make -j2` | both finish, with 2 at once |
 | Two tokens in a named pipe, two builds in a row | 3 at once both times, so no token was lost |
 | Descriptors not open | 1 at a time, with a note |
+| Descriptors that are an ordinary file | 1 at a time, with a note, and the file is not written |
+| A descriptor to return tokens on that is open only for reading | 1 at a time, with a note, and no token is taken |
+| An ordinary file put at the named pipe's path during a build | the file is neither read nor written, and the token goes back to the pipe |
+| The pipe's last writer goes during a build | the build fails after its running compiles end |
+| A compile fails and its token cannot be returned | both errors are reported, and no helper is left |
+| A helper takes a token and cannot write its value | its status still says it took one |
+
+A unit test in `pkgs/build/test` has a helper fail after the loan and
+expects no token left in the pipe.
 
 The `-j2` check fails, by timing out, without the loan. The named-pipe
 check fails with a buffered read, which took both tokens and reported one.
@@ -663,6 +687,11 @@ them then read as damaged, and the next build remakes them.
 
 ## Still to design
 
+- Job slots and collection for the libraries that `cargo-shim` and
+  `andlang cargo` build. They use the store's locks and results, but take
+  no slot and do not start a collection. A parent build may hold every slot
+  while Cargo runs the shim, so a shim that waited for one could wait
+  forever.
 - Whether 10 GiB stays the byte cap, given the GPUI measurement ("Why
   these defaults").
 - Reservations made before each action, if a real workload's builds start
@@ -821,7 +850,9 @@ digest are the same. So the damaged file stayed, every later lookup found
 it damaged again, and a link that read it failed. Storing a blob now
 replaces, by rename, one that is there with another size. A store unit
 test covers it, and with the old store this suite fails at the
-truncation.
+truncation. The Cargo shim reads a stored archive before it uses it, so it
+also finds one with wrong bytes at the right size. It builds the archive
+again, and `replace_file` puts the new copy in place by rename.
 
 The suite runs on Windows too, in the Windows workflow with MinGW-w64.
 Its C compiler wrapper, which edits a source during a compile and kills

@@ -8,7 +8,9 @@
 import std.fs
 import std.env
 import std.path
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all}
+import sys.text.{log_text}
+import sys.fs.{metadata, may_execute, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all, set_permissions}
+import sys.dirs.{canonical}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import sha256.{digest, hex}
@@ -17,11 +19,11 @@ import toml.{parse}
 import store.{Store, Output, Lookup}
 import self.graph.{Graph, Generated, valid_generate_name}
 import self.actions.{Step, Failure, Reason, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
-import self.toolchain.{find_on_path, tool_digest}
+import self.toolchain.{find_on_path, tool_digest, file_identity, changed_read}
 import self.view.{materialize}
 
 /// Bump when the meaning of a generate key's inputs changes.
-const GENERATE_SCHEMA: i64 = 2
+const GENERATE_SCHEMA: i64 = 4
 
 /// What `generate.toml` declares.
 pub struct Generator {
@@ -113,6 +115,9 @@ pub fn declaration(dir: str) -> Result[Generator, String] {
     if g.program.is_empty() {
         return Err("{file}: `tool.program` is required")
     }
+    if !valid_program(g.program.as_str()) {
+        return Err("{file}: program `{g.program}` must be a name on PATH or a path in {dir}, with `/` between its parts and no `..`, backslash or colon")
+    }
     if g.package.is_empty() {
         return Err("{file}: `outputs.package` is required")
     }
@@ -120,17 +125,47 @@ pub fn declaration(dir: str) -> Result[Generator, String] {
         return Err("{file}: `outputs.package` must be a bare package name")
     }
     for f in g.files {
-        var up = f.as_str().starts_with("/")
-        for part in f.as_str().split("/") {
-            if part == ".." {
-                up = true
-            }
-        }
-        if up {
+        if leaves_dir(f.as_str()) {
             return Err("{file}: input `{f}` must be relative to {dir}, without `..`")
         }
     }
     Ok(g)
+}
+
+/// Whether `p` is a name on PATH or a file under the declaration's
+/// directory. The rule is the same on every system: on Windows a backslash
+/// separates parts and a colon ends a drive.
+fn valid_program(p: str) -> bool {
+    if p.starts_with("/") || p.contains("\\") || p.contains(":") {
+        return false
+    }
+    var last = ""
+    for part in p.split("/") {
+        // Windows drops dots and spaces at the end of a name.
+        var named = part.is_empty() || part == "."
+        for b in part.bytes() {
+            if b != 0x2e && b != 0x20 {
+                named = true
+            }
+        }
+        if !named {
+            return false
+        }
+        last = part
+    }
+    !last.is_empty() && last != "."
+}
+
+fn leaves_dir(p: str) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    for part in p.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
 }
 
 /// Whether `name` from byte `n` matches the glob segment `pattern` from
@@ -296,10 +331,20 @@ pub fn inputs_of(g: Generator) -> Result[List[(String, String)], String] {
 fn program_path(g: Generator) -> Result[String, String] {
     if g.program.as_str().contains("/") {
         const p = "{g.dir}/{g.program}"
-        if metadata(p.as_str()) is Ok(m) && m.is_file() {
-            return Ok(p)
+        if !(metadata(p.as_str()) is Ok(m) && m.is_file()) {
+            return Err("{g.dir}/generate.toml: program {g.program} is not a file in {g.dir}")
         }
-        return Err("{g.dir}/generate.toml: program {g.program} is not a file in {g.dir}")
+        const (root, real) = match (canonical(g.dir.as_str()), canonical(p.as_str())) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return Err("{g.dir}/generate.toml: program {g.program}: {e}"),
+        }
+        if !real.as_str().starts_with("{root}/".as_str()) {
+            return Err("{g.dir}/generate.toml: program {g.program} is a link to a file outside {g.dir}")
+        }
+        if !may_execute(p.as_str()) {
+            return Err("{g.dir}/generate.toml: program {g.program} is not executable")
+        }
+        return Ok(p)
     }
     match find_on_path(g.program.as_str()) {
         Some(p) => Ok(p),
@@ -308,7 +353,7 @@ fn program_path(g: Generator) -> Result[String, String] {
 }
 
 /// The JSON a generate key is the digest of.
-pub fn generate_inputs(g: Generator, tool: str, inputs: [(String, String)]) -> String {
+pub fn generate_inputs(g: Generator, program: str, tool: str, inputs: [(String, String)]) -> String {
     var v = Value.object()
     v.set("schema", Value.Int(GENERATE_SCHEMA))
     v.set("kind", Value.str("generate"))
@@ -318,9 +363,14 @@ pub fn generate_inputs(g: Generator, tool: str, inputs: [(String, String)]) -> S
         v.set("cache", Value.Bool(false))
     }
     var tv = Value.object()
-    // A program inside the declaration's directory is named as written;
-    // one from PATH by its digest only, so checkouts agree.
-    tv.set("program", Value.str(if g.program.as_str().contains("/") { g.program.as_str() } else { "" }))
+    // As written, so checkouts agree. One file can be several tools, told
+    // apart by the name it is called by.
+    tv.set("program", Value.str(g.program.as_str()))
+    // A program from PATH runs where it is and can tell: by its own name
+    // or by the files beside it.
+    if !g.program.as_str().contains("/") {
+        tv.set("path", Value.str(program))
+    }
     tv.set("digest", Value.str(tool))
     var av = Value.array()
     for a in g.args {
@@ -447,6 +497,10 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
         Ok(p) => p,
         Err(e) => return Err(fail(e.as_str())),
     }
+    const before = match metadata(program.as_str()) {
+        Ok(m) => file_identity(m),
+        Err(e) => return Err(fail("cannot read the generator {program}: {e}")),
+    }
     const tool = match tool_digest(mut st, program.as_str()) {
         Ok(d) => d,
         Err(e) => return Err(fail("cannot read the generator {program}: {e}")),
@@ -455,7 +509,7 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
         Ok(i) => i,
         Err(e) => return Err(fail(e.as_str())),
     }
-    const key_inputs = generate_inputs(g, tool.as_str(), inputs[..])
+    const key_inputs = generate_inputs(g, program.as_str(), tool.as_str(), inputs[..])
     const key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     if g.cache {
@@ -483,13 +537,39 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     const slot = wait_for_slot(st)?
     const begin = origin.elapsed_ns()
     const work = work_dir(mut st)?
-    const ran = run_generator(mut st, g, program.as_str(), inputs[..], key.as_str(), work.as_str(), pins, slot.lent().as_str())
+    const ran = run_generator(mut st, g, program.as_str(), before.as_str(), tool.as_str(), inputs[..], key.as_str(), work.as_str(), pins, slot.lent().as_str())
     st.discard(work.as_str())
     const (outputs, used) = ran?
     Ok(step_of(key.as_str(), key_inputs.as_str(), "built", label, take damaged, asked, begin, origin.elapsed_ns(), Some(used), take outputs))
 }
 
-fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, String)], key: str, work: str, pins: str, lent: str) -> Result[(List[Output], Exit), Failure] {
+/// Copies the generator `program`, whose digest is `tool`, to `to` as an
+/// executable.
+fn stage_program(program: str, tool: str, to: str) -> Result[(), Failure] {
+    const bytes = match read_bytes(program) {
+        Ok(b) => b,
+        Err(e) => return Err(fail("cannot read the generator {program}: {e}")),
+    }
+    if hex(digest(bytes[..])[..]) != tool {
+        return Err(fail("{program} changed while the build was reading it; build again"))
+    }
+    if path.parent(to) is Some(d) {
+        match fs.create_dir_all(d) {
+            Ok(()) => {},
+            Err(e) => return Err(fail("build store: create {d}: {e}")),
+        }
+    }
+    match write_bytes(to, bytes[..]) {
+        Ok(()) => {},
+        Err(e) => return Err(fail("build store: write {to}: {e}")),
+    }
+    match set_permissions(to, 0o755) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(fail("build store: {e}")),
+    }
+}
+
+fn run_generator(mut st: Store, g: Generator, program: str, before: str, tool: str, inputs: [(String, String)], key: str, work: str, pins: str, lent: str) -> Result[(List[Output], Exit), Failure] {
     // The generator gets copies taken now, each checked against the
     // digest in the key, so an edit made while it runs cannot mix two
     // versions: the result is the one for the inputs the key names.
@@ -519,9 +599,15 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
             Err(e) => return Err(fail("build store: create {d}: {e}")),
         }
     }
-    // A program inside the declaration's directory runs from its copy,
-    // which is an input like any other.
-    const run = if g.program.as_str().contains("/") { "{work}/in/{g.program}" } else { program.to_string() }
+    // A program inside the declaration's directory runs from a copy too,
+    // whether or not it is also a declared input.
+    const run = if g.program.as_str().contains("/") {
+        const to = "{work}/in/{g.program}"
+        stage_program(program, tool, to.as_str())?
+        to
+    } else {
+        program.to_string()
+    }
     var cmd = Command.new(run.as_str()).current_dir("{work}/in".as_str()).env_clear()
     for a in g.args {
         cmd = cmd.arg(substitute(a.as_str(), "../out").as_str())
@@ -544,8 +630,13 @@ fn run_generator(mut st: Store, g: Generator, program: str, inputs: [(String, St
         Ok(e) => e,
         Err(e) => return Err(fail("cannot run the generator {program}: {e}")),
     }
+    // A program from PATH is not copied, so it may have been replaced since
+    // it was hashed, also while this build waited for a job slot.
+    if !g.program.as_str().contains("/") && changed_read([(program.to_string(), before.to_string())][..]) is Some(_) {
+        return Err(fail("{program} changed while the build was using it; build again"))
+    }
     if !exit.success() {
-        const said = fs.read_to_string(errors.as_str()).unwrap_or(String.new())
+        const said = log_text(errors.as_str())
         return Err(Failure { message: "the generator in {g.dir} failed ({exit}):\n{said}", status: 2, reason: Reason.Other })
     }
     const out = "{work}/out"
@@ -598,7 +689,7 @@ pub fn generator_key(mut st: Store, g: Generator) -> Result[String, String] {
         Err(e) => return Err("cannot read the generator {program}: {e}"),
     }
     const inputs = inputs_of(g)?
-    Ok(key_of_text(generate_inputs(g, tool.as_str(), inputs[..]).as_str()))
+    Ok(key_of_text(generate_inputs(g, program.as_str(), tool.as_str(), inputs[..]).as_str()))
 }
 
 /// What a generator's action depends on, as paths: its declaration, its
@@ -665,8 +756,7 @@ pub fn run_root_generators(mut st: Store, mut g: Graph, pins: str, origin: Insta
         var places = List[String].new()
         places.push(snapshot.clone())
         if views {
-            const relative = "target/andl/gen/{alias}"
-            places.push(match view_dir(root, relative.as_str()) {
+            places.push(match view_dir("{root}/target".as_str(), "andl/gen/{alias}".as_str()) {
                 Ok(d) => d,
                 Err(e) => return Err(fail(e.as_str())),
             })
@@ -686,8 +776,8 @@ fn by_package(a: Generator, b: Generator) -> Ordering {
     a.package.as_str().cmp(b.package.as_str())
 }
 
-/// Creates the output directory below an already-resolved root, never
-/// traversing symlinks in the view's directory components.
+/// Creates the directory `relative` below `root`, never traversing a link
+/// in `relative`. `root` itself may be a link.
 pub fn view_dir(root: str, relative: str) -> Result[String, String] {
     var dir = root.to_string()
     for part in relative.split("/") {

@@ -2,6 +2,7 @@
 // rules as Go's os.UserCacheDir).
 
 import std.env
+import self.os
 import self.os.{Error, last_error, cpath, EILSEQ, EINVAL}
 
 /// The per-user cache directory for `os` (as `env.target_os()` names it),
@@ -38,6 +39,38 @@ fn nonempty(v: String?) -> String? {
     }
 }
 
+/// The directories of `value`, a PATH by the rules of `os`, in order. An
+/// empty entry is the working directory on Unix and nothing on Windows,
+/// where quotes around all or part of an entry are not part of its name and
+/// keep a `;` in it.
+pub fn path_dirs(os: str, value: str) -> List[String] {
+    var out = List[String].new()
+    if os != "windows" {
+        for d in value.split(":") {
+            out.push(if d.is_empty() { ".".to_string() } else { d.to_string() })
+        }
+        return out
+    }
+    var dir = String.new()
+    var quoted = false
+    for c in value.chars() {
+        if c == '"' {
+            quoted = !quoted
+        } else if c == ';' && !quoted {
+            if !dir.is_empty() {
+                out.push(dir.clone())
+            }
+            dir = String.new()
+        } else {
+            dir.push(c)
+        }
+    }
+    if !dir.is_empty() {
+        out.push(take dir)
+    }
+    out
+}
+
 /// The per-user configuration directory for `os`, or `None` if the
 /// environment values do not determine one.
 ///
@@ -69,11 +102,33 @@ pub fn user_cache_dir() -> String? {
     cache_dir_for(env.target_os().as_str(), env.get("HOME"), env.get("XDG_CACHE_HOME"), env.get("LOCALAPPDATA"))
 }
 
+@cfg(target_os = "windows")
+extern "C" {
+    fn GetCurrentDirectoryW(size: u32, out: *mut u16) -> u32
+}
+
+@cfg(not(target_os = "windows"))
 extern "C" {
     fn getcwd(buf: *mut u8, size: usize) -> *mut u8
 }
 
 /// The process's working directory.
+@cfg(target_os = "windows")
+pub fn current_dir() -> Result[String, Error] {
+    var buf = List[u16].new()
+    for _ in 0..32768 { buf.push(0) }
+    const n = unsafe { GetCurrentDirectoryW(32768, std.ptr.addr_of_mut(mut buf[0])) } as usize
+    if n == 0 || n >= buf.len() {
+        return Err(os.win_error(os.win_code(), "current directory"))
+    }
+    match os.from_utf16(buf[0..n]) {
+        Some(s) => Ok(slashes(s.as_str())),
+        None => Err(Error.new(EILSEQ, "current directory: the name is not valid UTF-16")),
+    }
+}
+
+/// The process's working directory.
+@cfg(not(target_os = "windows"))
 pub fn current_dir() -> Result[String, Error] {
     var buf = [0u8; 4096]
     const p = unsafe { getcwd(buf.as_mut_ptr(), buf.len()) }
@@ -87,26 +142,70 @@ pub fn current_dir() -> Result[String, Error] {
 }
 
 /// Whether `path` is absolute: it starts with `/`, or, on Windows, with a
-/// drive letter and a colon.
+/// `\`, or a drive letter, a colon and a separator. `C:dir` is not: it is
+/// relative to a directory on drive C.
 pub fn is_absolute(path: str) -> bool {
-    path.starts_with("/") || (env.target_os().as_str() == "windows" && path.len() > 2 && path.byte_at(1) == 58)
+    is_absolute_for(env.target_os().as_str(), path)
+}
+
+pub fn is_absolute_for(os: str, path: str) -> bool {
+    if os != "windows" {
+        return path.starts_with("/")
+    }
+    separator_at(path, 0) || (has_drive(path) && separator_at(path, 2))
+}
+
+fn separator_at(path: str, i: usize) -> bool {
+    path.len() > i && (path.byte_at(i) == 0x2f || path.byte_at(i) == 0x5c)
+}
+
+fn has_drive(path: str) -> bool {
+    path.len() >= 2 && lower(path.byte_at(0)) >= 0x61 && lower(path.byte_at(0)) <= 0x7a && path.byte_at(1) == 0x3a
 }
 
 /// `path` made absolute against `base`. Purely textual: `.` and `..` are
 /// kept, and symbolic links are not resolved.
 pub fn absolute(path: str, base: str) -> String {
-    if is_absolute(path) {
-        return slashes(path)
+    absolute_for(env.target_os().as_str(), path, base)
+}
+
+/// `absolute` by the rules of `os`. On Windows a path with a root but no
+/// drive is on the drive of `base`. `C:dir` is under `base` if that is on
+/// drive C, and otherwise under the root of C: a drive's own working
+/// directory is not known here.
+pub fn absolute_for(os: str, path: str, base: str) -> String {
+    if os != "windows" {
+        return if path.starts_with("/") { path.to_string() } else { joined(base, path) }
     }
+    const given = forward(path)
+    const p = given.as_str()
+    if is_absolute_for(os, p) {
+        const rooted = separator_at(p, 0) && !separator_at(p, 1)
+        return if rooted && has_drive(base) { "{base[0..2]}{p}" } else { given }
+    }
+    if !has_drive(p) {
+        return joined(base, p)
+    }
+    const same = has_drive(base) && lower(p.byte_at(0)) == lower(base.byte_at(0))
+    if same { joined(base, p[2..p.len()]) } else { "{p[0..2]}/{p[2..p.len()]}" }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5a { b + 32 } else { b }
+}
+
+fn joined(base: str, path: str) -> String {
     if base.ends_with("/") { "{base}{path}" } else { "{base}/{path}" }
 }
 
+@cfg(not(target_os = "windows"))
 extern "C" {
     fn realpath(path: *u8, resolved: *mut u8) -> *mut u8
 }
 
 /// `path` as an absolute path with `.`, `..` and symbolic links resolved.
 /// The path must exist.
+@cfg(not(target_os = "windows"))
 pub fn canonical(path: str) -> Result[String, Error] {
     const c = cpath(path, "realpath")?
     // realpath writes at most PATH_MAX bytes (1024 on macOS, 4096 on
@@ -154,6 +253,10 @@ pub fn current_exe() -> Result[String, Error] {
 
 fn slashes(path: str) -> String {
     if env.target_os().as_str() != "windows" { return path.to_string() }
+    forward(path)
+}
+
+fn forward(path: str) -> String {
     var out = String.new()
     for c in path.chars() {
         out.push(if c == '\\' { '/' } else { c })
@@ -163,16 +266,50 @@ fn slashes(path: str) -> String {
 
 @cfg(target_os = "windows")
 extern "C" {
-    fn GetModuleFileNameA(module: usize, buf: *mut u8, size: u32) -> u32
+    fn GetModuleFileNameW(module: usize, buf: *mut u16, size: u32) -> u32
+    fn CreateFileW(path: *u16, access: u32, share: u32, security: usize, how: u32, flags: u32, template: usize) -> usize
+    fn GetFinalPathNameByHandleW(h: usize, buf: *mut u16, size: u32, flags: u32) -> u32
+    fn CloseHandle(h: usize) -> i32
+}
+
+/// As on other systems, with `/` between the parts. The runtime's
+/// `realpath` uses the system code page, which cannot name every file.
+@cfg(target_os = "windows")
+pub fn canonical(path: str) -> Result[String, Error] {
+    const c = os.wpath(path, "resolve")?
+    // Any access, all sharing, an existing file or directory.
+    const h = unsafe { CreateFileW(c[..].as_ptr(), 0, 7, 0, 3, 0x02000000, 0) }
+    if h == 0xffffffffffffffff { return Err(os.win_error(os.win_code(), "resolve {path}")) }
+    const room: usize = 32768
+    var buf = List[u16].new()
+    for _ in 0..room { buf.push(0) }
+    const n = unsafe { GetFinalPathNameByHandleW(h, std.ptr.addr_of_mut(mut buf[0]), 32768, 0) } as usize
+    const code = os.win_code()
+    unsafe { CloseHandle(h) }
+    if n == 0 || n >= room { return Err(os.win_error(code, "resolve {path}")) }
+    const full = match os.from_utf16(buf[0..n]) {
+        Some(p) => slashes(p.as_str()),
+        None => return Err(Error.new(EILSEQ, "resolve {path}: the result has an unpaired surrogate")),
+    }
+    // The call answers `//?/C:/dir` or `//?/UNC/server/share/dir`.
+    if full.as_str().strip_prefix("//?/UNC/") is Some(share) {
+        return Ok("//{share}")
+    }
+    Ok(match full.as_str().strip_prefix("//?/") {
+        Some(rest) => rest.to_string(),
+        None => full.clone(),
+    })
 }
 @cfg(target_os = "windows")
 pub fn current_exe() -> Result[String, Error] {
-    var buf = [0u8; 4096]
-    const n = unsafe { GetModuleFileNameA(0, buf.as_mut_ptr(), 4096) }
-    if n == 0 || n >= 4096 { return Err(Error.new(EINVAL, "GetModuleFileName")) }
-    const s = unsafe { CStr.from_ptr(buf.as_ptr()) }.to_string()
-    match take s {
+    // The longest path Windows supports, with its NUL.
+    const room: usize = 32768
+    var buf = List[u16].new()
+    for _ in 0..room { buf.push(0) }
+    const n = unsafe { GetModuleFileNameW(0, std.ptr.addr_of_mut(mut buf[0]), 32768) } as usize
+    if n == 0 || n >= room { return Err(os.win_error(os.win_code(), "GetModuleFileNameW")) }
+    match os.from_utf16(buf[0..n]) {
         Some(p) => canonical(p.as_str()),
-        None => Err(Error.new(EILSEQ, "executable path is not UTF-8")),
+        None => Err(Error.new(EILSEQ, "executable path has an unpaired surrogate")),
     }
 }

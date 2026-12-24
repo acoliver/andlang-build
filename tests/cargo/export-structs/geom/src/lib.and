@@ -52,6 +52,10 @@ pub extern "C" fn grow(r: *mut Rect, by: f64) {
 }
 
 /// The total area of `rects`.
+///
+/// # Safe slices
+///
+/// Reads `count` elements during the call.
 @export("geom_total")
 pub extern "C" fn total(rects: *Rect, count: usize) -> f64 {
     var sum = 0.0

@@ -46,22 +46,25 @@ const VERSION: str = "0.1.0"
 const PROTOCOL: str = "1"
 
 /// The compiler's commands (compiler/src/driver.and COMMANDS, and the ones
-/// main.and handles before option parsing).
-const COMPILER_COMMANDS: [str; 15] = [
+/// main.and handles before option parsing). scripts/cli.sh compares them.
+const COMPILER_COMMANDS: [str; 20] = [
     "run", "build", "check", "emit-c", "test", "ir", "decls", "types", "flow", "interp", "core",
-    "facts", "fmt", "lex", "parse",
+    "facts", "og", "og-census", "oc", "oc-mir", "oc-census", "fmt", "lex", "parse",
 ]
 
 /// Commands this program handles itself.
 const OWN_COMMANDS: [str; 23] = ["action", "bench", "cache", "lock", "metadata", "tree", "why", "new", "init", "clean", "add", "remove", "explain", "ledger", "generate", "install", "uninstall", "package", "metrics", "lint", "doc", "cargo-shim", "cargo"]
 
-/// Options that take the next argument as their value: the compiler's
-/// and the build tool's.
-const VALUE_OPTIONS: [str; 13] = ["-o", "-p", "--package", "--path", "--rename", "--name", "-j", "--jobs", "--root", "--example", "--test", "--bench", "--runs"]
+/// Options of build, run, test, check and fmt that take the next argument
+/// as their value: the compiler's and the build tool's. `--test` is one
+/// only for `test`: `check --test FILE` is the compiler's.
+const VALUE_OPTIONS: [str; 8] = ["-o", "-p", "--package", "-j", "--jobs", "--example", "--cache-dir", "--for"]
 
 struct Layout {
     lib: String
     compiler: String
+    /// ANDLANG_COMPILER named the compiler, not the installation.
+    named: bool
 }
 
 fn suffix() -> str {
@@ -77,11 +80,13 @@ fn layout() -> Layout {
     const bin = parent(exe.as_str())
     const prefix = parent(bin.as_str())
     const lib = "{prefix}/lib/andlang"
+    const installed = "{lib}/compiler{suffix()}"
     const compiler = match env.get("ANDLANG_COMPILER") {
         Some(c) if !c.is_empty() => c,
-        _ => "{lib}/compiler{suffix()}",
+        _ => installed.clone(),
     }
-    Layout { lib, compiler }
+    const named = compiler != installed
+    Layout { lib, compiler, named }
 }
 
 fn parent(p: str) -> String {
@@ -108,7 +113,7 @@ fn exists(p: str) -> bool {
 /// `tool` with `args`, replacing this process. The standard library and
 /// runtime of the installation are used unless the environment names
 /// others.
-fn exec(l: Layout, tool: str, args: [String]) -> Never {
+fn exec(l: Layout, tool: str, is_compiler: bool, args: [String]) -> Never {
     var cmd = Command.new(tool).args(args)
     for pair in [("ANDLANG_STD_DIR", "std"), ("ANDLANG_RUNTIME_DIR", "runtime")] {
         const unset = match env.get(pair.0) {
@@ -120,15 +125,17 @@ fn exec(l: Layout, tool: str, args: [String]) -> Never {
             cmd = cmd.env(pair.0, installed.as_str())
         }
     }
-    if tool != l.compiler.as_str() {
-        if env.get("ANDLANG_COMPILER") is None {
-            // The build tool runs the compiler it finds here.
-            cmd = cmd.env("ANDLANG_COMPILER", l.compiler.as_str())
-        }
+    if !is_compiler {
+        // The build tool runs the compiler it finds here: the caller's, or
+        // the installed one if the variable is unset or empty.
+        cmd = cmd.env("ANDLANG_COMPILER", l.compiler.as_str())
         cmd = cmd.env("ANDLANG_PROTOCOL", PROTOCOL)
     }
     const e = cmd.exec()
-    if e.is_not_found() {
+    if l.named && is_compiler {
+        fatal("cannot run `{tool}`, the compiler ANDLANG_COMPILER names: {e}")
+    }
+    if e.is_not_found() && !exists(tool) {
         fatal("this installation is incomplete: `{tool}` is missing. Install the toolchain again")
     }
     fatal("cannot run `{tool}`: {e}")
@@ -143,11 +150,12 @@ fn names_a_file(args: [String]) -> bool {
         if a == "--" {
             return false
         }
-        if VALUE_OPTIONS[..].contains(a) {
+        if VALUE_OPTIONS[..].contains(a) || (a == "--test" && args[0].as_str() == "test") {
             k += 2
             continue
         }
-        if !a.starts_with("-") {
+        // To the compiler's `fmt` every word but `--check` is a file.
+        if !a.starts_with("-") || (args[0].as_str() == "fmt" && a.ends_with(".and")) {
             return true
         }
         k += 1
@@ -159,6 +167,9 @@ fn names_a_file(args: [String]) -> bool {
 /// contain a path separator or start with a dot.
 fn installed_tool(l: Layout, name: str) -> String? {
     if name.is_empty() || name.starts_with(".") || name.contains("/") {
+        return None
+    }
+    if env.target_os().as_str() == "windows" && (name.contains("\\") || name.contains(":")) {
         return None
     }
     const p = "{l.lib}/andlang-{name}{suffix()}"
@@ -188,7 +199,12 @@ fn version(l: Layout) -> Never {
         Ok(r) => r.as_str().trim().to_string(),
         Err(_) => "unknown".to_string(),
     }
-    println("compiler {l.compiler} (andlang {rev})")
+    // compiler.rev is about the installed compiler only.
+    if l.named {
+        println("compiler {l.compiler} (named by ANDLANG_COMPILER, revision unknown)")
+    } else {
+        println("compiler {l.compiler} (andlang {rev})")
+    }
     for t in ["andlang-build"] {
         const p = "{l.lib}/{t}{suffix()}"
         const at = if exists(p.as_str()) { p } else { "not installed".to_string() }
@@ -202,7 +218,7 @@ fn main() {
     const args = all[1..all.len()]
     const l = layout()
     if args.is_empty() {
-        exec(l, l.compiler.as_str(), args)
+        exec(l, l.compiler.as_str(), true, args)
     }
     const command = args[0].as_str()
     if args.len() == 1 && (command == "--version" || command == "version") {
@@ -211,15 +227,15 @@ fn main() {
     // Only in a package or workspace, here or above: elsewhere the
     // compiler's own usage error stands.
     if (command == "build" || command == "run" || command == "test" || command == "check" || command == "fmt") && !names_a_file(args) && in_package() {
-        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), args)
+        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), false, args)
     }
     if OWN_COMMANDS[..].contains(command) {
-        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), args)
+        exec(l, "{l.lib}/andlang-build{suffix()}".as_str(), false, args)
     }
     if !COMPILER_COMMANDS[..].contains(command) && !command.starts_with("-") {
         if installed_tool(l, command) is Some(tool) {
-            exec(l, tool.as_str(), args[1..args.len()])
+            exec(l, tool.as_str(), false, args[1..args.len()])
         }
     }
-    exec(l, l.compiler.as_str(), args)
+    exec(l, l.compiler.as_str(), true, args)
 }

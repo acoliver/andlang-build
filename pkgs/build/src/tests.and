@@ -5,7 +5,9 @@
 // and exit status are the compiler's, so `andlang test` reads the same
 // either way; tests/cli compares them.
 
-import std.fs
+import std.process
+import sys.fs.{read_bytes, remove_file}
+import sys.text.{from_utf8, log_text}
 import sys.proc.{Command, Exit}
 import self.launch.{status_of_new}
 import self.targets.{replaced}
@@ -24,16 +26,22 @@ struct Ran {
     stderr: String
 }
 
+/// Where a test's output goes. Two runs of one package's tests share
+/// `scratch`, so each has files of its own.
+fn captured_at(scratch: str, stream: str) -> String {
+    "{scratch}/test.{process.id()}.{stream}"
+}
+
 fn run(exe: str, arg: str?, scratch: str) -> Result[Ran, String] {
-    const out = "{scratch}/test.stdout"
-    const err = "{scratch}/test.stderr"
+    const out = captured_at(scratch, "stdout")
+    const err = captured_at(scratch, "stderr")
     var cmd = Command.new(exe)
     if arg is Some(a) {
         cmd = cmd.arg(a)
     }
-    const exit = status_of_new(cmd.stdout_to(out.as_str()).stderr_to(err.as_str()), "`{exe}`".as_str(), scratch)?
-    const stdout = fs.read_to_string(out.as_str()).unwrap_or(String.new())
-    const stderr = fs.read_to_string(err.as_str()).unwrap_or(String.new())
+    const exit = status_of_new(cmd.stdout_to(out.as_str()).stderr_to(err.as_str()), exe, "`{exe}`".as_str(), scratch)?
+    const stdout = log_text(out.as_str())
+    const stderr = log_text(err.as_str())
     Ok(Ran { exit, stdout, stderr })
 }
 
@@ -52,14 +60,31 @@ pub fn run_tests(exe: str, filter: str, scratch: str) -> Result[i32, String] {
 /// caller runs several test programs and judges them together. Each
 /// `(from, to)` in `shown` renames a path in a failing test's output.
 pub fn run_some_tests(exe: str, filter: str, scratch: str, must_match: bool, shown: [(String, String)]) -> Result[(i32, usize), String] {
+    const ran = run_selected(exe, filter, scratch, must_match, shown)
+    for stream in ["stdout", "stderr"] {
+        const _ = remove_file(captured_at(scratch, stream).as_str())
+    }
+    ran
+}
+
+fn run_selected(exe: str, filter: str, scratch: str, must_match: bool, shown: [(String, String)]) -> Result[(i32, usize), String] {
     const listing = run(exe, None, scratch)?
     if !listing.exit.success() {
         // Its status and what it printed: without them the cause is lost.
         return Err("cannot list the tests: `{exe}` ended with {status_text(listing.exit)}\n{listing.stdout}{listing.stderr}")
     }
+    // Each line is a test to run, so text that stands in for lost output
+    // must not be read as one.
+    const names = match read_bytes(captured_at(scratch, "stdout").as_str()) {
+        Ok(b) => match from_utf8(b[..]) {
+            Some(t) => t,
+            None => return Err("the list of tests `{exe}` wrote is not UTF-8"),
+        },
+        Err(e) => return Err("cannot read the list of tests `{exe}` wrote: {e}"),
+    }
     var selected = List[Listed].new()
     var total: usize = 0
-    for line in listing.stdout.as_str().lines() {
+    for line in names.as_str().lines() {
         total += 1
         const marked = line.ends_with(SHOULD_PANIC)
         const name = if marked { line[0..line.len() - SHOULD_PANIC.len()] } else { line }

@@ -1,4 +1,4 @@
-# Called from the parent of two pinned checkouts. All three shipped
+# Called from the parent of two pinned checkouts. All the shipped
 # executables are built with the Andlang driver in cmd/distribute.
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -75,6 +75,17 @@ $report
 if (!$report[0].StartsWith("andlang $version,") -or !$report[1].Contains($env:LANG_SHA) -or
     ($report -match 'not installed')) { throw 'installed versions disagree' }
 if ((& $tool run --release) -ne 'Hello, world!') { throw 'bad packaged toolchain' }
+# The driver refuses the option by name before it needs Cargo. The plugin
+# has to find `andlang` on PATH, as it does for a user.
+$savedPath = $env:PATH
+$env:PATH = "$install/bin" + [IO.Path]::PathSeparator + $env:PATH
+Remove-Item Env:ANDLANG -ErrorAction SilentlyContinue
+$PSNativeCommandUseErrorActionPreference = $false
+$refused = & "$install/bin/cargo-andlang$ext" andlang test --bogus 2>&1 | Out-String
+$refusedStatus = $LASTEXITCODE
+$PSNativeCommandUseErrorActionPreference = $true
+$env:PATH = $savedPath
+if (!$refused.Contains('`andlang cargo test` does not take `--bogus`') -or $refusedStatus -ne 2) { throw "bad packaged cargo-andlang (exit status $refusedStatus): $refused" }
 & $tool build --locked --release 2> warm.log
 Get-Content warm.log
 if (!(Select-String '^link +hit' warm.log)) { throw 'no cache hit after relocation' }

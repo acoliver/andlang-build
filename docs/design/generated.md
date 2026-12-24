@@ -32,7 +32,7 @@ package's `Cargo.toml`:
 
 ```toml
 [tool]
-program = "python3"                 # on PATH, or a path inside this directory
+program = "python3"                 # a name on PATH, or a path inside this directory
 args = ["gen.py", "data", "{out}"]
 # cache = false                     # for a generator whose inputs cannot be declared
 
@@ -43,6 +43,10 @@ env = ["TABLES_LOCALE"]             # passed to the tool, and in the key
 [outputs]
 package = "tables"                  # {out} must become an Andlang package of this name
 ```
+
+A program inside the directory is written with `/` between its parts, on
+Windows too. A `..`, a backslash, a colon or a leading `/` is refused, and
+so is a link to a file outside the directory.
 
 `{out}` is the only substitution. Unknown tables and keys are errors,
 since a misspelled input would otherwise leave a file out of the key
@@ -72,16 +76,19 @@ generate (each) -> emit-c -> cargo -> cc-compile (each unit) -> link
 Its key holds:
 
 - the key schema;
-- the tool's identity: its digest, and its path only when it is a file
-  inside the declaration's directory;
+- the tool's identity: its digest, and `program` as the declaration writes
+  it, since one file can act as several tools by the name it is called by;
+- for a program found on `PATH`, the absolute path it was found at, since
+  it runs there and can act on that;
 - the arguments;
 - each input file's path relative to the declaration, with its digest;
 - each declared variable's name and value (unset ones as unset);
 - the declared output;
 - the host and target the tool and output are for.
 
-No absolute path is in it, so checkouts share the result, as with every
-other action.
+No other absolute path is in it. Checkouts share the result if they use a
+program of their own directory, which runs from a copy, or find the same
+one on `PATH`.
 
 Running it:
 
@@ -98,13 +105,16 @@ Running it:
 4. **Validate the whole output before storing anything.** `out` must hold
    `andlang.toml` naming the declared package, `src/**/*.and` and nothing
    else, with no links and no files outside `src` except the manifest. The
-   manifest must be one the compiler accepts, with no `[dependencies]`
-   of its own (a generated package is a leaf, for now).
+   manifest must have a `[package]` table with the declared name, a version
+   and an edition, describe a library, and have no `[dependencies]` of its
+   own (a generated package is a leaf, for now). The source is not compiled
+   here, so an error in it is reported by the build that uses the package.
 5. **Hash the inputs again.** If one changed while the tool ran, say so.
    The result still matches the key, since the tool read the copies, and
    the next build picks the edit up.
 6. **Store each output file as a blob, then publish the result's manifest**
-   in one rename, so a result is either complete or absent.
+   whole, by a hard link to a finished file, so a result is either complete
+   or absent.
 
 A hit materializes the package as a view under
 `target/andl/gen/<name>`, linked from the store like the program. Files
@@ -116,7 +126,9 @@ A tool can read what it was not given: an absolute path, the network, the
 clock. Running it in a directory of only declared inputs catches relative
 reads, which are the usual mistake, as failures. It does not catch the
 rest, and portable process isolation does not exist on macOS and Linux
-alike without root. So:
+alike without root. `PATH`, `HOME` and `TMPDIR` are also passed to every
+generator without being in its key. One whose output depends on them must
+declare them in `env`. So:
 
 - `cache = false` in `[tool]` marks a generator whose inputs cannot be
   declared. It runs on every build and its result is never stored.

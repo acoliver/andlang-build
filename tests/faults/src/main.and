@@ -58,8 +58,10 @@ const EXE: str = ""
 /// passes every call to the real compiler, except that while WORK/edit-once
 /// exists the first compile (`-c`) writes WORK/edit-text over the file
 /// named in WORK/edit-into, and while WORK/die-once exists the first link
-/// writes half a program and kills itself. Built with the C compiler the
-/// builds use; returns the `CC` that runs it, with that compiler's flags.
+/// writes half a program and kills itself. While WORK/die-scan-once exists
+/// the first run that lists headers (`-M`) kills itself. Built
+/// with the C compiler the builds use; returns the `CC` that runs it, with
+/// that compiler's flags.
 fn fault_cc(c: Ctx) -> String {
     const given = env.get("CC").unwrap_or(String.new())
     var words = List[String].new()
@@ -109,13 +111,22 @@ fn fault_cc(c: Ctx) -> String {
         "    return q;",
         "}}",
         "#endif",
+        "static void die(void) {{",
+        "#ifdef _WIN32",
+        "    TerminateProcess(GetCurrentProcess(), 9);",
+        "#else",
+        "    kill(getpid(), SIGKILL);",
+        "#endif",
+        "}}",
         "int main(int argc, char **argv) {{",
         "    char p[4096], q[4096];",
-        "    int compiling = 0, probing = 0;",
+        "    int compiling = 0, probing = 0, scanning = 0;",
         "    for (int i = 1; i < argc; i++) {{",
         "        if (strcmp(argv[i], \"-c\") == 0) compiling = 1;",
+        "        if (strcmp(argv[i], \"-M\") == 0) scanning = 1;",
+        // CC's own flags come first, so a probe's option can be anywhere.
+        "        if (strcmp(argv[i], \"--version\") == 0 || strncmp(argv[i], \"-print-\", 7) == 0 || strcmp(argv[i], \"-dumpmachine\") == 0 || strcmp(argv[i], \"-Wl,-v\") == 0 || strcmp(argv[i], \"-fsyntax-only\") == 0) probing = 1;",
         "    }}",
-        "    if (argc > 1 && (strcmp(argv[1], \"--version\") == 0 || strncmp(argv[1], \"-print-\", 7) == 0 || strcmp(argv[1], \"-dumpmachine\") == 0 || strcmp(argv[1], \"-Wl,-v\") == 0)) probing = 1;",
         "    at(p, \"edit-once\");",
         "    if (compiling && exists(p)) {{",
         "        remove(p);",
@@ -133,8 +144,13 @@ fn fault_cc(c: Ctx) -> String {
         "        fclose(in);",
         "        fclose(out);",
         "    }}",
+        "    at(p, \"die-scan-once\");",
+        "    if (scanning && exists(p)) {{",
+        "        remove(p);",
+        "        die();",
+        "    }}",
         "    at(p, \"die-once\");",
-        "    if (!compiling && !probing && exists(p)) {{",
+        "    if (!compiling && !probing && !scanning && exists(p)) {{",
         "        remove(p);",
         "        FILE *f = fopen(\"program\", \"wb\");",
         "        fputs(\"half a program\", f);",
@@ -143,10 +159,8 @@ fn fault_cc(c: Ctx) -> String {
         "        f = fopen(\"program.exe\", \"wb\");",
         "        fputs(\"half a program\", f);",
         "        fclose(f);",
-        "        TerminateProcess(GetCurrentProcess(), 9);",
-        "#else",
-        "        kill(getpid(), SIGKILL);",
         "#endif",
+        "        die();",
         "    }}",
         "    argv[0] = (char *)real;",
         "#ifdef _WIN32",
@@ -457,6 +471,12 @@ fn main() {
     write(marker.as_str(), "")
     var cc = List[(str, str)].new()
     cc.push(("CC", wrapped_cc.as_str()))
+    // Before that, a compiler killed while it lists the headers: a second
+    // run would succeed, but where the first one searched is lost.
+    const scan_marker = "{work}/die-scan-once"
+    write(scan_marker.as_str(), "")
+    const unlisted = build(c, app.as_str(), store.as_str(), cc[..])
+    expect(mut failed, unlisted.status != 0 && !fs.exists(scan_marker.as_str()).unwrap() && fs.exists(marker.as_str()).unwrap(), "the build failed when the compiler listing its headers was killed (status {unlisted.status})")
     const died = build(c, app.as_str(), store.as_str(), cc[..])
     expect(mut failed, died.status != 0 && !fs.exists(marker.as_str()).unwrap(), "the link failed when its linker was killed (status {died.status})")
     const relinked = build(c, app.as_str(), store.as_str(), cc[..])

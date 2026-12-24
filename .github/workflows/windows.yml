@@ -39,6 +39,17 @@ jobs:
           Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
           Copy-Item -Recurse $layout.StdDir,$layout.RuntimeDir 'installed tools/lib/andlang/'
           git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
+      # What a child process receives: its environment block, arguments,
+      # standard streams and handles. pkgs/sys/test does not build here.
+      - name: Child processes (tests/process-env)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang" | Out-Null
+          New-Item -ItemType Directory -Force -Path out/bin | Out-Null
+          ./third_party/andlang/stage2.exe build --error-format=short tests/process-env -o out/bin/process-env.exe
+          ./out/bin/process-env.exe
       - name: Lint changed sources with Git for Windows
         shell: pwsh
         run: |
@@ -283,7 +294,7 @@ jobs:
           $crate = (Resolve-Path 'export lib/target/andl/package/cargo/calc-0.3.0').Path -replace '\\', '/'
           New-Item -ItemType Directory -Force -Path 'export use/src'
           Set-Content 'export use/Cargo.toml' "[package]`nname = `"consumer`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ncalc = { path = `"$crate`" }"
-          Set-Content 'export use/src/main.rs' 'fn main() { println!("add {} upper {} capitals {}", calc::add(2, 3), calc::upper(''q''), calc::capitals(&[''A'' as u32, ''b'' as u32])); }'
+          Set-Content 'export use/src/main.rs' 'fn main() { println!("add {} upper {} capitals {}", calc::add(2, 3), calc::upper(''q''), unsafe { calc::capitals(&[''A'' as u32, ''b'' as u32]) }); }'
           $env:ANDLANG = $tool
           Push-Location 'export use'
           cargo run -q 2> run.log | Tee-Object -Variable out
@@ -311,6 +322,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with status $LASTEXITCODE" }
           $tool = "$pwd/installed tools/bin/andlang.exe"
           New-Item -ItemType Directory -Force -Path 'managed/app/src'
           Copy-Item -Recurse tests/cargo/export-structs/geom 'managed/geom'
@@ -361,7 +373,13 @@ jobs:
             if (Test-Path -LiteralPath $original) { throw "provider not pruned: $original" }
           } finally {
             New-Item -ItemType File $go | Out-Null
-            if (!$held.WaitForExit(60000)) { throw 'the held program did not exit' }
+            if (!$held.WaitForExit(60000)) {
+              # The dispatcher's children too: they hold files open here.
+              $held.Kill($true)
+              $held.WaitForExit()
+              Get-Content ../held.log
+              throw 'the held program did not exit'
+            }
           }
           if (Get-ChildItem -Force target/andl/managed/runs) { throw 'run files left after exit' }
           Get-Content ../held.log
@@ -433,6 +451,7 @@ jobs:
           Set-Content "$root/native-ws/andlang.toml" "[workspace]`nmembers = [`"nat`"]"
           Push-Location "$root/plain"
           & $tool build
+          if ($LASTEXITCODE -ne 0) { throw "the plain build exited with $LASTEXITCODE" }
           NativeKeys "$root/plain" 'built'
           if ((& "$root/plain/target/andl/debug/app.exe") -ne 'plain') { throw 'wrong plain output' }
           $ledger = & $tool ledger 2>&1 | Out-String
@@ -442,11 +461,13 @@ jobs:
           }
           Push-Location "$root/mixed-ws"
           & $tool build -p nat
+          if ($LASTEXITCODE -ne 0) { throw "the build in mixed-ws exited with $LASTEXITCODE" }
           Pop-Location
           $mixed = NativeKeys "$root/mixed-ws/nat" 'built'
           if ((& "$root/mixed-ws/nat/target/andl/debug/nat.exe") -ne 'native') { throw 'wrong member output' }
           Push-Location "$root/native-ws"
           & $tool build -p nat
+          if ($LASTEXITCODE -ne 0) { throw "the build in native-ws exited with $LASTEXITCODE" }
           Pop-Location
           $native = NativeKeys "$root/native-ws/nat" 'hit'
           if (($mixed -join ',') -ne ($native -join ',')) { throw 'the Rust sibling changed native action keys' }
@@ -475,7 +496,7 @@ jobs:
             if (!(Select-String "^$a +hit" ../second.log)) { throw "the second checkout did not take $a from the store" }
           }
           $out = & $tool run --release
-          if ("$out" -ne 'Hello, world!') { throw "the second checkout printed: $out" }
+          if ($LASTEXITCODE -ne 0 -or "$out" -ne 'Hello, world!') { throw "the second checkout exited $LASTEXITCODE and printed: $out" }
           Pop-Location
           # Arguments keep their boundaries through the dispatcher, the
           # driver and the program, and the program's exit status comes back.
@@ -537,6 +558,7 @@ jobs:
           Push-Location managed/app
           $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
           rustc -vV | Select-String '^host'
+          if ($LASTEXITCODE -ne 0) { throw "rustc -vV failed with status $LASTEXITCODE" }
           # Plain Cargo, statically linked: refused, with the advice.
           $env:ANDLANG = $tool
           cargo build --target-dir ../msvc-static 2> ../msvc-static.log
@@ -580,6 +602,7 @@ jobs:
           Copy-Item -Recurse 'args app' "$pub\app"
           Remove-Item -Recurse -Force "$pub\app\target" -ErrorAction SilentlyContinue
           icacls $pub /grant 'andlother:(OI)(CI)M' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "icacls failed on $pub ($LASTEXITCODE)" }
           # The account's profile is not loaded in this session, so it has
           # no AppData. It gets a directory with the rules one has: no
           # inheritance; full control for it, SYSTEM and Administrators.
@@ -596,6 +619,7 @@ jobs:
           `$tool = '$pub\tools\bin\andlang.exe'
           Set-Location '$pub\app'
           whoami | Out-File '$pub\whoami.txt'
+          `$env:LOCALAPPDATA | Out-File '$pub\inherited.txt'
           & `$tool build 2> '$pub\inherited.err'
           `$LASTEXITCODE | Out-File '$pub\inherited.status'
           `$env:LOCALAPPDATA = '$theirlocal'
@@ -621,7 +645,9 @@ jobs:
           if ($local -eq $env:LOCALAPPDATA) { throw 'the second user has the same LOCALAPPDATA' }
           # 0. With the first user's LOCALAPPDATA inherited, it fails, and
           #    the first user's store is unchanged.
-          if ((Get-Content "$pub\inherited.status").Trim() -eq '0') { throw 'the second user built with the first user''s store' }
+          $inherited = "$(Get-Content "$pub\inherited.txt")".Trim()
+          if ($inherited -ne $env:LOCALAPPDATA) { throw "the second user's first build had LOCALAPPDATA $inherited" }
+          if ((Get-Content "$pub\inherited.status").Trim() -ne '2') { throw 'the second user was not refused the first user''s store' }
           $after = (Get-ChildItem -Recurse -File $mine | Measure-Object).Count
           if ($after -ne $before) { throw "the first user's store went from $before to $after files" }
           # 1. It cannot write into the first user's store.
@@ -629,6 +655,7 @@ jobs:
           if (Test-Path "$mine\v1\intruder.txt") { throw 'a file from the second user is in the first user''s store' }
           # 2. It builds and runs with a store of its own.
           if ((Get-Content "$pub\own.status").Trim() -ne '0' -or (Get-Content "$pub\own.out") -ne '[from the other user]') { throw 'the second user could not build and run with its own store' }
+          if (!(Test-Path "$theirlocal\andlang\v1\actions")) { throw "the second user's store is not in $theirlocal" }
           if (!(Select-String -SimpleMatch 'emit-c     built' "$pub\own.err")) { throw 'the second user''s build took results from somewhere other than its own empty store' }
           # 3. Pointing it at the first user's store fails, and changes
           #    nothing there. It fails creating the store's directory,
@@ -683,8 +710,8 @@ jobs:
           $same = Outcomes 'same'
           Write-Output "the same sources, eight at once: cargo $same"
           for ($i = 0; $i -lt $n; $i++) {
-            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
-            if ("$out" -ne 'commas: 3') { throw "wt $i printed: $out" }
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; $ran = $LASTEXITCODE; Pop-Location
+            if ($ran -ne 0 -or "$out" -ne 'commas: 3') { throw "wt $i exited $ran and printed: $out" }
           }
           if ($same -notmatch '(^|, )built 1(,|$)') { throw "Cargo did not build the library exactly once: $same" }
           # 1b. Eight at once into each of ten new stores. Each new store
@@ -705,9 +732,9 @@ jobs:
           $differ = Outcomes 'differ'
           Write-Output "eight different Rust edits, at once: cargo $differ"
           for ($i = 0; $i -lt $n; $i++) {
-            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; $ran = $LASTEXITCODE; Pop-Location
             $want = "commas: $(3 + 10 * ($i + 1))"
-            if ("$out" -ne $want) { throw "wt $i printed $out, not $want" }
+            if ($ran -ne 0 -or "$out" -ne $want) { throw "wt $i exited $ran and printed $out, not $want" }
           }
           if ($differ -ne "built $n") { throw "each different edit should build once: $differ" }
           # 3. The same again: every checkout is answered by the store.
@@ -719,6 +746,7 @@ jobs:
           #    cap below what the eight hold. On Windows an open or linked
           #    file cannot always be removed; no build may fail for it.
           $usage = & $tool cache gc --dry-run 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "cache gc --dry-run failed with status $LASTEXITCODE`: $usage" }
           Write-Output "store before: $($usage.Trim())"
           for ($i = 0; $i -lt $n; $i++) {
             $lib = "$($dirs[$i])/rust/glue/src/lib.rs"
@@ -744,9 +772,9 @@ jobs:
           Write-Output "cache gc ran $runs times during the builds: $((Select-String '^status 0$' $gcLog).Count) succeeded, $((Select-String '^status [^0]' $gcLog).Count) failed"
           Select-String 'evicted|removed|still|failed|error' $gcLog | Select-Object -First 6 | ForEach-Object { $_.Line }
           for ($i = 0; $i -lt $n; $i++) {
-            Push-Location $dirs[$i]; $out = & $tool run 2> $null; Pop-Location
+            Push-Location $dirs[$i]; $out = & $tool run 2> $null; $ran = $LASTEXITCODE; Pop-Location
             $want = "commas: $(203 + $i)"
-            if ("$out" -ne $want) { throw "after builds under collection, wt $i printed $out, not $want" }
+            if ($ran -ne 0 -or "$out" -ne $want) { throw "after builds under collection, wt $i exited $ran and printed $out, not $want" }
           }
           if ($runs -lt 1) { throw 'cache gc never ran during the builds' }
           # Each failed run's own output, which ends at its status line.
@@ -823,14 +851,17 @@ jobs:
           Copy-Item ../tests/cargo/fixture/extras/lib.rs $lib
           Build 'script'
           $out = & $tool run 2> $null
-          Expect ($status -eq 0 -and $said -match 'Cargo runs on every build of `glue`' -and "$out" -eq 'commas: 23') "a build script: built with a note that Cargo runs every time, and the generated value is used ($out)"
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and $said -match 'Cargo runs on every build of `glue`' -and "$out" -eq 'commas: 23') "a build script: built with a note that Cargo runs every time, and the generated value is used ($out)"
           Set-Content rust/value.txt '30'
           Build 'script-edit'
           $out = & $tool run 2> $null
-          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 33') "after the outside file changes, Cargo runs and the program shows it ($out)"
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 33') "after the outside file changes, Cargo runs and the program shows it ($out)"
           Build 'script-same'
           $out = & $tool run 2> $null
-          Expect ($status -eq 0 -and $said -match '(?m)^link +hit' -and "$out" -eq 'commas: 33') "with nothing changed, Cargo is asked and the link is reused ($out)"
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and $said -match '(?m)^link +hit' -and "$out" -eq 'commas: 33') "with nothing changed, Cargo is asked and the link is reused ($out)"
           Pop-Location
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
@@ -852,18 +883,22 @@ jobs:
           Expect ($LASTEXITCODE -eq 0) 'the fixture builds'
           # The ledger: what was compiled and where it came from.
           $ledger = (& $tool ledger 2>&1 | Out-String)
+          $told = $LASTEXITCODE
           Write-Output $ledger
-          Expect ($ledger -match 'in the library, local: glue 0\.1\.0' -and $ledger -match 'in the library, from a registry: memchr ' -and $ledger -match 'this build: ') 'the ledger lists glue as local and memchr from a registry, and what Cargo did in this build'
+          Expect ($told -eq 0 -and $ledger -match 'in the library, local: glue 0\.1\.0' -and $ledger -match 'in the library, from a registry: memchr ' -and $ledger -match 'this build: ') 'the ledger lists glue as local and memchr from a registry, and what Cargo did in this build'
           Expect ($ledger -match "(?m)^ +[1-9][0-9]* bytes in Cargo's home for these registry crates") "and counts what Cargo's home holds for them, more than 0 bytes"
-          $json = (& $tool ledger --json 2>$null | Out-String) | ConvertFrom-Json
-          Expect ($json.rust.crates.Count -ge 2 -and $json.link.program_bytes -gt 0 -and $null -eq $json.failed) "--json: $($json.rust.crates.Count) crates, a $($json.link.program_bytes)-byte program, no failure"
+          $text = (& $tool ledger --json 2>$null | Out-String)
+          $told = $LASTEXITCODE
+          $json = $text | ConvertFrom-Json
+          Expect ($told -eq 0 -and $json.rust.crates.Count -ge 2 -and $json.link.program_bytes -gt 0 -and $null -eq $json.failed) "--json: $($json.rust.crates.Count) crates, a $($json.link.program_bytes)-byte program, no failure"
           # A failed build replaces the trace.
           $main = Get-Content -Raw src/main.and
           Put src/main.and ($main + "fn broken( {`n")
           & $tool build 2> broken.log
           $status = $LASTEXITCODE
           $after = (& $tool ledger 2>&1 | Out-String)
-          Expect ($status -eq 1 -and $after -match 'the last build failed, with status 1: src[/\\]main\.and:') "after a failed build the ledger names the failure ($($after.Trim()))"
+          $told = $LASTEXITCODE
+          Expect ($status -eq 1 -and $told -eq 0 -and $after -match 'the last build failed, with status 1: src[/\\]main\.and:') "after a failed build the ledger names the failure ($($after.Trim()))"
           Put src/main.and $main
           # CPATH changes what gcc compiles, so it is part of the key and
           # explained; unset again, the earlier results are hits.
@@ -872,9 +907,10 @@ jobs:
           & $tool build 2> cpath.log
           $status = $LASTEXITCODE
           $why = (& $tool explain 2>&1 | Out-String)
+          $told = $LASTEXITCODE
           Write-Output $why
           Get-Content cpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
-          Expect ($status -eq 0 -and (Select-String '^cc-compile +built' cpath.log) -and $why -match 'env CPATH: added') 'CPATH set: the C units compile again, explained as env CPATH: added'
+          Expect ($status -eq 0 -and $told -eq 0 -and (Select-String '^cc-compile +built' cpath.log) -and $why -match 'env CPATH: added') 'CPATH set: the C units compile again, explained as env CPATH: added'
           Remove-Item Env:CPATH
           & $tool build 2> nocpath.log
           Get-Content nocpath.log | Select-String '^(cc-compile|link) ' | ForEach-Object { "   $($_.Line)" }
@@ -883,9 +919,14 @@ jobs:
           # andlang-build hashes but rustup's settings. Switched to MSVC, the
           # build must ask again and be refused, not reuse the GNU library.
           rustup default stable-x86_64-pc-windows-msvc
-          & $tool build 2> msvc.log
-          $status = $LASTEXITCODE
-          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup exited with $LASTEXITCODE" }
+          try {
+            & $tool build 2> msvc.log
+            $status = $LASTEXITCODE
+          } finally {
+            rustup default stable-x86_64-pc-windows-gnu
+          }
+          if ($LASTEXITCODE -ne 0) { throw "rustup exited with $LASTEXITCODE" }
           Get-Content msvc.log | Select-String '^cargo |MinGW' | ForEach-Object { "   $($_.Line)" }
           Expect ($status -eq 2 -and (Select-String 'MinGW-w64 gcc, which cannot link' msvc.log)) 'rustup default switched to MSVC: noticed, and refused with the reason'
           & $tool build 2> gnu.log
@@ -980,7 +1021,9 @@ jobs:
             Get-Content "$label.log" | Select-String '^cargo |warning|changed while|error' | ForEach-Object { "   $($_.Line)" }
           }
           Build 'first'
-          Expect ($status -eq 0 -and (& $tool run 2>$null) -eq 'commas: 3') 'the fixture builds through the wrapper: commas: 3'
+          $out = & $tool run 2> $null
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and "$out" -eq 'commas: 3') 'the fixture builds through the wrapper: commas: 3'
           # rustc's warnings are shown, and shown again from the store.
           $warning = 'function `glue_never_called` is never used'
           Put $lib ($plain + "`nfn glue_never_called() {}`n")
@@ -999,7 +1042,8 @@ jobs:
           Expect (!(Test-Path ../wrap/edit-during-build) -and (Get-Content -Raw $lib).Contains('// edited while Cargo ran')) 'and the edit was made during that build'
           Build 'settled'
           $out = & $tool run 2> $null
-          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 10') "the next build is of the file as it now is: $out"
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 10') "the next build is of the file as it now is: $out"
           Put $lib $plain
           Build 'plain'
           # Cargo's working files are counted, and collected over the limit.
@@ -1008,11 +1052,14 @@ jobs:
           $collected = (& $tool cache gc --max-bytes 1 --grace-seconds 0 2>&1 | Out-String)
           $gc_status = $LASTEXITCODE
           Write-Output $collected
-          $after = [long](((& $tool cache status 2>&1 | Out-String) -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
-          Expect ($gc_status -eq 0 -and $collected -match 'bytes of scratch' -and $after -eq 0) "collection over the limit removes it: $after bytes left"
+          $left = (& $tool cache status 2>&1 | Out-String)
+          $left_status = $LASTEXITCODE
+          $after = [long](($left -split "`n" | Where-Object { $_ -match '^scratch' } | ForEach-Object { ($_ -replace '[^0-9 ]', '').Trim().Split(' ')[0] }))
+          Expect ($gc_status -eq 0 -and $left_status -eq 0 -and $left -match '(?m)^scratch' -and $collected -match 'bytes of scratch' -and $after -eq 0) "collection over the limit removes it: $after bytes left"
           Build 'after-gc'
           $out = & $tool run 2> $null
-          Expect ($status -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 3') "the next build makes the library again: $out"
+          $ran = $LASTEXITCODE
+          Expect ($status -eq 0 -and $ran -eq 0 -and $said -match '(?m)^cargo +built' -and "$out" -eq 'commas: 3') "the next build makes the library again: $out"
           Pop-Location
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
@@ -1038,6 +1085,7 @@ jobs:
             $script:status = $LASTEXITCODE
             $script:said = Get-Content -Raw "$label.log"
             $script:out = if ($status -eq 0) { "$(& $tool run 2>$null)" } else { '' }
+            if ($status -eq 0) { Expect ($LASTEXITCODE -eq 0) "$label`: the program runs (status $LASTEXITCODE)" }
             Pop-Location
             Write-Output "== $label`: status $status, prints '$out'"
             Get-Content "$dir/$label.log" | Select-String '^cargo |proc macro|review|refus|section|graph|changed while|error' | ForEach-Object { "   $($_.Line)" }
@@ -1102,7 +1150,7 @@ jobs:
           $env:ANDLANG_CARGO_REVIEW = 'show'
           Build $rv 'r0'
           $digest = ([regex]::Match($said, 'Cargo review digest for glue: (\S+)')).Groups[1].Value
-          Expect ($digest.Length -gt 0) "the review digest is shown: $digest"
+          Expect ($status -eq 2 -and $digest.Length -gt 0) "the review digest is shown, and Cargo does not run: $digest"
           $env:ANDLANG_CARGO_REVIEW = $digest
           Build $rv 'r1'
           Expect ($status -eq 0 -and $out -eq 'count: 18') 'the reviewed macro produces the same program'
@@ -1170,7 +1218,16 @@ jobs:
           function Build($label) {
             $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-js-$label"
             $p = Start-Process -FilePath $tool -ArgumentList 'build' -WorkingDirectory "$js/app" -NoNewWindow -PassThru -RedirectStandardError "$js/$label.err" -RedirectStandardOutput "$js/$label.out"
-            if (!$p.WaitForExit(300000)) { $p.Kill(); $script:status = 'timed out' } else { $script:status = $p.ExitCode }
+            if (!$p.WaitForExit(300000)) {
+              # The dispatcher waits for the build driver, which has compilers
+              # and a helper of its own: end them all, and stop here, since
+              # what they did to the semaphore is not known.
+              $p.Kill($true)
+              $p.WaitForExit()
+              Get-Content "$js/$label.err"
+              throw "$label`: timed out"
+            }
+            $script:status = $p.ExitCode
             $script:said = Get-Content -Raw "$js/$label.err"
             Write-Output "== $label`: status $status"
             Get-Content "$js/$label.err" | Select-String 'note|jobserver|error' | ForEach-Object { "   $($_.Line)" }
@@ -1222,14 +1279,17 @@ jobs:
           }
           "@)
           Push-Location "$js/outer"
-          cargo build -j 2 2>&1 | Select-Object -Last 1
+          $log = cargo build -j 2 2>&1 | Out-String
+          $outer = $LASTEXITCODE
           Pop-Location
+          if ($outer -ne 0) { throw "the outer cargo build exited ${outer}: $log" }
           $lines = Get-Content "$js/outer.txt"
           $lines | Select-Object -First 3 | ForEach-Object { "   $_" }
           Push-Location "$js/cargo app"
           $out = & $tool run 2> $null
+          $ran = $LASTEXITCODE
           Pop-Location
-          Expect ($lines[0] -match '--jobserver-auth=__rust_jobserver_semaphore_' -and $lines[1] -eq 'Some(0)' -and "$out" -eq 'commas: 3') "andlang build in a Cargo build script, under Cargo's semaphore: built ($out)"
+          Expect ($lines[0] -match '--jobserver-auth=__rust_jobserver_semaphore_' -and $lines[1] -eq 'Some(0)' -and $ran -eq 0 -and "$out" -eq 'commas: 3') "andlang build in a Cargo build script, under Cargo's semaphore: built ($out)"
           Remove-Item Env:ANDLANG_CACHE_DIR
           if ($failed -gt 0) { throw "$failed expectations failed" }
           exit 0
@@ -1250,6 +1310,7 @@ jobs:
             $script:status = $LASTEXITCODE
             $script:said = Get-Content -Raw "$label.log"
             $script:out = if ($status -eq 0) { "$(& $tool run 2>$null)" } else { '' }
+            if ($status -eq 0) { Expect ($LASTEXITCODE -eq 0) "$label`: the program runs (status $LASTEXITCODE)" }
             Pop-Location
             Write-Output "== $label`: status $status, prints '$out'"
             Get-Content "$dir/$label.log" | Select-String '^cargo |^lock |note:|defined by|locked|error' | ForEach-Object { "   $($_.Line)" }
@@ -1301,8 +1362,8 @@ jobs:
           $pins1 = if (Test-Path $pins) { Get-Content -Raw $pins } else { '' }
           Expect ($said -match 'lock +wrote .*andlang\.cargo\.lock' -and $pins1.Contains("`nname = `"libz-sys`"`n") -and $pins1.Contains("`nname = `"memchr`"`n")) 'andlang.cargo.lock is written, pinning libz-sys and memchr'
           Expect ((Get-Content -Raw "$reg/andlang.lock").Contains('"zlib" = { package = "libz-sys", version = "1", features = ["static"] }')) 'andlang.lock records the registry dependency'
-          Push-Location $reg; $tree = (& $tool tree 2>&1 | Out-String); Pop-Location
-          Expect ($tree.Contains('zlib (crates.io libz-sys 1) [cargo]')) 'tree shows it'
+          Push-Location $reg; $tree = (& $tool tree 2>&1 | Out-String); $told = $LASTEXITCODE; Pop-Location
+          Expect ($told -eq 0 -and $tree.Contains('zlib (crates.io libz-sys 1) [cargo]')) 'tree shows it'
           Build $reg 'r2' @()
           Expect ($status -eq 0 -and (Get-Content -Raw $pins) -eq $pins1 -and !$said.Contains('andlang.cargo.lock')) 'the next build keeps andlang.cargo.lock as it is'
           Put $pins ($pins1 + "`n[[package]]`nname = `"unused-crate`"`nversion = `"1.0.0`"`nsource = `"registry+https://github.com/rust-lang/crates.io-index`"`nchecksum = `"0000000000000000000000000000000000000000000000000000000000000000`"`n")

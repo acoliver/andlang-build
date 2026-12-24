@@ -4,8 +4,8 @@ Status: the first slice of acoliver/andlang#22, built
 (`pkgs/build/src/cargo_export.and`, `tests/cargo` section 15). #22 says to
 "begin with existing build --lib, tools/one_crate and explicit fixture
 glue. Prove packaging and freshness now." This does that for the
-ordinary-Cargo half. The managed-development half (`cargo-andlang`,
-shared libraries chosen per run) is later work.
+ordinary-Cargo half. [Managed development](cargo-andlang.md) uses the
+same crate with a shared library selected for each run.
 
 ```
 andlang package --for cargo [DIR] [-p NAME] [--no-license] [--no-verify]
@@ -21,24 +21,27 @@ package at `target/andl/package/cargo/NAME-VERSION/`:
 |---|---|
 | `Cargo.toml` | the package, `links = "andlang_NAME"`, the license file, and `include` naming exactly the files below |
 | `build.rs` | the build shim: finds `andlang` (`ANDLANG`, or `PATH`) and runs `andlang cargo-shim`. Nothing else |
-| `src/lib.rs` | the façade: the C declarations, a safe Rust function per projected export with the Andlang doc comment, the library's identity, and a test that every export links |
-| `andlang/` | the library: its normalized manifest and `src/**/*.and`, chosen as `package` chooses them (`package.md`), with `src/lib.and` placed as `src/main.and` (see below) |
-| `andlang-deps/NAME/` | each Andlang package the library depends on, directly or not, chosen the same way, with its license files |
-| `andlang-interface.json` | the interface: each export's C name, Andlang and Rust names, parameter and result types; each export not projected, with why; the compiler revision and tool protocol it needs |
+| `src/lib.rs` | the façade: the C declarations, a Rust function per projected export with the Andlang doc comment, `unsafe` where the caller must uphold something (below), the library's identity, and a test that every export links |
+| `andlang/` | the library: its normalized manifest and `src/**/*.and`, chosen as `package` chooses them (`package.md`), with its root `README*` and `NOTICE*` files. Its license files are at the crate's root instead |
+| `andlang-deps/NAME/` | each Andlang package the library depends on, directly or not, chosen the same way, with its root `README*`, `NOTICE*` and license files |
+| `andlang-interface.json` | the interface: each export's C name, Andlang and Rust names, parameter and result types; each export not projected, with why; the crate format, and the compiler revision and tool protocol it needs |
 | `README.md` | what the crate is, what it needs to build, and the supported-surface report |
-| `LICENSE*` | the package's license files |
+| `LICENSE*` | the package's license files: root files whose names start with `LICENSE`, `LICENCE` or `COPYING`, in any case |
 
-The compiler's `build --lib` builds a package whose root is `src/main.and`,
-taking its `@export` functions as the library's roots, and refuses a
-package whose root is `src/lib.and`. So the crate carries the library with
-that one file renamed. The path dependencies between the carried packages
+The compiler's `build --lib` builds a package whose root is `src/main.and`
+and refuses one whose root is `src/lib.and`. The crate carries the library
+with its own file names. When the shim stages the sources for the compiler,
+it adds a `src/main.and` holding only `import self.lib`. A module of the
+library can therefore import `self.lib`, as it can in the original package.
+The path dependencies between the carried packages
 are rewritten to point inside the crate: `../andlang-deps/NAME` from the
 library, `../NAME` between dependencies. Two packages of one name are
 refused, since they would share a directory.
 
 Every file is generated from the package's meaning, in a fixed order, so
-the same package gives the same bytes. No absolute path appears in any of
-them.
+the same package gives the same bytes. The exporter writes no absolute path
+into any of them. Sources, READMEs and notices are copied as they are, so a
+path their author wrote stays.
 
 ## The façade
 
@@ -51,9 +54,26 @@ Rust function of the same name:
 /// Adds two numbers.
 pub fn add(a: i32, b: i32) -> i32 {
     // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.
-    unsafe { sys::calc_add(a, b) }
+    andlang_entry::run(|| unsafe { sys::calc_add(a, b) })
 }
 ```
+
+**One thread at a time.** The pinned runtime keeps its allocation count and
+its I/O state in plain C globals, so two threads inside one library race.
+Each façade function enters through `andlang_entry::run`, which holds a
+mutex for the crate. Calls from several threads are safe and run one after
+another. A callback that Andlang calls may call the same library again on
+the same thread, which already holds the mutex. Two uses can deadlock:
+
+- a callback that waits for another thread which calls the same library;
+- two libraries whose callbacks call each other, entered in opposite orders
+  by two threads.
+
+The README of a crate whose functions or structs take a callback says so.
+
+The mutex covers calls through the façade only. C code that calls the
+exported symbols directly must do its own locking. Atomic or thread-local
+runtime state in the compiler would remove the need for the mutex.
 
 A `char` passed by value, as a parameter or the result, is projected as
 Rust's `char`. Andlang passes a `char` to C as its `u32` code (spec 12),
@@ -67,8 +87,7 @@ compiler bug:
 /// `c` in upper case, if it is an ASCII letter.
 pub fn upper(c: char) -> char {
     // SAFETY: Andlang code is memory-safe, and these arguments are passed by value and hold no raw pointer.
-    let code = unsafe { sys::calc_upper(c as u32) };
-    char::from_u32(code).expect("an Andlang `char` is a Unicode scalar value")
+    char::from_u32(andlang_entry::run(|| unsafe { sys::calc_upper(c as u32) })).expect("an Andlang `char` is a Unicode scalar value")
 }
 ```
 
@@ -78,12 +97,19 @@ The interface records such a parameter as `"type": "u32", "role":
 
 Anywhere else, a `char` is written as its `u32` code: a struct field, a
 pointer or slice (`capitals(text: *char, len: usize)` becomes
-`fn capitals(text: &[u32])`), or a function pointer's signature. Mirroring
+`unsafe fn capitals(text: &[u32])`), or a function pointer's signature. Mirroring
 it as Rust's `char` there would mean trusting, unchecked, every value
 Rust reads back from Andlang memory, where the by-value case checks it.
 rustc also reports `char` as not FFI-safe in all three places, and
 suggests `u32`. A struct field holding one carries a doc line saying so,
-and `"role": "char"` in the interface:
+and in the interface `"role": "char"` and its Andlang type, as in
+`"andlang_type": "char"`.
+
+A function that takes such a code from Rust is `unsafe`, whether the code is
+in a struct, behind a pointer, in a slice or returned by a callback: Rust can
+put any `u32` there, and Andlang code may assume a Unicode scalar value. The
+heading `# Safe slices` (below) does not change that. A function that only
+gives Rust such codes stays safe.
 
 ```rust
 pub struct Glyph {
@@ -96,20 +122,31 @@ pub struct Glyph {
 Raw pointers to scalars, at any depth (`*u8`, `*mut i32`, `*mut *u8`),
 are projected too, in one of two forms:
 
-- **A pointer followed by its length** becomes a slice. The length must be
-  a `usize` named `len`, `count`, `NAME_len` or `NAME_count`, where `NAME`
-  is the pointer's name. `*T` becomes `&[T]`, `*mut T` becomes `&mut [T]`,
-  and the length parameter disappears from the Rust signature, since the
-  slice supplies it. The function stays safe: the slice is valid for its
-  own length during the call, which is what the C convention promises the
-  Andlang function. The name rule keeps a pointer beside an unrelated
-  index or size, such as `at(p: *u8, i: usize)`, from being taken for a
-  slice.
+- **A pointer followed by its length** becomes a slice. The length must be a
+  `usize` named `len`, `count`, `NAME_len` or `NAME_count`, where `NAME` is
+  the pointer's name. `*T` becomes `&[T]`, `*mut T` becomes `&mut [T]`, and
+  the length parameter disappears from the Rust signature, since the slice
+  supplies it. The function is `unsafe` unless its doc comment has the
+  heading `# Safe slices` on a line of its own. The heading must start the
+  line and come before any code fence and any `<` in the comment, so the
+  same words in an example or an HTML comment do not count. With it, the
+  library's author promises that any slice is a valid argument, including
+  an empty one: the length counts elements of `T`, and the function touches
+  no others, keeps no pointer after it returns, and writes only through
+  `*mut T`. The exporter does not check this. A function that counts
+  something else, such as two-byte records behind a `*u8`, must give the
+  length another name. The name rule also keeps a pointer beside an
+  unrelated index or size, such as `at(p: *u8, i: usize)`, from being taken
+  for a slice.
 
   ```rust
   /// The sum of the bytes in `data`.
+  ///
+  /// # Safe slices
+  ///
+  /// Reads `len` bytes during the call.
   pub fn sum(data: &[u8]) -> u64 {
-      unsafe { sys::bytes_sum(data.as_ptr(), data.len()) }
+      andlang_entry::run(|| unsafe { sys::bytes_sum(data.as_ptr(), data.len()) })
   }
   ```
 
@@ -141,12 +178,17 @@ are projected too, in one of two forms:
   without `pub`, or with `pkg`, makes the struct private, as for named
   fields. Anything else there, such as a comment, is reported instead of
   guessed at.
-- **Function pointers.** `extern "C" fn(i32) -> i32` is written as the same
-  Rust type, so a Rust program passes its own `extern "C" fn`.
+- **Function pointers.** A parameter `extern "C" fn(i32) -> i32` is written
+  as the same Rust type, so a Rust program passes its own `extern "C" fn`.
+  An export that could give Rust an Andlang function is not projected,
+  because Rust could call that function without the library's mutex. That
+  covers a function as the result, one passed to a callback, and a pointer
+  to one. A function hidden behind a `*void` or an integer is not seen.
 - **When a function is unsafe.** A raw pointer anywhere in a value it
   takes or returns makes it `unsafe`. That includes a struct holding a
   raw pointer by value, such as `peek(pair: Pair)` where `Pair` has a
-  `p: *u8`, since the Andlang code will follow that pointer.
+  `p: *u8`, since the Andlang code will follow that pointer. It also
+  includes a callback that returns either.
 
 The interface file records each parameter's C type and role (`slice`,
 `slice_mut`, `len`), whether the function is `unsafe`, and each mirrored
@@ -154,10 +196,20 @@ struct's fields.
 
 - **Rust keywords.** A parameter or function named with a Rust keyword is
   written as a raw identifier (`r#box`).
+- **Parameters named like a constant.** Rust reads a parameter as a pattern,
+  where the name of a constant or a tuple struct means that item. A
+  parameter called `ANDLANG_INTERFACE`, `ANDLANG_LIBRARY_DIGEST`, `Some`,
+  `None`, `Ok`, `Err` or like a mirrored tuple struct gets a `_` at its end.
+  So does one called `_`, which names nothing in Rust. A function, struct
+  or field called `_` is refused.
+- **Names that collide.** Two exports that would have one Rust name are
+  refused, and so is a mirrored struct named like one of the façade's own
+  modules.
 - **Exports that are not projected.** Any other export, such as one using
   a struct with a private field, is left out of the façade. It is listed
   in `README.md` and the interface file with the reason. Its symbol is
-  still in the archive.
+  still in the archive, unless the export is under a `@cfg` the build does
+  not select. The README says which of the two applies.
 - **Panics.** A panic in the library ends the process, as for any Andlang
   library (D010). The README says so.
 
@@ -180,40 +232,262 @@ runs `andlang cargo-shim`, which:
 3. **Takes the archive from the shared store (#20), or builds it there.**
    The key holds the compiler and C compiler identities, the `CC_KEYED`
    variables, the profile, the library name and the digest of every file
-   in `andlang/` and `andlang-deps/`, so an edit to a dependency rebuilds. On a hit the stored archive is linked into `OUT_DIR`. On a miss
+   in `andlang/` and `andlang-deps/`, so an edit to a dependency rebuilds.
+   The shim checks the projected interface before looking up the archive.
+   On a hit, including after waiting on another producer, it rechecks
+   the snapshot before linking the archive into `OUT_DIR`. On a miss
    the shim takes the key's producer lock, builds with the compiler's
    `build --lib` on the package in `andlang/` (release when Cargo's `PROFILE`
    is `release`), stores and publishes the result, and links it in. So
    every consumer, target directory and checkout that builds the same
    library with the same toolchain shares one build. The outcome, `built`,
    `waited` or `hit`, and the key are written to `OUT_DIR/andlang-build.txt`.
+   Both producers capture each planned file once. The compiler parses a
+   scratch copy of those bytes for the Rust declarations, and the same
+   bytes go into the crate. Loading the package graph reads the sources
+   earlier for its own digests, which the crate does not use.
+
+   The consumer has a separate boundary: its sources are read once into a
+   snapshot, keyed from that read, and the compiler builds from a staged
+   copy of the snapshot, never from the crate, so an edit while the compiler
+   runs cannot mix two versions of an input into one archive. The captured
+   manifests are validated from the captured bytes only: each `path`
+   dependency is folded from the manifest's snapshot-relative directory,
+   absolute, drive-letter, backslash, and escaping paths are refused, and
+   the folded destination's `andlang.toml` must itself be in the snapshot.
+   The manifest name is matched exactly, so a differently cased name is an
+   alias, not a manifest, and a `provider` entry with a `path` is not a
+   captured Andlang package. After the build the crate is re-read and
+   compared, by path and by the digest stored in the snapshot; if the set of
+   sources or any byte changed, the build fails before publication, naming
+   the first changed path, and nothing is stored under the stale key, and
+   the next build sees the edit. An edit that is made and reverted between
+   the two samples is not seen, as with every other sampled check. The
+   compiler and native tools, std and runtime must remain fixed during a
+   build. Replacements between builds are supported; the shim does not
+   snapshot the installation.
+
+   The shim verifies the projected export interface against the exact
+   captured native source, before accepting a hit or publishing a
+   miss. It re-projects the exports from the snapshot's root package
+   bytes with the same `find_exports` parser and interface generation
+   the producer used, using the pinned compiler, and compares the
+   projection with `andlang-interface.json` and the façade in
+   `src/lib.rs`. A changed exported signature under the same C
+   symbol, a changed `@repr(C)` struct layout, a new or dropped
+   export, a package name or version that no longer matches the
+   captured manifest, or a stale `src/lib.rs` is refused before the
+   archive is linked or stored. An edit to a private body that keeps
+   every projected signature passes, and a source-only file added or
+   removed under `andlang/` or `andlang-deps/` is still accepted when
+   the interface does not change. The verification uses the same
+   snapshot for the key, the interface check and the compilation.
+   The shim rechecks the bytes of both the JSON and Rust files before
+   storing a new archive or linking a hit, including after a wait.
+   It checks the projected interface only: it does not validate
+   general ABI, struct padding, or the native archive's symbols.
+   The parser must succeed for every captured root-package source and
+   return a readable dump with a `file` root. Only `src/lib.and` and the
+   modules its `self` imports reach, directly or indirectly, contribute
+   exports and structs. `self.a.b` names `src/a/b.and`, not `src/a.b.and`.
+   The projection skips conditional exports and types, including test
+   items. It does not evaluate the compiler's `@cfg` predicates. A library
+   with no remaining exports cannot produce a Rust crate. Section 46 calls
+   an imported module's export through both stock and managed consumers
+   and checks that an unimported export and a test export are absent.
+
+   A selective import can rename a type, as in
+   `import self.wire.{Wide as Packet}`. The projection resolves a type
+   name only to a struct the module declares or imports by its own name.
+   An export or a field that uses a renamed import, a type alias or a type
+   of another package is skipped, even if another module declares a struct
+   with that name. Section 49 checks this with two layouts.
+
+   The shim reads the Rust dependencies again from the captured manifests.
+   It refuses the crate if a package, version or feature differs from
+   `rust_dependencies` in the JSON, or from the dependencies in the
+   generated `Cargo.toml`. It also refuses a `Cargo.toml` whose package
+   name, version, `links` or `[package.metadata.andlang]` differs from the
+   interface file.
+
+   A static archive leaves the libraries that `@link` names to the final
+   link, so the shim prints a `rustc-link-lib` line for each one. It reads
+   them from the modules the build loads, in the library and its
+   dependencies, and evaluates `@cfg` as the compiler does for this host
+   and profile. A name Cargo's directive cannot carry is refused. A managed
+   provider is a shared library, and its key does not cover the libraries
+   that `@link` names, so the driver refuses `@link` there.
+
+   The comparison accepts CRLF checkouts of the generated Rust and JSON.
+   The archive still uses the native source bytes as checked out. The
+   producer removes `kind = ["lib"]` from the carried root manifest so the
+   pinned compiler can build it with `--lib`. Dependencies keep their own
+   kinds.
+
+   The archive compiler and the C probes use the same C tool environment.
+   The driver supplies the selected `CC`, std and runtime paths to the
+   compiler. Wrappers cannot rely on arbitrary caller variables. `PATH`,
+   home and temporary directories are passed through for tool operation;
+   wrappers must not use them to select unrecorded build options.
    On Linux, Cargo puts the consumer's own target directories on
-   `LD_LIBRARY_PATH` for build scripts. That variable is keyed, since it
-   changes what the C tools load, so the shim first removes the entries
-   inside the target directory, for the key and for the tools alike.
-   Otherwise every consumer had its own key: section 15c found this on
-   Linux and not on macOS, where Cargo uses another variable.
+   `LD_LIBRARY_PATH` for build scripts. That variable is keyed, since
+   it changes what the C tools load, so the shim removes the entries
+   inside the target directory, passes the normalized value to
+   detection, and passes it explicitly to the compiler it starts, so
+   the probes, the key and the build all use the same value. On other
+   hosts, and for managed providers, the ambient value is kept.
+   Otherwise every consumer had its own key: section 15c found this
+   on Linux and not on macOS, where Cargo uses another variable.
 4. **Writes the identity.** It writes the archive's SHA-256 into
    `OUT_DIR/andlang_identity.rs`, which `lib.rs` includes as
    `ANDLANG_LIBRARY_DIGEST`. D025 found that a crate which only links an
    archive can let `cargo test` run a binary linked with the previous
    library when incremental compilation is on. Compiling the archive's
-   digest into the crate closes that.
-5. **Prints the directives:** `rerun-if-changed` for every Andlang source
-   and the interface file, `rerun-if-env-changed` for the toolchain's
-   variables, and the link search path and `static=andlang_NAME`.
+   digest into the crate closes that. The file also asserts, when rustc
+   compiles it, that `ANDLANG_INTERFACE` in `lib.rs` is the interface the
+   shim checked. If the crate is made again with another interface between
+   the build script and rustc, the build fails and the next one starts over
+   (section 50). A change that leaves the interface alone, such as a new
+   function body, passes this check: that build links the archive of the
+   sources the shim read, and the next one sees the edit.
+
+   `package --for cargo` and `andlang cargo` take turns through the crate's
+   lock. Stock Cargo takes no lock, and `package` replaces the crate's
+   directory, which is rustc's working directory when it compiles a path
+   dependency outside the workspace. Packaging a crate while stock Cargo
+   builds it can therefore stop rustc with an error about its working
+   directory. The next build is not affected.
+5. **Prints the directives:** `rerun-if-changed` for the `andlang` and
+   `andlang-deps` roots, `Cargo.toml`, `src/lib.rs` and the interface file,
+   `rerun-if-env-changed` for the toolchain's variables, and the link search
+   path, `static:+whole-archive=andlang_NAME` and the libraries `@link`
+   names. Cargo does not notice when one of those libraries is replaced, so
+   the shim also watches the directories the linker searches for them,
+   including those in Cargo's Rust flags. A relative directory there makes
+   the script run on every build, because the shim is not told where rustc
+   resolves it. The
+   `andlang` and `andlang-deps` roots are watched as directories, when they
+   exist, so a source added or removed under either root, including a
+   carried dependency's source root, reruns the script. Files under a
+   watched directory are not watched again. `OUT_DIR` is never watched, so
+   the files the shim writes do not make the next run dirty. `PATH` is
+   watched as an environment change: a bare compiler, `CC`, `ar` or
+   `objcopy` name resolves through it, so a change in the first match
+   changes what the shim runs even when every named variable is unchanged.
+   The `CC_KEYED` variables are watched as environment changes, and the
+   compiler, std and runtime paths, the compiler revision files beside the
+   compiler, and the resolved C compiler file are watched when they exist.
+   The revision check, digest, watch and build use the same Andlang compiler
+   path. The archive key includes that path and the C executable's digest. A
+   wrapper replaced at the same path therefore invalidates the archive even
+   when its version output stays the same. Both static and managed builds
+   include the linker identity. The static shim also hashes and watches `ar`
+   and, except on macOS, `objcopy`. It finds them on `PATH`, as the compiler
+   does. It watches the linker files named by the C driver as well.
+
+   Existing Fresh consumers need a one-time rebuild after this
+   change: `cargo clean -p calc`, then build again. The new watches
+   apply on the rebuild, and the crate stays Fresh after that.
+   Without the clean, a stored fingerprint taken before the new
+   watches were added can stay Fresh on the first build.
+
+   Three limits remain. A file whose contents change while its
+   modification time is restored stays Fresh: `rerun-if-changed`
+   compares timestamps, and the check takes no other input from a
+   file it did not hash. A higher-priority executable newly
+   introduced on an unchanged `PATH` is not seen: `PATH` itself is
+   watched, not the directories it names, so an entry that appears
+   ahead of the previous first match changes what a bare name
+   resolves to without changing any watched input. A revision file
+   that does not exist when the script runs is not watched, so
+   creating it is not seen until some other input changes.
+
+   For a multiword `CC` such as `ccache cc`, the probe, key and build use
+   all the words. The files the words name are hashed and watched: a path
+   alone or after `=`, each part of a `-Wl,` list, a response file
+   (`@FILE`) with the files its own words name, and a linker's `-filelist`
+   with the files it lists, whether given alone, through `-Wl,` or through
+   `-Xlinker`. The headers are too. The
+   shim lists them by running the C compiler on the runtime with the flags
+   `build --lib` uses for the profile, so a header reached only under one of
+   those flags counts, at any depth. A word that names a program on `PATH`,
+   as `cc` does here, is hashed and watched too. A compiler that a wrapper
+   script picks itself is not. The shim passes its resolved path unless
+   that path contains whitespace. In that case it passes the bare name on
+   the same `PATH`, since the compiler splits `CC` at whitespace and does
+   not parse quotes. The lookup assumes stable search directories during the
+   build. Section 15i tests a two-argument wrapper found in a directory with
+   spaces.
+
+   `build --lib` makes the archive with `cc -r`, which copies in what it
+   takes from a static library that `-l` in `CC` names. Those libraries are
+   therefore in the key and watched.
+
+   The directories that `CC` names for libraries (`-L`), headers (`-I`,
+   `-isystem`, `-iquote`, `-idirafter`) and frameworks (`-F`,
+   `-iframework`), and those in `CPATH` and `C_INCLUDE_PATH`, are watched as
+   well, because a file added to an earlier one is taken instead of the file
+   hashed before. So is the directory of a header that includes or tests for
+   another in quotes, if no file of that name is beside it, and the
+   directory of an absent header tested for by its full path. Cargo looks at
+   every file under a watched directory, so a build whose target directory
+   is under one runs the script every time.
+   If one of them does not exist, the script runs on every build. It also
+   does when a header is tested for through a macro, since its name is then
+   not known. The compiler's built-in directories are not watched: the macOS
+   SDK's hold about 17,000 files. Nor are the linker's own library
+   directories. A header or library added to one of those is noticed the
+   next time the script runs.
+
+   Before a stored archive is reused, the shim checks that the headers and
+   libraries it hashed for the key have not changed since, and stops if one
+   has.
+
+   The same run of the C compiler checks its struct layout. It asserts the
+   size and alignment of every scalar a `@repr(C)` struct can hold, and a
+   `CC` with an option such as `-fpack-struct=1` is refused. The shim also
+   refuses a list of options that change how C functions are called, such
+   as `-msoft-float` and `-mabi=`, in `CC` or in a response file it names.
+   The list is `CALL_OPTIONS` in `toolchain.and`. A wrapper that adds such
+   an option itself is not seen.
 
 ## Verification
 
-Unless `--no-verify`, `package --for cargo` then runs Cargo on a copy, offline:
+Unless `--no-verify`, `package --for cargo` runs Cargo on a copy, offline,
+before it writes the crate to `target/`. A crate that fails leaves the last
+good one in place. Cargo runs without the caller's `ANDLANG_MANAGED`,
+`ANDLANG_LAUNCH_MANIFEST` and `DOCS_RS`, since a build in either of those
+modes links no archive and a crate that cannot link would pass.
 
 - `cargo package --list` must list the generated files, plus only what
   Cargo adds itself (`Cargo.toml.orig`, `Cargo.lock`).
 - `cargo package` builds the packaged crate as a registry would unpack it.
-- `cargo test` in that unpacked copy runs the façade's link test.
-- `cargo doc` in that copy must produce the crate's documentation.
+- `cargo test` in that unpacked copy runs the façade's link test. The test
+  passes the address of every projected export through
+  `std::hint::black_box`, so an optimized build keeps the references and
+  still has to link them.
+- `cargo doc` in that copy must produce the crate's documentation. Cargo
+  puts it under a directory named for the target when the caller has chosen
+  one, and the check looks there too.
 
 Cargo missing is an error, exit 2, unless `--no-verify`.
+
+The crate is written to `.staged-NAME-VERSION` beside its final directory.
+The crate already there is renamed to `.replaced-NAME-VERSION`, the new one
+is renamed into place, and the old one is deleted. If the second rename
+fails, the old crate is renamed back. A run that is killed between the two
+renames leaves no crate at the final path. The next `package --for cargo` of
+that name and version puts the old one back once it has read the package's
+files, before it checks the license, the exports or the crate. Package names
+cannot start with a dot, so neither name can be another version's crate. An
+old crate that cannot be deleted is renamed to `.undeleted-N-NAME-VERSION`
+with a warning, so it does not stop the next replacement.
+
+On a file system that ignores case, `1.0.0-rc` and `1.0.0-RC` name one
+directory. Packaging one while the other is there is refused.
+
+`--list` prints the names of the files the crate would have. It runs no
+Cargo and writes nothing to the package.
 
 ## Toolchain provisioning and hosted docs
 
@@ -273,13 +547,16 @@ names it:
 
 ```toml
 [dependencies]
-"libz-sys" = { version = "1", features = ["static"] }
+"linked-libz-sys" = { package = "libz-sys", version = "1", features = ["static"] }
 ```
 
 The consumer's Cargo resolves it with the rest of the program, so a crate
 the program also uses is built once and shared. Nothing in the Rust façade
 names the crate, so `src/lib.rs` links it for the Andlang archive with
-`extern crate libz_sys as _;`. Without that line, rustc leaves the unused
+`extern crate linked_libz_sys as _;`. The `linked-` key gives the crate a
+name the exporter knows: a package can call its library something else, and
+Cargo uses the key instead when it differs from the package name. Without
+that line, rustc leaves the unused
 crate out, and a program that names only the Andlang library fails to link
 (`_crc32` undefined). The archive itself holds no Rust code, so its store
 key does not change. The interface lists the crates under
@@ -289,6 +566,8 @@ key does not change. The interface lists the crates under
 
 - **An executable package.** `package --for cargo` exports a library.
 - **A package with both `src/lib.and` and `src/main.and`.**
+- **A package name or version that is not one path component.** Both are
+  part of the output directory's name, which is replaced.
 - **A local Cargo package** (`provider = "cargo"` with a `path`), by the
   library or any package it carries. A published crate cannot depend on a
   path, so the package must be published first and named with `package`
@@ -322,7 +601,8 @@ parameter name, and doc comments. It checks:
 - an edit to the Andlang source reaches the consumer's next `cargo run`;
 - a consumer-only edit leaves the library `Fresh`;
 - a missing toolchain, and a compiler of another revision, are named;
-- a program, and a library of two files, are refused.
+- a program, and a package with both `src/lib.and` and `src/main.and`, are
+  refused.
 
 Two negative controls fail these checks. With the façade narrowing a
 `char` to a byte, `upper('😀')` came back as `\0`. With a `char` in a
@@ -334,25 +614,47 @@ directory and Cargo home, takes the archive the first consumer's build
 stored (`hit` with the same key), and both link the same archive by the
 digest compiled into each.
 
+Section 20 checks that a build whose inputs change while the compiler runs
+is not published. A wrapper holds `build --lib` before the real compiler
+runs, an input is edited, and the build is resumed: it fails naming the
+changed source and stores nothing under the key computed from the old bytes.
+Resuming after the edit gives the new answer, and restoring the input in a
+fresh target directory builds rather than hitting, and a repeat in the same
+target directory hits the entry just stored. A separate clean store builds
+the same printed answer. Its archive bytes are not compared with the shared
+store's, since separate stores do not yet produce the same archive bytes.
+The wrapper holds again after the real compiler returns, and an edit at the
+first barrier restored at the second publishes the original answer, built
+not hit, on the static path and on the managed provider path. On the managed
+path the validation covers the generated crate, so an edit to the crate's
+`andlang/src/lib.and` is rejected. Section 20b refuses a Windows-style,
+missing, or mis-cased manifest path in a staged crate, and a `provider`
+entry with a `path` in a staged manifest. A registry provider without a path
+remains valid. The re-read check also fails if the crate cannot be re-read
+at all, with a message naming the package, rather than publishing from a
+stale snapshot; a re-read that sees a different file set or a changed digest
+names the first changed path.
+
 These checks compare archives within one store. Separate stores do not
-produce the same archive yet. On the pinned compiler, `andlang build
---lib` names the archive member after a temporary file containing its
-process id. Its `cc -r` step also records that file's path and
-modification time in a debug map. Three fresh stores built the same key
-into three different archives, and the compiler alone gives different
-bytes when it writes the same output path twice. The machine code is the
-same. The cache stays correct because it keys on inputs, but two machines
-cannot compare `ANDLANG_LIBRARY_DIGEST` values. This was
-[reported on compiler #232](https://github.com/acoliver/andlang/issues/232#issuecomment-7810023293),
-whose archive changes touch the same code. A check across two fresh
-stores belongs here once a fixed compiler is pinned.
+produce the same archive yet. On the pinned compiler, `andlang build --lib`
+names the archive member after a temporary file containing its process id.
+Its `cc -r` step also records that file's path and modification time in a
+debug map. Three fresh stores built the same key into three different
+archives, and the compiler alone gives different bytes when it writes the
+same output path twice. The machine code is the same. The cache stays
+correct because it keys on inputs, but two machines cannot compare
+`ANDLANG_LIBRARY_DIGEST` values. This was [reported on compiler
+#232](https://github.com/acoliver/andlang/issues/232#issuecomment-7810023293),
+whose archive changes touch the same code. A check across two fresh stores
+belongs here once a fixed compiler is pinned.
 
 Section 15d uses `tests/cargo/export-deps`: a library of two files whose
 dependency has a dependency of its own. The crate carries all three, each
 with its license, with the paths rewritten and no machine path in any
 file; Cargo verifies it; a Rust program passes `cargo check --offline`
 and calls it; an edit two dependencies down reaches the next `cargo run`;
-and a Cargo dependency in the carried dependency is refused, saying why.
+and a local Cargo dependency (one with a `path`) in the carried dependency
+is refused, saying why.
 The consumer prints `ANDLANG_LIBRARY_DIGEST` with its answer. Adding a
 module that `more.and` imports puts the file in the crate and changes the
 answer from 42 to 45 and the digest. Removing it again takes the file out
@@ -366,6 +668,40 @@ edit two dependencies down. After the edit and making the crate again,
 it passes with 52 and fails with 42, so `cargo test` links the new
 library too. When the crate is not made again, the test still sees 42
 and the check fails.
+
+Section 15i checks the rerun inputs directly, with plain Cargo and
+incremental compilation on: a file added or removed under `andlang/src`
+or under a carried dependency's source root reruns the build script
+and changes the archive key in `andlang-build.txt`, an existing source
+edited in place at the same path does the same, setting or clearing a
+`CC_KEYED` variable such as `SOURCE_DATE_EPOCH` does the same, and an
+unchanged build stays Fresh with no loop on the files the shim
+writes. Each check starts from Fresh and uses an isolated environment
+with `SOURCE_DATE_EPOCH` unset, and the original environment is
+confirmed Fresh immediately before the in-place edit. A dereferenced,
+independent copy of the standard library, warmed unedited, then
+edited in place at the same path and named with `ANDLANG_STD_DIR`,
+also reruns it and changes the key. So does a C compiler wrapper
+replaced in place at the same path with the same `--version` output,
+named by `CC` as a path. A PATH-only switch between two same-version
+wrappers under one bare `CC` name also reruns it and changes the
+key, and the build after that is Fresh again. A PATH-only switch
+between two copies of the real compiler under one bare
+`ANDLANG_COMPILER` name does the same, with the revision read from
+beside the resolved copy. The replacement check also proves
+the compiler runs the replacement, not only that the key
+changes: the wrapper logs each compile it starts, and the
+log appears after the replacement. The managed path has the
+same check, requiring the provider to build and then hit
+again. A stock Cargo control replaces an `ar` wrapper in
+place at the same path, with `CC` unchanged, and requires
+the build script to rerun, the archive key to change, the
+wrapper to log the archive step, and the next build to be
+Fresh again. The checks do not cover a content change with
+a restored modification time, a higher-priority executable
+newly introduced on an unchanged `PATH`, or a bare compiler
+name whose revision file does not exist yet; see the limits
+above.
 
 Section 15e uses `tests/cargo/export-rust/zsum`, an Andlang library that
 calls zlib's `crc32` through `libz-sys`:
@@ -461,7 +797,7 @@ Two things in andlang-build had assumed POSIX:
   was no `cargo`. There is one lookup now, which splits on `;` and adds
   `.exe` on Windows and wants an execute bit elsewhere. `lint` uses it
   for ast-grep too.
-- **The file list.** `cargo package --list` prints `andlang\src\main.and`
+- **The file list.** `cargo package --list` prints `andlang\src\lib.and`
   on Windows. Verification compares it with the generated files' names,
   so it reads `\` there as `/`.
 
@@ -523,3 +859,157 @@ not copy the compiler's C flags and archive steps to do it alone.
 
 `cargo-andlang` and the managed edit loop, once listed here, are built
 (`cargo-andlang.md`).
+
+### Producer and linker checks
+
+Section 24 changes the original signature after the compiler parses
+it. The crate must carry the same two-argument function its Rust
+façade declares. The consumer-side check above refuses a changed
+exported signature under the same C symbol, a changed struct
+layout, or a stale façade before accepting a hit or publishing a
+miss, using the same snapshot the archive is built from. Section 15g
+changes the native field order and a Rust field type independently.
+Section 32 checks an explicit library kind, a CRLF checkout and a changed
+signature. Section 37 checks both a failed parser and an empty dump.
+Section 42 holds the compiler while the JSON or Rust file changes.
+Each change must stop publication. Restoring the file must build the
+archive rather than find one in the store.
+
+Section 25 uses a C compiler wrapper that fails when it sees an unrelated
+caller variable. It fails when invoked directly but succeeds in the probes
+and archive build. The test then replaces the wrapper without
+changing its path, version output or `PATH`. The new wrapper names and
+runs a different linker. Replacing that linker alone must rebuild the
+archive, then leave Cargo Fresh. The wrapper digest participates in
+the cached linker, target and search-directory probes as well as in
+the archive identity.
+
+### Further checks
+
+Sections 58 to 69 each fail on the version before the fix they cover:
+
+- 58: a struct named `r#final` that holds a pointer keeps its function
+  `unsafe`.
+- 59: `export=` inside a safety text is not read as an export.
+- 60: the package name `../other` is refused, and the directory it would
+  have replaced is kept.
+- 61: four threads and a callback find one thread inside at most, in both
+  modes.
+- 62: a `CC` that packs structs or changes calls is refused.
+- 63: an edit to a header included under `AND_COUNT_ALLOCS` rebuilds the
+  archive.
+- 64: a library with `@link("sqlite3")` links and passes verification.
+- 65: a feature removed from the generated `Cargo.toml` is refused.
+- 66: a module that imports `self.lib` builds in the crate.
+- 67: the C names `self` and `andlang_c_self` get different Rust names.
+- 68: a crate that fails verification does not replace the last good one.
+- 69: verification refuses a crate that cannot link even when the caller
+  has `ANDLANG_MANAGED` or `DOCS_RS` set.
+
+Sections 71 to 80 cover later fixes. Run against the driver from before
+those fixes, every section fails. One check in section 75 passes there, as
+noted below:
+
+- 71: a struct named `crate`, parameters named `crate` and `crate_`, and an
+  export named `andlang_table` compile in both modes.
+- 72: a crate whose files cannot be deleted is still replaced, and every
+  file is the one a first packaging writes. A crate left aside by a run cut
+  short is put back with all its files.
+- 73: packaging `0.1.0-rc.1` leaves the crate of `0.1.0-rc.1.stage` alone.
+- 74: `cargo test --release` on a crate with an undefined symbol fails to
+  link.
+- 75: an edit to a header rebuilds the archive when the header is included
+  under a define in `CC`, and when its name holds a `$`. A name with a space
+  and a `#` is checked too, and already worked.
+- 76: a dependency whose package is named `src` passes its `@link` library
+  to Cargo.
+- 77: `License.txt` becomes the crate's `license-file`.
+- 78: a driver replaced at the same path runs the build script again in both
+  modes, and sends `andlang cargo run` back to Cargo once.
+- 79: the order of two dependencies in the manifest does not change any
+  file of the crate.
+- 80: a carried package's version or a skipped export that differs from the
+  interface file is refused, and the README does not promise the symbol of
+  a conditional export.
+
+Section 92 covers the crate format, the `version` in
+`andlang-interface.json`. The shim compares the façade with what it would
+write itself, so it builds only crates of its own format. It refuses any
+other in both modes, naming both formats and saying to install the
+toolchain that made the crate or to make the crate again. The format is 2.
+Format 1 had the library's root at `src/main.and`. A change to the crate's
+files, `build.rs`, the façade or the interface takes a new number.
+
+Section 93 covers function pointers: an export that returns an Andlang
+function or passes one to a callback is not projected, a callback that
+returns a raw pointer makes the export `unsafe`, and a callback of plain
+values leaves it safe. Section 59 also covers a safety text of two lines
+whose first line reads like the end of the compiler's record.
+
+Section 94 covers the `# Safe slices` heading: a slice function without it
+is `unsafe`, one with it is safe, the words inside a sentence do not count,
+and the heading does not cover another raw pointer in the same function.
+
+Section 95 builds a program on two crates that export the same C name. The
+shim links each archive whole (`static:+whole-archive`), so the linker
+reports the duplicate symbol. Linked member by member, both façades called
+one crate's function and the program printed `22 22` where it should have
+printed `11 22`. Two crates with different C names still link and each
+reaches its own library.
+
+Sections 108 to 118 cover a third review. Each fails on the driver from
+before its fix:
+
+- 108: a doc comment on the same line as one item is not given to the next.
+- 109: a function that takes a `char` inside a struct, a slice or a
+  callback's result is `unsafe`, since Rust passes it as a `u32`.
+- 110: a changed static library named with `-l` in `CC` changes the program.
+- 111: files named `LICENSE[x]` and `example[1].and` are packaged, and a
+  `build.rs` in another directory is not.
+- 112: a package with a hyphen in its name passes verification.
+- 113: a Rust dependency whose library is not named after its package links.
+- 114: a crate that cannot be deleted does not stop the next two packagings.
+- 115: `--list` prints the file names and makes or changes no crate.
+- 116: the C name `_` compiles in both modes, and an export named like one of
+  the façade's constants is refused.
+- 117: a compiler replaced behind a launcher in `CC` is run.
+- 118: a header that changes after it was hashed stops the reuse of a stored
+  archive.
+- 124: parameters named like the façade's constants or a tuple struct compile
+  in both modes, and the static program gets the right values.
+- 125: a changed object in a `-filelist` changes the program, in each of the
+  three ways to pass the list. It runs only on macOS.
+- 126: a library or a header added to an earlier search directory is taken,
+  and an unchanged search path builds nothing.
+- 127: a `Cargo.toml` with another name, version, `links` or protocol is
+  refused.
+- 128: a version that differs only in case does not replace the other.
+- 129: verification passes with `CARGO_BUILD_TARGET` set to the host.
+- 133: a replaced archive that `@link` names is linked again, and an
+  unchanged one builds nothing.
+- 134: a struct with a callback that returns the same struct is packaged.
+  Parameters `r#final` and `final_`, and a tuple struct named `code`,
+  compile in both modes.
+- 141: a function that returns a struct holding an Andlang function, fills
+  one through a pointer or passes one to a callback is not projected. One
+  that takes a struct of Rust's own functions is.
+- 142: `u32` in place of `char` behind a pointer or in a callback no longer
+  matches the interface, and the build is refused.
+- 143: verification fails if Rust flags leave out the test that links every
+  export.
+- 144: version `x-0.1.0` of `one` is refused, since its directory would be
+  that of `one-x` 0.1.0.
+- 145: a replaced launcher in `ANDLANG` runs the build script again, and
+  sends `andlang cargo run` back to Cargo once.
+- 146: an interface whose `protocol` is not 1 is refused in both modes.
+- 151: a private tuple field after a comment that ends in `pub` stays
+  private. Structs named `std` and `lib`, a parameter named `_`, and `-> ()`
+  on an export and a callback compile in both modes. `--list` refuses a
+  version that packaging refuses.
+
+The mutex was also run under ThreadSanitizer on Linux arm64, with the
+library, the façade and Rust's standard library all instrumented. Two
+threads made 200 calls each. In debug and release there was no report.
+With the mutex bypassed, the same program reported races in `and_realloc`
+(debug) and in the runtime's output code (debug and release). That run is
+not part of the test suite.

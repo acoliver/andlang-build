@@ -4,30 +4,62 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified}
-import sys.os.{effective_uid}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
+import sys.os.{effective_uid, cpath}
 import sys.time.{Instant, wall_ns, sleep_ns}
-import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical}
-import sys.proc.{Command, Exit, wait_any, environment, SIGKILL}
+import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs}
+import sys.text.{from_utf8, from_utf8_lossy, log_text}
+import sys.proc.{Command, Child, Exit, wait_any, environment, SIGKILL}
 
 fn main() {}
 
 extern "C" {
     fn geteuid() -> u32
+    fn close(fd: i32) -> i32
+    fn pipe(ends: *mut i32) -> i32
+    fn signal(sig: i32, handler: usize) -> usize
+}
+
+@cfg(target_os = "macos")
+extern "C" {
+    fn renamex_np(from: *u8, to: *u8, flags: u32) -> i32
+}
+
+@cfg(target_os = "linux")
+extern "C" {
+    fn renameat2(from_dir: i32, from: *u8, to_dir: i32, to: *u8, flags: u32) -> i32
 }
 
 fn scratch(name: str) -> String {
-    const base = match env.get("TMPDIR") {
-        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
-        None => "/tmp".to_string(),
-    }
-    const dir = path.join(base.as_str(), "andlang-sys-{name}-{process.id()}")
+    const dir = scratch_of(name, "{process.id()}".as_str())
     fs.create_dir_all(dir.as_str()).unwrap()
     dir
 }
 
+/// The scratch directory `name` of the test in the process `pid`.
+fn scratch_of(name: str, pid: str) -> String {
+    const base = match env.get("TMPDIR") {
+        Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
+        None => "/tmp".to_string(),
+    }
+    path.join(base.as_str(), "andlang-sys-{name}-{pid}".as_str())
+}
+
 fn p(dir: str, name: str) -> String {
     path.join(dir, name)
+}
+
+@test
+fn from_utf8_accepts_valid_and_refuses_invalid_bytes() {
+    assert_eq(from_utf8([0x68u8, 0x65, 0x6c, 0x6c, 0x6f][..]).unwrap(), "hello")
+    assert_eq(from_utf8([0xc3u8, 0xa9][..]).unwrap(), "é")
+    assert_eq(from_utf8([][..]).unwrap(), "")
+    // A NUL is valid UTF-8; a lone continuation byte is not.
+    assert(from_utf8([0u8][..]).is_some())
+    assert(from_utf8([0xffu8][..]).is_none())
+    assert(from_utf8([0xc3u8][..]).is_none())
+    assert(from_utf8([0xc3u8, 0x28][..]).is_none())
+    assert(from_utf8([0xed, 0xa0, 0x80][..]).is_none())
 }
 
 @test
@@ -176,6 +208,44 @@ fn second_handle_cannot_take_held_lock() {
     assert(second.try_lock_exclusive().unwrap())
 }
 
+/// A process started while this one holds the lock on `file`, which this
+/// one has closed again on return.
+fn started_under_lock(file: str, shared: bool) -> Child {
+    var lock = File.open(file).unwrap()
+    assert(lock.try_lock_exclusive().unwrap())
+    if shared {
+        lock.inherit().unwrap()
+    }
+    sh("exec sleep 30").stdin_from("/dev/null").spawn().unwrap()
+}
+
+@test
+fn inherited_lock_outlives_its_file() {
+    if env.target_os().as_str() == "windows" {
+        return
+    }
+    const d = scratch("inherit")
+    const f = p(d.as_str(), "lock")
+    write_bytes(f.as_str(), [0u8][..]).unwrap()
+    var second = File.open(f.as_str()).unwrap()
+    for shared in [false, true] {
+        var c = started_under_lock(f.as_str(), shared)
+        var free = second.try_lock_exclusive().unwrap()
+        // On Linux a new child can keep its copy of a file that closes on
+        // exec for a few milliseconds after the spawn has returned.
+        const since = Instant.now()
+        while !free && !shared && since.elapsed_ns() < 10_000_000_000 {
+            sleep_ns(1_000_000)
+            free = second.try_lock_exclusive().unwrap()
+        }
+        assert_eq(free, !shared)
+        c.kill(SIGKILL).unwrap()
+        const _ = c.wait().unwrap()
+        assert(second.try_lock_exclusive().unwrap())
+        second.unlock().unwrap()
+    }
+}
+
 @test
 fn free_space_is_reported() {
     const d = scratch("space")
@@ -235,11 +305,134 @@ fn remove_dir_all_removes_tree_not_link_targets() {
     write_bytes(p(tree.as_str(), "a/b/f").as_str(), [1u8][..]).unwrap()
     write_bytes(p(tree.as_str(), "top").as_str(), [1u8][..]).unwrap()
     symlink_to(outside.as_str(), p(tree.as_str(), "link").as_str()).unwrap()
-    remove_dir_all(tree.as_str()).unwrap()
+    // A final slash would make the system follow the link.
+    const link = p(d.as_str(), "link")
+    for end in ["/", "//"] {
+        symlink_to(outside.as_str(), link.as_str()).unwrap()
+        remove_dir_all("{link}{end}".as_str()).unwrap()
+        assert(symlink_metadata(link.as_str()) is Err(e) && e.is_not_found())
+        assert(fs.exists(kept.as_str()).unwrap())
+    }
+    for dots in [".", "..", "a/..", "a/."] {
+        assert(remove_dir_all("{tree}/{dots}".as_str()) is Err(_))
+    }
+    assert(fs.exists(p(tree.as_str(), "a/b/f").as_str()).unwrap())
+    remove_dir_all("{tree}/".as_str()).unwrap()
     assert(!fs.exists(tree.as_str()).unwrap())
     assert(fs.exists(kept.as_str()).unwrap())
     remove_dir_all(d.as_str()).unwrap()
     remove_dir_all(outside.as_str()).unwrap()
+}
+
+/// Exchanges two directory entries in one step.
+@cfg(target_os = "macos")
+fn exchange(a: str, b: str) -> bool {
+    const (from, to) = (cpath(a, "exchange").unwrap(), cpath(b, "exchange").unwrap())
+    // RENAME_SWAP.
+    unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 2) == 0 }
+}
+
+@cfg(target_os = "linux")
+fn exchange(a: str, b: str) -> bool {
+    const (from, to) = (cpath(a, "exchange").unwrap(), cpath(b, "exchange").unwrap())
+    // AT_FDCWD, RENAME_EXCHANGE.
+    unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 2) == 0 }
+}
+
+@test
+fn a_directory_replaced_by_a_link_during_removal_is_not_followed() {
+    // A child of this test removes the tree while this process changes it.
+    // The variable is this process's id, not a path, so that one set by
+    // something else cannot name a directory to remove.
+    if env.get("ANDLANG_SYS_REMOVE") is Some(pid) {
+        for b in pid.as_str().bytes() {
+            assert(b >= 0x30 && b <= 0x39)
+        }
+        const tree = p(scratch_of("rmtree-swap", pid.as_str()).as_str(), "tree")
+        assert(fs.exists(tree.as_str()).unwrap())
+        // It may fail once the directory is replaced.
+        const _ = remove_dir_all(tree.as_str())
+        return
+    }
+    const d = scratch("rmtree-swap")
+    // Both directories hold the same names, so a removal that looks the
+    // directory up again goes on in the other one.
+    const made = sh("cd \"$1\" && mkdir -p tree/a outside && (cd tree/a && seq 10000 19999 | xargs touch) && (cd outside && seq 10000 19999 | xargs touch) && ln -s \"$1/outside\" link").arg("sh").arg(d.as_str()).status().unwrap()
+    assert(made.success())
+    const (a, link) = (p(d.as_str(), "tree/a"), p(d.as_str(), "link"))
+    const me = current_exe().unwrap()
+    const again = env.args()
+    var c = Command.new(me.as_str())
+    for arg in again[1..] {
+        c = c.arg(arg.as_str())
+    }
+    var child = c.env("ANDLANG_SYS_REMOVE", "{process.id()}".as_str()).stdout_to("/dev/null").spawn().unwrap()
+    const first = p(a.as_str(), "10000")
+    const limit = wall_ns() + 120_000_000_000
+    while fs.exists(first.as_str()).unwrap() {
+        assert(child.try_wait().unwrap() is None)
+        if wall_ns() > limit {
+            child.kill(SIGKILL).unwrap()
+            const _ = child.wait()
+            assert(false)
+        }
+    }
+    assert(exchange(a.as_str(), link.as_str()))
+    assert(child.wait().unwrap().success())
+    // The removal had not finished when the link was put there.
+    assert(symlink_metadata(link.as_str()).unwrap().is_dir())
+    assert_eq(read_dir(p(d.as_str(), "outside").as_str()).unwrap().len(), 10000)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn every_kind_of_entry_is_removed() {
+    const d = scratch("rmtree-kinds")
+    const made = sh("cd \"$1\" && mkfifo pipe && ln -s nowhere dangling && ln -s . loop && mkdir empty && touch .hidden").arg("sh").arg(d.as_str()).status().unwrap()
+    assert(made.success())
+    remove_dir_all(d.as_str()).unwrap()
+    assert(!fs.exists(d.as_str()).unwrap())
+    assert(remove_dir_all(d.as_str()) is Err(e) && e.is_not_found())
+}
+
+@test
+fn a_file_named_as_a_directory_is_kept() {
+    const d = scratch("slash-file")
+    const f = p(d.as_str(), "file")
+    write_bytes(f.as_str(), [1u8][..]).unwrap()
+    for end in ["/", "//"] {
+        assert(remove_dir_all("{f}{end}".as_str()) is Err(_))
+        assert(fs.exists(f.as_str()).unwrap())
+    }
+    remove_dir_all(f.as_str()).unwrap()
+    assert(!fs.exists(f.as_str()).unwrap())
+}
+
+@test
+fn a_missing_standard_descriptor_is_not_given_to_a_file() {
+    if env.target_os().as_str() == "windows" {
+        return
+    }
+    const d = scratch("standard")
+    const f = p(d.as_str(), "lock")
+    write_bytes(f.as_str(), [0u8][..]).unwrap()
+    unsafe { close(0) }
+    open_standard().unwrap()
+    assert(File.open(f.as_str()).unwrap().fd() > 2)
+}
+
+@test
+fn only_a_named_entry_is_removed() {
+    for bad in ["", "/", "//", ".", "..", "./", "a/.", "a/..", "a/../", "a//..//"] {
+        assert(entry_for("linux", bad) is None)
+        assert(entry_for("windows", bad) is None)
+    }
+    for bad in ["\\", "a\\.", "a\\..", "a\\..\\", "a/..\\", "a\\...", "a\\.. ", "a\\ ", "C:", "C:\\", "C:/", "C:.", "C:..", "C:\\..", "\\\\host\\share", "\\\\host\\share\\", "//host/share", "//host", "\\\\?\\C:\\", "//?/UNC/host/share/", "//./C:"] {
+        assert(entry_for("windows", bad) is None)
+    }
+    for (os, given, want) in [("linux", "/a//", "/a"), ("linux", "a\\..", "a\\.."), ("linux", "a/...", "a/..."), ("linux", "C:", "C:"), ("windows", "C:\\a\\", "C:\\a"), ("windows", "C:a", "C:a"), ("windows", "a\\..b", "a\\..b"), ("windows", "\\a", "\\a"), ("windows", "\\\\host\\share\\a\\", "\\\\host\\share\\a"), ("windows", "//?/C:/a", "//?/C:/a"), ("windows", "//?/UNC/host/share/a", "//?/UNC/host/share/a")] {
+        assert_eq(entry_for(os, given).unwrap(), want)
+    }
 }
 
 fn sh(script: str) -> Command {
@@ -283,6 +476,16 @@ fn working_directory_and_output_file() {
 }
 
 @test
+fn one_file_for_both_streams_keeps_all_output() {
+    const d = scratch("one-output")
+    const out = p(d.as_str(), "out.txt")
+    write_bytes(out.as_str(), [b'x'; 64][..]).unwrap()
+    const e = sh("echo first; echo ERR >&2; echo last").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    assert(e.success())
+    assert(text_of(out.as_str()).as_str() == "first\nERR\nlast\n")
+}
+
+@test
 fn environment_is_explicit() {
     const d = scratch("env")
     const out = p(d.as_str(), "out")
@@ -296,12 +499,186 @@ fn environment_is_explicit() {
     sh("echo \"[$C][${{D-gone}}][$E]\"").env("C", "first").env("C", "second").env("D", "x").env_remove("D").env_remove("E").env("E", "back").stdout_to(out.as_str()).status().unwrap()
     assert_eq(text_of(out.as_str()), "[second][gone][back]\n")
     var has_path = false
-    for e in environment() {
+    for e in environment().unwrap() {
         if e.as_str().starts_with("PATH=") {
             has_path = true
         }
     }
     assert(has_path)
+}
+
+@test
+fn a_name_no_environment_can_hold_is_refused() {
+    for name in ["", "A=B", "=C:", "A\0B"] {
+        const set = sh("true").env(name, "v").status()
+        assert(set is Err(e) && "{e}".contains("empty or contains"))
+        const removed = sh("true").env_remove(name).status()
+        assert(removed is Err(e) && "{e}".contains("empty or contains"))
+        const cleared = sh("true").env_clear().env(name, "v").status()
+        assert(cleared is Err(e) && "{e}".contains("empty or contains"))
+    }
+    const d = scratch("empty-value")
+    const out = p(d.as_str(), "out")
+    sh("echo \"[${{X-unset}}]\"").env("X", "").stdout_to(out.as_str()).status().unwrap()
+    assert_eq(text_of(out.as_str()), "[]\n")
+}
+
+@test
+fn an_entry_that_is_not_utf8_reaches_the_child() {
+    // Only a shell can put one in this program's environment.
+    if env.get("ANDLANG_SYS_RAW") is Some(how) {
+        const show = Command.new("/bin/sh").arg("-c").arg("printf %s \"$RAW\" | od -An -tx1 | tr -d ' '; echo \"[$ADDED][${{GONE-unset}}]\"").env("ADDED", "yes").env_remove("GONE")
+        if how == "exec" {
+            eprintln("{show.exec()}")
+            process.exit(43)
+        }
+        process.exit(show.status().unwrap().code.unwrap_or(44))
+    }
+    const d = scratch("raw-env")
+    const out = p(d.as_str(), "out")
+    const me = current_exe().unwrap()
+    const again = env.args()
+    for how in ["spawn", "exec"] {
+        var c = sh("RAW=$(printf 'a\\377b'); export RAW; exec \"$0\" \"$@\"").arg(me.as_str())
+        for a in again[1..] {
+            c = c.arg(a.as_str())
+        }
+        const e = c.env("ANDLANG_SYS_RAW", how).env("GONE", "here").stdout_to(out.as_str()).status().unwrap()
+        assert(e.success())
+        const said = text_of(out.as_str())
+        assert(said.as_str().contains("61ff62"))
+        assert(said.as_str().contains("[yes][unset]"))
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn exec_finds_a_program_on_path() {
+    // exec replaces the process, so a child of this test makes the call.
+    if env.get("ANDLANG_SYS_EXEC") is Some(program) {
+        const e = Command.new(program.as_str()).arg("one").env("ANDLANG_SYS_SEEN", "yes").exec()
+        eprintln("{e}")
+        process.exit(if e.is_not_found() { 41 } else { 42 })
+    }
+    const d = scratch("exec-path")
+    const (denied, good) = (p(d.as_str(), "denied"), p(d.as_str(), "good"))
+    fs.create_dir_all(denied.as_str()).unwrap()
+    fs.create_dir_all(good.as_str()).unwrap()
+    for dir in [denied.as_str(), good.as_str()] {
+        fs.write_file(p(dir, "sys-exec-tool").as_str(), "#!/bin/sh\necho \"$1 $ANDLANG_SYS_SEEN\"\nexit 7\n").unwrap()
+    }
+    set_permissions(p(good.as_str(), "sys-exec-tool").as_str(), 0o755).unwrap()
+    const out = p(d.as_str(), "out")
+    const me = current_exe().unwrap()
+    const again = env.args()
+    var found = Command.new(me.as_str())
+    for a in again[1..] {
+        found = found.arg(a.as_str())
+    }
+    // A missing directory and a file that may not be run come first.
+    // Entries that can name no file: a name too long, and a link to itself.
+    var long = String.new()
+    for _ in 0..300 {
+        long.push_str("x")
+    }
+    const _ = sh("ln -s loop \"$0/loop\"").arg(d.as_str()).status().unwrap()
+    const e = found.env("ANDLANG_SYS_EXEC", "sys-exec-tool").env("PATH", "{d}/none:{d}/{long}:{d}/loop:{denied}:{good}".as_str()).stdout_to(out.as_str()).status().unwrap()
+    assert(e.code is Some(7))
+    assert(text_of(out.as_str()).as_str().contains("one yes\n"))
+    var missing = Command.new(me.as_str())
+    for a in again[1..] {
+        missing = missing.arg(a.as_str())
+    }
+    const m = missing.env("ANDLANG_SYS_EXEC", "sys-exec-absent").env("PATH", good.as_str()).stderr_to(p(d.as_str(), "err").as_str()).status().unwrap()
+    assert(m.code is Some(41))
+}
+
+@test
+fn a_program_is_looked_for_on_this_process_path() {
+    // The child of this test has the PATH the lookup is to use, or none.
+    if env.get("ANDLANG_SYS_LOOKUP") is Some(how) {
+        const program = env.get("ANDLANG_SYS_PROGRAM").unwrap()
+        var cmd = Command.new(program.as_str()).arg("-c").arg("exit 9")
+        if env.get("ANDLANG_SYS_OTHER") is Some(other) {
+            cmd = cmd.env("PATH", other.as_str())
+        }
+        if how == "exec" {
+            const e = cmd.exec()
+            eprintln("{e}")
+            process.exit(41)
+        }
+        match cmd.status() {
+            Ok(e) => process.exit(e.code.unwrap_or(42)),
+            Err(e) => {
+                eprintln("{e}")
+                process.exit(41)
+            },
+        }
+    }
+    const d = scratch("lookup-path")
+    const (a, b) = (p(d.as_str(), "a"), p(d.as_str(), "b"))
+    for t in [(a.as_str(), "5"), (b.as_str(), "6")] {
+        fs.create_dir_all(t.0).unwrap()
+        const tool = p(t.0, "sys-lookup-tool")
+        fs.write_file(tool.as_str(), "#!/bin/sh\nexit {t.1}\n".as_str()).unwrap()
+        set_permissions(tool.as_str(), 0o755).unwrap()
+    }
+    const me = current_exe().unwrap()
+    const again = env.args()
+    for how in ["exec", "spawn"] {
+        var edited = Command.new(me.as_str())
+        var unset = Command.new(me.as_str())
+        for x in again[1..] {
+            edited = edited.arg(x.as_str())
+            unset = unset.arg(x.as_str())
+        }
+        const e = edited.env("ANDLANG_SYS_LOOKUP", how).env("ANDLANG_SYS_PROGRAM", "sys-lookup-tool").env("ANDLANG_SYS_OTHER", b.as_str()).env("PATH", a.as_str()).stdout_to("/dev/null").status().unwrap()
+        assert(e.code is Some(5))
+        // Without a PATH the system's own directories are searched.
+        const u = unset.env("ANDLANG_SYS_LOOKUP", how).env("ANDLANG_SYS_PROGRAM", "sh").env_remove("PATH").stdout_to("/dev/null").status().unwrap()
+        assert(u.code is Some(9))
+    }
+    // An entry that could not be searched is named if no later one serves.
+    const (loop_link, err) = (p(d.as_str(), "loop"), p(d.as_str(), "err"))
+    symlink_to("loop", loop_link.as_str()).unwrap()
+    var looped = Command.new(me.as_str())
+    for x in again[1..] {
+        looped = looped.arg(x.as_str())
+    }
+    const l = looped.env("ANDLANG_SYS_LOOKUP", "exec").env("ANDLANG_SYS_PROGRAM", "sys-lookup-tool").env("PATH", "{loop_link}:{d}/none".as_str()).stdout_to("/dev/null").stderr_to(err.as_str()).status().unwrap()
+    assert(l.code is Some(41))
+    assert(text_of(err.as_str()).as_str().contains("exec {loop_link}/sys-lookup-tool: ".as_str()))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_child_keeps_its_id_after_it_is_waited_for() {
+    var c = sh("exit 0").spawn().unwrap()
+    const before = c.id()
+    assert(before > 0)
+    c.wait().unwrap()
+    assert_eq(c.id(), before)
+}
+
+@test
+fn a_log_is_never_silently_empty() {
+    const d = scratch("log-text")
+    const log = p(d.as_str(), "log")
+    // Latin-1 e-acute, a cut-off three-byte character, then good text.
+    write_bytes(log.as_str(), [0x61u8, 0xe9, 0x62, 0xe2, 0x82, 0x0a, 0xc3, 0xa9][..]).unwrap()
+    assert_eq(log_text(log.as_str()), "a\u{FFFD}b\u{FFFD}\u{FFFD}\né")
+    assert_eq(from_utf8_lossy([][..]), "")
+    const absent = p(d.as_str(), "absent")
+    assert(log_text(absent.as_str()).as_str().contains(absent.as_str()))
+}
+
+@test
+fn a_bad_redirection_starts_nothing() {
+    const d = scratch("bad-redirect")
+    const marker = p(d.as_str(), "started")
+    const e = sh("touch \"$1\"").arg("sh").arg(marker.as_str()).stdout_to("/dev/null").stderr_to("bad\0path").spawn()
+    assert(e is Err(x) && "{x}".contains("contains NUL"))
+    assert(!fs.exists(marker.as_str()).unwrap())
 }
 
 @test
@@ -398,6 +775,40 @@ fn current_dir_and_absolute_paths() {
     assert_eq(absolute("a/b", "/x"), "/x/a/b")
     assert_eq(absolute("a", "/x/"), "/x/a")
     assert_eq(absolute("/abs", "/x"), "/abs")
+    for c in [
+        ("a/b", "C:/x", "C:/x/a/b"),
+        ("a\\b", "C:/x/", "C:/x/a/b"),
+        ("D:\\a", "C:/x", "D:/a"),
+        ("\\\\server\\share\\a", "C:/x", "//server/share/a"),
+        ("\\a", "C:/x", "C:/a"),
+        ("/a", "C:/x", "C:/a"),
+        ("c:a", "C:/x", "C:/x/a"),
+        ("D:a", "C:/x", "D:/a"),
+    ] {
+        assert_eq(absolute_for("windows", c.0, c.1), c.2)
+    }
+    assert(!is_absolute_for("windows", "C:a") && is_absolute_for("windows", "C:\\a"))
+    // Only a letter names a drive.
+    assert(!is_absolute_for("windows", "1:/a"))
+    assert_eq(absolute_for("windows", "1:a", "C:/x"), "C:/x/1:a")
+    assert(!is_absolute_for("linux", "C:/a") && !is_absolute_for("linux", "\\a"))
+}
+
+@test
+fn a_byte_for_a_pipe_nobody_reads_is_an_error() {
+    const SIGPIPE: i32 = 13
+    var ends = [0i32; 2]
+    assert_eq(unsafe { pipe(ends.as_mut_ptr()) }, 0)
+    // The default action, which ends the process.
+    const _ = unsafe { signal(SIGPIPE, 0) }
+    assert(!can_write(ends[0]))
+    assert_eq(unsafe { close(ends[0]) }, 0)
+    assert(!can_write(ends[0]))
+    assert(can_write(ends[1]))
+    assert_eq(unsafe { signal(SIGPIPE, 0) }, 0)
+    assert(write_byte(ends[1], 0x2b) is Err(_))
+    assert_eq(unsafe { signal(SIGPIPE, 0) }, 0)
+    assert_eq(unsafe { close(ends[1]) }, 0)
 }
 
 @test
@@ -423,9 +834,11 @@ fn sleep_waits_at_least_as_long_as_asked() {
 fn current_exe_is_this_test_program() {
     const exe = current_exe().unwrap()
     assert(exe.as_str().starts_with("/"))
-    assert(metadata(exe.as_str()).unwrap().is_file())
+    // The runner starts this program by its path.
+    const (a, b) = (metadata(exe.as_str()).unwrap(), metadata(env.args()[0].as_str()).unwrap())
+    assert(a.is_file())
+    assert(a.dev == b.dev && a.ino == b.ino)
 }
-
 
 @test
 fn canonical_resolves_dot_dot_without_leaking_or_double_freeing() {
@@ -434,6 +847,13 @@ fn canonical_resolves_dot_dot_without_leaking_or_double_freeing() {
     const here = current_dir().unwrap()
     const c = canonical("{here}/.".as_str()).unwrap()
     assert(c == canonical(here.as_str()).unwrap())
+    // `link/..` is beside the link's target, not beside the link.
+    const d = canonical(scratch("canonical").as_str()).unwrap()
+    fs.create_dir_all(p(d.as_str(), "a/b").as_str()).unwrap()
+    symlink_to("a/b", p(d.as_str(), "link").as_str()).unwrap()
+    assert_eq(canonical("{d}/a/b/..".as_str()).unwrap(), "{d}/a")
+    assert_eq(canonical("{d}/link/..".as_str()).unwrap(), "{d}/a")
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 @test
@@ -464,8 +884,54 @@ fn a_new_file_belongs_to_this_user() {
     const owner = metadata(f.as_str()).unwrap().uid
     remove_file(f.as_str()).unwrap()
     assert_eq(owner, effective_uid())
-    // Temporary directories are on volumes that keep ownership.
-    assert(!ignores_ownership(dir.as_str()).unwrap())
+    assert(!ignores_ownership("/").unwrap())
+}
+
+@test
+fn ownership_is_ignored_where_mount_says_so() {
+    if env.target_os().as_str() != "macos" {
+        return
+    }
+    const d = scratch("owners")
+    const out = p(d.as_str(), "mounts")
+    assert(Command.new("/sbin/mount").stdout_to(out.as_str()).status().unwrap().success())
+    // Each line is `DEVICE on DIRECTORY (OPTION, ...)`.
+    const mounts = text_of(out.as_str())
+    var checked = 0
+    for line in mounts.as_str().split("\n") {
+        const Some(on) = line.find(" on /") else { continue }
+        // The directory's own name may hold ` (`.
+        var options = on + 4
+        while line[options + 1..].find(" (") is Some(next) {
+            options += 1 + next
+        }
+        if options == on + 4 {
+            continue
+        }
+        const at = line[on + 4..options]
+        if ignores_ownership(at) is Ok(ignored) {
+            checked += 1
+            if ignored != line[options..].contains("noowners") {
+                panic("{line}: {ignored}")
+            }
+        }
+    }
+    assert(checked > 0)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_search_path_is_split_by_each_system_s_rules() {
+    for (os, value, want) in [
+        ("linux", "/a::/b:", "/a|.|/b|."),
+        ("linux", "\"/a;b\"", "\"/a;b\""),
+        ("windows", "C:\\a;;C:\\b;", "C:\\a|C:\\b"),
+        ("windows", "\"C:\\SDK Tools\\bin\";C:\\b", "C:\\SDK Tools\\bin|C:\\b"),
+        ("windows", "\"C:\\a;b\";C:\\\"c d\"\\e", "C:\\a;b|C:\\c d\\e"),
+        ("windows", "\"\"", ""),
+    ] {
+        assert_eq(path_dirs(os, value).join("|"), want)
+    }
 }
 
 @test
@@ -476,8 +942,24 @@ fn a_modification_time_can_be_set_exactly() {
     }
     const f = "{dir}/sys-mtime-{process.id()}"
     fs.write_file(f.as_str(), "x").unwrap()
+    const first = metadata(f.as_str()).unwrap()
+    sleep_ns(20_000_000)
     set_modified(f.as_str(), 1_700_000_000).unwrap()
-    const m = metadata(f.as_str()).unwrap().modified_ns
+    const m = metadata(f.as_str()).unwrap()
     remove_file(f.as_str()).unwrap()
-    assert_eq(m, 1_700_000_000_000_000_000)
+    assert_eq(m.modified_ns, 1_700_000_000_000_000_000)
+    // The change time is when it was set, not what it was set to.
+    assert(m.changed_ns > first.changed_ns)
+}
+
+@test
+fn a_path_below_a_file_is_absent() {
+    const d = scratch("absent")
+    const f = p(d.as_str(), "file")
+    write_bytes(f.as_str(), [1u8][..]).unwrap()
+    const below = metadata(p(f.as_str(), "name").as_str())
+    assert(below is Err(e) && e.is_absent())
+    const gone = metadata(p(d.as_str(), "gone").as_str())
+    assert(gone is Err(e) && e.is_absent() && e.is_not_found())
+    remove_dir_all(d.as_str()).unwrap()
 }

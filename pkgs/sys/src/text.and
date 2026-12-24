@@ -1,0 +1,51 @@
+// Byte-to-text conversion where the caller has bytes, not a file:
+// the runtime's own UTF-8 check, so no caller re-declares it.
+
+import self.fs.{read_bytes}
+
+extern "C" {
+    fn and_rt_utf8_string(bytes: *u8, length: usize, out: *mut String) -> bool
+}
+
+/// The bytes of `bytes` as a `String`, or `None` if they are not
+/// UTF-8.
+pub fn from_utf8(bytes: [u8]) -> String? {
+    var out = String.new()
+    const ok = unsafe { and_rt_utf8_string(bytes.as_ptr(), bytes.len(), std.ptr.addr_of_mut(mut out)) }
+    if ok { Some(out) } else { None }
+}
+
+/// `bytes` as text, with U+FFFD for each byte that is not part of a UTF-8
+/// character.
+pub fn from_utf8_lossy(bytes: [u8]) -> String {
+    if from_utf8(bytes) is Some(text) {
+        return text
+    }
+    var out = String.new()
+    var i: usize = 0
+    while i < bytes.len() {
+        const b = bytes[i]
+        const n: usize = if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        const c = if i + n <= bytes.len() { from_utf8(bytes[i..i + n]) } else { None }
+        match c {
+            Some(t) => {
+                out.push_str(t.as_str())
+                i += n
+            },
+            None => {
+                out.push('\u{FFFD}')
+                i += 1
+            },
+        }
+    }
+    out
+}
+
+/// What a program wrote to the file at `path`, for showing to a person. A
+/// file that cannot be read gives a line saying so, never empty text.
+pub fn log_text(path: str) -> String {
+    match read_bytes(path) {
+        Ok(b) => from_utf8_lossy(b[..]),
+        Err(e) => "(its output is lost: {e})\n",
+    }
+}

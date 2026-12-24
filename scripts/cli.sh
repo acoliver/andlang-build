@@ -5,6 +5,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-cli.XXXXXX")
 trap 'rm -rf "$work"' EXIT
+"$root/scripts/test-install.sh"
 "$root/scripts/install.sh" "$work/prefix" > /dev/null
 # With ANDLANG_INSTALL_LINT=1, also `andlang lint` (needs Node.js), so
 # section 20 checks it with ast-grep; otherwise section 20 checks the
@@ -12,6 +13,25 @@ trap 'rm -rf "$work"' EXIT
 if [ "${ANDLANG_INSTALL_LINT:-}" = 1 ]; then
     "$root/scripts/install-lint.sh" "$work/prefix" > /dev/null
 fi
+# Every command of the pinned compiler must be one the dispatcher reserves.
+sed -n '/^const COMPILER_COMMANDS/,/^]/p' "$root/cmd/andlang/src/main.and" > "$work/reserved"
+# Each source is read by itself, so one that is missing fails the check.
+listed=$(grep '^const COMMANDS:.*\]$' "$root/third_party/andlang/compiler/src/driver.and") || {
+    echo "cli: no one-line COMMANDS in the compiler's driver.and" >&2
+    exit 1
+}
+compared=$(grep 'args\[1\].as_str() ==' "$root/third_party/andlang/compiler/src/main.and") || {
+    echo "cli: no commands in the compiler's main.and" >&2
+    exit 1
+}
+commands=$(printf '%s\n%s\n' "${listed##*= }" "$compared" | grep -o '"[a-z][a-z0-9_-]*"' | sort -u)
+[ -n "$commands" ]
+for name in $commands; do
+    if ! grep -Fq "$name" "$work/reserved"; then
+        echo "cli: the compiler's command $name is not in COMPILER_COMMANDS of cmd/andlang" >&2
+        exit 1
+    fi
+done
 ANDLANG_CACHE_DIR="$root/out/cache" "$root/scripts/andlang" build --release --error-format=short \
     "$root/tests/cli" -o "$root/out/bin/cli"
 mkdir "$work/scratch"

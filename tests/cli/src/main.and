@@ -13,7 +13,7 @@ import std.env
 import std.fs
 import std.process
 import sys.proc.{Command, Exit, Child}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, File}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, symlink_to, File}
 import sys.dirs.{canonical}
 import sys.time.{Instant, sleep_ns}
 import json.{Value, parse}
@@ -175,6 +175,11 @@ const ROOTWS_LOCK: str = "# Written by andlang-build: the package graph this wor
 /// Rows of the `--timings` table whose outcome is `outcome`, or every row
 /// for "".
 fn table_rows(err: str, outcome: str) -> usize {
+    kind_rows(err, outcome, "")
+}
+
+/// As `table_rows`, but only actions of the kind `kind`, or any for "".
+fn kind_rows(err: str, outcome: str, kind: str) -> usize {
     var n: usize = 0
     var in_table = false
     for line in err.lines() {
@@ -191,7 +196,11 @@ fn table_rows(err: str, outcome: str) -> usize {
             continue
         }
         const word = line[38..line.len()].trim_start()
-        if outcome.is_empty() || word.starts_with("{outcome} ".as_str()) {
+        const action = match word.find(" ") {
+            Some(at) => word[at..word.len()].trim_start(),
+            None => "",
+        }
+        if (outcome.is_empty() || word.starts_with("{outcome} ".as_str())) && (kind.is_empty() || action.starts_with("{kind} ".as_str())) {
             n += 1
         }
     }
@@ -314,6 +323,9 @@ fn main() {
     same(mut failed, c, "build without a file, outside a package", ["build", "--release", "-o", "x"][..], s.as_str(), null)
     same(mut failed, c, "check without a file, outside a package", ["check"][..], s.as_str(), null)
     same(mut failed, c, "check on a file inside a package", ["check", "--error-format=short", "src/main.and"][..], "{s}/pkg".as_str(), null)
+    write("{s}/pkg/-draft.and".as_str(), "fn main() {{\nconst x=1\n}}\n")
+    same(mut failed, c, "fmt on a file inside a package whose name starts with a dash", ["fmt", "--check", "-draft.and"][..], "{s}/pkg".as_str(), null)
+    fs.remove_file("{s}/pkg/-draft.and".as_str()).unwrap()
     same(mut failed, c, "--lib on run", ["run", "--lib", "hello.and"][..], s.as_str(), null)
     same(mut failed, c, "a file that does not exist", ["run", "missing.and"][..], s.as_str(), null)
 
@@ -584,6 +596,28 @@ fn main() {
     expect(mut failed, relative.status == "exit status 2" && relative.err.as_str().contains("the library directory `../first`, from `-L` in CC or from LIBRARY_PATH, is relative") && !relative.err.as_str().contains("the linker failed"), "a relative LIBRARY_PATH entry is refused before linking, naming it ({relative.status})")
 
     if env.target_os().as_str() == "macos" {
+        // A library named by another form of `-l`, or by an option Clang
+        // takes from the environment, is keyed by its bytes too.
+        const quirk = "{s}/quirk"
+        fs.create_dir_all("{quirk}/app/src".as_str()).unwrap()
+        write("{quirk}/app/andlang.toml".as_str(), "[package]\nname = \"quirk\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        write("{quirk}/app/src/main.and".as_str(), "fn main() {{\n    println(\"quirk\")\n}}\n")
+        write("{quirk}/quirk.c".as_str(), "int quirk(void) {{ return 1; }}\n")
+        for way in [("CC", "cc -Wl,-weak-lquirk"), ("CC", "cc -Wl,-needed-l,quirk"), ("CCC_OVERRIDE_OPTIONS", "# +-lquirk")] {
+            var quirk_env = List[(String, String)].new()
+            quirk_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/explain-store"))
+            quirk_env.push(("LIBRARY_PATH".to_string(), quirk.clone()))
+            quirk_env.push((way.0.to_string(), way.1.to_string()))
+            var linked = true
+            for v in ["one", "two"] {
+                const made = Command.new("/bin/sh").arg("-c").arg("cd '{quirk}' && cc -dynamiclib -install_name '{quirk}/{v}.dylib' -o libquirk.dylib quirk.c".as_str()).status().unwrap().success()
+                const b = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{quirk}/app".as_str(), null, quirk_env[..])
+                const names = run(c, "/usr/bin/otool", strs(["-L", "target/andl/debug/quirk"][..])[..], "{quirk}/app".as_str(), null, [][..])
+                linked = linked && made && b.status == "exit status 0" && names.out.as_str().contains("{quirk}/{v}.dylib".as_str())
+            }
+            expect(mut failed, linked, "a library rebuilt in place and named by `{way.1}` in {way.0} links the program again")
+        }
+
         // The case that was wrong: the store returned a program linked for
         // the default macOS as one linked with this set.
         var deployment = List[(String, String)].new()
@@ -623,6 +657,21 @@ fn main() {
     same(mut failed, c, "an installed andlang-facts does not replace facts", ["facts", "--at", "22", "facts.and"][..], s.as_str(), null)
     same(mut failed, c, "nor a facts usage error", ["facts", "--source", "nope", "facts.and"][..], s.as_str(), null)
     fs.remove_file("{lib}/andlang-facts".as_str()).unwrap()
+    write("{lib}/andlang-og".as_str(), TOOL)
+    set_permissions("{lib}/andlang-og".as_str(), 0o755).unwrap()
+    same(mut failed, c, "an installed andlang-og does not replace og", ["og", "hello.and"][..], s.as_str(), null)
+    fs.remove_file("{lib}/andlang-og".as_str()).unwrap()
+    // Which tool an option's next word goes to, in a package.
+    same(mut failed, c, "check --test FILE in a package is the compiler's", ["check", "--test", "src/main.and"][..], "{s}/pkg".as_str(), null)
+    const cached = via(c, strs(["check", "--cache-dir", "{s}/cache-option".as_str()][..])[..], "{s}/pkg".as_str(), null)
+    expect(mut failed, cached.status == "exit status 0" && fs.exists("{s}/cache-option".as_str()).unwrap(), "check --cache-dir DIR in a package is the build tool's ({cached.status}: {cached.err.as_str().trim()})")
+    // A compiler the caller names is not the installation's.
+    var absent = List[(String, String)].new()
+    absent.push(("ANDLANG_COMPILER".to_string(), "{s}/absent-compiler"))
+    const av = run(c, c.andlang.as_str(), strs(["--version"][..])[..], s.as_str(), null, absent[..])
+    expect(mut failed, av.out.as_str().contains("compiler {s}/absent-compiler (named by ANDLANG_COMPILER, revision unknown)\n".as_str()), "--version does not give the installed revision to another compiler")
+    const ar = run(c, c.andlang.as_str(), strs(["check", "hello.and"][..])[..], s.as_str(), null, absent[..])
+    expect(mut failed, ar.status == "exit status 2" && ar.err.as_str().contains("the compiler ANDLANG_COMPILER names") && !ar.err.as_str().contains("installation"), "and a named compiler that is missing is not a broken installation ({ar.err.as_str().trim()})")
     // Tools in the working directory or PATH are never run.
     const bin = "{s}/bin"
     fs.create_dir_all(bin.as_str()).unwrap()
@@ -962,10 +1011,72 @@ fn main() {
     const twin_run = run(c, "{twin}/target/andl/debug/hello".as_str(), [][..], s.as_str(), null, [][..])
     expect(mut failed, twin_run.out == "Hello, world!\n", "another checkout's program still runs from its own view")
     const rb = via(c, strs(["build"][..])[..], hello.as_str(), null)
-    expect(mut failed, rb.err.as_str().contains("emit-c     hit") && rb.err.as_str().contains("link       hit") && !rb.err.as_str().contains("built"), "rebuilding after clean compiles nothing")
+    expect(mut failed, rb.status == "exit status 0" && rb.err.as_str().contains("emit-c     hit") && rb.err.as_str().contains("link       hit") && !rb.err.as_str().contains("built"), "rebuilding after clean compiles nothing")
+    // An empty lock file is the tool's; one with text in it is not.
+    const kept_lock = "{made}/kept_lock"
+    const lock_made = via(c, strs(["new", "kept_lock"][..])[..], made.as_str(), null)
+    fs.create_dir_all("{kept_lock}/target".as_str()).unwrap()
+    write("{kept_lock}/target/.cargo-export.lock".as_str(), "mine")
+    const spared = via(c, strs(["clean"][..])[..], kept_lock.as_str(), null)
+    expect(mut failed, lock_made.status == "exit status 0" && spared.status == "exit status 0" && fs.read_to_string("{kept_lock}/target/.cargo-export.lock".as_str()).unwrap_or(String.new()) == "mine" && !fs.exists("{kept_lock}/target/.andlang-build.lock".as_str()).unwrap(), "clean keeps a lock file with text in it, and removes its own ({spared.err.as_str().trim()})")
     const rel = via(c, strs(["build", "--release"][..])[..], hello.as_str(), null)
     const cr = via(c, strs(["clean", "--release"][..])[..], hello.as_str(), null)
     expect(mut failed, rel.status == "exit status 0" && cr.status == "exit status 0" && !fs.exists("{hello}/target/andl/release".as_str()).unwrap() && fs.exists("{hello}/target/andl/debug/hello".as_str()).unwrap(), "clean --release keeps the debug outputs")
+    if env.target_os().as_str() != "windows" {
+        // Outputs behind a link belong to whoever made that directory.
+        const linked = "{made}/linked"
+        const elsewhere = "{made}/elsewhere"
+        const _ = via(c, strs(["new", "linked"][..])[..], made.as_str(), null)
+        for d in ["{linked}/target/andl/examples", "{linked}/examples", "{elsewhere}/release"] {
+            fs.create_dir_all(d.as_str()).unwrap()
+        }
+        write("{linked}/examples/demo.and".as_str(), "fn main() {{\n    println(\"demo\")\n}}\n")
+        write("{elsewhere}/andlang.toml".as_str(), "mine")
+        write("{elsewhere}/release/mine".as_str(), "mine")
+        const view = "{linked}/target/andl/examples/demo"
+        Command.new("/bin/ln").arg("-s").arg(elsewhere.as_str()).arg(view.as_str()).status().unwrap()
+        const demo = via(c, strs(["build", "--example", "demo"][..])[..], linked.as_str(), null)
+        expect(mut failed, demo.status == "exit status 2" && demo.err.as_str().contains("is a link") && fs.read_to_string("{elsewhere}/andlang.toml".as_str()).unwrap() == "mine", "an example's package is not written through a link: {demo.err.as_str().trim()}")
+        remove_dir_all("{linked}/target/andl".as_str()).unwrap()
+        fs.create_dir_all(view.as_str()).unwrap()
+        Command.new("/bin/ln").arg("-s").arg("{elsewhere}/andlang.toml".as_str()).arg("{view}/andlang.toml".as_str()).status().unwrap()
+        const own_file = via(c, strs(["build", "--example", "demo"][..])[..], linked.as_str(), null)
+        expect(mut failed, own_file.status == "exit status 0" && fs.read_to_string("{elsewhere}/andlang.toml".as_str()).unwrap() == "mine", "nor is its manifest: {own_file.err.as_str().trim()}")
+        remove_dir_all("{linked}/target/andl".as_str()).unwrap()
+        Command.new("/bin/ln").arg("-s").arg(elsewhere.as_str()).arg("{linked}/target/andl".as_str()).status().unwrap()
+        fs.create_dir_all("{elsewhere}/debug".as_str()).unwrap()
+        write("{elsewhere}/debug/linked".as_str(), "mine")
+        // Only a library has documentation.
+        const shelf = "{made}/shelf"
+        const _ = via(c, strs(["new", "--lib", "shelf"][..])[..], made.as_str(), null)
+        fs.create_dir_all("{shelf}/target".as_str()).unwrap()
+        Command.new("/bin/ln").arg("-s").arg(elsewhere.as_str()).arg("{shelf}/target/andl".as_str()).status().unwrap()
+        for t in [(strs(["build"][..]), linked.as_str()), (strs(["doc"][..]), shelf.as_str()), (strs(["package", "--no-license"][..]), linked.as_str())] {
+            const refused = via(c, t.0[..], t.1, null)
+            expect(mut failed, refused.status == "exit status 2" && refused.err.as_str().contains("target/andl is a link") && fs.read_to_string("{elsewhere}/debug/linked".as_str()).unwrap() == "mine" && !fs.exists("{elsewhere}/doc".as_str()).unwrap() && !fs.exists("{elsewhere}/package".as_str()).unwrap(), "`{t.0[0]}` writes nothing through a linked target/andl: {refused.err.as_str().trim()}")
+        }
+        const through = via(c, strs(["clean", "--release"][..])[..], linked.as_str(), null)
+        const whole = via(c, strs(["clean"][..])[..], linked.as_str(), null)
+        expect(mut failed, through.status == "exit status 2" && through.err.as_str().contains("is a link") && whole.status == "exit status 0" && !fs.exists("{linked}/target".as_str()).unwrap() && fs.exists("{elsewhere}/release/mine".as_str()).unwrap(), "clean does not delete files behind a link: {through.err.as_str().trim()}")
+        // `target` itself may be a link, to a larger disk for example.
+        const disk = "{made}/disk"
+        fs.create_dir_all(disk.as_str()).unwrap()
+        write("{disk}/mine".as_str(), "mine")
+        Command.new("/bin/ln").arg("-s").arg(disk.as_str()).arg("{linked}/target".as_str()).status().unwrap()
+        const there = via(c, strs(["build"][..])[..], linked.as_str(), null)
+        const placed = fs.exists("{disk}/andl/debug/linked".as_str()).unwrap()
+        const far_demo = via(c, strs(["run", "--example", "demo"][..])[..], linked.as_str(), null)
+        expect(mut failed, far_demo.status == "exit status 0" && far_demo.out == "demo\n", "an example is found from a linked target: {far_demo.err.as_str().trim()}")
+        // A link left there that names another file.
+        write("{made}/stray.and".as_str(), "fn main() {{\n    println(\"stray\")\n}}\n")
+        const main_link = "{disk}/andl/examples/demo/src/main.and"
+        fs.remove_file(main_link.as_str()).unwrap()
+        Command.new("/bin/ln").arg("-s").arg("{made}/stray.and".as_str()).arg(main_link.as_str()).status().unwrap()
+        const relinked = via(c, strs(["run", "--example", "demo"][..])[..], linked.as_str(), null)
+        expect(mut failed, relinked.status == "exit status 0" && relinked.out == "demo\n", "a link to another file is replaced by one to the example: {relinked.out.as_str().trim()} {relinked.err.as_str().trim()}")
+        const gone = via(c, strs(["clean"][..])[..], linked.as_str(), null)
+        expect(mut failed, there.status == "exit status 0" && placed && gone.status == "exit status 0" && !fs.exists("{disk}/andl".as_str()).unwrap() && fs.exists("{linked}/target/mine".as_str()).unwrap(), "a linked target is built in, and clean removes only its andl: {gone.err.as_str().trim()}")
+    }
 
     println("7. --timings and the trace")
     const timed = "{made}/timed"
@@ -1100,6 +1211,27 @@ fn main() {
         expect(mut failed, d2.status == "exit status 0" && same, "a build in another directory with another store makes byte-identical debug information")
         const d3 = via(c, strs(["build", "--dsym"][..])[..], dbg.as_str(), null)
         expect(mut failed, d3.err.as_str().contains("dsym       hit"), "a second --dsym build reuses the stored bundle")
+        // A dsymutil that says the same version but is another program, and
+        // one that is replaced while it runs.
+        const fake = "{s}/fake-dsym"
+        fs.create_dir_all(fake.as_str()).unwrap()
+        const fake_tool = "{fake}/dsymutil"
+        write(fake_tool.as_str(), "#!/bin/sh\nif [ \"$1\" != --version ] && [ -f {fake}/swap ]; then rm {fake}/swap; echo '# swapped' >> {fake_tool}; fi\nexec /usr/bin/dsymutil \"$@\"\n".as_str())
+        set_permissions(fake_tool.as_str(), 0o755).unwrap()
+        write("{fake}/swap".as_str(), "")
+        var fake_env = List[(String, String)].new()
+        fake_env.push(("PATH".to_string(), "{fake}:/usr/bin:/bin"))
+        const f1 = run(c, c.andlang.as_str(), strs(["build", "--dsym"][..])[..], dbg.as_str(), "/dev/null", fake_env[..])
+        expect(mut failed, f1.status == "exit status 0" && f1.err.as_str().contains("fake-dsym/dsymutil` changed while `dsymutil` ran, so its output was not stored") && f1.err.as_str().contains("building again (2 of 3)") && f1.err.as_str().contains("dsym       built"), "a dsymutil replaced while it runs makes the build start again ({f1.err.as_str().trim()})".as_str())
+        const f2 = run(c, c.andlang.as_str(), strs(["build", "--dsym"][..])[..], dbg.as_str(), "/dev/null", fake_env[..])
+        write(fake_tool.as_str(), "#!/bin/sh\nexec /usr/bin/dsymutil \"$@\"\n")
+        const f3 = run(c, c.andlang.as_str(), strs(["build", "--dsym"][..])[..], dbg.as_str(), "/dev/null", fake_env[..])
+        expect(mut failed, f2.err.as_str().contains("dsym       hit") && f3.status == "exit status 0" && f3.err.as_str().contains("dsym       built"), "another dsymutil of the same version does not reuse the bundle ({f2.err.as_str().trim()}; {f3.err.as_str().trim()})".as_str())
+        // One replaced while it says its version, after its bytes were hashed.
+        write(fake_tool.as_str(), "#!/bin/sh\nif [ \"$1\" = --version ] && [ -f {fake}/swap ]; then rm {fake}/swap; echo '# swapped again' >> {fake_tool}; fi\nexec /usr/bin/dsymutil \"$@\"\n".as_str())
+        write("{fake}/swap".as_str(), "")
+        const f4 = run(c, c.andlang.as_str(), strs(["build", "--dsym"][..])[..], dbg.as_str(), "/dev/null", fake_env[..])
+        expect(mut failed, f4.status == "exit status 0" && f4.err.as_str().contains("fake-dsym/dsymutil` changed while `dsymutil` ran, so its output was not stored") && f4.err.as_str().contains("building again (2 of 3)"), "so does one replaced while it says its version ({f4.err.as_str().trim()})".as_str())
         const d4 = via(c, strs(["build"][..])[..], dbg.as_str(), null)
         expect(mut failed, d4.status == "exit status 0" && !fs.exists(bundle.as_str()).unwrap(), "a build without --dsym removes the old bundle, which would describe another program")
     } else {
@@ -1203,11 +1335,136 @@ fn main() {
     const cl = run(c, c.andlang.as_str(), strs(["build"][..])[..], "{js}/ja".as_str(), "/dev/null", closed_env[..])
     const one = most_at_once("{js}/counts".as_str())
     expect(mut failed, cl.status == "exit status 0" && cl.err.as_str().contains("not open here; running one tool at a time") && one == 1, "a jobserver whose descriptors are not open: one compile at a time, and a note saying why (saw {one})")
-    // The bracket keeps the pattern from matching the shell running it.
-    const helpers = run(c, "/bin/sh", strs(["-c", "pgrep -fl '[_]_jobserver-take' || true"][..])[..], js.as_str(), "/dev/null", [][..])
-    expect(mut failed, helpers.out.as_str().trim().is_empty(), "no jobserver helper is left running")
-    if !helpers.out.as_str().trim().is_empty() {
-        println("    found: {helpers.out}")
+    // What GNU make 4.4 gives a recipe that does not run make. The server
+    // named first is live and holds two tokens, so using it would show.
+    // The line written after the build reads back what is left in it.
+    const live = "exec 3<>{fifo} 4>&3; printf '||' >&3; {c.andlang} build >/dev/null; s=$?; echo . >&3; read -r left <&3; echo \"$left\"; exit $s"
+    for (flags, limit, what) in [(" -j2 --jobserver-auth=3,4", 3, "a live jobserver with two tokens: 3 compiles at once"), (" -j2 --jobserver-auth=3,4 --jobserver-auth=-2,-2", 1, "the same one turned off for this recipe: one compile at a time")] {
+        fresh_js(js.as_str())
+        var off_env = jenv.clone()
+        off_env.push(("MAKEFLAGS".to_string(), flags.to_string()))
+        const off = run(c, "/bin/sh", strs(["-c", live.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", off_env[..])
+        const off_most = most_at_once("{js}/counts".as_str())
+        const said = off.err.as_str().contains("descriptors -2 and -2, which are not open here")
+        expect(mut failed, off.status == "exit status 0" && off_most == limit && said == (limit == 1) && off.out == "||.\n", "{what}, and both tokens are left (saw {off_most})")
+        if off.status != "exit status 0" || off.out != "||.\n" {
+            println("    got {off.status}: {off.err}; left {off.out}")
+        }
+    }
+    // The numbers name a file the recipe opened: nothing in it is a token.
+    fresh_js(js.as_str())
+    const ordinary = "{js}/ordinary"
+    fs.write_file(ordinary.as_str(), "XXXX").unwrap()
+    var plain_env = jenv.clone()
+    plain_env.push(("MAKEFLAGS".to_string(), " -j2 --jobserver-auth=3,4".to_string()))
+    const pf = run(c, "/bin/sh", strs(["-c", "exec 3<{ordinary} 4>>{ordinary}; {c.andlang} build >/dev/null".as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", plain_env[..])
+    const pf_most = most_at_once("{js}/counts".as_str())
+    const pf_left = fs.read_to_string(ordinary.as_str()).unwrap()
+    expect(mut failed, pf.status == "exit status 0" && pf_most == 1 && pf_left == "XXXX" && pf.err.as_str().contains("not pipes here; running one tool at a time"), "a jobserver whose descriptors are an ordinary file: one compile at a time, a note, and the file unchanged (saw {pf_most}; file `{pf_left}`)")
+    // Another file put at the pipe's path while two compiles run, one of
+    // them on the only token. The build goes on with the pipe it opened:
+    // it takes no token from the file and returns the one it holds to the
+    // pipe. The line written after the build reads back what is left there.
+    fresh_js(js.as_str())
+    const swapped = "{js}/swapped"
+    var swapped_env = jenv.clone()
+    swapped_env.push(("CARGO_MAKEFLAGS".to_string(), "-j --jobserver-auth=fifo:{swapped}"))
+    const until_two = "n=0; while [ $(ls {js}/running | wc -l) -lt 2 ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done"
+    const swap_pipe = "mkfifo {swapped}; exec 7<>{swapped}; printf '|' >&7; {c.andlang} build 7>&- >/dev/null & b=$!; {until_two}; rm {swapped}; printf XXXX > {swapped}; wait $b; s=$?; echo . >&7; read -r left <&7; echo \"$left\"; exit $s"
+    const sw = run(c, "/bin/sh", strs(["-c", swap_pipe.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", swapped_env[..])
+    const sw_most = most_at_once("{js}/counts".as_str())
+    const untouched = fs.read_to_string(swapped.as_str()).unwrap()
+    expect(mut failed, sw.status == "exit status 0" && sw_most == 2 && sw.out == "|.\n" && untouched == "XXXX", "a file put in the pipe's place gives no token and gets none; the token goes back to the pipe (saw {sw_most}; file `{untouched}`)")
+    if sw.status != "exit status 0" || sw.out != "|.\n" {
+        println("    got {sw.status}: {sw.err}; left {sw.out}")
+    }
+    // A jobserver that breaks while two compiles run: the pipe's last
+    // writer goes while the helper reads it. The build fails, but only
+    // once both have ended. Tokens go back to a second pipe, since a
+    // writer to this one would keep it open.
+    fresh_js(js.as_str())
+    const broken = "{js}/broken"
+    var broken_env = jenv.clone()
+    broken_env.push(("CARGO_MAKEFLAGS".to_string(), "-j --jobserver-auth=3,4".to_string()))
+    const cut = "mkfifo {broken} {broken}-out; exec 7<>{broken} 3<{broken}; printf '|' >&7; {c.andlang} build 4<>{broken}-out 7>&- & b=$!; {until_two}; exec 7>&-; wait $b"
+    const br = run(c, "/bin/sh", strs(["-c", cut.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", broken_env[..])
+    const br_most = most_at_once("{js}/counts".as_str())
+    const still = read_dir("{js}/running".as_str()).unwrap()
+    expect(mut failed, br.status == "exit status 2" && br.err.as_str().contains("jobserver helper") && br_most == 2 && still.is_empty(), "a jobserver that fails mid-build fails the build after its running compiles end (saw {br_most})")
+    if br.status != "exit status 2" || !still.is_empty() {
+        println("    got {br.status}: {br.err}; still running: {still.len()}")
+    }
+    // A descriptor to return tokens on that is open only for reading.
+    fresh_js(js.as_str())
+    const one_way = "{js}/one-way"
+    const no_writer = "mkfifo {one_way}; exec 7<>{one_way} 3<{one_way}; printf '|' >&7; {c.andlang} build 4<&3 7>&-; s=$?; echo . >&7; read -r left <&7; echo \"$left\"; exit $s"
+    const ow = run(c, "/bin/sh", strs(["-c", no_writer.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", broken_env[..])
+    const ow_most = most_at_once("{js}/counts".as_str())
+    expect(mut failed, ow.status == "exit status 0" && ow_most == 1 && ow.out == "|.\n" && ow.err.as_str().contains("not open for reading and writing here; running one tool at a time"), "a jobserver that cannot be written: one compile at a time, a note, and no token taken (saw {ow_most}; {ow.status}; left {ow.out.as_str().trim()})")
+    // The compile that holds the token fails, and the token cannot go back:
+    // the last reader of the pipe to return it on went while both ran. The
+    // other compile ends later and succeeds. The shell keeps the first pipe
+    // open, so the helper still waits there when the build ends. A byte
+    // written afterwards is read back by the shell, unless the helper
+    // outlived the build and took it.
+    fresh_js(js.as_str())
+    const lost = "{js}/lost"
+    const pair = "{js}/pair.sh"
+    write(pair.as_str(), "#!/bin/sh\ncase \" $* \" in *unit-*) ;; *) exec cc \"$@\" ;; esac\ncase \" $* \" in *\" -c \"*) ;; *) exec cc \"$@\" ;; esac\nw() {{ n=0; while [ ! -e \"$1\" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; }}\nif mkdir {js}/pair-first 2>/dev/null; then w {js}/pair-failed; sleep 1; exec cc \"$@\"; fi\nw {js}/pair-cut; echo 'the second compile broke' >&2\ntouch {js}/pair-failed\nexit 1\n".as_str())
+    set_permissions(pair.as_str(), 0o755).unwrap()
+    var lost_env = List[(String, String)].new()
+    lost_env.push(("ANDLANG_SPLIT_FUNCTIONS".to_string(), "0".to_string()))
+    lost_env.push(("ANDLANG_JOBS".to_string(), "16".to_string()))
+    lost_env.push(("CC".to_string(), pair.clone()))
+    lost_env.push(("ANDLANG_CACHE_DIR".to_string(), "{js}/store"))
+    lost_env.push(("CARGO_MAKEFLAGS".to_string(), "-j --jobserver-auth=3,4".to_string()))
+    const no_return = "mkfifo {lost} {lost}-out; exec 7<>{lost} 3<{lost} 8<>{lost}-out; printf '|' >&7; {c.andlang} build 4>{lost}-out 7>&- 8>&- & b=$!; n=0; while [ ! -e {js}/pair-first ] && [ $n -lt 1200 ] && kill -0 $b 2>/dev/null; do sleep 0.05; n=$((n+1)); done; sleep 1; exec 8>&-; touch {js}/pair-cut; wait $b; s=$?; echo Z >&7; sleep 1; read -r left <&7; echo \"$left\"; exit $s"
+    const lo = run(c, "/bin/sh", strs(["-c", no_return.as_str()][..])[..], "{js}/ja".as_str(), "/dev/null", lost_env[..])
+    expect(mut failed, lo.status == "exit status 2" && lo.err.as_str().contains("the second compile broke") && lo.err.as_str().contains("cannot return a jobserver token"), "a compile that fails is reported also when its token cannot be returned")
+    expect(mut failed, lo.out == "Z\n", "and no helper outlives the build to take another token (left `{lo.out.as_str().trim()}`)")
+    if !lo.err.as_str().contains("the second compile broke") {
+        println("    got {lo.status}: {lo.err}")
+    }
+    // CC as a relative path, and the program at that path replaced by one
+    // whose --version says the same.
+    fresh_js(js.as_str())
+    var rel_env = List[(String, String)].new()
+    // One object for each module, so that a partial reuse would show.
+    rel_env.push(("ANDLANG_SPLIT_FUNCTIONS".to_string(), "0".to_string()))
+    rel_env.push(("ANDLANG_CACHE_DIR".to_string(), "{js}/store"))
+    rel_env.push(("CC".to_string(), "../relcc".to_string()))
+    const relcc = "{js}/relcc"
+    write(relcc.as_str(), "#!/bin/sh\nexec cc \"$@\"\n")
+    set_permissions(relcc.as_str(), 0o755).unwrap()
+    const rel1 = run(c, c.andlang.as_str(), strs(["build", "--timings"][..])[..], "{js}/ja".as_str(), "/dev/null", rel_env[..])
+    const rel2 = run(c, c.andlang.as_str(), strs(["build", "--timings"][..])[..], "{js}/ja".as_str(), "/dev/null", rel_env[..])
+    write("{relcc}.new".as_str(), "#!/bin/sh\n# another compiler\nexec cc \"$@\"\n")
+    set_permissions("{relcc}.new".as_str(), 0o755).unwrap()
+    fs.rename("{relcc}.new".as_str(), relcc.as_str()).unwrap()
+    const rel3 = run(c, c.andlang.as_str(), strs(["build", "--timings"][..])[..], "{js}/ja".as_str(), "/dev/null", rel_env[..])
+    expect(mut failed, rel1.status == "exit status 0" && table_rows(rel1.err.as_str(), "built") > 0, "CC may be a path relative to the working directory")
+    expect(mut failed, rel2.status == "exit status 0" && table_rows(rel2.err.as_str(), "") > 0 && table_rows(rel2.err.as_str(), "built") == 0, "the same C compiler reuses every object")
+    const compiles = kind_rows(rel1.err.as_str(), "", "cc-compile")
+    const again = kind_rows(rel3.err.as_str(), "built", "cc-compile")
+    expect(mut failed, rel3.status == "exit status 0" && compiles > 1 && again == compiles && kind_rows(rel3.err.as_str(), "", "cc-compile") == compiles, "a C compiler replaced at the same path, saying the same version, reuses no object (built {again} of {compiles})")
+    if rel1.status != "exit status 0" {
+        println("    got {rel1.status}: {rel1.err}")
+    }
+    // The status alone reports the token: the parent has already lost it.
+    const mute = run(c, "/bin/sh", strs(["-c", "printf '|' | \"$0\" __jobserver-take fd 0 1</dev/null", "{prefix}/lib/andlang/andlang-build".as_str()][..])[..], js.as_str(), "/dev/null", [][..])
+    expect(mut failed, mute.status == "exit status 43", "a helper that took a token says so although it cannot write its value ({mute.status}: {mute.err.as_str().trim()})")
+    // Only this installation's helpers: another build may be running.
+    const listed = run(c, "ps", strs(["-A", "-ww", "-o", "args="][..])[..], js.as_str(), "/dev/null", [][..])
+    const installed_in = "{prefix}/"
+    var helpers = String.new()
+    for line in listed.out.as_str().lines() {
+        if line.contains(installed_in.as_str()) && line.contains("__jobserver-take") {
+            helpers.push_str("{line}\n")
+        }
+    }
+    expect(mut failed, listed.status == "exit status 0" && !listed.out.is_empty() && helpers.is_empty(), "no jobserver helper is left running")
+    if !helpers.is_empty() {
+        println("    found: {helpers}")
     }
 
     println("11. check")
@@ -1570,6 +1827,10 @@ fn main() {
     claimed.push(("ANDLANG_PROTOCOL".to_string(), "7".to_string()))
     const sent = run(c, c.andlang.as_str(), strs(["tree", "-d"][..])[..], ex.as_str(), null, claimed[..])
     expect(mut failed, sent.out == "protocol=1 compiler={prefix}/lib/andlang/compiler args=tree -d\n", "the dispatcher passes its own protocol, whatever the environment says, with the compiler and the arguments")
+    var empty17 = List[(String, String)].new()
+    empty17.push(("ANDLANG_COMPILER".to_string(), String.new()))
+    const chosen = run(c, c.andlang.as_str(), strs(["tree"][..])[..], ex.as_str(), null, empty17[..])
+    expect(mut failed, chosen.out == "protocol=1 compiler={prefix}/lib/andlang/compiler args=tree\n", "an empty ANDLANG_COMPILER is the installed compiler for the build tool too")
     // Compiler-only invocations never start the build tool.
     fs.remove_file(marker.as_str()).unwrap()
     var only = List[List[String]].new()
@@ -1785,6 +2046,26 @@ fn main() {
     const f2 = run(c, c.andlang.as_str(), strs(["fmt"][..])[..], mx.as_str(), null, menv[..])
     const f3 = run(c, c.andlang.as_str(), strs(["fmt", "--check"][..])[..], mx.as_str(), null, menv[..])
     expect(mut failed, f1.status == "exit status 1" && f1.out == "{mx}/src/ugly.and\n" && f2.status == "exit status 0" && f3.status == "exit status 0", "fmt --check in a package lists the one file it would change; fmt formats it; then --check passes")
+
+    // A parser that fails is an error, and nothing is kept for its key.
+    const parser = "{s}/parser.sh"
+    write(parser.as_str(), "#!/bin/sh\nif [ \"$1\" = parse ] && [ -e {s}/parser-broken ]; then . {s}/parser-broken; fi\nexec {c.compiler} \"$@\"\n".as_str())
+    set_permissions(parser.as_str(), 0o755).unwrap()
+    write("{s}/parser-broken".as_str(), "echo 'no memory' >&2; exit 3\n")
+    var penv = menv.clone()
+    penv.push(("ANDLANG_COMPILER".to_string(), parser.clone()))
+    const p1 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], "{s}/metrics-copy".as_str(), null, penv[..])
+    expect(mut failed, p1.status == "exit status 2" && p1.err.as_str().contains("exit status 3: no memory"), "metrics fails when the parser does ({p1.status}: {p1.err.as_str().trim()})")
+    // One that stops after part of an answer has not found a syntax error.
+    for (stops, says) in [("echo 'error E0001 3 4'; echo 'stopped' >&2; exit 88\n", "exit status 88: stopped"), ("printf 'error E0001 3'; echo 'cut' >&2; exit 1\n", "exit status 1: cut"), ("printf 'file'; echo 'short' >&2; exit 0\n", "exit status 0: short")] {
+        write("{s}/parser-broken".as_str(), stops)
+        const part = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], "{s}/metrics-copy".as_str(), null, penv[..])
+        expect(mut failed, part.status == "exit status 2" && part.err.as_str().contains(says), "so does one that stops partway ({part.status}: {part.err.as_str().trim()})")
+    }
+    fs.remove_file("{s}/parser-broken".as_str()).unwrap()
+    const p2 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], "{s}/metrics-copy".as_str(), null, penv[..])
+    const p3 = run(c, c.andlang.as_str(), strs(["metrics"][..])[..], "{s}/metrics-copy".as_str(), null, menv[..])
+    expect(mut failed, p2.status == "exit status 0" && !p2.out.is_empty() && p2.out == p3.out, "and measures the same files once it works")
 
     println("20. lint")
     const lt = "{s}/linting"
@@ -2276,6 +2557,7 @@ fn main() {
         ("lint --example square", "`--example NAME` applies to build, check and run"),
         ("doc --examples", "`--examples` applies to build and check"),
         ("build --tests", "`--tests` applies to check and explain"),
+        ("build --for cargo", "`--for cargo` applies to package"),
     ] {
         var flags = List[String].new()
         for word in case.0.split(" ") {
@@ -2310,6 +2592,108 @@ fn main() {
     abort_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/failing-cc-store"))
     const f2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, abort_env[..])
     expect(mut failed, f2.status == "exit status 2" && f2.err.as_str().contains(" failed (signal 6):\ncc: cannot create a temporary file\n"), "a C compiler killed by SIGABRT: the build exits 2 and says signal 6")
+    // A message that is not UTF-8, from a compile and from the link.
+    for (when, what) in [("-c", "the C compiler on "), ("*.o", "the linker failed")] {
+        const odd_cc = "{s}/odd-cc"
+        write(odd_cc.as_str(), "#!/bin/sh\ncompile=no\nfor a in \"$@\"; do [ \"$a\" = -c ] && compile=yes; done\nfor a in \"$@\"; do\n  case \"$compile $a\" in 'yes -c'|'no '*.o) case \"$a\" in {when}) printf 'broke on \\377 here\\n' >&2; exit 42;; esac;; esac\ndone\nexec cc \"$@\"\n".as_str())
+        set_permissions(odd_cc.as_str(), 0o755).unwrap()
+        const odd = build_with(c, ex.as_str(), odd_cc.as_str(), "odd-cc-store")
+        expect(mut failed, odd.status == "exit status 2" && odd.err.as_str().contains(what) && odd.err.as_str().contains("broke on ") && odd.err.as_str().contains(" here"), "a message that is not UTF-8 is still shown ({odd.status}: {odd.err.as_str().trim()})")
+    }
+
+    println("24b. The files CC names")
+    const outer_rsp = "{s}/cc-outer.rsp"
+    const inner_rsp = "{s}/cc-inner.rsp"
+    const forced = "{s}/cc-forced.h"
+    write(outer_rsp.as_str(), "@{inner_rsp}\n".as_str())
+    write(inner_rsp.as_str(), "-DCC_VALUE=1\n")
+    var rsp_env = List[(String, String)].new()
+    rsp_env.push(("CC".to_string(), "cc @{outer_rsp}"))
+    rsp_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/cc-files-store"))
+    const rsp1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, rsp_env[..])
+    const rsp2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, rsp_env[..])
+    write(inner_rsp.as_str(), "-DCC_VALUE=2\n")
+    const rsp3 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, rsp_env[..])
+    expect(mut failed, rsp1.status == "exit status 0" && rsp1.err.as_str().contains("cc-compile built") && rsp2.status == "exit status 0" && rsp2.err.as_str().contains("cc-compile hit") && rsp3.status == "exit status 0" && rsp3.err.as_str().contains("cc-compile built"), "an edited response file compiles again, an unchanged one does not ({rsp3.err.as_str().trim()})")
+    write(forced.as_str(), "/* fine */\n")
+    write(inner_rsp.as_str(), "-include {forced}\n".as_str())
+    const inc1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, rsp_env[..])
+    write(forced.as_str(), "#error forced header\n")
+    const inc2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, rsp_env[..])
+    expect(mut failed, inc1.status == "exit status 0" && inc2.status == "exit status 2" && inc2.err.as_str().contains("forced header"), "so does a header it includes ({inc2.status}: {inc2.err.as_str().trim()})")
+
+    // Only the flags of the build decide what is read.
+    const chosen = "{s}/cc-chosen.h"
+    const optional = "{s}/cc-optional.h"
+    var chosen_env = List[(String, String)].new()
+    chosen_env.push(("CC".to_string(), "cc -include {chosen}"))
+    chosen_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/cc-chosen-store"))
+    write(chosen.as_str(), "#ifdef AND_COUNT_ALLOCS\n#error only in debug\n#endif\n")
+    const rel1 = run(c, c.andlang.as_str(), strs(["build", "--release"][..])[..], ex.as_str(), null, chosen_env[..])
+    expect(mut failed, rel1.status == "exit status 0", "a header that is an error only in debug does not stop a release build ({rel1.status}: {rel1.err.as_str().trim()})")
+    write(optional.as_str(), "/* fine */\n")
+    write(chosen.as_str(), "#if AND_CONTRACTS == 0\n#include \"{optional}\"\n#endif\n".as_str())
+    const none1 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, chosen_env[..])
+    const none2 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, chosen_env[..])
+    write(optional.as_str(), "#error optional header\n")
+    const none3 = run(c, c.andlang.as_str(), strs(["build", "--contracts=none"][..])[..], ex.as_str(), null, chosen_env[..])
+    expect(mut failed, none1.status == "exit status 0" && none2.err.as_str().contains("cc-compile hit") && none3.status == "exit status 2" && none3.err.as_str().contains("optional header"), "a header only --contracts=none reaches is an input ({none1.status}; {none2.err.as_str().trim()}; {none3.status}: {none3.err.as_str().trim()})")
+    const searched = "{s}/cc-searched"
+    fs.create_dir_all(searched.as_str()).unwrap()
+    write("{searched}/stdio.h".as_str(), "#include_next <stdio.h>\n")
+    var searched_env = List[(String, String)].new()
+    searched_env.push(("CPATH".to_string(), searched.clone()))
+    searched_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/cc-searched-store"))
+    const found1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, searched_env[..])
+    const found2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, searched_env[..])
+    write("{searched}/stdio.h".as_str(), "#error searched header\n")
+    const found3 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, searched_env[..])
+    expect(mut failed, found1.status == "exit status 0" && found2.err.as_str().contains("cc-compile hit") && found3.status == "exit status 2" && found3.err.as_str().contains("searched header"), "so is one CPATH finds, with the default CC ({found1.status}; {found2.err.as_str().trim()}; {found3.status}: {found3.err.as_str().trim()})")
+    // A header that was not there before, in a directory searched first.
+    const late = "{s}/cc-late"
+    fs.create_dir_all("{s}/cc-base".as_str()).unwrap()
+    write("{s}/cc-base/extra.h".as_str(), "/* fine */\n")
+    write(chosen.as_str(), "#include <extra.h>\n")
+    var late_env = List[(String, String)].new()
+    late_env.push(("CC".to_string(), "cc -I{late} -I{s}/cc-base -include {chosen}"))
+    late_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/cc-late-store"))
+    const late1 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, late_env[..])
+    const late2 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, late_env[..])
+    fs.create_dir_all(late.as_str()).unwrap()
+    write("{late}/extra.h".as_str(), "#error late header\n")
+    const late3 = run(c, c.andlang.as_str(), strs(["build"][..])[..], ex.as_str(), null, late_env[..])
+    expect(mut failed, late1.status == "exit status 0" && late2.err.as_str().contains("cc-compile hit") && late3.status == "exit status 2" && late3.err.as_str().contains("late header"), "so is a new one in a directory searched earlier ({late1.status}; {late2.err.as_str().trim()}; {late3.status}: {late3.err.as_str().trim()})")
+
+    println("24c. Tools named by relative paths")
+    // Built from a directory inside the package, whose root has another
+    // `./compiler`.
+    const rel = "{s}/relative-tools"
+    const tools = "{rel}/tools"
+    fs.create_dir_all("{rel}/src".as_str()).unwrap()
+    fs.create_dir_all(tools.as_str()).unwrap()
+    for f in ["andlang.toml", "src/main.and"] {
+        write("{rel}/{f}".as_str(), fs.read_to_string("{s}/pkg/{f}".as_str()).unwrap().as_str())
+    }
+    write("{tools}/compiler".as_str(), "#!/bin/sh\nexec '{c.compiler}' \"$@\"\n".as_str())
+    write("{rel}/compiler".as_str(), "#!/bin/sh\necho the wrong compiler ran >&2\nexit 9\n")
+    for f in ["{tools}/compiler", "{rel}/compiler"] {
+        set_permissions(f.as_str(), 0o755).unwrap()
+    }
+    for d in ["std", "runtime"] {
+        symlink_to("{c.prefix}/lib/andlang/{d}".as_str(), "{tools}/{d}".as_str()).unwrap()
+    }
+    for named in [("ANDLANG_COMPILER", "./compiler"), ("ANDLANG_STD_DIR", "./std"), ("ANDLANG_RUNTIME_DIR", "./runtime")] {
+        var rel_env = List[(String, String)].new()
+        rel_env.push((named.0.to_string(), named.1.to_string()))
+        rel_env.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/relative-store-{named.0}"))
+        const built = run(c, c.andlang.as_str(), strs(["build"][..])[..], tools.as_str(), null, rel_env[..])
+        expect(mut failed, built.status == "exit status 0", "{named.0}={named.1} is found from the caller's directory ({built.status}: {built.err.as_str().trim()})")
+    }
+
+    println("24d. Files CC writes, and every header it reads")
+    files_cc_writes(mut failed, c)
+    headers_cc_reads(mut failed, c)
+    files_changed_meanwhile(mut failed, c)
 
     println("25. action --describe")
     // What a driver's stamp records about the toolchain: the same target a
@@ -2460,6 +2844,7 @@ fn main() {
     refusals.push(("two programs".to_string(), "{{\"version\": 1, \"programs\": [{{}}, {{}}]}}".to_string(), "bad-request".to_string()))
     for r in refusals {
         write("{drv}/bad.request.json".as_str(), r.1.as_str())
+        const _ = fs.remove_file(failed_resp.as_str())
         const out = run(c, c.andlang.as_str(), strs(["action", "bad.request.json", "app.response.json"][..])[..], drv.as_str(), null, rq_env[..])
         const fr = response_of(failed_resp.as_str())
         const reason = text_of(fr, "reason")
@@ -2468,6 +2853,8 @@ fn main() {
     }
     const same = run(c, c.andlang.as_str(), strs(["action", "app.request.json", "app.request.json"][..])[..], drv.as_str(), null, rq_env[..])
     expect(mut failed, same.status == "exit status 2" && same.err.as_str().contains("are the same or one holds the other"), "a response at the request's path is refused before anything is written")
+    const in_src = run(c, c.andlang.as_str(), strs(["action", "app.request.json", "../app/src/result"][..])[..], drv.as_str(), null, rq_env[..])
+    expect(mut failed, in_src.status == "exit status 2" && in_src.err.as_str().contains("a request writes nothing there") && !fs.exists("{app}/src/result.failed".as_str()).unwrap(), "a response in the sources is refused, and no failure response is written there")
     write("{drv}/record.request.json".as_str(), request_text("../app", "app", "../app/bin").as_str())
     const at_record = run(c, c.andlang.as_str(), strs(["action", "record.request.json", "../app/bin/.app.andlang"][..])[..], drv.as_str(), null, rq_env[..])
     const record_still = fs.read_to_string("{app}/bin/.app.andlang".as_str()).unwrap_or(String.new())
@@ -2506,6 +2893,21 @@ fn main() {
     foreign.push(("CC".to_string(), "cc --target=x86_64-unknown-linux-gnu".to_string()))
     const crossed = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, foreign[..])
     expect(mut failed, crossed.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "unsupported", "a CC for another target is refused as unsupported")
+    const target_rsp = "{s}/other-target.rsp"
+    fs.write_file(target_rsp.as_str(), "--target=x86_64-unknown-linux-gnu\n").unwrap()
+    var hidden = List[(String, String)].new()
+    hidden.push(("ANDLANG_CACHE_DIR".to_string(), "{s}/request-store"))
+    hidden.push(("CC".to_string(), "cc @{target_rsp}"))
+    const crossed_rsp = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, hidden[..])
+    // GCC has no `--target`, so it cannot name another one this way.
+    const clang = env.target_os().as_str() == "macos"
+    expect(mut failed, !clang || crossed_rsp.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "unsupported", "so is one whose response file names the target ({crossed_rsp.err.as_str().trim()})")
+    if env.target_os().as_str() == "macos" {
+        const own_arch = if env.target_arch().as_str() == "x86_64" { "x86_64" } else { "arm64" }
+        fs.write_file(target_rsp.as_str(), "-arch {own_arch}\n".as_str()).unwrap()
+        const arch_rsp = run(c, c.andlang.as_str(), req_args[..], drv.as_str(), null, hidden[..])
+        expect(mut failed, arch_rsp.status == "exit status 2" && text_of(response_of(failed_resp.as_str()), "reason").as_str() == "unsupported" && arch_rsp.err.as_str().contains("CC passes `-arch`"), "and one whose response file has -arch ({arch_rsp.err.as_str().trim()})")
+    }
     const rusty = "{rq}/rusty"
     request_app(rusty.as_str(), "rusty", 1)
     write("{rusty}/andlang.toml".as_str(), "[package]\nname = \"rusty\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nlib = {{ path = \"lib\" }}\nglue = {{ provider = \"cargo\", path = \"rust/glue\" }}\n")
@@ -2760,6 +3162,16 @@ fn main() {
     write(gen_marker.as_str(), "")
     const gq3 = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, gen_cc_env[..])
     expect(mut failed, gq3.status == "exit status 0" && metadata(gen_marker.as_str()).is_err() && run(c, gen_prog.as_str(), [][..], drv.as_str(), null, [][..]).out.as_str() == "gen 8\n" && notes_of(response_of(gen_resp.as_str())).as_str().contains("the inputs of the generator of `tables` changed while the request ran"), "a generator input edited while the C compiler runs makes the request start again and build the new input")
+    // The same for its declaration, which then names another file.
+    const decl_cc = "{s}/decl-editing-cc"
+    write(decl_cc.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && [ -f '{gen_marker}' ]; then rm '{gen_marker}'; sed 's/[*].csv/a.csv/' '{gq}/gen/generate.toml' > '{gq}/gen/generate.next'; cp '{gq}/gen/generate.next' '{gq}/gen/generate.toml'; fi\ndone\nexec cc \"$@\"\n".as_str())
+    set_permissions(decl_cc.as_str(), 0o755).unwrap()
+    var decl_env = rq_env.clone()
+    decl_env.push(("CC".to_string(), decl_cc.clone()))
+    write("{gq}/gen/data/a.csv".as_str(), "9")
+    write(gen_marker.as_str(), "")
+    const gq_decl = run(c, c.andlang.as_str(), gen_args[..], drv.as_str(), null, decl_env[..])
+    expect(mut failed, gq_decl.status == "exit status 0" && metadata(gen_marker.as_str()).is_err() && notes_of(response_of(gen_resp.as_str())).as_str().contains("generate.toml changed while the request ran"), "a generator's declaration edited while the C compiler runs makes the request start again")
     // A generator reading a variable, or one with undeclared inputs, makes
     // the request run on every build: the depfile names a file never made.
     const always_name = escaped_space("{drv}/genreq.response.json.always".as_str())
@@ -2799,6 +3211,259 @@ fn text_of(v: Value, key: str) -> String {
 }
 
 const ZEROS: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// `andlang build` in `dir` with this CC and a store of its own.
+fn build_with(c: Ctx, dir: str, cc: str, store: str) -> Ran {
+    var vars = List[(String, String)].new()
+    vars.push(("CC".to_string(), cc.to_string()))
+    vars.push(("ANDLANG_CACHE_DIR".to_string(), "{c.scratch}/{store}"))
+    run(c, c.andlang.as_str(), strs(["build"][..])[..], dir, "/dev/null", vars[..])
+}
+
+fn files_cc_writes(mut failed: u64, c: Ctx) {
+    const root = "{c.scratch}/cc-writes"
+    const app = "{root}/app"
+    request_app(app.as_str(), "app", 42)
+    const map = if env.target_os().as_str() == "macos" { "-Wl,-map,{root}/link.map" } else { "-Wl,-Map={root}/link.map" }
+    const rule = "-MD -MF {root}/unit.d"
+    for t in [("map", map.as_str(), "link.map"), ("rule", rule.as_str(), "unit.d")] {
+        const cc = "cc {t.1}"
+        const store = "cc-writes-{t.0}"
+        const first = build_with(c, app.as_str(), cc.as_str(), store.as_str())
+        const written = "{root}/{t.2}"
+        const wrote = metadata(written.as_str()).is_ok()
+        const _ = fs.remove_file(written.as_str())
+        const second = build_with(c, app.as_str(), cc.as_str(), store.as_str())
+        const restored = metadata(written.as_str()).is_ok()
+        request_lib(app.as_str(), 43, "// {t.0}\n".as_str())
+        const third = build_with(c, app.as_str(), cc.as_str(), store.as_str())
+        request_lib(app.as_str(), 42, "")
+        expect(mut failed, first.status == "exit status 0" && wrote && second.status == "exit status 0" && second.err.as_str().contains("cc-compile hit") && third.status == "exit status 0", "{t.2}, which CC writes, is no input ({first.err.as_str().trim()}; {second.err.as_str().trim()}; {third.err.as_str().trim()})".as_str())
+        // Finding the compiler and the linker's libraries runs CC too, so
+        // only the compile's file shows what a stored result does.
+        if t.0 == "rule" {
+            expect(mut failed, !restored, "a build that takes the object from the store does not write {t.2} again")
+        }
+    }
+}
+
+fn headers_cc_reads(mut failed: u64, c: Ctx) {
+    const root = "{c.scratch}/cc-reads"
+    const app = "{root}/app"
+    request_app(app.as_str(), "app", 42)
+    for d in ["one", "two", "system"] {
+        fs.create_dir_all("{root}/{d}".as_str()).unwrap()
+    }
+    const macos = env.target_os().as_str() == "macos"
+    // -MMD leaves the system's headers out of a rule.
+    const system = "{root}/system/depcfg.h"
+    write(system.as_str(), "/* fine */\n")
+    const cc = "cc -MMD -isystem {root}/system -include depcfg.h"
+    const first = build_with(c, app.as_str(), cc.as_str(), "cc-reads-mmd")
+    write(system.as_str(), "#error system header\n")
+    const edited = build_with(c, app.as_str(), cc.as_str(), "cc-reads-mmd")
+    expect(mut failed, first.status == "exit status 0" && edited.status == "exit status 2" && edited.err.as_str().contains("system header"), "with -MMD in CC, a header from -isystem is an input ({first.err.as_str().trim()}; {edited.err.as_str().trim()})")
+    // GCC names a system header by its resolved path.
+    write("{root}/one/linkcfg.h".as_str(), "/* fine */\n")
+    write("{root}/two/linkcfg.h".as_str(), "#error the other directory\n")
+    const current = "{root}/the-directory-in-use"
+    for name in ["cc", "/opt/homebrew/bin/gcc-15"] {
+        if name != "cc" && metadata(name).is_err() {
+            continue
+        }
+        const _ = fs.remove_file(current.as_str())
+        symlink_to("one", current.as_str()).unwrap()
+        const linked = "{name} -isystem {current} -include linkcfg.h"
+        const before = build_with(c, app.as_str(), linked.as_str(), "cc-reads-link")
+        fs.remove_file(current.as_str()).unwrap()
+        symlink_to("two", current.as_str()).unwrap()
+        const after = build_with(c, app.as_str(), linked.as_str(), "cc-reads-link")
+        expect(mut failed, before.status == "exit status 0" && after.status == "exit status 2" && after.err.as_str().contains("the other directory"), "{name}: a symlink to a header directory is followed again ({before.err.as_str().trim()}; {after.err.as_str().trim()})".as_str())
+    }
+    if macos {
+        const by_arch = "{root}/by-arch.h"
+        write(by_arch.as_str(), "#ifdef __arm64__\n#include \"{root}/arm.h\"\n#else\n#include \"{root}/intel.h\"\n#endif\n".as_str())
+        for h in ["arm", "intel"] {
+            write("{root}/arm.h".as_str(), "/* fine */\n")
+            write("{root}/intel.h".as_str(), "/* fine */\n")
+            const universal = "cc -arch arm64 -arch x86_64 -include {by_arch}"
+            const store = "cc-reads-{h}"
+            const before = build_with(c, app.as_str(), universal.as_str(), store.as_str())
+            write("{root}/{h}.h".as_str(), "#error one architecture\n")
+            const after = build_with(c, app.as_str(), universal.as_str(), store.as_str())
+            expect(mut failed, before.status == "exit status 0" && after.status == "exit status 2" && after.err.as_str().contains("one architecture"), "with two -arch options, {h}.h is an input ({before.err.as_str().trim()}; {after.err.as_str().trim()})".as_str())
+        }
+    }
+    // A header that is only tested for, by name and through a macro.
+    const asks = "{root}/asks.h"
+    const asking = "cc -I{root}/one -I{root}/two -include {asks}"
+    for t in [("named", "#if __has_include(<named.h>)\n#include <named.h>\n#endif\n", true), ("computed", "#define WANT <computed.h>\n#if __has_include(WANT)\n#include WANT\n#endif\n", false), ("renamed", "#define HAS __has_include\n#if HAS(<renamed.h>)\n#include <renamed.h>\n#endif\n", false), ("split", "#if /* two\n lines */ __has_inc\\\nlude(<split.h>)\n#include <split.h>\n#endif\n", true)] {
+        write(asks.as_str(), t.1)
+        const store = "cc-reads-{t.0}"
+        const cold = build_with(c, app.as_str(), asking.as_str(), store.as_str())
+        const warm = build_with(c, app.as_str(), asking.as_str(), store.as_str())
+        write("{root}/one/{t.0}.h".as_str(), "#error tested header\n")
+        const after = build_with(c, app.as_str(), asking.as_str(), store.as_str())
+        expect(mut failed, cold.status == "exit status 0" && warm.status == "exit status 0" && warm.err.as_str().contains("cc-compile hit") == t.2 && after.status == "exit status 2" && after.err.as_str().contains("tested header"), "{t.0}.h, tested for with __has_include, is read once it exists ({warm.err.as_str().trim()}; {after.err.as_str().trim()})".as_str())
+    }
+    // `__TIMESTAMP__` is the header's modification time.
+    const stamped = "{root}/stamped.h"
+    const stamping = "cc -include {stamped}"
+    write(stamped.as_str(), "static const char *const read_at __attribute__((used)) = __TIMESTAMP__;\n")
+    var kept = List[Ran].new()
+    for at in [1_600_000_000, 1_600_000_000, 1_700_000_000] {
+        set_modified(stamped.as_str(), at).unwrap()
+        kept.push(build_with(c, app.as_str(), stamping.as_str(), "cc-reads-stamped"))
+    }
+    expect(mut failed, kept[0].status == "exit status 0" && kept[1].status == "exit status 0" && !kept[1].err.as_str().contains("cc-compile built") && kept[2].status == "exit status 0" && kept[2].err.as_str().contains("cc-compile built"), "a header with __TIMESTAMP__ is compiled again when only its time changes ({kept[2].err.as_str().trim()})")
+    // The C compiler does not run in the package, so relative names in CC
+    // are not files there.
+    const by_name = "{app}/words.rsp"
+    write(by_name.as_str(), "-DWORD=1\n")
+    const near_words = build_with(c, app.as_str(), "cc @words.rsp", "cc-reads-relative")
+    fs.remove_file(by_name.as_str()).unwrap()
+    expect(mut failed, near_words.status == "exit status 2" && near_words.err.as_str().contains("name it by its full path"), "a response file named by a relative path is refused ({near_words.err.as_str().trim()})")
+    write("{app}/near.h".as_str(), "#define NEAR 1\n")
+    const near_header = build_with(c, app.as_str(), "cc -include near.h", "cc-reads-relative")
+    expect(mut failed, near_header.status == "exit status 2" && near_header.err.as_str().contains("near.h"), "a header forced in by a relative path is not found ({near_header.err.as_str().trim()})")
+    const digit = "{app}/1"
+    write(digit.as_str(), "a")
+    const one_before = build_with(c, app.as_str(), "cc -DVALUE=1", "cc-reads-value")
+    write(digit.as_str(), "b")
+    const one_after = build_with(c, app.as_str(), "cc -DVALUE=1", "cc-reads-value")
+    fs.remove_file(digit.as_str()).unwrap()
+    expect(mut failed, one_before.status == "exit status 0" && one_after.status == "exit status 0" && !one_after.err.as_str().contains("cc-compile built"), "a file called 1 is no input of -DVALUE=1 ({one_after.err.as_str().trim()})")
+    if macos {
+        // Clang stops at the first Quirk.framework, with or without V.h.
+        fs.create_dir_all("{root}/late/Quirk.framework/Headers".as_str()).unwrap()
+        fs.create_dir_all("{root}/early".as_str()).unwrap()
+        write("{root}/late/Quirk.framework/Headers/V.h".as_str(), "/* fine */\n")
+        write(asks.as_str(), "#include <Quirk/V.h>\n")
+        const kits = "cc -F{root}/early -F{root}/late -include {asks}"
+        const before = build_with(c, app.as_str(), kits.as_str(), "cc-reads-kits")
+        fs.create_dir_all("{root}/early/Quirk.framework/Headers".as_str()).unwrap()
+        const hidden = build_with(c, app.as_str(), kits.as_str(), "cc-reads-kits")
+        expect(mut failed, hidden.status == "exit status 2" && hidden.err.as_str().contains("Quirk/V.h"), "a framework without the header hides a later one that has it ({hidden.err.as_str().trim()})".as_str())
+        write("{root}/early/Quirk.framework/Headers/V.h".as_str(), "#error earlier framework\n")
+        const after = build_with(c, app.as_str(), kits.as_str(), "cc-reads-kits")
+        expect(mut failed, before.status == "exit status 0" && after.status == "exit status 2" && after.err.as_str().contains("earlier framework"), "a framework added to an earlier directory is taken ({before.err.as_str().trim()}; {after.err.as_str().trim()})")
+    }
+    // A quoted name is looked for beside the header that includes it, also
+    // where the compiler itself names the directory.
+    fs.create_dir_all("{root}/kit/sub".as_str()).unwrap()
+    write("{root}/kit/sub/outer.h".as_str(), "#include \"detail.h\"\n")
+    write("{root}/kit/detail.h".as_str(), "/* fine */\n")
+    write(asks.as_str(), "#include <sub/outer.h>\n")
+    const kit_cc = "{root}/kit-cc"
+    write(kit_cc.as_str(), "#!/bin/sh\nexec cc -isystem '{root}/kit' \"$@\"\n".as_str())
+    set_permissions(kit_cc.as_str(), 0o755).unwrap()
+    const with_kit = "{kit_cc} -include {asks}"
+    const far = build_with(c, app.as_str(), with_kit.as_str(), "cc-reads-kit")
+    write("{root}/kit/sub/detail.h".as_str(), "#error adjacent\n")
+    const near = build_with(c, app.as_str(), with_kit.as_str(), "cc-reads-kit")
+    expect(mut failed, far.status == "exit status 0" && near.status == "exit status 2" && near.err.as_str().contains("adjacent"), "a header added beside one in the compiler's directories is taken ({far.err.as_str().trim()}; {near.err.as_str().trim()})".as_str())
+    // A dependency rule without its last newline may lack headers.
+    const cutting = "{root}/cutting-cc"
+    write(cutting.as_str(), "#!/bin/sh\nout= last=\nfor a in \"$@\"; do\n  if [ \"$last\" = -MF ]; then out=$a; fi\n  last=$a\ndone\ncc \"$@\" || exit $?\nif [ -n \"$out\" ]; then printf %s \"$(cat \"$out\")\" > \"$out.cut\" && mv \"$out.cut\" \"$out\"; fi\n")
+    set_permissions(cutting.as_str(), 0o755).unwrap()
+    const cut_rule = build_with(c, app.as_str(), cutting.as_str(), "cc-reads-cut")
+    expect(mut failed, cut_rule.status == "exit status 2" && cut_rule.err.as_str().contains("wrote no complete dependency rule"), "a dependency rule that is cut off is refused ({cut_rule.status}: {cut_rule.err.as_str().trim()})")
+    // The linker's directories are remembered only once it has given them.
+    const mute = "{root}/mute"
+    const asked_ld = "{root}/asked-ld"
+    const asked_cc = "{root}/asked-cc"
+    write(mute.as_str(), "")
+    write(asked_ld.as_str(), "#!/bin/sh\nif [ -e '{mute}' ]; then exit 1; fi\nexec ld \"$@\"\n".as_str())
+    write(asked_cc.as_str(), "#!/bin/sh\ncase \" $* \" in\n*\" -print-prog-name=ld \"*) echo '{asked_ld}'; exit 0 ;;\n*\" -Wl,-v \"*) if [ -e '{mute}' ]; then exit 1; fi ;;\nesac\nexec cc \"$@\"\n".as_str())
+    set_permissions(asked_ld.as_str(), 0o755).unwrap()
+    set_permissions(asked_cc.as_str(), 0o755).unwrap()
+    const memos = "find '{c.scratch}/cc-reads-mute' -path '*/memo/*' -type f -exec grep -l '^dirs:' {{}} + | wc -l | tr -d ' '"
+    const muted = build_with(c, app.as_str(), asked_cc.as_str(), "cc-reads-mute")
+    const none_kept = run(c, "/bin/sh", strs(["-c", memos.as_str()][..])[..], root.as_str(), "/dev/null", [][..])
+    fs.remove_file(mute.as_str()).unwrap()
+    const answered = build_with(c, app.as_str(), asked_cc.as_str(), "cc-reads-mute")
+    const one_kept = run(c, "/bin/sh", strs(["-c", memos.as_str()][..])[..], root.as_str(), "/dev/null", [][..])
+    expect(mut failed, muted.status == "exit status 0" && none_kept.out == "0\n" && answered.status == "exit status 0" && one_kept.out == "1\n", "the library directories of a linker that did not answer are not remembered (kept {none_kept.out.as_str().trim()}, then {one_kept.out.as_str().trim()}; {muted.err.as_str().trim()}; {answered.err.as_str().trim()})")
+    // A compiler that is a script can take its settings from HOME.
+    const settings = "{root}/home-cc"
+    write(settings.as_str(), "#!/bin/sh\ncase \" $* \" in *\" -c \"*) if [ -f \"$HOME/refuse\" ]; then echo 'refused by HOME' >&2; exit 23; fi ;; esac\nexec cc \"$@\"\n")
+    set_permissions(settings.as_str(), 0o755).unwrap()
+    var said = List[Ran].new()
+    fs.create_dir_all("{root}/home-one".as_str()).unwrap()
+    fs.create_dir_all("{root}/home-two".as_str()).unwrap()
+    write("{root}/home-two/refuse".as_str(), "")
+    for h in ["home-one", "home-two"] {
+        var vars = List[(String, String)].new()
+        vars.push(("CC".to_string(), settings.clone()))
+        vars.push(("HOME".to_string(), "{root}/{h}"))
+        vars.push(("ANDLANG_CACHE_DIR".to_string(), "{c.scratch}/cc-reads-home"))
+        said.push(run(c, c.andlang.as_str(), strs(["build"][..])[..], app.as_str(), "/dev/null", vars[..]))
+    }
+    expect(mut failed, said[0].status == "exit status 0" && said[1].status == "exit status 2" && said[1].err.as_str().contains("refused by HOME"), "a compiler that reads HOME runs again under another one ({said[0].err.as_str().trim()}; {said[1].err.as_str().trim()})")
+}
+
+/// The value of `CC_VALUE` that the program at `path` was compiled with.
+fn value_in(c: Ctx, path: str) -> String {
+    const script = "strings -a '{path}' | grep -o 'cc-value-[0-9]' | sort -u"
+    run(c, "/bin/sh", strs(["-c", script.as_str()][..])[..], c.scratch.as_str(), "/dev/null", [][..]).out.as_str().trim().to_string()
+}
+
+fn files_changed_meanwhile(mut failed: u64, c: Ctx) {
+    const root = "{c.scratch}/cc-meanwhile"
+    const app = "{root}/app"
+    request_app(app.as_str(), "app", 42)
+    // A response file edited once, while the first unit compiles.
+    const words = "{root}/words.rsp"
+    const marker = "{root}/edit-once"
+    const wrapper = "{root}/editing-cc"
+    write(words.as_str(), "-DCC_VALUE=1\n")
+    write(marker.as_str(), "")
+    write(wrapper.as_str(), "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = -c ] && rm '{marker}' 2> /dev/null; then echo '-DCC_VALUE=2' > '{words}'; fi\ndone\nexec cc \"$@\"\n".as_str())
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    // The program holds the value it was compiled with.
+    const value = "{root}/value.h"
+    write(value.as_str(), "#define TEXT_(x) #x\n#define TEXT(x) TEXT_(x)\n__attribute__((used)) static const char cc_value[] = \"cc-value-\" TEXT(CC_VALUE);\n")
+    const valued = "{wrapper} @{words} -include {value}"
+    const program = "{app}/target/andl/debug/app"
+    const raced = build_with(c, app.as_str(), valued.as_str(), "cc-meanwhile-words")
+    const raced_value = value_in(c, program.as_str())
+    expect(mut failed, raced.status == "exit status 0" && metadata(marker.as_str()).is_err() && raced.err.as_str().contains("building again (2 of 3)"), "a response file edited during a build: the next try reads it again ({raced.err.as_str().trim()})")
+    const again = build_with(c, app.as_str(), valued.as_str(), "cc-meanwhile-words")
+    expect(mut failed, raced_value == "cc-value-2" && again.status == "exit status 0" && again.err.as_str().contains("cc-compile hit") && !again.err.as_str().contains("cc-compile built") && value_in(c, program.as_str()) == "cc-value-2", "the program is the second file's, and is stored as that (`{raced_value}`; {again.err.as_str().trim()})")
+    write(words.as_str(), "-DCC_VALUE=1\n")
+    const first = build_with(c, app.as_str(), valued.as_str(), "cc-meanwhile-words")
+    const first_value = value_in(c, program.as_str())
+    expect(mut failed, first.status == "exit status 0" && first_value == "cc-value-1", "with the first file back, the program has its value (`{first_value}`)")
+    // A header edited after the units compiled, while the program links.
+    const outer = "{root}/outer.h"
+    const inner = "{root}/inner.h"
+    const linking = "{root}/linking-cc"
+    write(outer.as_str(), "#include \"{inner}\"\n".as_str())
+    write(inner.as_str(), "/* first */\n")
+    write(marker.as_str(), "")
+    write(linking.as_str(), "#!/bin/sh\ncompile=no object=no\nfor a in \"$@\"; do\n  case \"$a\" in -c) compile=yes;; *.o) object=yes;; esac\ndone\nif [ $compile = no ] && [ $object = yes ] && rm '{marker}' 2> /dev/null; then echo '/* second */' > '{inner}'; fi\nexec cc \"$@\"\n".as_str())
+    set_permissions(linking.as_str(), 0o755).unwrap()
+    const drv = "{root}/drv"
+    fs.create_dir_all(drv.as_str()).unwrap()
+    write("{drv}/app.request.json".as_str(), request_text("../app", "app", "../app/bin").as_str())
+    var vars = List[(String, String)].new()
+    vars.push(("CC".to_string(), "{linking} -include {outer}"))
+    vars.push(("ANDLANG_CACHE_DIR".to_string(), "{c.scratch}/cc-meanwhile-header"))
+    const asked = run(c, c.andlang.as_str(), strs(["action", "app.request.json", "app.response.json"][..])[..], drv.as_str(), "/dev/null", vars[..])
+    const notes = notes_of(response_of("{drv}/app.response.json".as_str()))
+    expect(mut failed, asked.status == "exit status 0" && metadata(marker.as_str()).is_err() && notes.as_str().contains("inner.h` changed while the request ran; running the request again (2 of 3)"), "a header edited while the program links: the request starts again ({asked.status}: {asked.err.as_str().trim()}; {notes})")
+    // The Andlang compiler replaced while it runs.
+    const swapped = "{root}/swapped-compiler"
+    write(marker.as_str(), "")
+    write(swapped.as_str(), "#!/bin/sh\nif [ \"$1\" = emit-c ] && rm '{marker}' 2> /dev/null; then\n  cp \"$0\" \"$0.new\" && echo '# another' >> \"$0.new\" && mv \"$0.new\" \"$0\"\nfi\nexec '{c.compiler}' \"$@\"\n".as_str())
+    set_permissions(swapped.as_str(), 0o755).unwrap()
+    var swap_env = List[(String, String)].new()
+    swap_env.push(("ANDLANG_COMPILER".to_string(), swapped.clone()))
+    swap_env.push(("ANDLANG_CACHE_DIR".to_string(), "{c.scratch}/cc-meanwhile-compiler"))
+    const replaced = run(c, c.andlang.as_str(), strs(["build"][..])[..], app.as_str(), "/dev/null", swap_env[..])
+    const settled = run(c, c.andlang.as_str(), strs(["build"][..])[..], app.as_str(), "/dev/null", swap_env[..])
+    expect(mut failed, replaced.status == "exit status 0" && metadata(marker.as_str()).is_err() && replaced.err.as_str().contains("swapped-compiler changed while the compiler was running") && replaced.err.as_str().contains("building again (2 of 3)") && settled.status == "exit status 0" && settled.err.as_str().contains("emit-c     hit"), "a compiler replaced while it runs: its C is not stored, and the next try uses the new one ({replaced.err.as_str().trim()}; {settled.err.as_str().trim()})")
+}
 
 /// A program `name` that prints the answer of library `lib` beside it.
 fn request_app(dir: str, name: str, answer: i32) {
