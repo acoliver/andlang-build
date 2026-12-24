@@ -57,7 +57,7 @@ every command the records run must be cited by a row that names it.
 | `--timings` | `--timings`, and `target/andl/*/build.json` | done | cli 7 | Per action: wait, run, CPU, peak memory, outcome |
 | Why something rebuilt | `andlang explain [--release] [--tests] [--against V]` | done | cli 2; variants | Names the input that changed for each rebuilt action |
 | `--message-format=json` | `--error-format=json` | done | cli 11 | The compiler's JSON diagnostics, one object per line, passed through unchanged; the tool's own progress stays text, as Cargo's does. `--error-format=short` is the default. The compiler has not ported `human`, which is refused |
-| `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6; conformance | Removes the worktree's views only. The shared store and other checkouts stay usable |
+| `cargo clean`, `clean --release` | `andlang clean`, `clean --release` | done | cli 6; conformance | Removes the worktree's views only, also where `target` is a link. The shared store and other checkouts stay usable |
 | Shared cache across projects (sccache) | built in | done | worktrees; first-result | |
 | `CARGO_TARGET_DIR` | `--cache-dir`, `ANDLANG_CACHE_DIR`, the user setting | done | cli 2 | Selects the store. Views always go under `target/andl` |
 | `build.rs`, code generation | `andlang generate DIR`, `generate.toml`, `provider = "generate"` | partial | cli 12, 26; generated | Declared tools, inputs and outputs only. `build`, `check`, `test` and `andlang action` run the root package's generators. Not yet: native outputs, an Andlang program as the tool, another target (`generated.md`) |

@@ -14,15 +14,49 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 | Action | Key inputs | Output |
 |---|---|---|
 | `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
-| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
+| `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; every header the unit reads, by path and digest, with those in the C compiler's own directories as one digest; digest of the C compiler command, its program and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
 | `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; every file the linker could take for each `-l` name, by file name and digest; the C tools' environment, when any of it is set | `program`, stored executable |
 | `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; test mode and diagnostic format; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
 
 ### The C tools' environment
 
+When `CC` has arguments, the C compiler digest also covers the files they
+name, through nested response files. An object or program is not stored if
+one of these files changed while it was made; the build starts again and
+reads them again, three times at most. A file that an option tells the tools
+to write, such as the one after `-MF` or in `-Wl,-map,FILE`, is not an
+input. It is not an output either: only a run of the tool writes it, so a
+build that takes the object from the store does not.
+
+The C compiler runs in a directory of the store, where a relative path in
+`CC` does not name the file it names in the package. A response file named
+that way is refused with a message that asks for its full path. A relative
+`-include` fails in the C compiler, which does not find the file. A relative
+`-I` or `-L` finds nothing in the package either; name the directory by its
+full path.
+
+The headers a unit reads are in the key of its compile. Once `emit-c` has
+written the C, the C compiler lists them with `-M` and the flags of the
+real compile. It runs once for each `-arch` in `CC`, because clang lists
+the headers of one architecture at a time. GCC also gets
+`-fno-canonical-system-headers`: without it, it can name a header by its
+resolved path, which does not show that a symlink on the way was changed.
+Units with the same preprocessor lines share one list. The store remembers
+each list with the identity of every header and the paths where a new file
+would be found first, so a build that changes none of them does not run the
+C compiler for it. An object is not stored if one of its headers changed,
+or such a file appeared, while it was compiled. The places searched for a
+header that is tested for with `__has_include` are remembered too, so the
+unit is listed again when one appears. If a macro names the header, or stands
+for `__has_include` itself, those places are not known. The list is then
+not stored, and the units compile again on every build. If a header, or a
+file that `CC` names, contains `__TIMESTAMP__`, the modification times of
+those files are in the key too, since the object then holds one.
+
 The C compiler, the linker and dsymutil run with a cleared environment.
-They get `PATH`, `HOME` and `TMPDIR`, which they need to run and which do
-not change their output. They also get these variables, when set, and
+They get `PATH`, `HOME` and `TMPDIR`, which they need to run. A compiler
+that is a wrapper script can read its settings from `HOME`, so its value is
+part of the C compiler's identity. They also get these variables, when set, and
 each one set is recorded by name and value in the key of every compile,
 link and dsym (`toolchain.CC_KEYED`):
 
@@ -74,7 +108,9 @@ Known limits:
   macOS; `.so` and `.a` on Linux; the import libraries, archives and DLLs
   GNU ld takes on Windows) in each directory it searches, by file name and
   digest: the `-L` directories of `CC` and the link, then `LIBRARY_PATH`,
-  then the linker's own. Apple's linker lists its own with `-v`; elsewhere
+  then the linker's own. Apple's other forms of `-l`, such as `-weak-lNAME`,
+  count too, and so do options `CCC_OVERRIDE_OPTIONS` adds, except what a
+  regular expression in it captures. Apple's linker lists its own with `-v`; elsewhere
   they are GCC's `-print-search-dirs` and GNU ld's `SEARCH_DIR`s. The list
   is remembered in the store per C compiler, and each file's digest by its
   identity, as a tool's is. Before this, a static library rebuilt in place
@@ -158,6 +194,9 @@ These flags are not in the keys, since they remove differences rather than
 add them. With them, the same C gives the same object and executable bytes
 in any directory, at any time and in any store; both end-to-end checks
 assert this.
+
+A static library is the exception. The Andlang compiler makes it and names
+its one member after its own process id, so two runs give different bytes.
 
 A compile error is printed with the compiler's exit status and nothing is
 stored. The compiler's own statuses are kept: 1 for diagnostics, 2 for a
@@ -296,8 +335,6 @@ ran at once. A warm build took 0.126 s from start to program.
   a commit on andlang `main`. The tool reads the C compiler and linker
   flags from `emit-c --units` (`cflags`, `ldflags`) rather than keeping
   its own copy, and refuses a units format version other than 1.
-- `andlang test` has no `emit-c` equivalent, so tests cannot go through the
-  store yet.
 - The object is stored as well as the executable, so each distinct change
   costs about 75% more store bytes than with a combined compile and link
   (524 KiB against 296 KiB per change in the 20-worktree check). Keeping it
@@ -321,11 +358,12 @@ ran at once. A warm build took 0.126 s from start to program.
     view does not provide. Source-level debugging of Andlang belongs to
     the compiler's debug information (D022).
 - The compiler binary's digest is remembered in the store under its path,
-  device, inode, size and modification time (ccache's default
-  `compiler_check` rule), so it is hashed once per installed compiler, not
-  once per build. Before this, hashing it took about 6.7 s of every build on
-  the Linux CI runner. A warm no-op build is now about 16 ms on an M-series
-  Mac, most of it `cc --version`, which could be remembered the same way.
+  device, inode, size, modification time and change time, so it is hashed
+  once per installed compiler, not once per build. The change time catches
+  a tool rewritten in place with its modification time set back. Before
+  this, hashing it took about 6.7 s of every build on the Linux CI runner.
+  A warm no-op build is now about 16 ms on an M-series Mac, most of it `cc
+  --version`, which could be remembered the same way.
 
 ## Tests
 

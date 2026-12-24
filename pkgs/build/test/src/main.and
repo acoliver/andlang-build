@@ -1,24 +1,38 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
-import build.managed.{cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, executables, local_roots, state_text, read_state, State, Built}
-import build.cargo.{package_of, dep_info_files, lock_entries}
-import build.launch.{names_refusal}
+import build.managed.{missing_artifact, launch_env, foreign_unit, static_library, fixed_source, Freshness, Source, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables, local_roots, state_text, read_state, State, Built, Output, tracked_inputs, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, inputs_changed, split_report, unlisted_provider, contents_digest}
+import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
+import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
 import build.generate.{path_matches, declaration, validate_output, substitute}
-import build.cargo_export.{CStruct, TypeRef, settle_structs, Param, pair_slices, tuple_field_prefix, crate_name, rust_ident, exports_of, Export, Skipped, without_target_dirs}
+import build.cargo_export.{check_crate_identity, check_cargo_dependencies, captured_dependency, carries_ptr, snapshot_fold, CStruct, TypeRef, settle_structs, Param, pair_slices, promises_slices, tuple_field_prefix, crate_name, rust_ident, sys_ident, exports_of, Export, Skipped, without_target_dirs, structs_of, import_targets, reachable_modules, visible_structs, link_libraries, package_target, manifest_rust_deps, merge_rust_dep, RustDep, SnapFile, rust_link_flags}
+import build.graph.{declared_providers}
+import toml.{parse as parse_toml}
+import build.metrics.{Node}
 import build.metrics.{read_dump}
 import build.lint.{version_of, config, findings_of, fails}
-import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan}
+import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan, plan_with_expected, sha256_hex}
 import std.env
 import std.fs
 import std.process
 import std.path
 import sys.fs.{remove_dir_all}
-import build.toolchain.{publish_memo, search_dirs}
-import build.jobserver.{parse_flags, Auth}
+import build.toolchain.{make_prerequisites, publish_memo, search_dirs, windows_exe, last_separator, final_component, resolve_command, cc_words_from, response_words, archive_cc, changes_calls, absolute_path_for, tool_digest}
+import build.cargo_export.{compiler_revision_candidates, check_provider_sources, without_safety_texts}
+import build.jobserver.{parse_flags, Auth, Tokens}
+import build.tests.{run_tests}
 import build.request.{parse_request, valid_name, Record, record_text, parse_record, depfile_text, depfile_refusal, overlaps, normalized as normalized_path}
-import sys.dirs.{canonical}
+import build.shim.{snapshot_sources, snapshot_changed, write_snapshot, validate_captured_manifests}
+import sys.fs.{rename_file, hard_link, symlink_to, remove_file, set_modified, set_permissions, metadata, open_polled, read_byte, write_bytes}
+import sys.proc.{Command}
+import sys.os.{set_env, effective_uid}
+import build.actions.{library_words, also, Failure, Reason}
+import build.toolchain.{linker_words, override_words, include_dirs, written_files, listing_commands, CcFamily}
+import build.headers.{directives}
+import build.header_search.{searched_dirs, search_order, earlier_places, tested_headers, other_places}
+import sys.time.{sleep_ns}
+import sys.dirs.{canonical, current_dir}
 import store.{Store}
 
 fn main() {}
@@ -65,22 +79,72 @@ fn unreadable_package_id() {
 // kernel refused tests/cli's freshly built test program, 2026-12-11.
 const REFUSED: str = "2026-12-11 00:07:28.365 Df kernel[0:10a02112] (AppleSystemPolicy) ASP: Security policy would not allow process: 41500, /private/var/folders/qd/962lhrjj0232rjykgg3lgmrw0000gn/T/andlang-cli.zmCQgy/scratch/tpkg/target/andl/debug-test/3f5272b711fa068ee37d8c756a405a84c23b16d028f69c29cb0bd2c1ba17b951.x\n"
 
+// The file that line names, which is long gone.
+const REFUSED_FILE: str = "/private/var/folders/qd/962lhrjj0232rjykgg3lgmrw0000gn/T/andlang-cli.zmCQgy/scratch/tpkg/target/andl/debug-test/3f5272b711fa068ee37d8c756a405a84c23b16d028f69c29cb0bd2c1ba17b951.x"
+
 @test
 fn a_refusal_names_its_process() {
-    assert(names_refusal(REFUSED, 41500))
+    assert(names_refusal(REFUSED, 41500, REFUSED_FILE))
+}
+
+@test
+fn a_refusal_of_another_file_does_not_count() {
+    // The same number, given to another program within the second.
+    assert(!names_refusal(REFUSED, 41500, "/bin/sh"))
+    assert(!names_refusal(REFUSED, 41500, "/private/var/folders/other.x"))
+}
+
+@test
+fn a_refusal_may_name_the_file_by_another_path() {
+    const dir = scratch_dir("refusal")
+    const file = "{dir}/program.x"
+    fs.write_file(file.as_str(), "one").unwrap()
+    fs.write_file("{dir}/other.x".as_str(), "one").unwrap()
+    hard_link(file.as_str(), "{dir}/hard.x".as_str()).unwrap()
+    symlink_to(file.as_str(), "{dir}/link.x".as_str()).unwrap()
+    for name in ["program.x", "hard.x", "link.x"] {
+        const log = "Timestamp\nkernel ASP: Security policy would not allow process: 7, {dir}/{name}\n"
+        assert(names_refusal(log.as_str(), 7, file.as_str()))
+        assert(!names_refusal(log.as_str(), 7, "{dir}/other.x".as_str()))
+    }
+    remove_dir_all(dir.as_str()).unwrap()
+}
+
+@test
+fn a_refusal_may_name_the_stored_file_in_the_views_directory() {
+    // The kernel joins the view's directory and the blob's name, and no
+    // file has that path (docs/notes/macos-exec-kills.md).
+    const dir = scratch_dir("refusal-view")
+    const file = "{dir}/app"
+    fs.write_file(file.as_str(), "one").unwrap()
+    fs.create_dir_all("{dir}/elsewhere".as_str()).unwrap()
+    fs.write_file("{dir}/other".as_str(), "two").unwrap()
+    const one = contents_digest(file.as_str()).unwrap()
+    const two = contents_digest("{dir}/other".as_str()).unwrap()
+    const line = "kernel ASP: Security policy would not allow process: 7, "
+    assert(names_refusal("{line}{dir}/{one}.x\n".as_str(), 7, file.as_str()))
+    assert(!names_refusal("{line}{dir}/{two}.x\n".as_str(), 7, file.as_str()))
+    assert(!names_refusal("{line}{dir}/{one}\n".as_str(), 7, file.as_str()))
+    assert(!names_refusal("{line}{dir}/elsewhere/{one}.x\n".as_str(), 7, file.as_str()))
+    remove_dir_all(dir.as_str()).unwrap()
+}
+
+@test
+fn only_the_kernels_refusals_since_the_start_are_read() {
+    assert_eq(refusal_query(41500, 1797000000).join("|"), "show|--start|@1797000000|--style|compact|--predicate|processID == 0 AND eventMessage BEGINSWITH \"ASP: Security policy would not allow process: 41500,\"")
 }
 
 @test
 fn a_refusal_of_another_process_does_not_count() {
     // 4150 is a prefix of 41500.
-    assert(!names_refusal(REFUSED, 4150))
-    assert(!names_refusal(REFUSED, 41501))
+    assert(!names_refusal(REFUSED, 4150, REFUSED_FILE))
+    assert(!names_refusal(REFUSED, 41501, REFUSED_FILE))
 }
 
 @test
 fn no_refusal_in_an_empty_log() {
-    assert(!names_refusal("", 41500))
-    assert(!names_refusal("Timestamp               Ty Process[PID:TID]\n", 41500))
+    assert(!names_refusal("", 41500, REFUSED_FILE))
+    assert(!names_refusal("Timestamp               Ty Process[PID:TID]\n", 41500, REFUSED_FILE))
 }
 
 fn diff(a: str, b: str) -> String {
@@ -184,7 +248,54 @@ fn scratch_dir(name: str) -> String {
     const d = "{base}/build-test-{process.id()}-{name}"
     const _ = remove_dir_all(d.as_str())
     fs.create_dir_all(d.as_str()).unwrap()
-    d
+    // Return the canonical spelling: on macOS the scratch parent
+    // is under `/var`, a symlink to `/private/var`, and the
+    // inventory and dep-info files must use one spelling.
+    canonical(d.as_str()).unwrap()
+}
+
+/// `path` with backslashes written as `/`, so a scratch path can be
+/// interpolated into a JSON string on Windows: a raw `\` in a JSON
+/// string is an escape, and `C:\...` would not read back as the
+/// path. A no-op on other hosts, where scratch paths use `/`.
+fn json_path(path: str) -> String {
+    var out = String.new()
+    for c in path.chars() {
+        out.push(if c == '\\' { '/' } else { c })
+    }
+    out
+}
+
+/// A JSON object holding `key` as the string `value`, written with
+/// the JSON writer so backslashes and quotes in a scratch path are
+/// escaped rather than interpolated raw.
+fn json_string_field(key: str, value: str) -> String {
+    var v = Value.object()
+    v.set(key, Value.str(value))
+    v.to_json()
+}
+
+@test
+fn json_path_writes_backslashes_as_slashes() {
+    assert_eq(json_path("C:\\Users\\a\\target"), "C:/Users/a/target")
+    assert_eq(json_path("/tmp/build-test-1-x/target"), "/tmp/build-test-1-x/target")
+    assert_eq(json_path(""), "")
+}
+
+@test
+fn json_string_field_escapes_a_windows_scratch_path() {
+    // The writer escapes the backslashes, so the value reads back
+    // exactly as given instead of as a JSON escape sequence.
+    const text = json_string_field("target_directory", "C:\\Users\\a\\target")
+    assert_eq(text.as_str(), "{{\"target_directory\":\"C:\\\\Users\\\\a\\\\target\"}}")
+    const back = parse(text.as_str()).unwrap()
+    const back_value = back.get("target_directory").unwrap()
+    assert_eq(back_value.as_str().unwrap(), "C:\\Users\\a\\target")
+    // And a forward-slash path passes through unchanged.
+    const plain = json_string_field("target_directory", "/tmp/x/target")
+    const plain_back = parse(plain.as_str()).unwrap()
+    const plain_value = plain_back.get("target_directory").unwrap()
+    assert_eq(plain_value.as_str().unwrap(), "/tmp/x/target")
 }
 
 /// `text` with `dir` written as `D`.
@@ -430,6 +541,13 @@ fn rust_keywords_become_raw_identifiers() {
     assert_eq(rust_ident("box"), "r#box")
     assert_eq(rust_ident("type"), "r#type")
     assert_eq(rust_ident("self"), "self_")
+    assert_eq(rust_ident("self_"), "self__")
+    assert_eq(rust_ident("crate__"), "crate___")
+    assert_eq(rust_ident("selfish_"), "selfish_")
+    assert_eq(rust_ident("try"), "r#try")
+    assert_eq(sys_ident("add"), "add")
+    assert_eq(sys_ident("match"), "r#match")
+    assert_eq(sys_ident("self"), "andlang_c_self")
 }
 
 @test
@@ -440,7 +558,7 @@ fn exports_are_read_from_the_parse() {
     const nodes = read_dump(dump).unwrap()
     var projected = List[Export].new()
     var skipped = List[Skipped].new()
-    exports_of(source, nodes[..], [][..], mut projected, mut skipped)
+    exports_of(source, nodes[..], [][..], [][..], mut projected, mut skipped)
     assert_eq(projected.len(), 2)
     assert(projected[0].c_name.as_str() == "twice")
     assert(projected[0].name.as_str() == "d")
@@ -457,10 +575,36 @@ fn exports_are_read_from_the_parse() {
 }
 
 @test
+fn export_plan_refuses_a_manifest_changed_after_the_graph_read_it() {
+    const d = scratch_dir("export-manifest")
+    fs.create_dir_all("{d}/src".as_str()).unwrap()
+    const text = "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+    fs.write_file("{d}/andlang.toml".as_str(), text).unwrap()
+    fs.write_file("{d}/src/lib.and".as_str(), "pub fn f() -> i32 { 1 }\n").unwrap()
+    var bytes = List[u8].new()
+    for b in text.bytes() {
+        bytes.push(b)
+    }
+    const digest = sha256_hex(bytes[..])
+    match plan_with_expected(d.as_str(), [][..], true, Some(digest)) {
+        Ok(p) => assert_eq(p.name.as_str(), "geo"),
+        Err(e) => panic(e.as_str()),
+    }
+    // A graph digest for other bytes rejects this manifest, before
+    // normalizing it.
+    match plan_with_expected(d.as_str(), [][..], true, Some("00".to_string())) {
+        Ok(_) => assert(false),
+        Err(e) => assert_eq(e.as_str(), "{d}/andlang.toml: the manifest changed after the graph read it"),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn cargo_target_directories_leave_the_library_path() {
     const out_old = "/w/app/target/debug/build/calc-0123/out"
     const out_new = "/w/app/target/debug/build/calc/0123/out"
     const path = "/w/app/target/debug/deps:/w/app/target/debug:/usr/local/lib:/opt/rust/lib"
+    assert(without_target_dirs("/café/target/debug:/外部", "/café/target/debug/build/calc/out").as_str() == "/外部")
     assert(without_target_dirs(path, out_old).as_str() == "/usr/local/lib:/opt/rust/lib")
     assert(without_target_dirs(path, out_new).as_str() == "/usr/local/lib:/opt/rust/lib")
     assert(without_target_dirs("/w/app/targets/x", out_old).as_str() == "/w/app/targets/x")
@@ -497,7 +641,7 @@ fn carried_path_dependencies_are_rewritten() {
 }
 
 fn param(name: str, ty: str) -> Param {
-    Param { name: name.to_string(), ty: ty.to_string(), role: String.new() }
+    Param { name: name.to_string(), bind: name.to_string(), ty: ty.to_string(), andl: String.new(), role: String.new() }
 }
 
 @test
@@ -529,7 +673,7 @@ fn struct_holding(name: str, field: str, ty: str) -> CStruct {
         direct.push(ty.to_string())
     }
     var fields = List[(String, TypeRef)].new()
-    fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false, has_char: false }))
+    fields.push((field.to_string(), TypeRef { rust: if ty.is_empty() { "i32".to_string() } else { ty.to_string() }, names, direct, has_ptr: false, has_char: false, gives_char: false, given: List.new(), andl: String.new() }))
     CStruct { name: name.to_string(), tuple: false, fields, docs: List.new(), reason: String.new() }
 }
 
@@ -560,11 +704,13 @@ fn strings(xs: [str]) -> List[String] {
 fn andlang_cargo_reads_its_arguments_strictly() {
     const a = parse_cargo_args(strings(["run", "--bin", "app", "--cargo", "--", "wait", "--cargo"][..])[..]).unwrap()
     assert(a.sub.as_str() == "run" && a.force && a.bin is Some(b) && b.as_str() == "app" && a.args.len() == 2 && a.args[1].as_str() == "--cargo")
-    assert(parse_cargo_args(strings(["build"][..])[..]).is_err())
+    // No build alone: the program it left could not be started by hand.
+    assert(parse_cargo_args(strings(["build"][..])[..]) is Err(e) && e.as_str() == "`andlang cargo` takes `run` or `test`, not `build`")
     assert(parse_cargo_args(strings(["test", "--bin", "x"][..])[..]).is_err())
     assert(parse_cargo_args(strings(["run", "--release"][..])[..]).unwrap().release)
     assert(!a.release)
     assert(parse_cargo_args(strings(["run", "stray"][..])[..]).is_err())
+    assert(parse_cargo_args(strings(["run", "--example", "show"][..])[..]).is_err())
     // Packages in a workspace, sorted and once each, and library tests.
     const t = parse_cargo_args(strings(["test", "-p", "b", "--package", "a", "-p", "b", "--lib", "--", "refresh::"][..])[..]).unwrap()
     assert(t.packages.len() == 2 && t.packages[0].as_str() == "a" && t.packages[1].as_str() == "b" && t.lib && t.args.len() == 1)
@@ -602,15 +748,91 @@ fn provider_files_are_named_by_their_bytes() {
     assert(provider_name("andlang_geom", "0123456789abcdef0123", "macos").as_str() == "andlang_geom-0123456789abcdef.dylib")
     assert(provider_name("andlang_geom", "0123456789abcdef0123", "linux").as_str() == "andlang_geom-0123456789abcdef.so")
     assert(provider_name("andlang_geom", "0123456789abcdef0123", "windows").as_str() == "andlang_geom-0123456789abcdef.dll")
+    for os in ["macos", "linux", "windows"] {
+        assert(is_provider_name(provider_name("andlang_geom", "0123456789abcdef0123", os).as_str(), os))
+    }
+    for name in ["andlang_geom-0123456789abcdef.dylib", "andlang_geom-0123456789abcde.so", "andlang_geom-0123456789ABCDEF.so", "andlang_geom_0123456789abcdef.so", "andlang_-0123456789abcdef.so", "geom-0123456789abcdef.so", "andlang_geom-0123456789abcdef.so.bak", ".so", ""] {
+        assert(!is_provider_name(name, "linux"))
+    }
+}
+
+fn metadata_target(kind: str, name: str, test: bool, more: str) -> String {
+    "{{\"kind\":[\"{kind}\"],\"name\":\"{name}\",\"test\":{test}{more}}}"
+}
+
+fn reported_program(id: str, kind: str, name: str, test: bool) -> String {
+    "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{id}\",\"target\":{{\"kind\":[\"{kind}\"],\"name\":\"{name}\"}},\"profile\":{{\"test\":{test}}},\"executable\":\"/t/{name}\"}}\n"
+}
+
+@test
+fn a_target_cargo_did_not_report_is_named() {
+    const d = scratch_dir("missing-artifact")
+    var targets = metadata_target("rlib", "app", true, "")
+    for t in [
+        metadata_target("bin", "app", true, ""),
+        metadata_target("bin", "gated", true, ",\"required-features\":[\"x\"]"),
+        metadata_target("test", "lost", true, ""),
+        metadata_target("test", "off", false, ""),
+    ] {
+        targets.push_str(",{t}")
+    }
+    const other = metadata_target("bin", "other", true, "")
+    const members = "{{\"packages\":[{{\"id\":\"a#1\",\"name\":\"app\",\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{targets}]}},{{\"id\":\"b#1\",\"name\":\"other\",\"manifest_path\":\"{d}/other/Cargo.toml\",\"targets\":[{other}]}}],\"workspace_members\":[\"a#1\",\"b#1\"],\"workspace_default_members\":[\"b#1\"]"
+    const meta = "{members},\"workspace_root\":\"{d}/..\"}}"
+    const at_root = "{members},\"workspace_root\":\"{d}\"}}"
+    const run = parse_cargo_args(strings(["run"][..])[..]).unwrap()
+    const test = parse_cargo_args(strings(["test"][..])[..]).unwrap()
+    const lib = parse_cargo_args(strings(["test", "--lib"][..])[..]).unwrap()
+    const named = parse_cargo_args(strings(["run", "-p", "other"][..])[..]).unwrap()
+    const program = reported_program("a#1", "bin", "app", false)
+    var units = reported_program("a#1", "rlib", "app", true)
+    units.push_str(reported_program("a#1", "bin", "app", true).as_str())
+    const lost = reported_program("a#1", "test", "lost", true)
+    const all = "{units}{lost}"
+    assert(missing_artifact(program.as_str(), meta.as_str(), d.as_str(), run).unwrap() is None)
+    assert(missing_artifact(units.as_str(), meta.as_str(), d.as_str(), run).unwrap() == Some("bin `app` of app".to_string()))
+    assert(missing_artifact(all.as_str(), meta.as_str(), d.as_str(), test).unwrap() is None)
+    assert(missing_artifact(units.as_str(), meta.as_str(), d.as_str(), test).unwrap() == Some("test `lost` of app".to_string()))
+    assert(missing_artifact(units.as_str(), meta.as_str(), d.as_str(), lib).unwrap() is None)
+    assert(missing_artifact(program.as_str(), meta.as_str(), d.as_str(), named).unwrap() == Some("bin `other` of other".to_string()))
+    // In the workspace's own directory Cargo builds the default members.
+    assert(missing_artifact(program.as_str(), at_root.as_str(), d.as_str(), run).unwrap() == Some("bin `other` of other".to_string()))
+    const _ = remove_dir_all(d.as_str())
 }
 
 @test
 fn cargo_messages_give_the_programs_it_built() {
-    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
-    const bins = executables(lines, false)
-    const tests = executables(lines, true)
-    assert(bins.len() == 1 && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
-    assert(tests.len() == 1 && tests[0].path.as_str() == "/t/debug/deps/app-1")
+    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const bins = executables(lines, false).unwrap()
+    const tests = executables(lines, true).unwrap()
+    assert(bins.len() == 2 && bins[0].launch && !bins[1].launch && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
+    assert(tests.len() == 2 && !tests[0].launch && tests[1].launch && tests[1].path.as_str() == "/t/debug/deps/app-1")
+    var with_example = String.new()
+    with_example.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/examples/show\"}}\n")
+    assert(executables(with_example, true).is_err())
+    with_example.push_str(lines)
+    const artifacts = executables(with_example, true).unwrap()
+    assert(artifacts.len() == 3 && !artifacts[0].launch && !artifacts[1].launch && artifacts[2].launch)
+    assert(executables("{lines}{lines}".as_str(), false).is_err())
+    assert(executables("not json".to_string().as_str(), false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":\"true\"}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":42}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).unwrap().is_empty())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":\"false\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":42}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    var example_test = String.new()
+    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/show-1\"}}\n")
+    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n")
+    example_test.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const selected = executables(example_test, true).unwrap()
+    assert(selected.len() == 2 && selected[0].name.as_str() == "show" && selected[0].launch && selected[1].name.as_str() == "app" && selected[1].launch)
     const (workspace, roots) = local_roots("{{\"workspace_root\":\"/w\",\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
     assert(workspace.as_str() == "/w")
     assert(roots.len() == 2 && roots[0].as_str() == "/w/app" && roots[1].as_str() == "/w/geom")
@@ -619,18 +841,995 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), stamp: "1-2-3".to_string() })
+    built.push(Built { launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
-    const back = read_state(state_text(State { inputs: "abc".to_string(), workspace: "/w".to_string(), roots, built }).as_str())
+    var tracked = List[String].new()
+    tracked.push("APP_MODE".to_string())
+    var sources = List[Source].new()
+    sources.push(Source { unit: "u1".to_string(), digest: "d1".to_string(), path: "/w/my app/src/main.rs".to_string() })
+    const back = read_state(state_text(State { program: "/w/my app".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, outputs: List.new(), sources }).as_str(), "/w/my app")
+    assert(back.sources.len() == 1 && back.sources[0].unit.as_str() == "u1" && back.sources[0].digest.as_str() == "d1" && back.sources[0].path.as_str() == "/w/my app/src/main.rs")
+    assert(back.target_dir.as_str() == "/build here")
+    assert(back.tracked.len() == 1 && back.tracked[0].as_str() == "APP_MODE")
     assert(back.inputs.as_str() == "abc" && back.workspace.as_str() == "/w" && back.roots.len() == 1 && back.built.len() == 1)
-    assert(back.built[0].path.as_str() == "/w/my app/target/debug/app" && back.built[0].stamp.as_str() == "1-2-3")
+    assert(!back.built[0].launch && back.built[0].path.as_str() == "/w/my app/target/debug/app" && back.built[0].stamp.as_str() == "1-2-3")
 }
 
 @test
 fn rustup_bookkeeping_does_not_count_as_a_cargo_input() {
     assert(cargo_var("PATH") && cargo_var("CARGO") && cargo_var("RUSTFLAGS") && cargo_var("RUSTUP_TOOLCHAIN") && cargo_var("CARGO_HOME"))
     assert(!cargo_var("RUST_RECURSION_COUNT") && !cargo_var("RUSTUP_TOOLCHAIN_SOURCE") && !cargo_var("HOME") && !cargo_var("ANDLANG_CACHE_DIR"))
+    // Exact names on Unix, folded only on Windows.
+    if env.target_os().as_str() == "windows" {
+        assert(cargo_var("Path") && cargo_var("cargo_home") && cargo_var("Rustflags"))
+        assert(!cargo_var("rust_recursion_count") && !cargo_var("Rustup_Toolchain_Source"))
+    } else {
+        assert(!cargo_var("Path") && !cargo_var("cargo_home") && !cargo_var("Rustflags"))
+        assert(!cargo_var("rust_recursion_count") && !cargo_var("Rustup_Toolchain_Source"))
+    }
+}
+
+@test
+fn tracked_names_collects_dep_info_output_and_promoted_binaries() {
+    const d = scratch_dir("env22names")
+    fs.create_dir_all("{d}/fixture/helper/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/my-app-1111".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/my-app-2222/out".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug/deps".as_str()).unwrap()
+    fs.write_file("{d}/fixture/helper/src/lib.rs".as_str(), "pub fn h() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libhelper-aaaa.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/deps/helper-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/helper/src/lib.rs\n# env-dep:HELPER_MODE=hm\n# env-dep:CARGO_HOME=/h\n# env-dep:ANDLANG_MANAGED=1\n# env-dep:ANDLANG=1\n# env-dep:DOCS_RS=1\n# env-dep:PATH=/bin\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-bbbb".as_str(), "EXE").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-bbbb.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:APP_MODE=alpha\n# env-dep:APP_OPT=\n# env-dep:APP_MODE=alpha\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-cccc".as_str(), "OTHER").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-cccc.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:WRONG=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/my-app-1111/build-script-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/my-app-1111/build_script_build-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n# env-dep:FROM_SCRIPT=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/my-app-2222/output".as_str(), "cargo:rerun-if-env-changed=APP_BUILD\ncargo::rerun-if-env-changed=APP_BUILD2\ncargo:rerun-if-env-changed=DOCS_RS\ncargo:rerun-if-env-changed=CARGO_HOME\ncargo:rustc-env=APP_FROM_BUILD=one\n").unwrap()
+    fs.write_file("{d}/target/debug/my-app".as_str(), "EXE").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"helper\",\"kind\":[\"lib\"]}},\"profile\":{{\"test\":false}},\"executable\":null,\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libhelper-aaaa.rlib\",\"{json_path(d.as_str())}/build/debug/deps/libhelper-aaaa.rmeta\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"profile\":{{\"test\":false}},\"executable\":null,\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/my-app-1111/build-script-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/my-app-2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/my-app\"],\"executable\":\"{json_path(d.as_str())}/target/debug/my-app\"}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    const names = match tracked_names(messages, meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    assert(names.len() == 8 && names[0].as_str() == "ANDLANG" && names[1].as_str() == "APP_BUILD" && names[2].as_str() == "APP_BUILD2" && names[3].as_str() == "APP_MODE" && names[4].as_str() == "APP_OPT" && names[5].as_str() == "DOCS_RS" && names[6].as_str() == "FROM_SCRIPT" && names[7].as_str() == "HELPER_MODE")
+    fs.write_file("{d}/build/debug/deps/helper-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs src/../../outside.txt\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    // One unreadable unit invalidates the whole record, even if the binary is intact.
+    fs.write_file("{d}/build/debug/deps/helper-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/helper/src/lib.rs\n# env-dep:=bad\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    var truncated = String.new()
+    for line in messages.lines() {
+        if !line.contains("build-finished") { truncated.push_str("{line}\n") }
+    }
+    // Valid artifacts, missing only the build-finished line: the
+    // sole failure is the missing terminator, so a report with a
+    // valid build-finished parses the same artifacts.
+    assert(executables(truncated, false).is_err())
+    var with_ok = truncated.clone()
+    with_ok.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    match executables(with_ok.as_str(), false) {
+        Ok(list) => assert(list.len() == 1),
+        Err(e) => panic("valid artifacts must parse: {e}"),
+    }
+    var failed = truncated.clone()
+    failed.push_str("{{\"reason\":\"build-finished\",\"success\":false}}\n")
+    assert(executables(failed, false).is_err())
+    assert(tracked_names(messages, "{{}}", d.as_str()).is_err())
+    assert(tracked_names(messages, "not json", d.as_str()).is_err())
+    assert(tracked_names(messages, "{{\"target_directory\":\"{json_path(d.as_str())}/target\"}}", d.as_str()).is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn combined_digest_distinguishes_absent_from_empty_and_keeps_version_on_zero_names() {
+    // Every state is folded through `combined_digest_seen` with an
+    // explicit record, so the test never mutates the process
+    // environment. Windows treats names case-insensitively, so the
+    // Unix-only case and Unicode checks below are skipped there.
+    const name = "ANDLANG_TRACKED_TEST"
+    const zero = combined_digest_seen("inputs", [][..], [][..])
+    assert(zero.len() == 64 && zero != combined_digest_seen("", [][..], [][..]) && combined_digest_seen("", [][..], [][..]).is_empty())
+    var seen: List[(String, String)] = List.new()
+    seen.push((name.to_string(), "alpha".to_string()))
+    const set = combined_digest_seen("inputs", [name.to_string()][..], seen[..])
+    assert(combined_digest_seen("inputs", [name.to_string()][..], seen[..]) == set)
+    seen[0] = (name.to_string(), String.new())
+    const empty = combined_digest_seen("inputs", [name.to_string()][..], seen[..])
+    assert(set != empty && set != zero && empty != zero && !set.contains("alpha") && !set.contains("inputs"))
+    const absent = combined_digest_seen("inputs", [name.to_string()][..], [][..])
+    assert(absent != set && absent != empty && absent != zero)
+    // Identical name, three states, same digest entry: absent, empty, present.
+    seen[0] = (name.to_string(), String.new())
+    assert(combined_digest_seen("inputs", [name.to_string()][..], seen[..]) == empty)
+    seen[0] = (name.to_string(), "alpha".to_string())
+    assert(combined_digest_seen("inputs", [name.to_string()][..], seen[..]) == set)
+    if env.target_os().as_str() == "windows" {
+        // Folded by character: a lowercase record reads the uppercase form.
+        assert(combined_digest_seen("inputs", ["andlang_tracked_test".to_string()][..], seen[..]) == set)
+    } else {
+        // Unix keeps the case: a differently-cased name is a different
+        // absent entry, not the same digest as the uppercase name.
+        const lower_absent = combined_digest_seen("inputs", ["andlang_tracked_test".to_string()][..], seen[..])
+        assert(lower_absent != set && lower_absent != empty && lower_absent != absent)
+        // Unicode names keep their exact bytes on Unix.
+        var uni_seen: List[(String, String)] = List.new()
+        uni_seen.push(("ANDLANG_Ü_TEST".to_string(), "alpha".to_string()))
+        const uni = combined_digest_seen("inputs", ["ANDLANG_Ü_TEST".to_string()][..], uni_seen[..])
+        assert(uni != combined_digest_seen("inputs", ["ANDLANG_ü_TEST".to_string()][..], uni_seen[..]))
+        assert(uni != set)
+    }
+}
+
+@test
+fn tracked_names_reads_a_directory_for_each_unit() {
+    // Cargo 1.100 on: build/PACKAGE/HASH/out holds what rustc wrote, and
+    // a build script's output is in run/stdout beside its OUT_DIR.
+    const d = scratch_dir("env22units")
+    for dir in ["fixture/src", "fixture/examples", "target/debug/examples", "build/debug/build/fixture/1111/out", "build/debug/build/fixture/2222/out", "build/debug/build/fixture/2222/run", "build/debug/build/fixture/3333/out", "build/debug/build/fixture/4444/out", "build/debug/build/fixture/5555/out", "build/debug/build/fixture/6666/out", "build/debug/build/fixture/7777/out"] {
+        fs.create_dir_all("{d}/{dir}".as_str()).unwrap()
+    }
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/examples/show-it.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/1111/out/build_script_build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/1111/out/build_script_build.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n# env-dep:OF_SCRIPT=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/2222/run/stdout".as_str(), "cargo:rerun-if-env-changed=OF_OUTPUT\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/3333/out/libmy_app-3333.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/3333/out/my_app-3333.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:OF_LIB=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/4444/out/my_app".as_str(), "EXE").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/4444/out/my_app.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:OF_BIN=1\n").unwrap()
+    // The same program with other features, from an earlier build.
+    fs.write_file("{d}/build/debug/build/fixture/5555/out/my_app".as_str(), "OLD").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/5555/out/my_app.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:STALE=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/6666/out/show_it".as_str(), "SHOW").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/6666/out/show_it.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/show-it.rs\n# env-dep:OF_EXAMPLE=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/7777/out/my_app-7777".as_str(), "TEST").unwrap()
+    fs.write_file("{d}/build/debug/build/fixture/7777/out/my_app-7777.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:OF_TEST=1\n").unwrap()
+    fs.write_file("{d}/target/debug/my-app".as_str(), "EXE").unwrap()
+    fs.write_file("{d}/target/debug/examples/show-it".as_str(), "SHOW").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/fixture/1111/out/build_script_build\"],\"executable\":null}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/fixture/2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"my_app\",\"kind\":[\"lib\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/fixture/3333/out/libmy_app-3333.rlib\",\"{json_path(d.as_str())}/build/debug/build/fixture/3333/out/libmy_app-3333.rmeta\"],\"executable\":null}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/my-app\"],\"executable\":\"{json_path(d.as_str())}/target/debug/my-app\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show-it\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/examples/show-it\"],\"executable\":\"{json_path(d.as_str())}/target/debug/examples/show-it\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/fixture/7777/out/my_app-7777\"],\"executable\":\"{json_path(d.as_str())}/build/debug/build/fixture/7777/out/my_app-7777\"}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    const names = match tracked_names(messages, meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    const sp = " "
+    assert(names.join(sp).as_str() == "OF_BIN OF_EXAMPLE OF_LIB OF_OUTPUT OF_SCRIPT OF_TEST")
+    // Two units with the program's bytes leave its dep-info unknown.
+    fs.write_file("{d}/build/debug/build/fixture/5555/out/my_app".as_str(), "EXE").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/build/fixture/5555/out/my_app".as_str(), "OLD").unwrap()
+    remove_file("{d}/build/debug/build/fixture/2222/run/stdout".as_str()).unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn tracked_names_handles_examples_renamed_build_scripts_and_empty_dep_info() {
+    const d = scratch_dir("env22example")
+    fs.create_dir_all("{d}/fixture/examples".as_str()).unwrap()
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/renamed-3333".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/renamed-4444/out".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug/examples".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/examples".as_str()).unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/examples/show.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/examples/empty.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/renamed-3333/renamed-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/renamed-3333/renamed_build-3333.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n# env-dep:RENAMED_SCRIPT=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/renamed-4444/output".as_str(), "cargo::rerun-if-env-changed=RENAMED_BUILD\n").unwrap()
+    fs.write_file("{d}/build/debug/examples/show-eeee".as_str(), "EXAMPLE").unwrap()
+    fs.write_file("{d}/build/debug/examples/show-eeee.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/show.rs\n# env-dep:EXAMPLE_MODE=ex\n").unwrap()
+    fs.write_file("{d}/build/debug/examples/show-ffff".as_str(), "STALE").unwrap()
+    fs.write_file("{d}/build/debug/examples/show-ffff.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/show.rs\n# env-dep:STALE=1\n").unwrap()
+    fs.write_file("{d}/target/debug/examples/show".as_str(), "EXAMPLE").unwrap()
+    fs.write_file("{d}/target/debug/examples/empty".as_str(), "EXAMPLE").unwrap()
+    fs.write_file("{d}/build/debug/examples/empty-1111".as_str(), "EXAMPLE").unwrap()
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/empty.rs\n").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"renamed-build\",\"kind\":[\"custom-build\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/renamed-3333/renamed-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/renamed-4444/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/examples/show\"],\"executable\":\"{json_path(d.as_str())}/target/debug/examples/show\"}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    const names = match tracked_names(messages, meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    assert(names.len() == 3 && names[0].as_str() == "EXAMPLE_MODE" && names[1].as_str() == "RENAMED_BUILD" && names[2].as_str() == "RENAMED_SCRIPT")
+    var empty_msgs = String.new()
+    empty_msgs.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"empty\",\"kind\":[\"example\"]}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/examples/empty\"],\"executable\":\"{json_path(d.as_str())}/target/debug/examples/empty\"}}\n")
+    empty_msgs.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    assert(tracked_names(empty_msgs, meta, d.as_str()).unwrap().is_empty())
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "").unwrap()
+    assert(tracked_names(empty_msgs, meta, d.as_str()).is_err())
+    // A rule that lists no file says nothing of what the unit was made from.
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "bogus: \n").unwrap()
+    assert(tracked_names(empty_msgs, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/empty.rs").unwrap()
+    assert(tracked_names(empty_msgs, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/empty.rs\n# env-dep:TRUNCATED").unwrap()
+    assert(tracked_names(empty_msgs, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/examples/empty-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/examples/empty.rs\n# env-dep:ABSENT\n").unwrap()
+    const absent = tracked_names(empty_msgs, meta, d.as_str()).unwrap()
+    assert(absent.len() == 1 && absent[0].as_str() == "ABSENT")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn tracked_names_accepts_windows_msvc_unhashed_dep_info() {
+    // MSVC local executables may be un-hashed in deps, with an
+    // un-hashed dep-info beside them. The layout is written with
+    // forward slashes so the fixture runs on any host; the code
+    // under test converts Windows backslash paths on Windows.
+    const d = scratch_dir("env22win")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/win-app-1111".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/win-app-2222/out".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/target/debug/my-app.exe".as_str(), "EXE").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app.exe".as_str(), "EXE").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:WIN_MODE=1\n# env-dep:WIN_ABSENT\n").unwrap()
+    // A decoy with the same stem but different bytes must not be
+    // picked up, and the hashed lookalike must not be scanned.
+    fs.write_file("{d}/build/debug/deps/my_app-9999.exe".as_str(), "OTHER").unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-9999.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/main.rs\n# env-dep:DECOY=1\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libwin-aaaa.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/deps/win-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:LIB_MODE=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/win-app-1111/build-script-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/win-app-1111/build_script_build-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n# env-dep:SCRIPT_MODE=1\n").unwrap()
+    fs.write_file("{d}/build/debug/build/win-app-2222/output".as_str(), "  cargo:rerun-if-env-changed=BUILD_MODE  \r\ncargo::rerun-if-env-changed=BUILD_MODE2\r\ncargo:rerun-if-env-changed=  LEAD\ncargo:rerun-if-env-changed=TRAIL \n").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"win\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libwin-aaaa.rlib\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/win-app-1111/build-script-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/win-app-2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"filenames\":[\"{json_path(d.as_str())}/target/debug/my-app.exe\"],\"executable\":\"{json_path(d.as_str())}/target/debug/my-app.exe\"}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    const names = match tracked_names(messages, meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    // `  LEAD` keeps its leading blanks: Cargo does not trim the
+    // value's start, so it is a different variable from `LEAD`.
+    assert(names.len() == 8 && names[0].as_str() == "  LEAD" && names[1].as_str() == "BUILD_MODE" && names[2].as_str() == "BUILD_MODE2" && names[3].as_str() == "LIB_MODE" && names[4].as_str() == "SCRIPT_MODE" && names[5].as_str() == "TRAIL" && names[6].as_str() == "WIN_ABSENT" && names[7].as_str() == "WIN_MODE")
+    // The un-hashed dep-info is selected by the exact file, not by
+    // scanning: a mismatched un-hashed copy is refused, not guessed.
+    fs.write_file("{d}/build/debug/deps/my_app.exe".as_str(), "DIFFERENT").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    // The hashed path still works when the un-hashed copy is gone.
+    remove_file("{d}/build/debug/deps/my_app.exe".as_str()).unwrap()
+    fs.write_file("{d}/build/debug/deps/my_app-9999.exe".as_str(), "EXE").unwrap()
+    // The hashed candidate now matches, so its own dep-info is read.
+    const hashed = tracked_names(messages, meta, d.as_str()).unwrap()
+    assert(hashed.len() == 7 && hashed[0].as_str() == "  LEAD" && hashed[3].as_str() == "DECOY" && hashed[6].as_str() == "TRAIL")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn tracked_names_decodes_rustc_names_and_ignores_values() {
+    const d = scratch_dir("env22esc")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/esc-1111".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/esc-2222/out".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/esc-1111/build-script-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/esc-1111/build_script_build-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n").unwrap()
+    fs.write_file("{d}/build/debug/build/esc-2222/output".as_str(), "cargo:rerun-if-env-changed=PLAIN\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libesc-aaaa.rlib".as_str(), "rlib").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"esc\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libesc-aaaa.rlib\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/esc-1111/build-script-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/esc-2222/out\"}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    // rustc doubles a backslash in the name and leaves the rest raw.
+    fs.write_file("{d}/build/debug/deps/esc-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:MY\\\\X=hit\n# env-dep:MY\\\\ VAR\n# env-dep:SPACED NAME=1\n# env-dep:PLAIN=\n# env-dep:ABSENT\n").unwrap()
+    const names = match tracked_names(messages, meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    assert(names.len() == 5 && names[0].as_str() == "ABSENT" && names[1].as_str() == "MY\\ VAR" && names[2].as_str() == "MY\\X" && names[3].as_str() == "PLAIN" && names[4].as_str() == "SPACED NAME")
+    fs.write_file("{d}/build/debug/deps/esc-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:MY=EQ=hello\n").unwrap()
+    const equals = tracked_names(messages, meta, d.as_str()).unwrap()
+    assert(equals.len() == 2 && equals[0].as_str() == "MY")
+    // A lone trailing backslash in the file is a dangling escape.
+    fs.write_file("{d}/build/debug/deps/esc-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:MY\\\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/deps/esc-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:MY\\\\X\n# env-dep:=bad\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    fs.write_file("{d}/build/debug/deps/esc-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n# env-dep:MY\\\\X").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+@test
+fn a_build_script_without_rerun_if_directives_is_not_reusable_evidence() {
+    // Cargo's default watches the whole package tree recursively, which
+    // the pre-build hash does not fully cover (skipped Andlang
+    // packages, target/.git). A local script that names no rerun-if
+    // input therefore cannot back a skip; a registry script may,
+    // because its source is immutable for the resolved package.
+    const d = scratch_dir("default-script")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/app-1111".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/app-2222/out".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/app-1111/build-script-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/app-1111/build_script_build-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n").unwrap()
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rustc-env=APP_BUILT=yes\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libapp-aaaa.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/app-1111/build-script-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/app-2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libapp-aaaa.rlib\"]}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const local_meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    match tracked_names(messages, local_meta, d.as_str()) {
+        Ok(_) => panic("a local build script with no rerun-if directive must not back a skip"),
+        Err(e) => assert(e.as_str().contains("names no rerun-if input") || e.as_str().contains("untracked")),
+    }
+    // Any one directive switches Cargo off the default. A
+    // rerun-if-changed naming a file inside the hashed root keeps the
+    // evidence, and its env names still fold in.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-changed=build.rs\ncargo:rerun-if-env-changed=APP_BUILD\n").unwrap()
+    const named = match tracked_names(messages, local_meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    assert(named.len() == 1 && named[0].as_str() == "APP_BUILD")
+    // Cargo ignores a line that is not UTF-8 and reads the others.
+    const said = "\ncargo:rerun-if-changed=build.rs\ncargo:rerun-if-env-changed=APP_OTHER\n"
+    var raw = List[u8].new()
+    raw.push(0xff)
+    var at: usize = 0
+    while at < said.len() {
+        raw.push(said.byte_at(at))
+        at += 1
+    }
+    write_bytes("{d}/build/debug/build/app-2222/output".as_str(), raw[..]).unwrap()
+    const other = match tracked_names(messages, local_meta, d.as_str()) { Ok(n) => n, Err(e) => panic("tracked_names: {e}") }
+    assert(other.len() == 1 && other[0].as_str() == "APP_OTHER")
+    // An env-only script also leaves the default behind.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-env-changed=APP_BUILD\n").unwrap()
+    assert(tracked_names(messages, local_meta, d.as_str()).unwrap().len() == 1)
+    // The same silent output from a registry package is evidence.
+    const registry_meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rustc-env=APP_BUILT=yes\n").unwrap()
+    assert(tracked_names(messages, registry_meta, d.as_str()).unwrap().is_empty())
+    // Missing evidence for the script's output is still refused.
+    remove_file("{d}/build/debug/build/app-2222/output".as_str()).unwrap()
+    assert(tracked_names(messages, local_meta, d.as_str()).is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_glob_members_workspace_is_not_hashed_for_skipping() {
+    // A `members` glob can gain or lose a member when a directory
+    // appears, so the pre-build hash cannot show the member set was
+    // stable. Plain members keep skipping, and a lone package (no
+    // [workspace]) keeps skipping too.
+    const d = scratch_dir("glob-ws")
+    fs.create_dir_all("{d}/app/src".as_str()).unwrap()
+    fs.write_file("{d}/app/Cargo.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/app/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/Cargo.lock".as_str(), "version = 4\n").unwrap()
+    fs.write_file("{d}/Cargo.toml".as_str(), "[[bin]]\nname = \"first\"\n[[bin]]\nname = \"second\"\n[workspace]\nmembers = [\"app\", \"libs/*\"]\n").unwrap()
+    match cargo_inputs(d.as_str(), d.as_str(), [d.to_string()][..], [][..], [][..], [][..], [][..]) {
+        Ok(triple) => assert(triple.2 is Some(reason) && reason.as_str().contains("members")),
+        Err(e) => panic("a glob `members` returns a no-skip reason, not an error: {e}"),
+    }
+    fs.write_file("{d}/Cargo.toml".as_str(), "[[bin]]\nname = \"first\"\n[[bin]]\nname = \"second\"\n[workspace]\nmembers = [\"app\"]\n").unwrap()
+    const digest = cargo_inputs(d.as_str(), d.as_str(), [d.to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    assert(!digest.is_empty())
+    // The same explicit member set with one file changed rehashes.
+    fs.write_file("{d}/app/src/main.rs".as_str(), "fn main() {{ println!(\"x\"); }}\n").unwrap()
+    assert(cargo_inputs(d.as_str(), d.as_str(), [d.to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != digest)
+    // A lone package has no [workspace] table at all.
+    fs.write_file("{d}/Cargo.toml".as_str(), "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    assert(cargo_inputs(d.as_str(), d.as_str(), [d.to_string()][..], [][..], [][..], [][..], [][..]).is_ok())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_declared_input_must_be_the_exact_file_the_pre_build_walk_hashed() {
+    const d = scratch_dir("input-alias")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libapp-aaaa.rlib".as_str(), "rlib").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libapp-aaaa.rlib\"]}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().is_empty())
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture//src/./lib.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().is_empty())
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/../src/lib.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().is_empty())
+    // Above the root there is nothing to name.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: /../../../../../../../../../../../../../../../../lib.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    // Relative spellings resolve against the workspace root.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: src/lib.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().is_empty())
+    // Negative: a case alias. On a case-insensitive filesystem
+    // this names the hashed file; on a case-sensitive one it does
+    // not exist. Either way the record must not claim coverage.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/LIB.RS\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).is_err())
+    // Negative: a missing declared watch.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/gone.rs\n").unwrap()
+    match tracked_names(messages, meta, d.as_str()) {
+        Ok(_) => panic("a missing declared input must not back a skip"),
+        Err(e) => assert(e.as_str().contains("missing input")),
+    }
+    // Negative: a directory watch, even though the directory
+    // holds hashed files.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src\n").unwrap()
+    match tracked_names(messages, meta, d.as_str()) {
+        Ok(_) => panic("a directory input must not back a skip"),
+        Err(e) => assert(e.as_str().contains("directory input")),
+    }
+    // Negative: a symlink component. The link names a hashed
+    // file, but through a spelling the inventory never used.
+    if env.target_os().as_str() != "windows" {
+        fs.create_dir_all("{d}/outside".as_str()).unwrap()
+        fs.write_file("{d}/outside/lib.rs".as_str(), "pub fn other() {{}}\n").unwrap()
+        symlink_to("{d}/outside".as_str(), "{d}/fixture/alias".as_str()).unwrap()
+        fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/alias/lib.rs\n").unwrap()
+        match tracked_names(messages, meta, d.as_str()) {
+            Ok(_) => panic("a symlink input must not back a skip"),
+            Err(e) => assert(e.as_str().contains("untracked input")),
+        }
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_parent_workspace_manifest_changes_the_prebuild_digest() {
+    // The program is a member of no workspace of its own; adding
+    // a parent Cargo.toml that claims it as a member changes
+    // what Cargo reads, so the digest must change even though
+    // every file under the program is untouched.
+    const d = scratch_dir("parent-ws")
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    const before = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    fs.write_file("{d}/Cargo.toml".as_str(), "[workspace]\nmembers = [\"prog\"]\n").unwrap()
+    const after = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    assert(after != before)
+    // Editing the parent manifest changes the digest again.
+    fs.write_file("{d}/Cargo.toml".as_str(), "[workspace]\nmembers = [\"prog\", \"other\"]\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != after)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn an_explicit_non_ancestor_workspace_changes_the_prebuild_digest() {
+    // `package.workspace` names a workspace outside the package's
+    // own tree: it is not an ancestor, and its inherited values
+    // still change what Cargo builds. Only the external manifest
+    // changes between digests; the package tree is untouched.
+    const d = scratch_dir("explicit-ws")
+    fs.create_dir_all("{d}/ext".as_str()).unwrap()
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.write_file("{d}/ext/Cargo.toml".as_str(), "[workspace]\nmembers = [\"../prog\"]\n[workspace.package]\nversion = \"1.0.0\"\n").unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion.workspace = true\nworkspace = \"../ext\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    const before = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    // The external manifest appears in the inventory, so a later
+    // post-build check can tell it changed.
+    const (_, files, _) = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap()
+    assert(files.contains("{d}/ext/Cargo.toml".to_string()))
+    // A workspace-only change: inherited version only, nothing
+    // under the package tree.
+    fs.write_file("{d}/ext/Cargo.toml".as_str(), "[workspace]\nmembers = [\"../prog\"]\n[workspace.package]\nversion = \"2.0.0\"\n").unwrap()
+    const after = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    assert(after != before)
+    // Warm path: adding a Cargo.lock next to the external manifest
+    // also changes the digest, and removing it restores it.
+    fs.write_file("{d}/ext/Cargo.lock".as_str(), "version = 4\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != after)
+    remove_file("{d}/ext/Cargo.lock".as_str()).unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 == after)
+    // An absolute `package.workspace` naming the same manifest
+    // tracks it the same way.
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion.workspace = true\nworkspace = \"{d}/ext\"\n").unwrap()
+    const absolute = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    fs.write_file("{d}/ext/Cargo.toml".as_str(), "[workspace]\nmembers = [\"../prog\"]\n[workspace.package]\nversion = \"3.0.0\"\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != absolute)
+    // A `[[bin]]` target array in the package manifest still parses
+    // for the `workspace` lookup, and the digest still moves when
+    // only the external manifest changes.
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion.workspace = true\nworkspace = \"../ext\"\n[[bin]]\nname = \"prog\"\npath = \"src/main.rs\"\n").unwrap()
+    const with_bin = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    fs.write_file("{d}/ext/Cargo.toml".as_str(), "[workspace]\nmembers = [\"../prog\"]\n[workspace.package]\nversion = \"4.0.0\"\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != with_bin)
+    // Implicit warm path: a package in no workspace with no
+    // `workspace` key still hashes, and the digest moves with the
+    // package's own manifest only.
+    fs.create_dir_all("{d}/solo/src".as_str()).unwrap()
+    fs.write_file("{d}/solo/Cargo.toml".as_str(), "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n").unwrap()
+    fs.write_file("{d}/solo/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    const solo = cargo_inputs("{d}/solo".as_str(), "{d}/solo".as_str(), ["{d}/solo".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0
+    fs.write_file("{d}/solo/Cargo.toml".as_str(), "[package]\nname = \"solo\"\nversion = \"0.2.0\"\n").unwrap()
+    assert(cargo_inputs("{d}/solo".as_str(), "{d}/solo".as_str(), ["{d}/solo".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != solo)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn tracked_digest_version_is_v8() {
+    // The recorded digest folds explicit rerun-if-changed watches
+    // checked against pre-build evidence and rustup's settings.toml,
+    // so a v7 record must never compare equal to a v8 one.
+    var bytes = List[u8].new()
+    for b in "inputs\ntracked-v8".bytes() {
+        bytes.push(b)
+    }
+    const got = combined_digest_seen("inputs", [][..], [][..])
+    assert_eq(got.as_str(), sha256_hex(bytes[..]))
+    assert(got != combined_digest_seen("other", [][..], [][..]))
+    assert(got != combined_digest_seen("inputs", ["ANDLANG_V6_TEST".to_string()][..], [][..]))
+}
+
+@test
+fn cargo_inputs_excludes_target_and_build_dirs_anywhere() {
+    const d = scratch_dir("excl-out")
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/prog/out/debug".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/prog/out/debug/stale.txt".as_str(), "stale\n").unwrap()
+    const first = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], ["{d}/prog/out".to_string()][..], [][..]).unwrap()
+    fs.write_file("{d}/prog/out/debug/stale.txt".as_str(), "changed\n").unwrap()
+    const second = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], ["{d}/prog/out".to_string()][..], [][..]).unwrap()
+    assert(first.0 == second.0 && !first.1.contains("{d}/prog/out/debug/stale.txt".to_string()))
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap().0 != first.0)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn cargo_inputs_reads_a_target_directory_that_holds_sources() {
+    const d = scratch_dir("target-src")
+    fs.create_dir_all("{d}/prog/tests/target".as_str()).unwrap()
+    fs.create_dir_all("{d}/prog/target/andl".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/tests/target/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/prog/target/andl/state".as_str(), "x\n").unwrap()
+    const (_, files, _) = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]).unwrap()
+    assert(files.contains("{d}/prog/tests/target/main.rs".to_string()))
+    assert(!files.contains("{d}/prog/target/andl/state".to_string()))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn cargo_inputs_include_config_is_no_skip_not_error() {
+    const d = scratch_dir("include-cfg")
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/prog/.cargo".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/prog/.cargo/config.toml".as_str(), "include = [\"other.toml\"]\n").unwrap()
+    match cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [][..]) {
+        Ok(triple) => assert(triple.2 is Some(reason) && reason.as_str().contains("includes")),
+        Err(e) => panic("include config must return a no-skip reason: {e}"),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn an_output_directory_among_the_targets_is_no_skip() {
+    const d = scratch_dir("output-in-tests")
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    for (sub, skips) in [("tests/integration", false), ("src/bin", false), ("out", true), ("tests-out", true)] {
+        const triple = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], ["{d}/prog/{sub}".to_string()][..], [][..]).unwrap()
+        assert_eq(triple.2 is None, skips)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_cargo_message_is_known_by_its_field() {
+    const first = "{{\"reason\":\"compiler-artifact\",\"fresh\":true}}"
+    const last = "{{\"fresh\":true, \"reason\": \"compiler-artifact\"}}"
+    const broken = "{{\"reason\":\"compiler-art"
+    const (messages, other) = split_report("{first}\nfrom a macro\n{last}\n{{\"a\":1}}\n{{ not JSON\n{broken}\n".as_str())
+    assert_eq(messages, "{first}\n{last}\n{broken}\n")
+    assert_eq(other, "from a macro\n{{\"a\":1}}\n{{ not JSON\n")
+}
+
+@test
+fn only_a_generated_crate_is_an_unlisted_provider() {
+    const d = scratch_dir("own-cfg")
+    const message = "{{\"reason\":\"build-script-executed\",\"package_id\":\"p\",\"cfgs\":[\"andlang_managed\"]}}\n"
+    for (links, found) in [("null", false), ("\"z\"", false), ("\"andlang_prog\"", true)] {
+        const meta = "{{\"packages\":[{{\"id\":\"p\",\"name\":\"prog\",\"source\":null,\"links\":{links},\"manifest_path\":\"{d}/Cargo.toml\"}}]}}"
+        assert_eq(unlisted_provider(message, meta.as_str(), [][..]).unwrap() is Some(_), found)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn library_directories_are_read_from_rust_flags() {
+    const flags = ["-L", "native=/a", "-L/b", "-Lall=/c", "-Ldependency=/no", "-L", "framework=/no", "-C", "link-arg=-L/d", "-Clink-args=-L/e  -lx", "--codegen=link-arg=-L/f", "-C", "opt-level=3", "--cfg", "x"]
+    const (dirs, passed) = rust_link_flags(strings(flags[..]).join("\u{1f}").as_str())
+    assert_eq(dirs.join(" "), "/a /b /c")
+    assert_eq(passed.join(" "), "-L/d -L/e -lx -L/f")
+    assert(rust_link_flags("").0.is_empty())
+}
+
+@test
+fn combined_digest_keeps_names_and_values_apart() {
+    // Written raw as `NAME=value` lines, all three would be the text
+    // `A=x`, newline, `B=y`.
+    var two: List[(String, String)] = List.new()
+    two.push(("A".to_string(), "x".to_string()))
+    two.push(("B".to_string(), "y".to_string()))
+    var in_value: List[(String, String)] = List.new()
+    in_value.push(("A".to_string(), "x\nB=y".to_string()))
+    var in_name: List[(String, String)] = List.new()
+    in_name.push(("A=x\nB".to_string(), "y".to_string()))
+    const a = combined_digest_seen("inputs", ["A".to_string(), "B".to_string()][..], two[..])
+    const b = combined_digest_seen("inputs", ["A".to_string()][..], in_value[..])
+    const c = combined_digest_seen("inputs", ["A=x\nB".to_string()][..], in_name[..])
+    assert(a != b && a != c && b != c)
+}
+
+@test
+fn library_identity_refuses_a_copy_elsewhere() {
+    const d = scratch_dir("lib-id")
+    fs.create_dir_all("{d}/generated".as_str()).unwrap()
+    fs.create_dir_all("{d}/other".as_str()).unwrap()
+    fs.write_file("{d}/generated/Cargo.toml".as_str(), "[package]\nname = \"geom\"\n").unwrap()
+    fs.write_file("{d}/other/Cargo.toml".as_str(), "[package]\nname = \"geom\"\n").unwrap()
+    const good = "{{\"packages\":[{{\"name\":\"geom\",\"links\":\"andlang_geom\",\"source\":null,\"manifest_path\":\"{json_path(d.as_str())}/generated/Cargo.toml\"}}]}}"
+    match check_library_identity(good, [("geom".to_string(), "{d}/generated".to_string())][..]) {
+        Ok(()) => {},
+        Err(e) => panic("good identity refused: {e}"),
+    }
+    const bad = "{{\"packages\":[{{\"name\":\"geom\",\"links\":\"andlang_geom\",\"source\":null,\"manifest_path\":\"{json_path(d.as_str())}/other/Cargo.toml\"}}]}}"
+    match check_library_identity(bad, [("geom".to_string(), "{d}/generated".to_string())][..]) {
+        Ok(()) => panic("a copy elsewhere must be refused"),
+        Err(e) => assert(e.as_str().contains("{d}/other") && e.as_str().contains("{d}/generated")),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_linked_library_is_found_with_modifiers() {
+    const libraries = ["andlang_geom".to_string()]
+    for t in [("static=andlang_geom", true), ("static:+whole-archive=andlang_geom", true), ("static:+whole-archive=andlang_geometry", false), ("dylib=andlang_geom", false)] {
+        const line = "{{\"reason\":\"build-script-executed\",\"linked_libs\":[\"{t.0}\"]}}\n"
+        assert((static_library(line.as_str(), libraries[..]).unwrap() is Some(_)) == t.1)
+    }
+}
+
+@test
+fn a_copied_state_keeps_only_its_sources() {
+    var built = List[Built].new()
+    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
+    var sources = List[Source].new()
+    sources.push(Source { unit: "u".to_string(), digest: "d".to_string(), path: "src/main.rs".to_string() })
+    const text = state_text(State { program: "/w".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), sources })
+    const moved = read_state(text.as_str(), "/copy")
+    assert(moved.inputs.is_empty() && moved.built.is_empty() && moved.target_dir.is_empty() && moved.workspace.is_empty())
+    assert(moved.sources.len() == 1 && moved.sources[0].path.as_str() == "src/main.rs")
+}
+
+@test
+fn a_cut_or_damaged_state_is_empty() {
+    var built = List[Built].new()
+    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    var outs = List[Output].new()
+    outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
+    const text = state_text(State { program: "/w".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, sources: List.new() })
+    const back = read_state(text.as_str(), "/w")
+    assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
+    // Another program's file, as a copied checkout carries.
+    assert(read_state(text.as_str(), "/copy").built.is_empty())
+    // Cut anywhere, the file is not a state.
+    for n in 0..text.len() {
+        assert(read_state(text[0..n], "/w").inputs.is_empty())
+    }
+    // One damaged record drops them all, not just its own.
+    const at = text.find("\nexe").unwrap()
+    const damaged = "{text[0..at]}\nexx{text[at + 4..text.len()]}"
+    const none = read_state(damaged.as_str(), "/w")
+    assert(none.inputs.is_empty() && none.built.is_empty() && none.outputs.is_empty())
+}
+
+@test
+fn response_words_follow_quotes() {
+    const words = response_words("-Wl,/a.o\n'/b c.o' \"/d e.o\"\t/f\\ g.o ")
+    assert_eq(words.join("|"), "-Wl,/a.o|/b c.o|/d e.o|/f g.o")
+}
+
+@test
+fn linker_words_are_the_ones_passed_on() {
+    const d = scratch_dir("linker-words")
+    fs.create_dir_all(d.as_str()).unwrap()
+    const list = "{d}/words"
+    fs.write_file(list.as_str(), "-L/c -Wl,-lthree @{list}\n").unwrap()
+    const words = linker_words(["-Wl,-L/a,-lone".to_string(), "-Xlinker".to_string(), "-L/b".to_string(), "-ltwo".to_string(), "@{list}"][..])
+    assert_eq(words.join("|"), "-L/a|-lone|-L/b|-ltwo|-L/c|-lthree")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn each_form_of_a_library_option_gives_its_name() {
+    const given = linker_words(["-L/a".to_string(), "-Wl,-weak-lone,-needed-l,two".to_string(), "-Xlinker".to_string(), "-upward-lthree".to_string(), "-Wl,-l,four,-L,/b".to_string(), "--library=five".to_string(), "-weak_library".to_string(), "/c/libsix.dylib".to_string()][..])
+    const (dirs, names) = library_words(given[..])
+    assert_eq(dirs.join("|"), "/a|/b")
+    assert_eq(names.join("|"), "one|two|three|four|five")
+}
+
+@test
+fn override_words_are_the_ones_clang_adds() {
+    for t in [("", ""), ("# +-L/a +-lone", "-L/a|-lone"), ("#+-lone", "-lone"), ("^-la ^-lb +-lc", "-lb|-la|-lc"), ("s/-lone/-ltwo/ s/-lone//", "-ltwo"), ("x-lone X-L O2", "")] {
+        assert_eq(override_words(t.0).join("|"), t.1)
+    }
+}
+
+@test
+fn headers_are_listed_once_for_each_arch() {
+    var cc = List[String].new()
+    for w in ["cc", "-arch", "arm64", "-DA", "-arch", "x86_64", "-arch", "arm64"] {
+        cc.push(w.to_string())
+    }
+    var said = List[String].new()
+    for c in listing_commands(cc[..], CcFamily.Clang) {
+        said.push(c.join(" "))
+    }
+    assert_eq(said.join("|"), "cc -DA -M -arch arm64|cc -DA -M -arch x86_64")
+    const one = listing_commands(["gcc".to_string(), "-MMD".to_string()][..], CcFamily.Gcc)
+    assert_eq(one.len(), 1)
+    assert_eq(one[0].join(" "), "gcc -MMD -fno-canonical-system-headers -M")
+}
+
+@test
+fn headers_are_listed_once_for_each_arch_in_a_response_file() {
+    const d = scratch_dir("arch-response")
+    const (outer, inner, plain) = ("{d}/outer.rsp", "{d}/inner.rsp", "{d}/plain.rsp")
+    fs.write_file(outer.as_str(), "-DA @{inner} @{outer}\n").unwrap()
+    fs.write_file(inner.as_str(), "-arch arm64\n-arch x86_64\n").unwrap()
+    fs.write_file(plain.as_str(), "-DB\n").unwrap()
+    var said = List[String].new()
+    for c in listing_commands(["cc".to_string(), "@{outer}", "@{plain}"][..], CcFamily.Clang) {
+        said.push(c.join(" "))
+    }
+    const words = "cc -DA @{outer} @{plain} -M -arch"
+    assert_eq(said.join("|"), "{words} arm64|{words} x86_64")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn files_cc_writes_are_found_in_every_spelling() {
+    var words = List[String].new()
+    for w in ["-MF", "/a.d", "-Wl,-map,/b.map", "-Xlinker", "-Map", "-Xlinker", "/c.map", "-Wl,-Map=/d.map", "-include", "/read.h", "-Wl,-exported_symbols_list,/read.txt"] {
+        words.push(w.to_string())
+    }
+    assert_eq(written_files(words[..]).join("|"), "/a.d|/b.map|/c.map|/d.map")
+}
+
+@test
+fn a_file_changed_while_its_script_ran_may_be_the_scripts() {
+    const d = scratch_dir("same-tick")
+    const file = "{d}/reg.rs"
+    fs.write_file(file.as_str(), "const REG: i32 = 7;\n").unwrap()
+    const at = metadata(file.as_str()).unwrap().changed_ns
+    const (old, new) = (sha256_hex([1][..]), sha256_hex([2][..]))
+    const (before, after) = ("{file} {old}", "{file} {new}")
+    for t in [(at - 1, at + 1, false), (at, at, false), (at + 1, at + 2, true), (at - 2, at - 1, true)] {
+        var fresh = Freshness.new("", List.new())
+        fresh.scripts.push((file.clone(), t.0, t.1))
+        assert_eq(inputs_changed(before.as_str(), after.as_str(), fresh), t.2)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn out_dir_dep_info_records_stamp_and_refuses_symlink() {
+    var fresh = Freshness.new("", List.new())
+    const d = scratch_dir("outdir-stamp")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/app-2222/out".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/app-2222/out/gen.rs".as_str(), "pub fn g() {{}}\n").unwrap()
+    fs.create_dir_all("{d}/build/debug/.fingerprint/fixture-aaaa".as_str()).unwrap()
+    fs.write_file("{d}/build/debug/.fingerprint/fixture-aaaa/invoked.timestamp".as_str(), "").unwrap()
+    fs.write_file("{d}/build/debug/deps/libapp-aaaa.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs {json_path(d.as_str())}/build/debug/build/app-2222/out/gen.rs\n").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/app-2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libapp-aaaa.rlib\"]}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-env-changed=APP_BUILD\n").unwrap()
+    const root = "{d}/fixture"
+    const (_, files, _) = cargo_inputs(root.as_str(), root.as_str(), [root.to_string()][..], [][..], [][..], [][..], [][..]).unwrap()
+    match tracked_inputs(messages, meta, files[..], [][..], mut fresh) {
+        Ok(pair) => assert(pair.1.len() == 1 && !pair.1[0].stamp.is_empty() && pair.1[0].path.ends_with("gen.rs")),
+        Err(e) => panic("tracked_inputs: {e}"),
+    }
+    // Rustc names files relative to the workspace when it can.
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: fixture/src/lib.rs build/debug/build/app-2222/out/gen.rs\n").unwrap()
+    const above = "{{\"workspace_root\":\"{json_path(d.as_str())}\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    const (_, relative) = tracked_inputs(messages, above, files[..], [][..], mut fresh).unwrap()
+    assert(relative.len() == 1 && !relative[0].stamp.is_empty() && relative[0].path.ends_with("gen.rs"))
+    // Rustc may have read what the file held before this change.
+    set_modified("{d}/build/debug/build/app-2222/out/gen.rs".as_str(), 4_000_000_000).unwrap()
+    match tracked_inputs(messages, above, files[..], [][..], mut fresh) {
+        Ok(_) => panic("a file newer than rustc's start must not be recorded"),
+        Err(e) => assert(e.as_str().contains("changed after rustc started")),
+    }
+    remove_file("{d}/build/debug/build/app-2222/out/gen.rs".as_str()).unwrap()
+    assert(tracked_inputs(messages, above, files[..], [][..], mut fresh).is_err())
+    if env.target_os().as_str() != "windows" {
+        const product = "{d}/build/debug/build/app-2222/out/gen.rs"
+        fs.write_file(product.as_str(), "pub fn g() {{}}\n").unwrap()
+        set_modified(product.as_str(), 1_000_000_000).unwrap()
+        assert(tracked_inputs(messages, above, files[..], [][..], mut fresh).is_ok())
+        remove_file(product.as_str()).unwrap()
+        symlink_to("{d}/fixture/src/lib.rs".as_str(), product.as_str()).unwrap()
+        match tracked_inputs(messages, above, files[..], [][..], mut fresh) {
+            Ok(_) => panic("a symlink under OUT_DIR must not be recorded"),
+            Err(e) => assert(e.as_str().contains("dep-info names a symlink under OUT_DIR") && e.as_str().ends_with("gen.rs")),
+        }
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn fixed_members_accepts_commented_bin_headers() {
+    const d = scratch_dir("bin-header")
+    fs.create_dir_all("{d}/app/src".as_str()).unwrap()
+    fs.write_file("{d}/app/Cargo.toml".as_str(), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/app/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/Cargo.toml".as_str(), "[[bin]] # CLI\nname = \"first\"\n[[ bin ]] # spaced\nname = \"second\"\n[workspace]\nmembers = [\"app\"]\n").unwrap()
+    match cargo_inputs(d.as_str(), d.as_str(), [d.to_string()][..], [][..], [][..], [][..], [][..]) {
+        Ok(triple) => assert(triple.2 is None),
+        Err(e) => panic("commented bin headers must parse: {e}"),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn explicit_watches_need_pre_build_evidence_even_under_out_dir() {
+    // A `rerun-if-changed` watch on a file under OUT_DIR is not
+    // covered by the pre-build walk: the script may write it during
+    // this build, so the record must refuse. A dep-info listing of
+    // the same generated file is rustc's product and stays allowed,
+    // as does a watch on a hashed file.
+    const d = scratch_dir("watch-out-dir")
+    fs.create_dir_all("{d}/fixture/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/app-1111".as_str()).unwrap()
+    fs.create_dir_all("{d}/build/debug/build/app-2222/out".as_str()).unwrap()
+    fs.create_dir_all("{d}/target/debug".as_str()).unwrap()
+    fs.write_file("{d}/fixture/src/lib.rs".as_str(), "pub fn l() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/build.rs".as_str(), "fn main() {{}}\n").unwrap()
+    fs.write_file("{d}/fixture/Cargo.toml".as_str(), "[package]\nname = \"fixture\"\n").unwrap()
+    fs.write_file("{d}/build/debug/build/app-1111/build-script-build".as_str(), "script").unwrap()
+    fs.write_file("{d}/build/debug/build/app-1111/build_script_build-1111.d".as_str(), "x: {json_path(d.as_str())}/fixture/build.rs\n").unwrap()
+    fs.write_file("{d}/build/debug/build/app-2222/out/generated.rs".as_str(), "pub fn g() {{}}\n").unwrap()
+    fs.write_file("{d}/build/debug/deps/libapp-aaaa.rlib".as_str(), "rlib").unwrap()
+    fs.write_file("{d}/build/debug/deps/app-aaaa.d".as_str(), "x: {json_path(d.as_str())}/fixture/src/lib.rs {json_path(d.as_str())}/build/debug/build/app-2222/out/generated.rs\n").unwrap()
+    // Cargo's mark of when rustc started, after the script wrote its file.
+    fs.create_dir_all("{d}/build/debug/.fingerprint/fixture-aaaa".as_str()).unwrap()
+    fs.write_file("{d}/build/debug/.fingerprint/fixture-aaaa/invoked.timestamp".as_str(), "").unwrap()
+    var messages = String.new()
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/build/app-1111/build-script-build\"]}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"build-script-executed\",\"out_dir\":\"{json_path(d.as_str())}/build/debug/build/app-2222/out\"}}\n")
+    messages.push_str("{{\"package_id\":\"fixture\",\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{json_path(d.as_str())}/build/debug/deps/libapp-aaaa.rlib\"]}}\n")
+    messages.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const meta = "{{\"workspace_root\":\"{json_path(d.as_str())}/fixture\",\"packages\":[{{\"id\":\"fixture\",\"name\":\"fixture\",\"manifest_path\":\"{json_path(d.as_str())}/fixture/Cargo.toml\"}}],\"target_directory\":\"{json_path(d.as_str())}/target\",\"build_directory\":\"{json_path(d.as_str())}/build\"}}"
+    // The generated file is rustc's dep-info input, not a watch:
+    // the record is kept.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-env-changed=APP_BUILD\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().len() == 1)
+    // A watch on the same file under OUT_DIR has no pre-build
+    // evidence, even though the file exists after this build.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-changed={json_path(d.as_str())}/build/debug/build/app-2222/out/generated.rs\n").unwrap()
+    match tracked_names(messages, meta, d.as_str()) {
+        Ok(_) => panic("a rerun-if-changed watch under OUT_DIR must not back a skip"),
+        Err(e) => assert(e.as_str().contains("untracked input")),
+    }
+    // A watch on a file that does not exist yet is refused too.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-changed={json_path(d.as_str())}/build/debug/build/app-2222/out/future.rs\n").unwrap()
+    match tracked_names(messages, meta, d.as_str()) {
+        Ok(_) => panic("a missing rerun-if-changed watch must not back a skip"),
+        Err(e) => assert(e.as_str().contains("missing input")),
+    }
+    // A watch on a hashed file keeps the record.
+    fs.write_file("{d}/build/debug/build/app-2222/output".as_str(), "cargo:rerun-if-changed=build.rs\n").unwrap()
+    assert(tracked_names(messages, meta, d.as_str()).unwrap().is_empty())
+    remove_dir_all(d.as_str()).unwrap()
+}
+@test
+fn cargo_inputs_tracks_rustup_settings_contents_path_and_absence() {
+    // rustup's settings.toml names the default toolchain, which
+    // `rustup default` changes without changing any file under the
+    // program. The digest must move when the settings change, when
+    // the file appears or disappears, and when the home moves.
+    const d = scratch_dir("rustup-settings")
+    fs.create_dir_all("{d}/prog/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/home-a".as_str()).unwrap()
+    fs.create_dir_all("{d}/home-b".as_str()).unwrap()
+    fs.write_file("{d}/prog/Cargo.toml".as_str(), "[package]\nname = \"prog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap()
+    fs.write_file("{d}/prog/src/main.rs".as_str(), "fn main() {{}}\n").unwrap()
+    const digest = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-a".to_string())][..]).unwrap().0
+    assert(!digest.is_empty())
+    // Settings present with one toolchain, then another: different.
+    fs.write_file("{d}/home-a/settings.toml".as_str(), "[settings]\ndefault_toolchain = \"stable\"\n").unwrap()
+    const with_a = cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-a".to_string())][..]).unwrap().0
+    assert(with_a != digest)
+    fs.write_file("{d}/home-a/settings.toml".as_str(), "[settings]\ndefault_toolchain = \"nightly\"\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-a".to_string())][..]).unwrap().0 != with_a)
+    // The same contents under a different home path are different.
+    fs.write_file("{d}/home-b/settings.toml".as_str(), "[settings]\ndefault_toolchain = \"nightly\"\n").unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-b".to_string())][..]).unwrap().0 != cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-a".to_string())][..]).unwrap().0)
+    // Deleting the settings file changes the digest again.
+    remove_file("{d}/home-a/settings.toml".as_str()).unwrap()
+    assert(cargo_inputs("{d}/prog".as_str(), "{d}/prog".as_str(), ["{d}/prog".to_string()][..], [][..], [][..], [][..], [("RUSTUP_HOME".to_string(), "{d}/home-a".to_string())][..]).unwrap().0 == digest)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn rustup_home_resolves_a_relative_home_from_the_program() {
+    // `RUSTUP_HOME` may be relative; rustup resolves it from the
+    // process's working directory, so `rustup_home` takes the
+    // program's directory as its base. An unset value falls back
+    // to the user's `.rustup`, or to no home.
+    const d = scratch_dir("rustup-relative")
+    fs.create_dir_all("{d}/prog".as_str()).unwrap()
+    assert_eq(rustup_home("{d}/prog", Some("rustup".to_string())).unwrap(), "{d}/prog/rustup")
+    assert_eq(rustup_home("{d}/prog", Some("/abs/home".to_string())).unwrap(), "/abs/home")
+    match (rustup_home("{d}/prog", Some(String.new())), rustup_home("{d}/prog", None)) {
+        (Some(a), Some(b)) => assert(a.as_str() == b.as_str()),
+        (None, None) => {},
+        _ => panic("an empty RUSTUP_HOME must behave like an unset one"),
+    }
+    if env.target_os().as_str() == "windows" {
+        match (rustup_home("{d}/prog", None), env.get("USERPROFILE")) {
+            (Some(h), Some(u)) if !u.is_empty() => assert(h.as_str() == "{u}/.rustup".as_str()),
+            (None, _) => {},
+            _ => panic("unset RUSTUP_HOME must fall back to USERPROFILE/.rustup"),
+        }
+    } else {
+        match (rustup_home("{d}/prog", None), env.get("HOME")) {
+            (Some(h), Some(u)) if !u.is_empty() => assert(h.as_str() == "{u}/.rustup".as_str()),
+            (None, _) => {},
+            _ => panic("unset RUSTUP_HOME must fall back to HOME/.rustup"),
+        }
+    }
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 @test
@@ -642,13 +1841,17 @@ fn the_visibility_of_tuple_fields_is_read_from_the_source() {
     const fn_at = src.find("fn(").unwrap()
     const ptr_at = src.find("*u8").unwrap()
     const u8_at = src.find("pkg u8").unwrap() + 4
-    assert_eq(tuple_field_prefix(src, i32_at, "tpath"), "pub")
-    assert_eq(tuple_field_prefix(src, f64_at, "tpath"), "")
-    assert_eq(tuple_field_prefix(src, fn_at, "tfn"), "pub")
+    assert_eq(tuple_field_prefix(src, 12, i32_at, "tpath"), "pub")
+    assert_eq(tuple_field_prefix(src, i32_at + 3, f64_at, "tpath"), "")
+    assert_eq(tuple_field_prefix(src, f64_at + 3, fn_at, "tfn"), "pub")
     // A comment before the field is not `pub`; the export refuses it
     // rather than guess.
-    assert_eq(tuple_field_prefix(src, ptr_at, "tptr"), "/* note */ pub")
-    assert_eq(tuple_field_prefix(src, u8_at, "tpath"), "pkg")
+    assert_eq(tuple_field_prefix(src, src.find(", /*").unwrap(), ptr_at, "tptr"), "/* note */ pub")
+    assert_eq(tuple_field_prefix(src, ptr_at + 3, u8_at, "tpath"), "pkg")
+    // A comma or `pub` in a comment does not hide what is before it.
+    const noted = "pub struct D(pub i32, // Second, pub\n i64)"
+    const second = tuple_field_prefix(noted, noted.find("i32").unwrap() + 3, noted.find("i64").unwrap(), "tpath")
+    assert(second.as_str() != "pub" && !second.is_empty())
 }
 
 @test
@@ -666,6 +1869,31 @@ fn dep_info_unescapes_only_spaces() {
     assert_eq(wfiles[1].as_str(), "D:\\x\\")
 }
 
+@test
+fn a_tool_rewritten_in_place_with_its_time_kept_has_a_new_digest() {
+    const dir = scratch_dir("rewritten-tool")
+    var st = Store.open("{dir}/store".as_str()).unwrap()
+    const tool = "{dir}/cc"
+    fs.write_file(tool.as_str(), "exec cc -DVALUE=1\n").unwrap()
+    set_modified(tool.as_str(), 1_700_000_000).unwrap()
+    const before = tool_digest(mut st, tool.as_str()).unwrap()
+    assert_eq(tool_digest(mut st, tool.as_str()).unwrap(), before.as_str())
+    // Longer than the steps some file systems record times in.
+    sleep_ns(50_000_000)
+    fs.write_file(tool.as_str(), "exec cc -DVALUE=2\n").unwrap()
+    set_modified(tool.as_str(), 1_700_000_000).unwrap()
+    assert(tool_digest(mut st, tool.as_str()).unwrap() != before)
+    remove_dir_all(dir.as_str()).unwrap()
+}
+
+@test
+fn a_change_with_a_later_error_is_not_tried_again() {
+    const moved = also(Failure { message: "a.h changed".to_string(), status: 2, reason: Reason.Changed }, "cannot return a jobserver token")
+    assert_eq(moved.message.as_str(), "a.h changed\ncannot return a jobserver token")
+    assert(moved.reason is Reason.Other)
+    const broke = also(Failure { message: "cc failed".to_string(), status: 2, reason: Reason.ToolFailed }, "cannot return a jobserver token")
+    assert(broke.reason is Reason.ToolFailed)
+}
 
 @test
 fn a_memo_is_created_never_replaced_unless_its_text_differs() {
@@ -680,6 +1908,9 @@ fn a_memo_is_created_never_replaced_unless_its_text_differs() {
     // A stale or damaged memo is replaced.
     publish_memo(mut st, memo.as_str(), "second").unwrap()
     assert_eq(fs.read_to_string(memo.as_str()).unwrap(), "second")
+    write_bytes(memo.as_str(), [0xffu8, 0x0a][..]).unwrap()
+    publish_memo(mut st, memo.as_str(), "third").unwrap()
+    assert_eq(fs.read_to_string(memo.as_str()).unwrap(), "third")
     // No temporary files are left behind.
     var left = 0
     for name in fs.read_dir("{st.root()}/tmp".as_str()).unwrap() {
@@ -714,7 +1945,33 @@ fn every_form_of_jobserver_is_read() {
     // As Cargo sets CARGO_MAKEFLAGS for a build script on Windows.
     assert_eq(auth_of("-j --jobserver-fds=__rust_jobserver_semaphore_959852292 --jobserver-auth=__rust_jobserver_semaphore_959852292"), "semaphore __rust_jobserver_semaphore_959852292; passed on as: -j --jobserver-fds=__rust_jobserver_semaphore_959852292 --jobserver-auth=__rust_jobserver_semaphore_959852292")
     assert_eq(auth_of("-j4"), "none")
+    // GNU make 4.4, to a recipe that does not run make.
+    assert_eq(auth_of(" -j2 --jobserver-auth=3,4 --jobserver-auth=-2,-2"), "fds -2,-2; passed on as: -j --jobserver-auth=-2,-2 --jobserver-fds=-2,-2")
+    assert_eq(auth_of("--jobserver-auth=x,y --jobserver-auth=3,4"), "fds 3,4; passed on as: -j --jobserver-auth=3,4 --jobserver-fds=3,4")
+    assert_eq(auth_of("--jobserver-auth=-2,4"), "error: cannot read the jobserver `-2,4` in MAKEFLAGS")
     assert_eq(auth_of("--jobserver-auth=3,4,5"), "error: cannot read the jobserver `3,4,5` in MAKEFLAGS")
+}
+
+@test
+fn a_helper_that_fails_leaves_no_extra_token() {
+    const dir = scratch_dir("helper-fails")
+    const pipe = "{dir}/pipe"
+    assert(Command.new("mkfifo").arg(pipe.as_str()).status().unwrap().success())
+    // It ends only once a token is lent, puts that one back and fails.
+    const helper = "{dir}/helper"
+    fs.write_file(helper.as_str(), "#!/bin/sh\nexec 3<>'{pipe}'\ndd bs=1 count=1 <&3 >&3 2>/dev/null\necho broken\nexit 1\n").unwrap()
+    set_permissions(helper.as_str(), 0o755).unwrap()
+    const f = open_polled(pipe.as_str()).unwrap()
+    var tokens = Tokens.new(Auth.Fds(f.fd(), f.fd()), helper.as_str(), "{dir}/out".as_str()).unwrap()
+    assert(tokens.try_take().unwrap() is None)
+    const failed = match tokens.finish() {
+        Ok(_) => "no error".to_string(),
+        Err(m) => m,
+    }
+    assert(failed.as_str().contains("the jobserver helper failed"))
+    assert(failed.as_str().ends_with("broken"))
+    assert(read_byte(f.fd()).unwrap() is None)
+    remove_dir_all(dir.as_str()).unwrap()
 }
 
 @test
@@ -813,4 +2070,911 @@ fn search_dirs_skip_the_linker_banner() {
     assert_eq(dirs.len(), 3)
     assert(dirs[0].as_str() == "/usr/local/lib/x86_64-linux-gnu" && dirs[1].as_str() == "/lib/x86_64-linux-gnu" && dirs[2].as_str() == "/usr/lib")
     assert(search_dirs("no script here (\"x\")").is_empty())
+}
+
+fn snap_file(rel: str, text: str) -> SnapFile {
+    var bytes = List[u8].new()
+    for b in text.bytes() {
+        bytes.push(b)
+    }
+    const digest = sha256_hex(bytes[..])
+    SnapFile { rel: rel.to_string(), bytes, digest }
+}
+
+fn snap_files(pairs: [(str, str)]) -> List[SnapFile] {
+    var out = List[SnapFile].new()
+    for p in pairs {
+        out.push(snap_file(p.0, p.1))
+    }
+    out
+}
+
+fn validate_outcome(files: [(str, str)]) -> String {
+    match validate_captured_manifests(snap_files(files[..])[..]) {
+        Ok(()) => "ok".to_string(),
+        Err(e) => e,
+    }
+}
+
+fn cat(parts: [str]) -> String {
+    var out = String.new()
+    for part in parts {
+        out.push_str(part)
+    }
+    out
+}
+
+const ROOT_MANIFEST: str = "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"
+
+fn dep_manifest(name: str, path: str) -> String {
+    cat(["[package]\nname = \"", name, "\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ndep = {{ path = \"", path, "\" }}\n"][..])
+}
+
+fn main_and() -> String { cat(["fn main() {{}}\n"][..]) }
+
+@test
+fn a_provider_must_match_the_sources_projected_for_its_interface() {
+    const path = "andlang/src/main.and"
+    const files = [(path.to_string(), "fn add(a: i32) {{}}".to_string()), ("src/lib.rs".to_string(), "".to_string())]
+    const snap = snap_files([(path, "fn add(a: i32) {{}}")][..])
+    assert(check_provider_sources(files[..], snap[..]).is_ok())
+    assert(check_provider_sources(files[..], [][..]).is_err())
+    assert(check_provider_sources([][..], snap[..]).is_err())
+    const changed = snap_files([(path, "fn add(a: i32, b: i32) {{}}")][..])
+    assert(check_provider_sources(files[..], changed[..]).is_err())
+}
+
+@test
+fn fold_resolves_relative_components() {
+    assert_eq(snapshot_fold("andlang", "../andlang-deps/calc").unwrap(), "andlang-deps/calc")
+    assert_eq(snapshot_fold("andlang/pkg", "../../andlang-deps/calc").unwrap(), "andlang-deps/calc")
+    assert_eq(snapshot_fold("andlang/pkg", "./sub/../other").unwrap(), "andlang/pkg/other")
+}
+
+@test
+fn fold_refuses_absolute_drive_backslash_and_escapes() {
+    for dep in ["/tmp/calc", "C:\\deps\\calc", "..\\andlang-deps\\calc", "../../calc", "..", ""] {
+        assert(snapshot_fold("andlang", dep).is_err())
+    }
+    assert(snapshot_fold("andlang", "C:calc").is_err())
+    assert(snapshot_fold("andlang", "../andlang-deps/calc").is_ok())
+}
+
+@test
+fn fold_from_nested_manifest_keeps_transitive_inside() {
+    assert_eq(snapshot_fold("andlang/pkg", "../sibling").unwrap(), "andlang/sibling")
+    assert_eq(snapshot_fold("andlang/pkg", "../../andlang-deps/calc").unwrap(), "andlang-deps/calc")
+    assert(snapshot_fold("andlang/pkg", "../../../calc").is_err())
+}
+
+@test
+fn captured_manifests_validate_every_andlang_toml() {
+    const bad = validate_outcome([
+        ("andlang/andlang.toml", ROOT_MANIFEST),
+        ("andlang/pkg/andlang.toml", dep_manifest("pkg", "../../../calc").as_str()),
+    ][..])
+    assert(bad.as_str().contains("andlang/pkg/andlang.toml") && bad.as_str().contains("leaves the crate"))
+    assert_eq(validate_outcome([
+        ("andlang/andlang.toml", ROOT_MANIFEST),
+        ("andlang/pkg/andlang.toml", dep_manifest("pkg", "../../andlang-deps/calc").as_str()),
+        ("andlang-deps/calc/andlang.toml", "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+    ][..]), "ok")
+    const missing = validate_outcome([
+        ("andlang/andlang.toml", ROOT_MANIFEST),
+        ("andlang/pkg/andlang.toml", dep_manifest("pkg", "../../andlang-deps/ghost").as_str()),
+    ][..])
+    assert(missing.as_str().contains("andlang/pkg/andlang.toml") && missing.as_str().contains("not in the snapshot"))
+}
+
+@test
+fn captured_manifests_refuse_provider_with_path_and_mis_cased_names() {
+    const provider = validate_outcome([("andlang/andlang.toml", cat([ROOT_MANIFEST, "\n[dependencies]\nwin = {{ provider = \"cargo\", path = \"../andlang-deps/ghost\" }}\n"][..]).as_str())][..])
+    assert(provider.as_str().contains("`win`") && provider.as_str().contains("provider"))
+    const registry = validate_outcome([("andlang/andlang.toml", cat([ROOT_MANIFEST, "\n[dependencies]\nserde = {{ provider = \"cargo\", package = \"serde\", version = \"1\" }}\n"][..]).as_str())][..])
+    assert_eq(registry, "ok")
+    const cased = validate_outcome([
+        ("andlang/andlang.toml", ROOT_MANIFEST),
+        ("andlang-deps/calc/Andlang.toml", "[package]\nname = \"calc\"\n"),
+    ][..])
+    assert(cased.as_str().contains("Andlang.toml") && cased.as_str().contains("exactly `andlang.toml`"))
+    assert_eq(validate_outcome([("andlang/Andlang.toml", ROOT_MANIFEST)][..]), "andlang/andlang.toml is not in the snapshot; the snapshot takes the manifest under its exact name")
+}
+
+fn write_crate(root: str, files: [(str, str)]) {
+    for f in files {
+        const p = "{root}/{f.0}"
+        if path.parent(p.as_str()) is Some(parent) {
+            fs.create_dir_all(parent).unwrap()
+        }
+        fs.write_file(p.as_str(), f.1).unwrap()
+    }
+}
+
+@test
+fn snapshot_changed_names_insertions_removals_renames_and_edits() {
+    const d = scratch_dir("snap-change")
+    write_crate(d.as_str(), [("andlang/andlang.toml", ROOT_MANIFEST), ("andlang/src/main.and", main_and().as_str())][..])
+    const snap = snapshot_sources(d.as_str()).unwrap()
+    assert(snapshot_changed(snap[..], d.as_str()).unwrap().is_none())
+    fs.write_file("{d}/andlang/src/aaa.and".as_str(), "fn a() {{}}\n").unwrap()
+    assert_eq(snapshot_changed(snap[..], d.as_str()).unwrap().unwrap(), "andlang/src/aaa.and")
+    remove_file("{d}/andlang/src/aaa.and".as_str()).unwrap()
+    remove_file("{d}/andlang/src/main.and".as_str()).unwrap()
+    assert_eq(snapshot_changed(snap[..], d.as_str()).unwrap().unwrap(), "andlang/src/main.and")
+    fs.write_file("{d}/andlang/src/zmain.and".as_str(), main_and().as_str()).unwrap()
+    assert_eq(snapshot_changed(snap[..], d.as_str()).unwrap().unwrap(), "andlang/src/main.and")
+    remove_file("{d}/andlang/src/zmain.and".as_str()).unwrap()
+    fs.write_file("{d}/andlang/src/main.and".as_str(), main_and().as_str()).unwrap()
+    fs.write_file("{d}/andlang/src/main.and".as_str(), "fn main() {{ println!(\"x\") }}\n").unwrap()
+    assert_eq(snapshot_changed(snap[..], d.as_str()).unwrap().unwrap(), "andlang/src/main.and")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn snapshot_refuses_symlinks_and_validates_on_capture() {
+    if env.target_os().as_str() == "windows" {
+        // Windows `symlink_to` reports unsupported rather than creating
+        // a link, so the capture checks below have no link to refuse.
+        return
+    }
+    const d = scratch_dir("snap-link")
+    write_crate(d.as_str(), [("andlang/andlang.toml", ROOT_MANIFEST), ("andlang/src/main.and", main_and().as_str())][..])
+    symlink_to("{d}/andlang/src/main.and".as_str(), "{d}/andlang/src/link.and".as_str()).unwrap()
+    match snapshot_sources(d.as_str()) {
+        Ok(_) => panic("a symlinked file must be refused"),
+        Err(e) => assert(e.as_str().contains("symbolic link")),
+    }
+    remove_file("{d}/andlang/src/link.and".as_str()).unwrap()
+    const d2 = scratch_dir("snap-rootlink")
+    write_crate(d2.as_str(), [("real/andlang.toml", ROOT_MANIFEST)][..])
+    symlink_to("{d2}/real".as_str(), "{d2}/andlang".as_str()).unwrap()
+    match snapshot_sources(d2.as_str()) {
+        Ok(_) => panic("a symlinked andlang/ root must be refused"),
+        Err(e) => assert(e.as_str().contains("is not a directory") || e.as_str().contains("symbolic link")),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+    remove_dir_all(d2.as_str()).unwrap()
+}
+
+@test
+fn snapshot_stages_only_captured_bytes() {
+    const d = scratch_dir("snap-stage")
+    write_crate(d.as_str(), [("andlang/andlang.toml", ROOT_MANIFEST), ("andlang/src/main.and", main_and().as_str())][..])
+    const snap = snapshot_sources(d.as_str()).unwrap()
+    const dest = "{d}/staged"
+    write_snapshot(snap[..], dest.as_str()).unwrap()
+    assert(fs.read_to_string("{dest}/andlang/src/main.and".as_str()).unwrap() == main_and())
+    assert(write_snapshot(snap[..], dest.as_str()).is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn snapshot_sources_rejects_bad_manifest_on_capture() {
+    const d = scratch_dir("snap-badman")
+    write_crate(d.as_str(), [("andlang/andlang.toml", cat([ROOT_MANIFEST, "\n[dependencies]\nbad = {{ path = \"../../calc\" }}\n"][..]).as_str())][..])
+    match snapshot_sources(d.as_str()) {
+        Ok(_) => panic("an escaping path dependency must be refused on capture"),
+        Err(e) => assert(e.as_str().contains("leaves the crate")),
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn windows_exe_appends_only_without_a_dot() {
+    // The runtime adds `.exe` to an extensionless name, bare or
+    // explicit, and leaves a name with any dot alone, upper or lower
+    // case. On non-Windows hosts this returns the name unchanged.
+    if env.target_os().as_str() == "windows" {
+        assert_eq(windows_exe("cc"), "cc.exe")
+        assert_eq(windows_exe("C:\\tools\\cc"), "C:\\tools\\cc.exe")
+        assert_eq(windows_exe("C:/tools/cc"), "C:/tools/cc.exe")
+        assert_eq(windows_exe("cc.EXE"), "cc.EXE")
+        assert_eq(windows_exe("cc.exe"), "cc.exe")
+        assert_eq(windows_exe("cc.bat"), "cc.bat")
+        assert_eq(windows_exe("dir.with.dot\\cc"), "dir.with.dot\\cc.exe")
+    } else {
+        assert_eq(windows_exe("cc"), "cc")
+        assert_eq(windows_exe("cc.EXE"), "cc.EXE")
+    }
+}
+
+@test
+fn revision_candidates_cover_root_level_paths() {
+    // A root-level compiler has a directory: `C:\compiler` and
+    // `/compiler` each get a `compiler.rev` in the root. A bare name
+    // has no directory, so it gets only `{name}.rev`.
+    assert_eq(compiler_revision_candidates("/bin/compiler").join("|"), "/bin/compiler.rev|/bin/compiler.rev")
+    assert_eq(compiler_revision_candidates("/compiler").join("|"), "/compiler.rev|/compiler.rev")
+    assert_eq(compiler_revision_candidates("C:\\compiler").join("|"), "C:\\compiler.rev|C:/compiler.rev")
+    assert_eq(compiler_revision_candidates("compiler").join("|"), "compiler.rev")
+    assert_eq(last_separator("C:\\compiler"), 2)
+    assert_eq(last_separator("/compiler"), 0)
+    assert_eq(last_separator("compiler"), "compiler".len())
+    assert_eq(final_component("C:\\tools\\cc.EXE"), "cc.EXE")
+    assert_eq(final_component("/bin/cc"), "cc")
+    assert_eq(final_component("cc"), "cc")
+    assert_eq(final_component("/cc"), "cc")
+    assert_eq(final_component("C:\\cc"), "cc")
+    assert_eq(final_component("/"), "")
+    if env.target_os().as_str() == "windows" {
+        assert(resolve_command("/cc") is Some(p) && p.as_str() == "/cc.exe")
+        assert(resolve_command("C:\\cc") is Some(p) && p.as_str() == "C:\\cc.exe")
+    } else {
+        assert(resolve_command("/cc") is Some(p) && p.as_str() == "/cc")
+        assert(resolve_command("./cc") is Some(p) && p.as_str() == "./cc")
+    }
+}
+
+@test
+fn a_lost_test_listing_is_an_error() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("lost-listing")
+    const exe = "{d}/tests"
+    // Its one test fails. `keep` says whether the listing survives.
+    fs.write_file(exe.as_str(), "#!/bin/sh\n[ $# -eq 0 ] || exit 1\necho real\n[ -e {d}/keep ] || rm {d}/test.*.stdout\n".as_str()).unwrap()
+    set_permissions(exe.as_str(), 0o755).unwrap()
+    assert(run_tests(exe.as_str(), "", d.as_str()) is Err(m) && m.as_str().contains("cannot read the list of tests"))
+    fs.write_file("{d}/keep".as_str(), "").unwrap()
+    assert_eq(run_tests(exe.as_str(), "", d.as_str()).unwrap(), 1)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_configuration_that_cannot_be_examined_is_listed() {
+    // Root may look into any directory.
+    if env.target_os().as_str() == "windows" || effective_uid() == 0 { return }
+    const d = scratch_dir("hidden-config")
+    const file = "{d}/.cargo/config.toml"
+    fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
+    fs.create_dir_all("{d}/plain".as_str()).unwrap()
+    fs.write_file(file.as_str(), "[build]\n").unwrap()
+    // A file named `.cargo` holds no configuration.
+    fs.write_file("{d}/plain/.cargo".as_str(), "").unwrap()
+    const from = "{d}/plain"
+    const listed = config_files(from.as_str())
+    assert_eq(listed[0].0.as_str(), file.as_str())
+    set_permissions("{d}/.cargo".as_str(), 0).unwrap()
+    const hidden = config_files(from.as_str())
+    set_permissions("{d}/.cargo".as_str(), 0o755).unwrap()
+    const prefix = "{d}/.cargo/config"
+    assert(hidden[0].0.as_str().starts_with(prefix.as_str()))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_tool_this_user_may_not_run_is_passed_over() {
+    // Root may run a file that anyone may run.
+    if env.target_os().as_str() == "windows" || effective_uid() == 0 { return }
+    const d = scratch_dir("denied-tool")
+    for t in [("denied", 0o641u32), ("good", 0o755u32)] {
+        fs.create_dir_all("{d}/{t.0}".as_str()).unwrap()
+        fs.write_file("{d}/{t.0}/build-test-tool".as_str(), "#!/bin/sh\n").unwrap()
+        set_permissions("{d}/{t.0}/build-test-tool".as_str(), t.1).unwrap()
+    }
+    set_env("PATH", "{d}/denied:{d}/good".as_str()).unwrap()
+    assert_eq(resolve_command("build-test-tool").unwrap(), "{d}/good/build-test-tool")
+    set_env("PATH", "{d}/denied".as_str()).unwrap()
+    assert(resolve_command("build-test-tool") is None)
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_relative_tool_path_is_joined_to_the_current_directory_as_written() {
+    if env.target_os().as_str() == "windows" { return }
+    const cwd = current_dir().unwrap()
+    assert_eq(absolute_path_for("./cc").unwrap(), "{cwd}/./cc")
+    assert_eq(absolute_path_for("tools/../cc").unwrap(), "{cwd}/tools/../cc")
+    assert_eq(absolute_path_for("tools/cc").unwrap(), "{cwd}/tools/cc")
+    assert_eq(absolute_path_for("/usr/bin/cc").unwrap(), "/usr/bin/cc")
+}
+
+/// Writes the files whose times tell when Cargo started each unit of the
+/// package `fixture` in `profile`, in the old layout and the new one.
+fn start_units(profile: str) {
+    start_hashed(profile, "{profile}/deps")
+    start_hashed(profile, "{profile}/examples")
+    const units = "{profile}/build"
+    if !fs.exists(units.as_str()).unwrap() { return }
+    for entry in fs.read_dir(units.as_str()).unwrap() {
+        const unit = "{units}/{entry}"
+        if entry.as_str() == "fixture" {
+            for hash in fs.read_dir(unit.as_str()).unwrap() {
+                for part in ["fingerprint", "run"] {
+                    fs.create_dir_all("{unit}/{hash}/{part}".as_str()).unwrap()
+                    fs.write_file("{unit}/{hash}/{part}/invoked.timestamp".as_str(), "").unwrap()
+                }
+            }
+        } else {
+            fs.write_file("{unit}/invoked.timestamp".as_str(), "").unwrap()
+            start_hashed(profile, unit.as_str())
+        }
+    }
+}
+
+/// The same for each dep-info `NAME-HASH.d` in `dir`.
+fn start_hashed(profile: str, dir: str) {
+    if !fs.exists(dir).unwrap() { return }
+    for entry in fs.read_dir(dir).unwrap() {
+        const file = entry.as_str()
+        if file.ends_with(".d") && file.find("-") is Some(at) {
+            const unit = "{profile}/.fingerprint/fixture{file[at..file.len() - 2]}"
+            fs.create_dir_all(unit.as_str()).unwrap()
+            fs.write_file("{unit}/invoked.timestamp".as_str(), "").unwrap()
+        }
+    }
+}
+
+fn tracked_names(messages: str, metadata: str, scratch: str) -> Result[List[String], String] {
+    var fresh = Freshness.new("", List.new())
+    start_units("{scratch}/build/debug")
+    const root = "{scratch}/fixture"
+    const (_, files, _) = cargo_inputs(root.as_str(), root.as_str(), [root.clone()][..], [][..], [][..], [][..], [][..])?
+    match tracked_inputs(messages, metadata, files[..], [][..], mut fresh) {
+        Ok(pair) => Ok(pair.0),
+        Err(e) => Err(e),
+    }
+}
+
+@test
+fn archive_cc_preserves_the_compilers_words() {
+    const words = cc_words_from(Some(" \tccache\tcc  -O2\n-g ".to_string()))
+    assert(words.len() == 4)
+    assert_eq(archive_cc(words[..], "/w").unwrap(), "ccache cc -O2 -g")
+}
+
+@test
+fn a_compiler_path_with_blanks_never_becomes_another_compiler() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("blank-cc")
+    for sub in ["my crate/tools", "bin"] {
+        fs.create_dir_all("{d}/{sub}".as_str()).unwrap()
+        fs.write_file("{d}/{sub}/blank-cc".as_str(), "#!/bin/sh\n").unwrap()
+        set_permissions("{d}/{sub}/blank-cc".as_str(), 0o755).unwrap()
+    }
+    const cc = ["{d}/my crate/tools/blank-cc", "-g".to_string()]
+    const before = env.get("PATH").unwrap()
+    set_env("PATH", "{d}/bin".as_str()).unwrap()
+    assert_eq(archive_cc(cc[..], "{d}/my crate".as_str()).unwrap(), "./tools/blank-cc -g")
+    assert(archive_cc(cc[..], "/") is Err(m) && m.as_str().contains("blank"))
+    set_env("PATH", "{d}/my crate/tools:{d}/bin".as_str()).unwrap()
+    assert_eq(archive_cc(cc[..], "/").unwrap(), "blank-cc -g")
+    set_env("PATH", before.as_str()).unwrap()
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn only_whole_flags_change_calls() {
+    for w in ["-mno-sse", "-mno-sse2", "-m32", "-mabi=ms", "-mregparm=3", "-mfloat-abi=soft", "-msoft-float"] {
+        assert(changes_calls(w))
+    }
+    for w in ["-mno-sse3", "-mno-sse4.2", "-mno-sse4a", "-O2"] {
+        assert(!changes_calls(w))
+    }
+}
+
+@test
+fn a_dependency_path_is_folded_as_the_snapshot_check_folds_it() {
+    for to in ["../andlang-deps/dep", "../andlang-deps/dep/.", "../andlang-deps/dep/", "../andlang-deps/x/../dep"] {
+        const manifest = "[package]\nname = \"one\"\nversion = \"0.1.0\"\n\n[dependencies]\nd = {{ path = \"{to}\" }}\n"
+        const files = [("andlang/andlang.toml", manifest.as_str())]
+        assert_eq(captured_dependency(snap_files(files[..])[..], "andlang", "d").unwrap(), "andlang-deps/dep")
+    }
+}
+
+@test
+fn import_targets_read_self_imports_from_the_dump() {
+    // `andlang parse` of: import self.alpha / import self.beta as b /
+    // import self.gamma.{Thing, other} / import self.top.{sub, other as o}
+    // / import self.{alpha, beta} / import self.alpha.beta /
+    // import std.fs / import otherpkg.{x}
+    const dump = "file\n  import self 0:17 self@7:11 alpha@12:17 module alias=-\n  import self 18:39 self@25:29 beta@30:34 module alias=b@38:39\n  import self 40:72 self@47:51 gamma@52:57 selective\n    name 59:64 Thing@59:64 alias=-\n    name 66:71 other@66:71 alias=-\n  import self 73:98 self@80:84 top@85:88 selective\n    name 90:93 sub@90:93 alias=-\n    name 95:107 other@95:100 alias=o@106:107\n  import self 99:126 self@106:110 selective\n    name 112:117 alpha@112:117 alias=-\n    name 119:123 beta@119:123 alias=-\n  import self 127:149 self@134:138 alpha@139:144 beta@145:149 module alias=-\n  import 150:163 std@157:160 fs@161:163 module alias=-\n  import 164:183 otherpkg@171:179 selective\n    name 181:182 x@181:182 alias=-\n"
+    const targets = import_targets(read_dump(dump).unwrap()[..])
+    assert_eq(targets.join(","), "alpha,beta,gamma,top,,alpha.beta")
+}
+
+fn parse_dump(text: str) -> List[Node] {
+    read_dump(text).unwrap()
+}
+
+@test
+fn reachable_modules_follow_self_imports_transitively() {
+    // `andlang parse` dumps of lib (imports alpha, gamma.{Thing}, std),
+    // alpha (imports sub.deep), gamma (imports alpha), sub/deep (none)
+    // and stray (imports lib, but nothing imports it).
+    const lib_dump = "file\n  import self 0:17 self@7:11 alpha@12:17 module alias=-\n  import self 18:46 self@25:29 gamma@30:35 selective\n    name 37:42 Thing@37:42 alias=-\n  import 47:60 std@54:57 fs@58:60 module alias=-\n"
+    const alpha_dump = "file\n  import self 0:24 self@7:11 sub@12:15 deep@16:20 module alias=-\n"
+    const gamma_dump = "file\n  import self 0:17 self@7:11 alpha@12:17 module alias=-\n"
+    const deep_dump = "file\n"
+    const stray_dump = "file\n  import self 0:14 self@7:11 lib@12:15 module alias=-\n"
+    var parsed = List[(String, String, List[Node])].new()
+    parsed.push(("src/lib.and".to_string(), "".to_string(), parse_dump(lib_dump)))
+    parsed.push(("src/alpha.and".to_string(), "".to_string(), parse_dump(alpha_dump)))
+    parsed.push(("src/gamma.and".to_string(), "".to_string(), parse_dump(gamma_dump)))
+    parsed.push(("src/sub/deep.and".to_string(), "".to_string(), parse_dump(deep_dump)))
+    parsed.push(("src/stray.and".to_string(), "".to_string(), parse_dump(stray_dump)))
+    const order = reachable_modules("pkg", parsed[..]).unwrap()
+    assert(order.join(",").as_str() == "src/lib.and,src/alpha.and,src/gamma.and,src/sub/deep.and")
+}
+
+@test
+fn a_package_import_names_its_alias_and_module() {
+    const bare = package_target("0:17 base@7:11 selective")
+    assert(bare.0.as_str() == "base" && bare.1.as_str() == "lib")
+    const deep = package_target("0:20 base@7:11 sub@12:15 deep@16:20 module alias=-")
+    assert(deep.0.as_str() == "base" && deep.1.as_str() == "sub.deep")
+}
+
+@test
+fn dotted_filenames_do_not_supply_nested_modules() {
+    var parsed = List[(String, String, List[Node])].new()
+    parsed.push(("src/lib.and".to_string(), String.new(), parse_dump("file\n  import self 0:17 self@7:11 a@12:13 b@14:15 module alias=-\n")))
+    parsed.push(("src/a.b.and".to_string(), String.new(), parse_dump("file\n")))
+    assert(reachable_modules("pkg", parsed[..]).is_err())
+}
+
+@test
+fn reachable_modules_refuse_missing_or_rootless_captures() {
+    const lib_dump = "file\n  import self 0:19 self@7:11 ghost@12:17 module alias=-\n"
+    var parsed = List[(String, String, List[Node])].new()
+    parsed.push(("src/lib.and".to_string(), "".to_string(), parse_dump(lib_dump)))
+    match reachable_modules("pkg", parsed[..]) {
+        Ok(_) => assert(false),
+        Err(e) => assert_eq(e.as_str(), "pkg: no src/ghost.and in the captured sources"),
+    }
+    match reachable_modules("pkg", [][..]) {
+        Ok(_) => assert(false),
+        Err(e) => assert_eq(e.as_str(), "pkg: no src/lib.and in the captured sources"),
+    }
+}
+
+@test
+fn cfg_on_an_export_is_skipped_not_guessed() {
+    // `andlang parse` of: @cfg(target_os = "linux") @export("g") ...
+    // and @cfg(all(...)) @repr(C) pub struct S, plus @test and plain.
+    const source = "@cfg(target_os = \"linux\")\n@export(\"g\") pub extern \"C\" fn g() -> i32 {{ 1 }}\n@test\n@export(\"t\") pub extern \"C\" fn t() -> i32 {{ 2 }}\n@cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))\n@repr(C) pub struct S {{ pub x: i32 }}\n@repr(C) pub struct Fine {{ pub y: i32 }}\n"
+    const dump = "file\n  item pub 0:73 lang=-\n    cfg target_os@5:14 = \"linux\"\n    fn g@57:58 vis=pub sig=54:67 test=- inline=- safety_doc_only=- link=- export=g@26:38 c_abi\n      ret\n        tpath 64:67 i32@64:67\n  item pub 74:130 lang=-\n    cfg test@74:79\n    fn t@115:116 vis=pub sig=112:125 test=pass inline=- safety_doc_only=- link=- export=t@81:93 c_abi\n      ret\n        tpath 122:125 i32@122:125\n  item pub 131:233 lang=-\n    cfg all\n      cfg target_os@140:149 = \"linux\"\n      cfg target_arch@161:172 = \"aarch64\"\n    struct S@218:219 211:233 named repr_c\n      field pub x@226:227\n        tpath 229:232 i32@229:232\n  item pub 234:286 lang=-\n    struct Fine@247:251 240:286 named repr_c\n      field pub y@267:268\n        tpath 270:273 i32@270:273\n"
+    const nodes = read_dump(dump).unwrap()
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    exports_of(source, nodes[..], [][..], [][..], mut projected, mut skipped)
+    assert(projected.is_empty())
+    assert_eq(skipped.len(), 2)
+    assert(skipped[0].c_name.as_str() == "g")
+    assert(skipped[0].reason.as_str() == "its `@cfg` predicate is not evaluated by the façade")
+    assert(skipped[1].c_name.as_str() == "t")
+    var structs = List[CStruct].new()
+    structs_of(source, nodes[..], [][..], mut structs)
+    assert_eq(structs.len(), 2)
+    assert(structs[0].name.as_str() == "S" && structs[0].reason.as_str() == "its `@cfg` predicate is not evaluated by the façade")
+    assert(structs[1].name.as_str() == "Fine" && structs[1].reason.is_empty())
+}
+
+fn parsed_module(path: str, dump: str) -> (String, String, List[Node]) {
+    (path.to_string(), String.new(), read_dump(dump).unwrap())
+}
+
+@test
+fn a_module_sees_only_the_structs_its_names_denote() {
+    var files = List[(String, String, List[Node])].new()
+    files.push(parsed_module("src/lib.and", "file\n  import self 0:18 self@7:11 api@12:15 module alias=-\n  item pub 20:60 lang=-\n    struct Packet@40:46 30:60 named repr_c\n"))
+    files.push(parsed_module("src/wire.and", "file\n  item pub 0:40 lang=-\n    struct Wide@20:24 10:40 named repr_c\n  item pub 41:60 lang=-\n    alias Short@46:51\n      tpath 54:57 f64@54:57\n"))
+    // A renamed import, and an alias imported by its own name.
+    files.push(parsed_module("src/api.and", "file\n  import self 0:33 self@7:11 wire@12:16 selective\n    name 18:32 Wide@18:22 alias=Packet@26:32\n    name 34:39 Short@34:39 alias=-\n"))
+    // Another package's struct, under this library's own struct's name.
+    files.push(parsed_module("src/far.and", "file\n  import 0:20 wire@7:11 selective\n    name 13:19 Packet@13:19 alias=-\n"))
+    files.push(parsed_module("src/local.and", "file\n  item private 0:17 lang=-\n    alias Packet@5:11\n      tpath 14:17 f64@14:17\n"))
+    files.push(parsed_module("src/plain.and", "file\n  import self 0:24 self@7:11 wire@12:16 selective\n    name 18:22 Wide@18:22 alias=-\n  import self 25:60 self@32:36 lib@37:40 selective\n    name 42:48 Packet@42:48 alias=-\n"))
+    assert_eq(visible_structs("src/lib.and", files[..]).join(","), "Packet")
+    assert(visible_structs("src/api.and", files[..]).is_empty())
+    assert(visible_structs("src/far.and", files[..]).is_empty())
+    assert(visible_structs("src/local.and", files[..]).is_empty())
+    assert_eq(visible_structs("src/plain.and", files[..]).join(","), "Wide,Packet")
+}
+
+@test
+fn an_export_naming_another_type_is_skipped() {
+    // The library has a `Packet`, but this module's `Packet` is not it.
+    const dump = "file\n  item pub 0:76 lang=-\n    fn use_packet@40:50 vis=pub sig=37:68 test=- inline=- safety_doc_only=- link=- export=use_packet@0:21 c_abi\n      param borrow p@51:52\n        tpath 54:60 Packet@54:60\n      ret\n        tpath 65:68 i32@65:68\n"
+    var structs = List[CStruct].new()
+    structs.push(CStruct { name: "Packet".to_string(), tuple: false, fields: List.new(), docs: List.new(), reason: String.new() })
+    var projected = List[Export].new()
+    var skipped = List[Skipped].new()
+    exports_of("", read_dump(dump).unwrap()[..], structs[..], [][..], mut projected, mut skipped)
+    assert(projected.is_empty())
+    assert_eq(skipped.len(), 1)
+    assert(skipped[0].reason.as_str().contains("not a struct of this library by that name"))
+    exports_of("", read_dump(dump).unwrap()[..], structs[..], ["Packet".to_string()][..], mut projected, mut skipped)
+    assert_eq(projected.len(), 1)
+}
+
+@test
+fn make_rules_name_their_prerequisites() {
+    assert_eq(make_prerequisites("x.o: /tmp/x.c \\\n  a\\ b.h C:\\inc\\c.h \\\r\n  d\\#.h\n").join("|"), "/tmp/x.c|a b.h|C:\\inc\\c.h|d#.h")
+    assert_eq(make_prerequisites("x.o: a$$b.h c$$$$d.h\n").join("|"), "a$b.h|c$$d.h")
+    assert(make_prerequisites("").is_empty())
+}
+
+@test
+fn directives_keep_the_lines_they_continue_on() {
+    assert_eq(directives("int a;\n  #if A \\\n  && B\nint b;\n#endif\n"), "  #if A \\\n  && B\n#endif\n")
+}
+
+@test
+fn a_verbose_compiler_names_its_header_directories() {
+    const (missing, found) = searched_dirs("cc version 1\nignoring nonexistent directory \"/gone/include\"\n#include \"...\" search starts here:\n /quoted\n#include <...> search starts here:\n /with space\n /usr/include\n /Frameworks (framework directory)\nEnd of search list.\n /not/one\n")
+    assert_eq(missing.join("|"), "/gone/include")
+    var plain = List[String].new()
+    var frameworks = List[String].new()
+    for d in found {
+        if d.plain { plain.push(d.path.clone()) }
+        if d.frameworks { frameworks.push(d.path.clone()) }
+    }
+    assert_eq(plain.join("|"), "/quoted|/with space|/usr/include")
+    assert_eq(frameworks.join("|"), "/Frameworks")
+}
+
+const SEARCH: str = "ignoring nonexistent directory \"/gone\"\n#include <...> search starts here:\n /a\n /b\n /Kits (framework directory)\n /More (framework directory)\nEnd of search list.\n"
+
+@test
+fn a_header_could_be_found_in_an_earlier_directory() {
+    const dirs = search_order(SEARCH, [][..], [][..])
+    assert_eq(earlier_places(["/b/sys/x.h".to_string()][..], dirs[..]).join("|"), "/a/sys/x.h|/gone/sys/x.h")
+    assert_eq(earlier_places(["/More/Quirk.framework/Headers/V.h".to_string()][..], dirs[..]).join("|"), "/Kits/Quirk.framework|/Kits/Quirk.framework/Headers/V.h|/Kits/Quirk.framework/PrivateHeaders/V.h|/a/Quirk/V.h|/b/Quirk/V.h|/gone/Quirk/V.h")
+    assert(earlier_places(["/Kits/Quirk.framework/PrivateHeaders/V.h".to_string()][..], dirs[..]).contains("/Kits/Quirk.framework/Headers/V.h".to_string()))
+}
+
+@test
+fn a_test_for_a_header_names_it() {
+    const t = tested_headers("#ifndef __has_include\n#define __has_include(x) 0\n#endif\n#if defined(__has_include) && __has_include(<a/b.h>) || \\\n  __has_include (\"c.h\")\n# elif __has_include_next(<d.h>)\n#endif\nint __has_include;\n")
+    assert_eq(t.names.join("|"), "a/b.h|c.h|d.h")
+    assert_eq(t.quoted.join("|"), "c.h")
+    assert(!t.computed)
+    assert(tested_headers("#if __has_include(WHICH)\n#endif\n").computed)
+    assert(tested_headers("#define HAS(x) __has_include(x)\n").computed)
+    assert(tested_headers("#define HAS __has_include\n#if HAS(<e.h>)\n#endif\n").computed)
+    const split = tested_headers("#if /* two\n lines */ __has_inc\\\nlude/**/(<f.h>) // __has_include(<no.h>)\n#endif\n/*\n#if __has_include(<no.h>)\n*/\n// don't\n/**/ #if __has_include(\"g//h.h\")\n#endif\n")
+    assert_eq(split.names.join("|"), "f.h|g//h.h")
+    assert(!split.computed)
+}
+
+@test
+fn a_tested_header_and_a_quoted_one_have_places() {
+    const d = scratch_dir("header-places")
+    const own = "{d}/own.h"
+    fs.write_file(own.as_str(), "#include \"late.h\"\n#if __has_include(<opt.h>)\n#endif\n").unwrap()
+    const dirs = search_order(SEARCH, [][..], [][..])
+    const p = other_places([][..], [own.clone()][..], [own.clone()][..], dirs[..]).unwrap()
+    assert_eq(p.tested.join("|"), "/a/opt.h|/b/opt.h|/gone/opt.h")
+    assert(p.paths.contains("{d}/late.h"))
+    assert_eq(p.beside.join("|"), d.clone())
+    // The same in one of the compiler's own headers, which no build watches.
+    const theirs = other_places([][..], [own.clone()][..], [][..], dirs[..]).unwrap()
+    assert(theirs.paths.contains("{d}/late.h"))
+    assert(theirs.beside.is_empty())
+    // With each quoted name there, a new file could not be read instead.
+    fs.write_file("{d}/late.h".as_str(), "").unwrap()
+    const late = "{d}/late.h"
+    const settled = other_places([][..], [own.clone(), late.clone()][..], [own.clone(), late.clone()][..], dirs[..]).unwrap()
+    assert(settled.beside.is_empty())
+    fs.write_file(own.as_str(), "#if __has_include(\"opt.h\")\n#endif\n").unwrap()
+    const asked = other_places([][..], [own.clone()][..], [own.clone()][..], dirs[..]).unwrap()
+    assert_eq(asked.beside.join("|"), d.clone())
+    fs.write_file("{d}/opt.h".as_str(), "").unwrap()
+    const told = other_places([][..], [own.clone()][..], [own.clone()][..], dirs[..]).unwrap()
+    assert(told.beside.is_empty())
+    // A header tested for by its full path is looked for only there.
+    const far = "{d}/far"
+    fs.write_file(own.as_str(), "#if __has_include(<{far}/opt.h>)\n#endif\n").unwrap()
+    const full = other_places([][..], [own.clone()][..], [own.clone()][..], dirs[..]).unwrap()
+    assert_eq(full.tested.join("|"), "{far}/opt.h")
+    assert_eq(full.beside.join("|"), far.clone())
+    const not_ours = other_places([][..], [own.clone()][..], [][..], dirs[..]).unwrap()
+    assert(not_ours.beside.is_empty())
+}
+
+@test
+fn phony_make_rules_name_no_prerequisites() {
+    assert_eq(make_prerequisites("x.o: x.c \\\n  a.h b.h\n\na.h:\n\nb.h:\n").join("|"), "x.c|a.h|b.h")
+    assert_eq(make_prerequisites("x.o: x.c \\\r\n  a.h\r\n\r\na.h:\r\n").join("|"), "x.c|a.h")
+}
+
+@test
+fn a_parse_with_only_warnings_is_read() {
+    assert_eq(read_dump("error W0201 3 8\nfile\n").unwrap().len(), 1)
+    assert(read_dump("error E0100 3 8\nfile\n") is Err(_))
+    assert(read_dump("error") is Err(_))
+}
+
+@test
+fn a_test_item_names_no_link_library() {
+    const dump = "file\n  item private 0:60 lang=-\n    cfg test@5:9\n    fn helper@40:46 vis=private sig=37:48 test=- inline=- safety_doc_only=- link=testhelper@11:30 export=- extern_c\n"
+    assert(link_libraries(read_dump(dump).unwrap()[..], false).is_empty())
+}
+
+@test
+fn a_debug_only_item_names_its_library_in_debug_builds() {
+    const dump = "file\n  item private 0:60 lang=-\n    cfg debug_assertions@5:21\n    fn helper@40:46 vis=private sig=37:48 test=- inline=- safety_doc_only=- link=debughelper@22:36 export=- extern_c\n"
+    assert_eq(link_libraries(read_dump(dump).unwrap()[..], false).join(","), "debughelper")
+    assert(link_libraries(read_dump(dump).unwrap()[..], true).is_empty())
+}
+
+@test
+fn link_libraries_reads_only_fn_link_words() {
+    // `@link` in a comment or string is not a requirement; only a `fn`
+    // dump node's `link=` word is, and `link=-` names none.
+    const dump = "file\n  item private 28:56 lang=-\n    fn sqrt@37:41 vis=private sig=34:56 test=- inline=- safety_doc_only=- link=m@0:10 export=- extern_c safe\n  item private 60:83 lang=-\n    fn plain@63:68 vis=private sig=60:77 test=- inline=- safety_doc_only=- link=- export=-\n"
+    assert_eq(link_libraries(read_dump(dump).unwrap()[..], false).join(","), "m")
+    const none = "file\n  item private 0:20 lang=-\n    fn f@3:4 vis=private sig=0:20 test=- inline=- safety_doc_only=- link=- export=-\n"
+    assert(link_libraries(read_dump(none).unwrap()[..], false).is_empty())
+}
+
+@test
+fn manifest_rust_deps_merges_registry_requirements_across_captures() {
+    const root = cat(["[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nzlib = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\", features = [\"static\"] }}\n"][..])
+    const dep = cat(["[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\ndep = {{ path = \"../../andlang-deps/calc\" }}\nlibz = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\", features = [\"bindgen\"] }}\nmem = {{ provider = \"cargo\", package = \"memchr\", version = \"2\" }}\n"][..])
+    const deps = manifest_rust_deps(snap_files([
+        ("andlang/andlang.toml", root.as_str()),
+        ("andlang-deps/calc/andlang.toml", dep.as_str()),
+    ][..])[..]).unwrap()
+    assert_eq(deps.len(), 2)
+    assert(deps[0].package.as_str() == "libz-sys" && deps[0].version.as_str() == "1" && deps[0].features.join(",").as_str() == "bindgen,static")
+    assert(deps[1].package.as_str() == "memchr" && deps[1].version.as_str() == "2" && deps[1].features.is_empty())
+}
+
+@test
+fn each_wanted_dependency_is_declared_once() {
+    var want = List[RustDep].new()
+    merge_rust_dep(mut want, "memchr", "2", [][..]).unwrap()
+    merge_rust_dep(mut want, "sha2", "0.10", [][..]).unwrap()
+    const memchr = "[dependencies]\na = {{ package = \"memchr\", version = \"2\" }}\n"
+    assert(check_cargo_dependencies("{memchr}sha2 = {{ version = \"0.10\" }}\n".as_str(), want[..]) is Ok(_))
+    assert(check_cargo_dependencies("{memchr}b = {{ package = \"memchr\", version = \"2\" }}\n".as_str(), want[..]) is Err(_))
+    assert(check_cargo_dependencies(memchr, want[..]) is Err(_))
+}
+
+@test
+fn a_crate_has_a_name_and_version_cargo_takes() {
+    for v in ["0.1.0", "18446744073709551615.0.0", "1.0.0-rc.1", "1.0.0-0a.x-y+01.b", "10.20.30+x"] {
+        assert(check_crate_identity("a-1_b", v) is Ok(_))
+    }
+    for v in ["", "1.0", "1.0.0.0", "01.0.0", "1.0.0-", "1.0.0-01", "1.0.0-a..b", "1.0.0+", "x-1.0.0", "1.0.x", "18446744073709551616.3.0", "100000000000000000000.0.0"] {
+        assert(check_crate_identity("a", v) is Err(_))
+    }
+    for n in ["", "1a", "-a", "a.b", "a+b"] {
+        assert(check_crate_identity(n, "0.1.0") is Err(_))
+    }
+}
+
+@test
+fn manifest_rust_deps_refuses_conflicting_versions() {
+    const a = cat(["[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nz = {{ provider = \"cargo\", package = \"libz-sys\", version = \"1\" }}\n"][..])
+    const b = cat(["[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2027\"\n\n[dependencies]\nz = {{ provider = \"cargo\", package = \"libz-sys\", version = \"=1.1.33\" }}\n"][..])
+    match manifest_rust_deps(snap_files([
+        ("andlang/andlang.toml", a.as_str()),
+        ("andlang-deps/calc/andlang.toml", b.as_str()),
+    ][..])[..]) {
+        Ok(_) => panic("conflicting requirements must be refused"),
+        Err(e) => assert(e.as_str().contains("asked for as 1 and as =1.1.33")),
+    }
+}
+
+@test
+fn manifest_rust_deps_refuses_malformed_declarations() {
+    // A declaration the graph parser refuses is refused here too,
+    // not skipped: `version` as a number is not a requirement, and
+    // neither is an unknown key.
+    const bad_version = cat([ROOT_MANIFEST, "\n[dependencies]\nmem = {{ provider = \"cargo\", package = \"memchr\", version = 2 }}\n"][..])
+    match manifest_rust_deps(snap_files([("andlang/andlang.toml", bad_version.as_str())][..])[..]) {
+        Ok(_) => panic("a non-string version must be refused"),
+        Err(e) => assert(e.as_str().contains("andlang/andlang.toml") && e.as_str().contains("version")),
+    }
+    const unknown = cat([ROOT_MANIFEST, "\n[dependencies]\nmem = {{ provider = \"cargo\", package = \"memchr\", version = \"2\", extra = true }}\n"][..])
+    match manifest_rust_deps(snap_files([("andlang/andlang.toml", unknown.as_str())][..])[..]) {
+        Ok(_) => panic("an unsupported key must be refused"),
+        Err(e) => assert(e.as_str().contains("andlang/andlang.toml") && e.as_str().contains("extra")),
+    }
+    const bad_features = cat([ROOT_MANIFEST, "\n[dependencies]\nmem = {{ provider = \"cargo\", package = \"memchr\", version = \"2\", features = \"x\" }}\n"][..])
+    match manifest_rust_deps(snap_files([("andlang/andlang.toml", bad_features.as_str())][..])[..]) {
+        Ok(_) => panic("non-array features must be refused"),
+        Err(e) => assert(e.as_str().contains("andlang/andlang.toml") && e.as_str().contains("features")),
+    }
+}
+
+@test
+fn a_pointer_is_found_at_any_depth_and_only_where_there_is_one() {
+    var structs = List[CStruct].new()
+    for i in 0..100 {
+        structs.push(struct_holding("S{i}".as_str(), "next", "S{i + 1}".as_str()))
+    }
+    structs.push(struct_holding("S100", "value", ""))
+    const outer = struct_holding("Outer", "first", "S0")
+    assert(!carries_ptr(structs[..], outer.fields[0].1))
+    structs[100].fields[0].1.has_ptr = true
+    assert(carries_ptr(structs[..], outer.fields[0].1))
+}
+
+@test
+fn declared_providers_reads_registry_entries_from_captured_bytes() {
+    // The captured parser reuses the graph parser on a parsed
+    // document; a registry entry and a path entry come out as the
+    // graph sees them, with features sorted.
+    const doc = parse_toml("[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dependencies]\nmem = {{ provider = \"cargo\", package = \"memchr\", version = \"2\", features = [\"b\", \"a\"] }}\n").unwrap()
+    const providers = declared_providers(doc, "andlang/andlang.toml", true).unwrap()
+    assert_eq(providers.len(), 1)
+    assert(providers[0].is_registry() && providers[0].package.as_str() == "memchr" && providers[0].version.as_str() == "2")
+    assert_eq(providers[0].features.join(","), "a,b")
+}
+
+@test
+fn merge_rust_dep_unions_features_and_refuses_conflicting_versions() {
+    var rust = List[RustDep].new()
+    merge_rust_dep(mut rust, "memchr", "2", ["b".to_string()][..]).unwrap()
+    merge_rust_dep(mut rust, "memchr", "2", ["a".to_string(), "b".to_string()][..]).unwrap()
+    assert_eq(rust.len(), 1)
+    assert_eq(rust[0].features.join(","), "a,b")
+    match merge_rust_dep(mut rust, "memchr", "=2.1", [][..]) {
+        Ok(()) => panic("a conflicting version must be refused"),
+        Err(e) => assert(e.as_str().contains("memchr") && e.as_str().contains("asked for as 2 and as =2.1")),
+    }
+    // The refusal leaves the list as it was.
+    assert_eq(rust.len(), 1)
+    assert_eq(rust[0].features.join(","), "a,b")
+}
+
+@test
+fn a_safety_text_is_dropped_from_the_dump() {
+    const source = "@safety_doc_only(\"0123456789\")\npub unsafe fn f() {{}}\n"
+    const head = "file\n  item pub 0:53 lang=-\n    fn f@45:46 vis=pub sig=42:48 test=- inline=- safety_doc_only="
+    const tail = " link=- export=- unsafe\n      body\n"
+    const plain = "{head}-{tail}"
+    for text in ["words", "a\nb", "- link=- export=x@1:2", "a link=- export=x@1:2\n    fn g@1:2 vis=pub sig=1:2"] {
+        assert_eq(without_safety_texts("{head}{text}@0:30{tail}".as_str(), source).unwrap(), plain.as_str())
+    }
+    assert(without_safety_texts("{head}words@17:29{tail}".as_str(), source).is_err())
+    // It names its own place, so its end cannot be told.
+    assert(without_safety_texts("{head}a@0:30 link=- export=x@1:2\n@0:30{tail}".as_str(), source).is_err())
+}
+
+@test
+fn include_dirs_are_the_ones_cc_names() {
+    const dirs = include_dirs(["cc".to_string(), "-I/a".to_string(), "-I".to_string(), "/b".to_string(), "-isystem".to_string(), "/c".to_string(), "-iquote/d".to_string(), "-include".to_string(), "/e.h".to_string()][..])
+    assert(dirs.join("|").as_str().starts_with("/a|/b|/c|/d"))
+    assert(!dirs.join("|").as_str().contains("/e.h"))
+}
+
+@test
+fn a_heading_in_an_example_promises_nothing() {
+    for t in [("# Safe slices", true), ("Text.||# Safe slices ", true), ("```text|# Safe slices|```", false), ("- x|  ~~~|# Safe slices", false), ("    # Safe slices", false), ("<!--|# Safe slices|-->", false), ("Not # Safe slices", false)] {
+        var docs = List[String].new()
+        for line in t.0.split("|") {
+            docs.push(line.to_string())
+        }
+        assert_eq(promises_slices(docs[..]), t.1)
+    }
+}
+
+@test
+fn a_registry_or_git_source_is_fixed_by_the_lockfile() {
+    for s in ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://example.com/index/", "git+file:///far#0123456789abcdef"] {
+        assert(fixed_source(s))
+    }
+    for s in ["", "path+file:///far", "directory+file:///vendor"] {
+        assert(!fixed_source(s))
+    }
+}
+
+// Cargo's metadata for the workspace `root`, which builds in `build`, and
+// its report of the workspace's library, compiled now or kept.
+fn unit_report(root: str, build: str, kept: bool) -> (String, String) {
+    const meta = "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
+    const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{build}/debug/deps/libapp-12ab.rlib\"],\"executable\":null,\"fresh\":{kept}}}\n"
+    (said, meta)
+}
+
+fn make_unit(build: str) {
+    fs.create_dir_all("{build}/debug/deps".as_str()).unwrap()
+    fs.create_dir_all("{build}/debug/.fingerprint/app-12ab".as_str()).unwrap()
+    fs.write_file("{build}/debug/deps/app-12ab.d".as_str(), "").unwrap()
+    fs.write_file("{build}/debug/.fingerprint/app-12ab/invoked.timestamp".as_str(), "").unwrap()
+}
+
+@test
+fn a_script_that_names_no_input_needs_its_start_time() {
+    const d = scratch_dir("script-evidence")
+    const root = "{d}/one"
+    const unit = "{root}/target/debug/build/app-12ab"
+    fs.create_dir_all("{unit}/out".as_str()).unwrap()
+    fs.write_file("{unit}/output".as_str(), "").unwrap()
+    const start = "{unit}/invoked.timestamp"
+    fs.write_file(start.as_str(), "").unwrap()
+    const meta = "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{root}/target\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
+    const said = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"out_dir\":\"{unit}/out\"}}\n"
+    for kept in [true, false] {
+        if !kept {
+            remove_file(start.as_str()).unwrap()
+        }
+        var fresh = Freshness.new("", List.new())
+        assert(tracked_inputs(said.as_str(), meta.as_str(), [][..], [][..], mut fresh).is_err())
+        assert_eq(fresh.unchecked is Some(_), !kept)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+
+@test
+fn a_kept_unit_without_evidence_is_named() {
+    const d = scratch_dir("unit-evidence")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    const source = "{canonical(root.as_str()).unwrap()}/lib.rs"
+    fs.write_file(source.as_str(), "").unwrap()
+    const inventory = [source.clone()]
+    const rule = "x: {source}\n"
+    make_unit(build.as_str())
+    const (dep, start) = ("{build}/debug/deps/app-12ab.d", "{build}/debug/.fingerprint/app-12ab/invoked.timestamp")
+    // A rule that names no source says nothing.
+    fs.write_file(dep.as_str(), "x: \n").unwrap()
+    const empty = unit_report(root.as_str(), build.as_str(), true)
+    var unread = Freshness.new("", List.new())
+    assert(tracked_inputs(empty.0.as_str(), empty.1.as_str(), inventory[..], [][..], mut unread).is_err())
+    assert(unread.unchecked is Some(u) && u.0 == "app")
+    fs.write_file(dep.as_str(), rule.as_str()).unwrap()
+    for t in [("", true, false), (dep.as_str(), true, true), (dep.as_str(), false, false), (start.as_str(), true, true)] {
+        if !t.0.is_empty() {
+            remove_file(t.0).unwrap()
+        }
+        const said = unit_report(root.as_str(), build.as_str(), t.1)
+        var fresh = Freshness.new("", List.new())
+        const read = tracked_inputs(said.0.as_str(), said.1.as_str(), inventory[..], [][..], mut fresh)
+        assert_eq(read.is_err(), !t.0.is_empty())
+        assert_eq(fresh.unchecked is Some(u) && u.0 == "app", t.2)
+        fs.write_file(dep.as_str(), rule.as_str()).unwrap()
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_configuration_that_cannot_be_read_is_reported() {
+    const d = scratch_dir("launch-config")
+    const file = "{d}/.cargo/config.toml"
+    fs.create_dir_all(file.as_str()).unwrap()
+    assert(!launch_env(d.as_str()).1.is_empty())
+    remove_dir_all(file.as_str()).unwrap()
+    fs.write_file(file.as_str(), "[env\n").unwrap()
+    const broken = launch_env(d.as_str()).1
+    assert(broken.len() > 0 && broken[0].as_str().contains("config.toml:1"))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_kept_unit_is_known_by_its_note() {
+    const d = scratch_dir("unit-notes")
+    const (one, two, shared, moved) = ("{d}/one", "{d}/two", "{d}/shared", "{d}/moved")
+    fs.create_dir_all(one.as_str()).unwrap()
+    fs.create_dir_all(two.as_str()).unwrap()
+    make_unit(shared.as_str())
+    const unnoted = unit_report(one.as_str(), shared.as_str(), true)
+    assert_eq(foreign_unit(unnoted.0.as_str(), unnoted.1.as_str()).unwrap().unknown.unwrap_or(String.new()), "app")
+    const built = unit_report(one.as_str(), shared.as_str(), false)
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().noted)
+    const theirs = unit_report(two.as_str(), shared.as_str(), true)
+    assert_eq(foreign_unit(theirs.0.as_str(), theirs.1.as_str()).unwrap().foreign.unwrap_or(String.new()), one.clone())
+    // The notes hold after the directory is renamed.
+    rename_file(shared.as_str(), moved.as_str()).unwrap()
+    const kept = unit_report(one.as_str(), moved.as_str(), true)
+    const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
+    assert(o.foreign.is_none() && o.possible.is_none() && o.unknown.is_none())
+    const still = unit_report(two.as_str(), moved.as_str(), true)
+    assert_eq(foreign_unit(still.0.as_str(), still.1.as_str()).unwrap().unknown.unwrap_or(String.new()), "app")
+    // A copied checkout has the notes of the original, but its own units.
+    const carried = "{two}/target"
+    assert(Command.new("cp").arg("-Rp").arg(moved.as_str()).arg(carried.as_str()).status().unwrap().success())
+    const copied = unit_report(two.as_str(), carried.as_str(), true)
+    const c = foreign_unit(copied.0.as_str(), copied.1.as_str()).unwrap()
+    assert(c.foreign.is_none() && c.possible.is_none() && c.unknown.is_none())
+    // In the workspace's own directory a unit needs no note.
+    const inside = "{one}/target"
+    make_unit(inside.as_str())
+    const plain = unit_report(one.as_str(), inside.as_str(), true)
+    assert(foreign_unit(plain.0.as_str(), plain.1.as_str()).unwrap().unknown.is_none())
 }

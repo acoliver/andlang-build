@@ -57,10 +57,11 @@ import std.fs
 import std.process
 import json.{Value, parse}
 import sha256.{Sha256, digest, digest_str, hex}
-import store.{Store, Output, Lookup, Slot, ProducerLock}
+import store.{Store, Output, Lookup, Slot}
+import sys.text.{log_text}
 import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_file, remove_dir_all, rename_file, write_atomic_str}
 import toml.{quote, parse as parse_toml}
-import self.toolchain.{keyed_environment, find_on_path, publish_memo}
+import self.toolchain.{keyed_environment, find_on_path, absolute_path_for, contains_bytes, publish_memo}
 import sys.dirs.{absolute, canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
@@ -74,11 +75,13 @@ import self.actions.{Step, Failure, Reason, Produced, fail, key_of, key_of_text,
 // 4: remap the Windows target directory and give path dependencies
 // workspace-relative identities in a combined build on every platform.
 const TOGETHER_SCHEMA: i64 = 5
-// Each was raised by one when the result began to hold `ANDLANG_LIBS`.
+// Each was raised by one when the result began to hold `ANDLANG_LIBS`, and
+// again when a changed package began to be cleaned before Cargo runs: a
+// library stored earlier may be one Cargo kept from other sources.
 @cfg(target_os = "windows")
-const CARGO_SCHEMA: i64 = 5
+const CARGO_SCHEMA: i64 = 6
 @cfg(not(target_os = "windows"))
-const CARGO_SCHEMA: i64 = 4
+const CARGO_SCHEMA: i64 = 5
 
 /// The outputs of the cargo action.
 pub const ARCHIVE: str = "provider.a"
@@ -114,11 +117,30 @@ const PASSED: [str; 19] = [
     "SystemRoot", "SystemDrive", "windir", "USERPROFILE", "LOCALAPPDATA", "TEMP", "TMP",
 ]
 
+/// PATH as this process searches it. Cargo runs in the package's directory,
+/// where a relative entry would name another one.
+fn search_path(path: str) -> String {
+    if env.target_os().as_str() == "windows" {
+        return path.to_string()
+    }
+    var out = List[String].new()
+    for d in path.split(":") {
+        out.push(absolute_path_for(if d.is_empty() { "." } else { d }).unwrap_or(d.to_string()))
+    }
+    out.join(":")
+}
+
+/// The file on PATH that `program` names here, which is the one
+/// `toolchain_memo_id` identifies.
+fn rust_tool(program: str) -> String {
+    find_on_path(program).unwrap_or(program.to_string())
+}
+
 fn with_env(take cmd: Command) -> Command {
     var c = cmd.env_clear()
     for name in PASSED {
         if env.get(name) is Some(v) {
-            c = c.env(name, v.as_str())
+            c = c.env(name, if name == "PATH" { search_path(v.as_str()) } else { v }.as_str())
         }
     }
     // What changes the C tools' output changes rustc's and build scripts'
@@ -350,8 +372,9 @@ fn parent_of(p: str) -> str? {
 }
 
 /// The digests of the files named `names` in each directory from `dir`
-/// (or from its parent) up to the root, nearest first.
-fn files_up(dir: str, names: [str], include_dir: bool) -> List[String] {
+/// (or from its parent) up to the root, nearest first. A file that is
+/// there and cannot be read is an error: what it says is not known.
+fn files_up(dir: str, names: [str], include_dir: bool) -> Result[List[String], String] {
     var out = List[String].new()
     var at = dir.to_string()
     var first = true
@@ -359,8 +382,11 @@ fn files_up(dir: str, names: [str], include_dir: bool) -> List[String] {
         if !first || include_dir {
             for name in names {
                 const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
-                if read_bytes(file.as_str()) is Ok(b) {
-                    out.push(hex(digest(b[..])[..]))
+                match read_bytes(file.as_str()) {
+                    Ok(b) => out.push(hex(digest(b[..])[..])),
+                    Err(e) => if !e.is_not_found() && !(metadata(file.as_str()) is Ok(m) && !m.is_file()) {
+                        return Err("cannot read {file}: {e}")
+                    },
                 }
             }
         }
@@ -371,7 +397,7 @@ fn files_up(dir: str, names: [str], include_dir: bool) -> List[String] {
         }
         at = up
     }
-    out
+    Ok(out)
 }
 
 /// The user's home directory, as Cargo and rustup find it: `HOME`, or on
@@ -403,10 +429,13 @@ pub fn cargo_home() -> String? {
     }
 }
 
-/// rustup's home: `RUSTUP_HOME`, or `.rustup` in the user's home.
-fn rustup_home() -> String? {
-    if env.get("RUSTUP_HOME") is Some(h) && !h.is_empty() {
-        return Some(h)
+/// rustup's home, given the raw `RUSTUP_HOME` value `home` (or
+/// `None` when unset): `home`, or `.rustup` in the user's home. A
+/// relative `home` is taken from the program's directory `dir`, as
+/// rustup resolves it from the process's working directory.
+pub fn rustup_home(dir: str, take home: String?) -> String? {
+    if home is Some(h) && !h.is_empty() {
+        return Some(absolute(h.as_str(), dir))
     }
     match user_home() {
         Some(h) => Some("{h}/.rustup"),
@@ -414,17 +443,26 @@ fn rustup_home() -> String? {
     }
 }
 
+/// Whether `file` is there, or cannot be shown not to be.
+fn may_exist(file: str) -> bool {
+    match metadata(file) {
+        Ok(_) => true,
+        Err(e) => !e.is_absent(),
+    }
+}
+
 /// The Cargo configuration files that apply to a build in `dir`, nearest
 /// first: in `dir` and each directory above it, then Cargo's home. Cargo
 /// prefers `config` over `config.toml` when both exist in one directory.
-/// The second field marks the file in Cargo's home.
-fn config_files(dir: str) -> List[(String, bool)] {
+/// The second field marks the file in Cargo's home. A file that cannot be
+/// examined is listed, so that reading it reports why.
+pub fn config_files(dir: str) -> List[(String, bool)] {
     var out = List[(String, bool)].new()
     var at = dir.to_string()
     loop {
         for name in [".cargo/config", ".cargo/config.toml"] {
             const file = if at.as_str() == "/" { "/{name}" } else { "{at}/{name}" }
-            if metadata(file.as_str()) is Ok(_) {
+            if may_exist(file.as_str()) {
                 out.push((take file, false))
                 break
             }
@@ -440,7 +478,7 @@ fn config_files(dir: str) -> List[(String, bool)] {
         const home = absolute(path.as_str(), dir)
         for name in ["config", "config.toml"] {
             const file = "{home}/{name}"
-            if metadata(file.as_str()) is Ok(_) {
+            if may_exist(file.as_str()) {
                 out.push((take file, true))
                 break
             }
@@ -581,7 +619,7 @@ fn package_inputs(dir: str, settings: Settings) -> Result[Inputs, String] {
     var files = List[(String, String)].new()
     crate_files(dir, "", mut files)?
     var above = settings.configs.clone()
-    for d in files_up(dir, ["Cargo.toml"][..], false) {
+    for d in files_up(dir, ["Cargo.toml"][..], false)? {
         above.push("manifest {d}")
     }
     Ok(Inputs { files, above, reviewed: false, external: List.new() })
@@ -620,7 +658,8 @@ fn inputs_of(dir: str, label: str, features: [String], release: bool, report: bo
     inputs.above.push("reviewed host inputs v1 {review}")
     for name in PASSED {
         if env.get(name) is Some(value) {
-            const hash = hex(digest_str(value.as_str())[..])
+            const given = if name == "PATH" { search_path(value.as_str()) } else { value }
+            const hash = hex(digest_str(given.as_str())[..])
             inputs.above.push("env {name} {hash}")
         }
     }
@@ -697,13 +736,12 @@ fn cargo_inputs(toolchain: str, release: bool, features: [String], inputs: Input
 
 // -------------------------------------------------------------- toolchain
 
-
-/// A file's identity: a file with the same path, device, inode, size and
-/// modification time is taken to have the same contents, as for the other
-/// tools (`toolchain.tool_digest`).
+/// A file's identity: a file with the same path, device, inode, size,
+/// modification and change time is taken to have the same contents, as for
+/// the other tools (`toolchain.tool_digest`).
 fn stat_id(file: str) -> String {
     match metadata(file) {
-        Ok(m) => "{file} {m.dev} {m.ino} {m.len} {m.modified_ns}",
+        Ok(m) => "{file} {m.dev} {m.ino} {m.len} {m.modified_ns} {m.changed_ns}",
         Err(_) => "{file} absent",
     }
 }
@@ -729,14 +767,14 @@ fn toolchain_memo_id(dir: str) -> Result[String, String] {
     h.update_str("{stat_id(rustc.as_str())}\n".as_str())
     // rustup's settings name the default toolchain, which `rustup default`
     // changes without changing any file above.
-    match rustup_home() {
+    match rustup_home(dir, env.get("RUSTUP_HOME")) {
         Some(r) => {
             const settings = "{r}/settings.toml"
             h.update_str("{stat_id(settings.as_str())}\n".as_str())
         },
         None => h.update_str("no rustup home\n"),
     }
-    for d in files_up(dir, ["rust-toolchain.toml", "rust-toolchain"][..], true) {
+    for d in files_up(dir, ["rust-toolchain.toml", "rust-toolchain"][..], true)? {
         h.update_str("{d}\n".as_str())
     }
     Ok(hex(h.finish()[..]))
@@ -774,19 +812,24 @@ fn remembered(memo: str) -> String? {
 fn capture(mut st: Store, dir: str, program: str, args: [str]) -> Result[String, String] {
     const out = st.scratch_path(".probe")
     const err = st.scratch_path(".probe-err")
-    var cmd = with_env(Command.new(program).current_dir(dir))
+    var cmd = with_env(Command.new(rust_tool(program).as_str()).current_dir(dir))
     var shown = program.to_string()
     for a in args {
         cmd = cmd.arg(a)
         shown.push_str(" {a}".as_str())
     }
     const ran = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(err.as_str()).status()
-    const text = fs.read_to_string(out.as_str()).unwrap_or(String.new())
-    const errors = fs.read_to_string(err.as_str()).unwrap_or(String.new())
+    const text = fs.read_to_string(out.as_str())
+    const errors = log_text(err.as_str())
     const _ = remove_file(out.as_str())
     const _ = remove_file(err.as_str())
     match take ran {
-        Ok(e) => if e.success() { Ok(text) } else { Err("`{shown}` failed in {dir}: {e}\n{errors}") },
+        Ok(e) => if !e.success() { Err("`{shown}` failed in {dir}: {e}\n{errors}") } else {
+            match take text {
+                Ok(t) => Ok(t),
+                Err(e) => Err("cannot read what `{shown}` printed in {dir}: {e}"),
+            }
+        },
         Err(e) => Err("cannot run `{shown}`: {e}"),
     }
 }
@@ -796,6 +839,9 @@ fn probe(mut st: Store, dir: str, memo: str) -> Result[String, String] {
     const cargo = capture(mut st, dir, "cargo", ["-vV"][..])?
     const rustc = capture(mut st, dir, "rustc", ["-vV"][..])?
     const sysroot = capture(mut st, dir, "rustc", ["--print", "sysroot"][..])?
+    if rustc.as_str().trim().is_empty() || sysroot.as_str().trim().is_empty() {
+        return Err("`rustc` in {dir} did not say which version it is or where it is installed")
+    }
     // Cargo's version also reports the operating system and the libraries
     // it fetches with, which do not change what it builds.
     var text = String.new()
@@ -841,6 +887,7 @@ fn rust_toolchain(mut st: Store, dir: str, ask: bool) -> Result[String, String] 
 struct Messages {
     /// The static library it built.
     archive: String?
+    archive_package: String
     /// What rustc says a link with that library needs.
     native_libs: List[String]
     /// Build scripts and proc macros in the graph.
@@ -851,6 +898,8 @@ struct Messages {
     warnings: String
     /// What it compiled, as stored in `CRATES`.
     units: List[String]
+    /// The Rust libraries of those units.
+    libraries: List[String]
     /// The units Cargo reported as fresh: reused from its working files in
     /// this run, not compiled. Not stored, as it depends on the run.
     reused: List[String]
@@ -954,11 +1003,19 @@ fn read_artifact(mut m: Messages, v: Value) {
         if v.get("fresh") is Some(f) && f.as_bool() == Some(true) {
             push_once(mut m.reused, described.as_str())
         }
+        if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
+            for f in list {
+                if f.as_str() is Some(file) && file.ends_with(".rlib") {
+                    push_once(mut m.libraries, file)
+                }
+            }
+        }
         if k == "staticlib" {
             if v.get("filenames") is Some(names) && names.as_array() is Some(list) {
                 for f in list {
                     if f.as_str() is Some(file) && file.ends_with(".a") {
                         m.archive = Some(file.to_string())
+                        m.archive_package = name.clone()
                     }
                 }
             }
@@ -1001,7 +1058,7 @@ fn read_diagnostic(mut m: Messages, v: Value) {
 }
 
 fn messages_of(text: str) -> Messages {
-    var m = Messages { archive: None, native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new(), reused: List.new(), andlang_libs: List.new() }
+    var m = Messages { archive: None, archive_package: String.new(), native_libs: List.new(), opaque: List.new(), rendered: String.new(), warnings: String.new(), units: List.new(), libraries: List.new(), reused: List.new(), andlang_libs: List.new() }
     for line in text.split("\n") {
         if !line.starts_with("{{") {
             continue
@@ -1152,6 +1209,115 @@ fn untracked_file(dep_info: str, dir: str, recheck: Inputs?, generated: str) -> 
     Ok(None)
 }
 
+/// The variable in `PASSED` that a dep-info file says rustc read, as
+/// `env!` does. rustc writes `# env-dep:NAME=VALUE`, or the name alone
+/// for a variable that is not set.
+fn passed_variable_read(dep_info: str) -> Result[String?, String] {
+    const text = match fs.read_to_string(dep_info) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read Cargo's dep-info {dep_info}: {e}"),
+    }
+    const prefix = "# env-dep:"
+    for line in text.as_str().lines() {
+        if !line.starts_with(prefix) {
+            continue
+        }
+        const rest = line[prefix.len()..line.len()]
+        const name = rest[0..rest.find("=").unwrap_or(rest.len())]
+        for p in PASSED {
+            if p == name {
+                return Ok(Some(name.to_string()))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The variable that a crate in the library read when it was compiled and
+/// that the key does not hold, if any. Cargo reports the root library by a
+/// name without its hash, so its dep-info is that of the unit's library
+/// with the same bytes: in `build/PACKAGE/HASH/out` since Cargo 1.100, and
+/// in `deps` before that. An error means that no such unit was found.
+fn unkeyed_variable(m: Messages, archive: str, built: [u8]) -> Result[String?, String] {
+    var infos = List[String].new()
+    for lib in m.libraries {
+        const slash = last_separator(lib.as_str())
+        const file = lib.as_str()[slash..lib.len()]
+        if !file.starts_with("lib") {
+            return Err("Cargo's library has an unexpected name: {lib}")
+        }
+        infos.push("{lib.as_str()[0..slash]}{file[3..file.len() - 5]}.d")
+    }
+    const cut = last_separator(archive)
+    const profile = archive[0..cut]
+    const stem = "{archive[cut..archive.len() - 2]}-"
+    var places = List[String].new()
+    places.push("{profile}deps")
+    const units = "{profile}build/{m.archive_package}"
+    if read_dir(units.as_str()) is Ok(hashes) {
+        for h in hashes {
+            places.push("{units}/{h}/out")
+        }
+    }
+    const direct = infos.len()
+    for place in places {
+        const names = match read_dir(place.as_str()) {
+            Ok(n) => n,
+            Err(e) if e.is_absent() => continue,
+            Err(e) => return Err("cannot read {place}: {e}"),
+        }
+        for name in names {
+            if !name.as_str().starts_with(stem.as_str()) || !name.as_str().ends_with(".a") {
+                continue
+            }
+            const path = "{place}/{name}"
+            const other = match read_bytes(path.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err("cannot read {path}: {e}"),
+            }
+            if same_bytes(built, other[..]) {
+                infos.push("{place}/{name.as_str()[3..name.len() - 2]}.d")
+            }
+        }
+    }
+    if infos.len() == direct {
+        return Err("no unit in {profile}deps or {units} has the library Cargo reported as {archive}")
+    }
+    for info in infos {
+        if passed_variable_read(info.as_str())? is Some(name) {
+            return Ok(Some(name))
+        }
+    }
+    Ok(None)
+}
+
+/// Where the last component of `path` starts.
+fn last_separator(path: str) -> usize {
+    var at: usize = 0
+    var i: usize = 0
+    for b in path.bytes() {
+        i += 1
+        if b == 0x2f || (b == 0x5c && env.target_os().as_str() == "windows") {
+            at = i
+        }
+    }
+    at
+}
+
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var i: usize = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 /// How a tool may spell the directory `path`, which andlang-build holds
 /// with forward slashes. On Windows Cargo hands out paths with
 /// backslashes: `CARGO_MANIFEST_DIR` is `D:\a\app\rust\glue` where
@@ -1187,32 +1353,6 @@ fn contains_any(hay: [u8], forms: [String]) -> bool {
         if contains_bytes(hay, needle[..]) {
             return true
         }
-    }
-    false
-}
-
-/// Whether `needle` occurs in `hay`.
-fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
-    if needle.is_empty() {
-        return true
-    }
-    if hay.len() < needle.len() {
-        return false
-    }
-    const first = needle[0]
-    const last = hay.len() - needle.len()
-    var i: usize = 0
-    while i <= last {
-        if hay[i] == first {
-            var k: usize = 1
-            while k < needle.len() && hay[i + k] == needle[k] {
-                k += 1
-            }
-            if k == needle.len() {
-                return true
-            }
-        }
-        i += 1
     }
     false
 }
@@ -1324,7 +1464,10 @@ fn validate_inputs(dir: str, label: str, features: [String], release: bool, inpu
 /// runs, as many as are free.
 pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str, origin: Instant, offline: bool) -> Result[Provided, Failure] {
     const asked = origin.elapsed_ns()
-    if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
+    if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(e) {
+        if !e.is_not_found() {
+            return Err(usage("{e}"))
+        }
         const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
         return Err(usage(take why))
     }
@@ -1460,6 +1603,63 @@ impl Jobs {
     }
 }
 
+/// The names of the packages in `dir`'s Cargo.lock that have no source:
+/// the package itself and those it depends on by path.
+fn local_packages(dir: str) -> Result[List[String], String] {
+    const text = match fs.read_to_string("{dir}/Cargo.lock".as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {dir}/Cargo.lock: {e}"),
+    }
+    var out = List[String].new()
+    for e in lock_entries(text.as_str()).1 {
+        if e.as_str().contains("\nsource = ") {
+            continue
+        }
+        for line in e.as_str().lines() {
+            if line.starts_with("name = ") {
+                push_once(mut out, unquoted(line[7..line.len()]).as_str())
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Makes Cargo compile the package in `dir` again if its files are not the
+/// ones `record` says the shared target directory was last built from.
+/// Cargo compares modification times, so it keeps what it made from other
+/// contents when an edit leaves an old time. Crates from a registry stay.
+/// The record is gone while Cargo runs, so a build that fails or is killed
+/// leaves none.
+fn drop_other_contents(mut st: Store, dir: str, target: str, release: bool, offline: bool, record: str, made_from: str) -> Result[(), String] {
+    const same = fs.read_to_string(record) is Ok(had) && had.as_str() == made_from
+    match remove_file(record) {
+        Ok(()) => {},
+        Err(e) => if !e.is_not_found() {
+            return Err("remove {record}: {e}")
+        },
+    }
+    if same || metadata(target) is Err(_) {
+        return Ok(())
+    }
+    const names = local_packages(dir)?
+    var args = List[str].new()
+    for a in ["clean", "--locked", "--target-dir", target] {
+        args.push(a)
+    }
+    if release {
+        args.push("--release")
+    }
+    if offline {
+        args.push("--offline")
+    }
+    for n in names {
+        args.push("-p")
+        args.push(n.as_str())
+    }
+    const _ = capture(mut st, dir, "cargo", args[..])?
+    Ok(())
+}
+
 fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, area: str, work: str, pins: str) -> Result[(List[Output], Exit, List[String], CargoRun), Failure] {
     const dir = plan.dir.as_str()
     const custom_flags = plan.settings.custom_flags
@@ -1480,7 +1680,20 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         None => false,
     }
     const target = if reviewed { "{build_root}/target" } else { "{area}/target" }
-    var cmd = with_env(Command.new("cargo").current_dir(dir))
+    // Packages built together are copied to directories named by their
+    // contents, so only a package built in place needs a record.
+    var record = String.new()
+    var made_from = String.new()
+    if !reviewed && plan.recheck is Some(inputs) {
+        const place = hex(digest_str("{release} {dir}".as_str())[..])
+        record = "{area}/built-from/{place}"
+        made_from = key_of_text(cargo_inputs("", release, List[String].new()[..], inputs).as_str())
+        match drop_other_contents(mut st, dir, target.as_str(), release, plan.offline, record.as_str(), made_from.as_str()) {
+            Ok(()) => {},
+            Err(e) => return Err(fail(e.as_str())),
+        }
+    }
+    var cmd = with_env(Command.new(rust_tool("cargo").as_str()).current_dir(dir))
         // Incremental compilation would make the archive depend on the
         // edits that came before, and grows the target directory: measured
         // in cargo.md, "Incremental compilation and sccache".
@@ -1539,7 +1752,7 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     const ran = CargoRun { compiled, reused: m.reused.clone() }
     if !exit.success() {
         var message = m.rendered.clone()
-        message.push_str(fs.read_to_string(errors.as_str()).unwrap_or(String.new()).as_str())
+        message.push_str(log_text(errors.as_str()).as_str())
         if message.is_empty() {
             message = "`cargo rustc` failed in {dir}: {exit}, with no messages"
         }
@@ -1584,6 +1797,14 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
         if contains_any(built[..], spellings(plan.needle.as_str())[..]) {
             reasons.push("the library records the package's own directory, as env!(\"CARGO_MANIFEST_DIR\") does, so it differs between checkouts".to_string())
         }
+        // A review's key holds the values of these variables.
+        if reasons.is_empty() && !reviewed {
+            match unkeyed_variable(m, archive.as_str(), built[..]) {
+                Ok(None) => {},
+                Ok(Some(name)) => reasons.push("a crate in the library reads {name} when it is compiled, as env!(\"{name}\") does, and the key does not hold its value"),
+                Err(e) => reasons.push("the variables it read when it was compiled are unknown: {e}"),
+            }
+        }
     }
     if reasons.is_empty() {
         const dep_info = "{archive.as_str()[0..archive.len() - 2]}.d"
@@ -1607,6 +1828,17 @@ fn run_cargo(mut st: Store, plan: Plan, release: bool, jobs: Jobs, key: str, are
     // to a tracked package file while Cargo was running in either case.
     if plan.recheck is Some(inputs) {
         validate_inputs(dir, plan.label.as_str(), plan.features[..], release, inputs)?
+        if !record.is_empty() {
+            const place = "{area}/built-from"
+            match fs.create_dir_all(place.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err(fail("create {place}: {e}")),
+            }
+            match fs.write_file(record.as_str(), made_from.as_str()) {
+                Ok(()) => {},
+                Err(e) => return Err(fail("write {record}: {e}")),
+            }
+        }
     } else {
         const after = cargo_settings(dir, true)?
         if after.configs != plan.settings.configs {
@@ -2458,7 +2690,10 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
             registry.push(Provider { alias: pr.alias.clone(), dir: pr.dir.clone(), features: pr.features.clone(), package: pr.package.clone(), version: pr.version.clone(), generate: false })
             continue
         }
-        if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(_) {
+        if metadata("{pr.dir}/Cargo.lock".as_str()) is Err(e) {
+            if !e.is_not_found() {
+                return Err(usage("{e}"))
+            }
             const why = "the Cargo package {pr.dir} (`{pr.alias}`) has no Cargo.lock; run `cargo generate-lockfile` there and keep the file, so that every build uses the same crates"
             return Err(usage(take why))
         }
@@ -2525,9 +2760,15 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
                 have_lock = true
                 pinned = sourced(lock_entries(t.as_str()).1[..])
             },
-            Err(_) => if locked {
-                const why = "{program_lock} does not exist, and --locked forbids writing it; build once without --locked and commit the file"
-                return Err(usage(take why))
+            Err(e) => {
+                // The pins in a file that cannot be read must not be replaced.
+                if !(metadata(program_lock) is Err(m) && m.is_not_found()) {
+                    return Err(usage("cannot read {program_lock}: {e}"))
+                }
+                if locked {
+                    const why = "{program_lock} does not exist, and --locked forbids writing it; build once without --locked and commit the file"
+                    return Err(usage(take why))
+                }
             },
         }
     }
@@ -2595,6 +2836,11 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
+    // A build that had to resolve its pins first stores under this key
+    // holding only the area.
+    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+        return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
+    }
     const area = match st.scratch_area(area_name.as_str()) {
         Ok(a) => match canonical(a.as_str()) {
             Ok(c) => c,
@@ -2613,8 +2859,9 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }
     // The program's registry pins are what Cargo resolved. If they moved,
     // the file is rewritten, unless --locked forbids it, and the key with
-    // them.
-    var key_lock: ProducerLock? = None
+    // them. The new key's lock is not taken: a build holding it may be
+    // waiting for this area. The area is enough, since every build of one
+    // key uses the same one.
     if !registry.is_empty() && (!have_lock || resolved.join("\n") != pinned.join("\n")) {
         if locked {
             const why = "{program_lock} does not match what Cargo resolves for {label}, and --locked forbids updating it"
@@ -2630,10 +2877,6 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], resolved[..], settings)
         key = key_of_text(key_inputs.as_str())
         damaged = None
-        key_lock = Some(match st.lock(key.as_str()) {
-            Ok(l) => l,
-            Err(e) => return Err(store_error(e)),
-        })
         match lookup_and_pin(st, key.as_str(), pins)? {
             .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked),
             .Miss => {},

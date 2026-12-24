@@ -24,7 +24,7 @@ fn basis(tc: Toolchain, andlang_build: str) -> Value {
     components.set("andlang_build", Value.str(andlang_build))
     components.set("compiler", Value.str(tc.compiler_identity.as_str()))
     var words = Value.array()
-    for w in tc.cc {
+    for w in tc.cc_named {
         words.push(Value.str(w.as_str()))
     }
     components.set("cc_command", take words)
@@ -48,6 +48,12 @@ fn basis(tc: Toolchain, andlang_build: str) -> Value {
         }
         keyed.set(name, take value)
     }
+    // No key holds PATH, but it decides which program a generator named
+    // without a path is, and a depfile cannot name a variable.
+    keyed.set("PATH", match env.get("PATH") {
+        Some(v) => Value.str(v.as_str()),
+        None => Value.Null,
+    })
     out.set("keyed_environment", take keyed)
     out.set("split_functions", match env.get("ANDLANG_SPLIT_FUNCTIONS") {
         Some(v) => Value.str(v.as_str()),

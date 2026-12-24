@@ -3,9 +3,11 @@
 // andlang-build writes under `target/andl/`, whose `src/main.and` links to
 // the file and whose dependencies are the package and its own.
 import std.fs
-import sys.fs.{metadata, symlink_metadata, read_dir, symlink_to, remove_dir_all}
+import sys.dirs.{canonical}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_link, symlink_to, remove_dir_all, remove_file}
 import toml.{parse, quote}
 import self.graph.{Graph}
+import self.lock.{relative}
 
 /// Whether `s` can name an example or test: `[a-z][a-z0-9_]*`.
 pub fn valid_name(s: str) -> bool {
@@ -154,6 +156,12 @@ pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, is_library: 
 /// returns the package's directory.
 fn prepare(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[String, String] {
     const root = "{dir}/target/andl/{sub}/{name}"
+    // Through a link this would write over another directory's package.
+    for made in ["{dir}/target/andl", "{dir}/target/andl/{sub}", root.clone()] {
+        if symlink_metadata(made.as_str()) is Ok(m) && m.is_symlink() {
+            return Err("{made} is a link, and the package for {sub}/{name} would be written where it leads; remove it")
+        }
+    }
     match fs.create_dir_all(root.as_str()) {
         Ok(()) => {},
         Err(e) => return Err("create {root}: {e}"),
@@ -164,6 +172,17 @@ fn prepare(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[
     Ok(root)
 }
 
+/// Removes `p` if it is a link, so that a write does not follow it.
+fn unlinked(p: str) -> Result[(), String] {
+    if symlink_metadata(p) is Ok(m) && m.is_symlink() {
+        match remove_file(p) {
+            Ok(()) => {},
+            Err(e) => return Err("{e}"),
+        }
+    }
+    Ok(())
+}
+
 fn write_if_changed(file: str, text: str) -> Result[(), String] {
     const same = match fs.read_to_string(file) {
         Ok(t) => t.as_str() == text,
@@ -172,6 +191,7 @@ fn write_if_changed(file: str, text: str) -> Result[(), String] {
     if same {
         return Ok(())
     }
+    unlinked(file)?
     match fs.write_file(file, text) {
         Ok(()) => Ok(()),
         Err(e) => Err("write {file}: {e}"),
@@ -197,12 +217,7 @@ pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool)
                 Err(e) => return Err("{e}"),
             }
         }
-        if src_is_link != Some(true) {
-            match symlink_to("../../../../{sub}/{name}".as_str(), src.as_str()) {
-                Ok(()) => {},
-                Err(e) => return Err("{e}"),
-            }
-        }
+        link_from(root.as_str(), "src", "{dir}/{sub}".as_str(), name)?
         return Ok(root)
     }
     if src_is_link == Some(true) {
@@ -215,20 +230,40 @@ pub fn target_package(dir: str, g: Graph, sub: str, name: str, is_library: bool)
         Ok(()) => {},
         Err(e) => return Err("create {src}: {e}"),
     }
-    const link = "{src}/main.and"
-    if symlink_metadata(link.as_str()).is_err() {
-        match symlink_to("../../../../../{sub}/{name}.and".as_str(), link.as_str()) {
-            Ok(()) => {},
-            Err(e) => return Err("{e}"),
-        }
-    }
+    link_from(src.as_str(), "main.and", "{dir}/{sub}".as_str(), "{name}.and".as_str())?
     Ok(root)
+}
+
+/// Makes `at/name` a relative link to `parent/base`, unless it is that link
+/// already. The system reads a relative link from the directory it is
+/// really in, which is elsewhere when `target` is itself a link.
+fn link_from(at: str, name: str, parent: str, base: str) -> Result[(), String] {
+    const real = match canonical(at) {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    // Only the directory is resolved: the file may be a link of the user's.
+    const holds = match canonical(parent) {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    const to = relative(real.as_str(), "{holds}/{base}".as_str())
+    const link = "{at}/{name}"
+    if read_link(link.as_str()) is Ok(now) && now == to {
+        return Ok(())
+    }
+    unlinked(link.as_str())?
+    match symlink_to(to.as_str(), link.as_str()) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{e}"),
+    }
 }
 
 /// Writes a package under `target/andl/sub/name` of the package at `dir`
 /// whose `src/main.and` is `program`, and returns its directory.
 pub fn program_package(dir: str, g: Graph, sub: str, name: str, is_library: bool, program: str) -> Result[String, String] {
     const root = prepare(dir, g, sub, name, is_library)?
+    unlinked("{root}/src".as_str())?
     match fs.create_dir_all("{root}/src".as_str()) {
         Ok(()) => {},
         Err(e) => return Err("create {root}/src: {e}"),

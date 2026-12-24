@@ -91,6 +91,16 @@ records, which leave these out, so in one shared directory it reused
 objects built for macOS 11.0 under a key that said 12.0. `tests/cargo`
 section 11g checks both on macOS.
 
+Cargo also judges its own sources by modification time. An edit that
+leaves an old time, as unpacking an archive or restoring a backup can,
+gives a new key, but Cargo would keep the library it made from the earlier
+contents, and the driver would store that under the new key. So the area
+records which contents each package directory was last built from. When
+they differ, or there is no record, the driver runs `cargo clean -p` for
+the package and its path dependencies before the build. Registry crates
+stay compiled. Packages built together need no record, since each copy's
+directory is named by its contents. `tests/cargo` section 6b checks this.
+
 For a single package, rustc records the package directory as `.`. On
 Windows it also records the path of each object in the archive, including
 objects from dependencies. The driver maps the shared target directory to
@@ -128,8 +138,11 @@ remembered in the store, as the compiler's digest already is.
   switching the toolchain there went unnoticed. Cargo's home
   configuration was not tracked either, and the ledger counted 0 bytes of
   registry crates.
-- **What validates it:** the size, inode and modification time of the real
-  `rustc` and `cargo` binaries in the selected toolchain.
+- **What validates it:** the device, inode, size, modification time and
+  change time of the real `rustc` and `cargo` binaries in the selected
+  toolchain. The files on `PATH` and rustup's settings file are compared
+  the same way, not by content. The change time shows an edit that keeps
+  the size and puts the modification time back.
 - **When the tools are asked again:** whenever Cargo is about to run. If
   the answer differs from the remembered one, the key is recomputed first.
 
@@ -138,7 +151,11 @@ checkout asks once (three short commands) and builds nothing.
 
 `tests/cargo` puts logging wrappers for `cargo` and `rustc` first on `PATH`
 and asserts the log is empty after a no-change build and after a private
-Andlang edit.
+Andlang edit. Section 147 changes rustup's default toolchain in a settings
+file of the same length, puts its modification time back, and expects the
+tools to be asked again. Section 148 names the tools through a relative
+`PATH` entry. Only those found from the directory the build was started in
+may run, not others at the same relative path in the Rust package.
 
 ## Reuse after reviewing host code
 
@@ -244,6 +261,7 @@ the path scan remains necessary before sharing a result.
 | A build script anywhere in the Cargo graph | It is host code that can read any file or variable |
 | A proc macro anywhere in the graph | The same |
 | A library that contains its own package directory, as `env!("CARGO_MANIFEST_DIR")` puts it there | Another checkout would be handed this one's path |
+| A crate that reads a variable Cargo is passed but the key does not hold, as `env!("HOME")` does | A build with another value would be handed this one's |
 
 The scan looks for the directory as Cargo spells it. On Windows that is
 with backslashes (`D:\a\app\rust\glue`), where andlang-build holds

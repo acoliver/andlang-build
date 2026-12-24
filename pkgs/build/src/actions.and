@@ -22,6 +22,7 @@
 
 import std.fs
 import std.env
+import sys.text.{log_text}
 import sys.fs.{remove_dir_all, hard_link, available_space, metadata}
 import sys.proc.{Command, Child, Exit}
 import self.jobserver.{Tokens}
@@ -31,7 +32,7 @@ import json.{Value}
 import store.{Store, Manifest, Output, Lookup, ProducerLock, Slot}
 import sys.os.{Error}
 import self.graph.{Graph, key_input, load, first_change}
-import self.toolchain.{Toolchain, CcFamily, with_cc_environment, tool_digest, file_identity}
+import self.toolchain.{Toolchain, CcFamily, with_cc_environment, tool_digest, file_identity, changed_read, given_words, linker_words}
 import sys.dirs.{canonical, is_absolute}
 
 /// Bump when the meaning of a key's inputs changes.
@@ -345,10 +346,7 @@ pkg fn work_dir(mut st: Store) -> Result[String, Failure] {
 /// Anything else, a crash or a panic, is a tool failure.
 fn compiler_failure(exit: Exit, errors: str) -> Failure {
     if exit.code is Some(c) && c >= 1 && c <= 3 {
-        const text = match fs.read_to_string(errors) {
-            Ok(t) => t,
-            Err(_) => String.new(),
-        }
+        const text = log_text(errors)
         if !text.is_empty() {
             const reason = if c == 1 { Reason.Diagnostics } else if c == 3 { Reason.NotPorted } else { Reason.CompilerFailed }
             return Failure { message: text, status: c, reason }
@@ -365,10 +363,7 @@ fn compiler_failure(exit: Exit, errors: str) -> Failure {
 /// are written into the store's staging area, so on a full disk they can
 /// be lost; a failure with no messages says how much space is left there.
 fn tool_failure(exit: Exit, errors: str, what: str) -> Failure {
-    const text = match fs.read_to_string(errors) {
-        Ok(t) => t,
-        Err(_) => String.new(),
-    }
+    const text = log_text(errors)
     if !text.is_empty() {
         return Failure { message: "{what} failed ({exit}):\n{text}", status: 2, reason: Reason.ToolFailed }
     }
@@ -475,6 +470,9 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     if first_change(g, now) is Some(file) {
         return Err(changed("{file} changed while the compiler was running, so its output may match neither version"))
     }
+    if changed_read(tc.compiler_files[..]) is Some(file) {
+        return Err(changed("{file} changed while the compiler was running, so its output may match neither version"))
+    }
     const list = match fs.read_to_string("{dir}/{UNIT_LIST}".as_str()) {
         Ok(t) => t,
         Err(e) => return Err(fail("the compiler wrote no unit list: {e}")),
@@ -571,7 +569,7 @@ fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work:
     if !exit.success() {
         // `tool_failure` reads a file named `stderr` beside the outputs.
         const errors = "{work}/stderr"
-        const text = fs.read_to_string(said.as_str()).unwrap_or(String.new())
+        const text = log_text(said.as_str())
         match fs.write_file(errors.as_str(), text.as_str()) {
             Ok(()) => {},
             Err(e) => return Err(fail("build store: write {errors}: {e}")),
@@ -585,6 +583,9 @@ fn run_check(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work:
         Err(e) => return Err(fail("the packages changed while the compiler was running: {e}; check again")),
     }
     if first_change(g, now) is Some(file) {
+        return Err(fail("{file} changed while the compiler was running, so its result may match neither version; check again"))
+    }
+    if changed_read(tc.compiler_files[..]) is Some(file) {
         return Err(fail("{file} changed while the compiler was running, so its result may match neither version; check again"))
     }
     var files = List[Produced].new()
@@ -652,7 +653,7 @@ pub struct Job {
     reads: List[(String, String)]
 }
 
-fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str, libraries: [(String, String)]) -> String {
+fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command: [String], args: [String], environment: [(String, String)], linker: str, target: str, libraries: [(String, String)], headers: [(String, String)]) -> String {
     var iv = Value.array()
     for i in inputs {
         var pair = Value.array()
@@ -706,6 +707,17 @@ fn job_inputs(kind: str, inputs: [(String, String)], tool_identity: str, command
         }
         v.set("libraries", take lv)
     }
+    // For compiles: every header the unit reads (headers.and).
+    if !headers.is_empty() {
+        var hv = Value.array()
+        for h in headers {
+            var pair = Value.array()
+            pair.push(Value.str(h.0.as_str()))
+            pair.push(Value.str(h.1.as_str()))
+            hv.push(take pair)
+        }
+        v.set("headers", take hv)
+    }
     // Only when set, so that keys made without any are unchanged.
     if !environment.is_empty() {
         var ev = Value.array()
@@ -726,7 +738,7 @@ pub fn object_name(unit: str) -> String {
 }
 
 /// Compiling `unit` (blob `blob`), which includes the common header.
-pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [String]) -> Job {
+pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [String], headers: [(String, String)], header_reads: [(String, String)]) -> Job {
     var inputs = List[(String, String)].new()
     inputs.push((COMMON.to_string(), common.to_string()))
     inputs.push((unit.to_string(), blob.to_string()))
@@ -739,11 +751,15 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
     args.push(unit.to_string())
     args.push("-o".to_string())
     args.push(obj.clone())
-    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], "", tc.target.as_str(), [][..])
+    const key_inputs = job_inputs("cc-compile", inputs[..], tc.cc_identity.as_str(), tc.cc_named[..], args[..], tc.cc_env[..], "", tc.target.as_str(), [][..], headers)
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((obj, false))
-    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, key_inputs, inputs, args, link: false, outputs, reads: List.new(), tool: None }
+    var reads = tc.cc_files.clone()
+    for r in header_reads {
+        reads.push((r.0.clone(), r.1.clone()))
+    }
+    Job { kind: "cc-compile".to_string(), label: unit.to_string(), key, key_inputs, inputs, args, link: false, outputs, reads, tool: None }
 }
 
 /// Linking the objects, (name, blob) in link order, followed by the
@@ -761,10 +777,11 @@ pub fn compile_job(unit: str, blob: str, common: str, tc: Toolchain, cflags: [St
 /// is keyed by its bytes; its directory is not in the key, so checkouts
 /// with the same libraries share links. Digests are remembered by file
 /// identity, as a tool's are.
-pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[List[Library], String] {
+pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result[Libraries, String] {
     var (dirs, names) = library_search(tc, ldflags)
+    var absent = List[(String, String)].new()
     if names.is_empty() {
-        return Ok(List.new())
+        return Ok(Libraries { found: List.new(), absent })
     }
     for d in dirs {
         if !is_absolute(d.as_str()) {
@@ -779,51 +796,32 @@ pub fn link_libraries(mut st: Store, tc: Toolchain, ldflags: [String]) -> Result
         for n in names {
             for file in candidates(n.as_str(), env.target_os().as_str()) {
                 const path = "{d}/{file}"
-                if metadata(path.as_str()) is Ok(m) && !m.is_dir() {
-                    const digest = tool_digest(mut st, path.as_str())?
-                    out.push(Library { name: file.clone(), digest, path, identity: file_identity(m) })
+                match metadata(path.as_str()) {
+                    Ok(m) => if !m.is_dir() {
+                        const digest = tool_digest(mut st, path.as_str())?
+                        out.push(Library { name: file.clone(), digest, path, identity: file_identity(m) })
+                    },
+                    Err(_) => absent.push((path, String.new())),
                 }
             }
         }
     }
-    Ok(out)
+    Ok(Libraries { found: out, absent })
 }
+
+/// The forms of `-l` that say how Apple's linker uses the library.
+const APPLE_LIBRARY: [str; 7] = ["-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-delay-l", "-merge-l"]
 
 /// The directories a link is told to search for `-l` libraries, in order,
 /// and the names it looks for: `-L` in CC and in the flags, then
 /// LIBRARY_PATH. The linker's own directories (`tc.library_dirs`) come
 /// after these. No directories when it looks for no names.
 pub fn library_search(tc: Toolchain, ldflags: [String]) -> (List[String], List[String]) {
-    var words = List[String].new()
-    var i: usize = 1
-    while i < tc.cc.len() {
-        words.push(tc.cc[i].clone())
-        i += 1
-    }
-    for f in ldflags {
+    var words = linker_words(given_words(tc.cc[..])[..])
+    for f in linker_words(ldflags) {
         words.push(f.clone())
     }
-    var dirs = List[String].new()
-    var names = List[String].new()
-    var k: usize = 0
-    while k < words.len() {
-        const w = words[k].as_str()
-        if (w == "-L" || w == "-l") && k + 1 < words.len() {
-            if w == "-L" {
-                dirs.push(words[k + 1].clone())
-            } else {
-                names.push(words[k + 1].clone())
-            }
-            k += 2
-            continue
-        }
-        if w.starts_with("-L") {
-            dirs.push(w[2..w.len()].to_string())
-        } else if w.starts_with("-l") {
-            names.push(w[2..w.len()].to_string())
-        }
-        k += 1
-    }
+    var (dirs, names) = library_words(words[..])
     if names.is_empty() {
         return (List.new(), names)
     }
@@ -836,6 +834,52 @@ pub fn library_search(tc: Toolchain, ldflags: [String]) -> (List[String], List[S
         }
     }
     (dirs, names)
+}
+
+/// The directories and the names that `words`, as the linker gets them,
+/// give with `-L`, `-l` and the other forms of each.
+pub fn library_words(words: [String]) -> (List[String], List[String]) {
+    var dirs = List[String].new()
+    var names = List[String].new()
+    var k: usize = 0
+    while k < words.len() {
+        const w = words[k].as_str()
+        const dir_next = w == "-L" || w == "--library-path"
+        if (dir_next || w == "-l" || w == "--library" || APPLE_LIBRARY.contains(w)) && k + 1 < words.len() {
+            if dir_next {
+                dirs.push(words[k + 1].clone())
+            } else {
+                names.push(words[k + 1].clone())
+            }
+            k += 2
+            continue
+        }
+        if w.starts_with("-L") {
+            dirs.push(w[2..w.len()].to_string())
+        } else if w.starts_with("-l") {
+            names.push(w[2..w.len()].to_string())
+        } else if w.starts_with("--library-path=") {
+            dirs.push(w["--library-path=".len()..w.len()].to_string())
+        } else if w.starts_with("--library=") {
+            names.push(w["--library=".len()..w.len()].to_string())
+        } else {
+            for option in APPLE_LIBRARY {
+                if w.starts_with(option) {
+                    names.push(w[option.len()..w.len()].to_string())
+                }
+            }
+        }
+        k += 1
+    }
+    (dirs, names)
+}
+
+/// What `link_libraries` found.
+pub struct Libraries {
+    pub found: List[Library]
+    /// Each path where there was no library and a new one would count,
+    /// with an empty identity, as `changed_read` takes them.
+    pub absent: List[(String, String)]
 }
 
 /// A library a link could take, as `link_libraries` found it.
@@ -877,7 +921,7 @@ fn candidates(name: str, os: str) -> List[String] {
     out
 }
 
-pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [Library], tc: Toolchain) -> Job {
+pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: Libraries, tc: Toolchain) -> Job {
     var inputs = List[(String, String)].new()
     var args = List[String].new()
     for o in objects {
@@ -891,12 +935,18 @@ pub fn link_job(objects: [(String, String)], ldflags: [String], libraries: [Libr
         args.push(f.clone())
     }
     var keyed = List[(String, String)].new()
-    var reads = List[(String, String)].new()
-    for l in libraries {
+    var reads = tc.cc_files.clone()
+    for r in tc.ld_files {
+        reads.push((r.0.clone(), r.1.clone()))
+    }
+    for l in libraries.found {
         keyed.push((l.name.clone(), l.digest.clone()))
         reads.push((l.path.clone(), l.identity.clone()))
     }
-    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str(), keyed[..])
+    for a in libraries.absent {
+        reads.push((a.0.clone(), a.1.clone()))
+    }
+    const key_inputs = job_inputs("link", inputs[..], tc.cc_identity.as_str(), tc.cc_named[..], args[..], tc.cc_env[..], tc.ld_identity.as_str(), tc.target.as_str(), keyed[..], [][..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push((program.to_string(), true))
@@ -914,7 +964,7 @@ pub const DSYM_DWARF: str = "Contents/Resources/DWARF/program"
 /// in. This runs dsymutil on the program beside its objects, collecting
 /// the debug information into a bundle a debugger finds beside the
 /// program from anywhere.
-pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: str, environment: [(String, String)]) -> Job {
+pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: str, take reads: List[(String, String)], environment: [(String, String)]) -> Job {
     var inputs = List[(String, String)].new()
     for o in objects {
         inputs.push((o.0.clone(), o.1.clone()))
@@ -924,12 +974,12 @@ pub fn dsym_job(objects: [(String, String)], program: str, dsymutil_identity: st
     for a in ["program", "-o", "program.dSYM"] {
         args.push(a.to_string())
     }
-    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "", "", [][..])
+    const key_inputs = job_inputs("dsym", inputs[..], dsymutil_identity, [][..], args[..], environment, "", "", [][..], [][..])
     const key = key_of_text(key_inputs.as_str())
     var outputs = List[(String, bool)].new()
     outputs.push(("program.dSYM/{DSYM_INFO}", false))
     outputs.push(("program.dSYM/{DSYM_DWARF}", false))
-    Job { kind: "dsym".to_string(), label: String.new(), key, key_inputs, inputs, args, link: false, outputs, reads: List.new(), tool: Some("dsymutil".to_string()) }
+    Job { kind: "dsym".to_string(), label: String.new(), key, key_inputs, inputs, args, link: false, outputs, reads, tool: Some("dsymutil".to_string()) }
 }
 
 /// A job's C compiler, started in a fresh directory holding its pinned
@@ -1018,6 +1068,8 @@ enum Start {
 /// job another process is producing is waited for without blocking the
 /// others. The steps come back in job order. On a failure no new job
 /// starts; the running ones finish, and the first failure is returned.
+/// That holds for a failure of the store or the jobserver too: a tool left
+/// running would write where the next holder of its lock works.
 pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant, mut tokens: Tokens?) -> Result[List[Step], Failure] {
     const ran = run_jobs_with(mut st, jobs, tc, parallel, pins, origin, mut tokens)
     // Every token goes back, even after a failure.
@@ -1026,12 +1078,20 @@ pub fn run_jobs(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins
         const returned = t.finish()
         tokens = Some(take t)
         if returned is Err(e) {
-            if ran is Ok(_) {
-                return Err(fail(e.as_str()))
+            return match take ran {
+                Ok(_) => Err(fail(e.as_str())),
+                Err(f) => Err(if f.message.as_str().contains(e.as_str()) { take f } else { also(take f, e.as_str()) }),
             }
         }
     }
     ran
+}
+
+/// `f`, with the later error `e` after it. Running again does not undo `e`,
+/// so the result is not `Changed`, for which a build tries again.
+pub fn also(take f: Failure, e: str) -> Failure {
+    const reason = if f.reason is Reason.Changed { Reason.Other } else { f.reason }
+    Failure { message: "{f.message}\n{e}", status: f.status, reason }
 }
 
 fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pins: str, origin: Instant, mut tokens: Tokens?) -> Result[List[Step], Failure] {
@@ -1084,13 +1144,13 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
                         token = b
                         token_ok = b is Some(_)
                     },
-                    Err(e) => return Err(fail(e.as_str())),
+                    Err(e) => { failure = Some(fail(e.as_str())) },
                 }
             }
             if pending && failure is None && running < parallel && token_ok {
-                slot = match st.try_slot(parallelism()) {
-                    Ok(s) => s,
-                    Err(e) => return Err(store_error(e)),
+                match st.try_slot(parallelism()) {
+                    Ok(s) => { slot = s },
+                    Err(e) => { failure = Some(store_error(e)) },
                 }
             }
             if pending && failure is None && running < parallel {
@@ -1139,7 +1199,21 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
             if child_at is Some(k) {
                 const exit = match children[k].try_wait() {
                     Ok(e) => e,
-                    Err(e) => return Err(fail("waiting for the C compiler: {e}")),
+                    Err(e) => {
+                        // Its lock, slot and token are for others only
+                        // once it has ended.
+                        const ended = children[k].settle()
+                        if failure is None {
+                            failure = Some(fail(if ended { "waiting for the C compiler: {e}" } else { "waiting for the C compiler: {e}; it could not be ended and may still be running" }))
+                        }
+                        states[i] = State.Failed
+                        running -= 1
+                        left -= 1
+                        if ended {
+                            st.discard(works[i].as_str())
+                        }
+                        None
+                    },
                 }
                 if exit is Some(e) {
                     running -= 1
@@ -1149,15 +1223,6 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
                     // Released only after the result is published.
                     locks[i] = None
                     slots[i] = None
-                    if held[i].take_out() is Some(b) {
-                        var t = tokens.take_out().unwrap()
-                        const given = t.release(b)
-                        tokens = Some(take t)
-                        if given is Err(e) {
-                            return Err(fail(e.as_str()))
-                        }
-                    }
-                    st.discard(works[i].as_str())
                     match take finished {
                         Ok(outputs) => {
                             const damaged = std.mem.replace(mut damages[i], None)
@@ -1170,6 +1235,16 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
                             }
                         },
                     }
+                    // After the tool's own failure, which comes first.
+                    if held[i].take_out() is Some(b) {
+                        var t = tokens.take_out().unwrap()
+                        const given = t.release(b)
+                        tokens = Some(take t)
+                        if given is Err(e) {
+                            failure = Some(if failure is Some(_) { also(failure.take_out().unwrap(), e.as_str()) } else { fail(e.as_str()) })
+                        }
+                    }
+                    st.discard(works[i].as_str())
                 }
             }
             i += 1
@@ -1180,8 +1255,8 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
             var t = tokens.take_out().unwrap()
             const given = t.give_free()
             tokens = Some(take t)
-            if given is Err(e) {
-                return Err(fail(e.as_str()))
+            if given is Err(e) && failure is None {
+                failure = Some(fail(e.as_str()))
             }
         }
         if !progress && left > 0 {
@@ -1241,14 +1316,14 @@ fn finish(mut st: Store, j: Job, e: Exit, work: str, pins: str) -> Result[List[O
     // A file the key names by its bytes may have been rewritten while the
     // tool ran, as by a build of the library next to this one. Its output
     // would then be stored under a key that does not describe it.
-    for r in j.reads {
-        const now = match metadata(r.0.as_str()) {
-            Ok(m) => file_identity(m),
-            Err(_) => String.new(),
+    if changed_read(j.reads[..]) is Some(p) {
+        if j.tool is Some(t) {
+            return Err(changed("`{p}` changed while `{t}` ran, so its output was not stored"))
         }
-        if now.as_str() != r.1.as_str() {
-            return Err(changed("`{r.0}` changed while the program was linked, so the program was not stored"))
+        if !j.link {
+            return Err(changed("`{p}` changed while {j.label} was compiled, so the object was not stored"))
         }
+        return Err(changed("`{p}` changed while the program was linked, so the program was not stored"))
     }
     var files = List[Produced].new()
     for o in j.outputs {

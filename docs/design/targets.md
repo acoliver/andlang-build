@@ -44,8 +44,10 @@ mylib/target/andl/examples/show/
 - **`src/main.and`** is a relative symbolic link to the file. For a
   directory, `src` itself links to it, so its modules are the package's.
   Nothing is copied, so an edit is seen at once, and moving the checkout
-  keeps it working. A name that changes from one form to the other gets
-  the other layout; removing the old one never follows a link.
+  keeps it working. When `target` is itself a link, the path starts from
+  where it leads. A link that names another file is replaced. A name that
+  changes from one form to the other gets the other layout; removing the
+  old one never follows a link.
 
 The manifest is rewritten only when its bytes would change, so an
 unchanged example is a store hit like any program.

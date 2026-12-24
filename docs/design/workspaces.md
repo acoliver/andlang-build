@@ -74,7 +74,7 @@ directory below it.
 | `tree` | Each selected package and its dependencies, as a drawn tree. Paths are relative to the workspace root. `util as u` means the line above imports util as `u`. A subtree already shown is marked `(*)`. |
 | `tree -i NAME` | Inverted: each package named `NAME` and what depends on it. `fmt (tools/fmt) imports it as u` puts the alias on the dependent. |
 | `tree -d` | Each package name provided by more than one directory, inverted, so you can see who pulls in which copy. |
-| `clean [--release]` | Removes each selected package's `target/andl`, or only its release outputs, then `target/` if that is left empty. Reports files and bytes removed. The shared store is not touched. Another checkout's outputs are separate links to the store's blobs, so they keep working, and the next build is all hits. |
+| `clean [--release]` | Removes each selected package's `target/andl`, or only its release outputs, then `target/` if that is left empty. Reports files and bytes removed. `target` may be a link to a directory elsewhere, and its `andl` is then removed there. Where `target/andl` is a link, `clean` removes the link alone, and `clean --release` refuses it. Where `target/andl/release` is a link, `clean --release` removes that link alone. A command that would write through either link refuses it. The shared store is not touched. Another checkout's outputs are separate links to the store's blobs, so they keep working, and the next build is all hits. |
 | `why NAME` | Every path from a selected package to a package named `NAME`, one per line (`app -> util -> base`). Exits 1 if there is none. |
 
 Through the dispatcher, `andlang build`, `run` and `test` reach the build

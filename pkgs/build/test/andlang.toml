@@ -8,3 +8,4 @@ build = { path = ".." }
 json = { path = "../../json" }
 sys = { path = "../../sys" }
 store = { path = "../../store" }
+toml = { path = "../../toml" }

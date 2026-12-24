@@ -2,6 +2,10 @@
 // pointer-and-length pairs as slices, any other pointer as `unsafe fn`.
 
 /// The sum of the bytes in `data`.
+///
+/// # Safe slices
+///
+/// Reads `len` bytes during the call.
 @export("bytes_sum")
 pub extern "C" fn sum(data: *u8, len: usize) -> u64 {
     var total: u64 = 0
@@ -14,6 +18,10 @@ pub extern "C" fn sum(data: *u8, len: usize) -> u64 {
 }
 
 /// Sets every element of `out` to `v`.
+///
+/// # Safe slices
+///
+/// Writes `count` elements during the call.
 @export("bytes_fill")
 pub extern "C" fn fill(out: *mut i32, count: usize, v: i32) {
     var i: usize = 0

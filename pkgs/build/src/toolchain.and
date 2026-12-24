@@ -9,12 +9,15 @@
 
 import std.env
 import std.fs
-import sys.fs.{read_dir, read_bytes, remove_file, metadata, create_atomic_str, Metadata}
+import sys.text.{from_utf8, log_text}
+import sys.fs.{read_dir, read_bytes, remove_file, metadata, may_execute, create_atomic_str, Metadata}
+import sys.dirs.{current_dir, is_absolute, path_dirs}
 import store.{Store}
 import sys.proc.{Command}
 import sha256.{Sha256, digest, digest_str, hex}
 import json.{Value}
 import sys.time.{Instant}
+import self.header_search.{is_built_in, other_places, search_order, tested_key}
 
 pub copy enum CcFamily { Clang, Gcc, Other }
 
@@ -22,8 +25,8 @@ pub copy enum CcFamily { Clang, Gcc, Other }
 // so that a variable no key records cannot change what they produce. A
 // variable in CC_KEYED changes their output, and is passed, when set, and
 // recorded in every key their output depends on. One in CC_PASSED is
-// passed but not recorded: they need it to run, and it does not change
-// their output.
+// passed but not recorded by name: they need it to run. A wrapper can
+// read its settings from HOME, so `cc_identity` covers that one.
 //
 // MACOSX_DEPLOYMENT_TARGET is why: before this, a program linked with it
 // set to 12.0 was taken from the store as the one linked without it.
@@ -48,21 +51,164 @@ pub const CC_KEYED: [str; 11] = [
     "SOURCE_DATE_EPOCH", "CCC_OVERRIDE_OPTIONS",
 ]
 
+/// The last `/` or `\` in `path`, or `path.len()` when there is none.
+pub fn last_separator(path: str) -> usize {
+    var cut: usize = path.len()
+    var k: usize = 0
+    for b in path.bytes() {
+        if b == 0x2f || b == 0x5c {
+            cut = k
+        }
+        k += 1
+    }
+    cut
+}
+
+/// The final component of `name`, after the last path separator.
+pub fn final_component(name: str) -> String {
+    const cut = last_separator(name)
+    if cut == name.len() {
+        name.to_string()
+    } else {
+        name[cut + 1..name.len()].to_string()
+    }
+}
+
+/// `name` with `.exe` appended on Windows when its final component has
+/// no dot, as the runtime's `SearchPathW` call and its explicit-path
+/// handling do: `cc` becomes `cc.exe`, but `cc.EXE` and `cc.bat` are
+/// left alone. On other systems `name` is returned unchanged.
+pub fn windows_exe(name: str) -> String {
+    if env.target_os().as_str() == "windows" && !final_component(name).contains(".") {
+        "{name}.exe".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Keep symlinks and `..` intact: the kernel must resolve them in order.
+pub fn absolute_path_for(path: str) -> String? {
+    if env.target_os().as_str() == "windows" || is_absolute(path) {
+        return Some(path.to_string())
+    }
+    const Ok(cwd) = current_dir() else { return None }
+    Some("{cwd}/{path}")
+}
+
 /// The first file named `program` in the directories of PATH that can be
-/// run: on Windows, `program.exe`; elsewhere, a file with an execute bit.
+/// run: on Windows, the name with `.exe` appended when it has no dot;
+/// elsewhere, a file this user may execute. On Unix the returned path
+/// is absolute, so the working directory it was found from cannot
+/// change what a caller runs or digests; Windows returns the path
+/// as written.
 pub fn find_on_path(program: str) -> String? {
     const p = env.get("PATH")?
-    const windows = env.target_os().as_str() == "windows"
-    for d in p.as_str().split(if windows { ";" } else { ":" }) {
-        if d.is_empty() {
-            continue
-        }
-        const candidate = if windows && !program.ends_with(".exe") { "{d}/{program}.exe" } else { "{d}/{program}" }
-        if metadata(candidate.as_str()) is Ok(m) && m.is_file() && (windows || (m.permissions & 0o111) != 0) {
-            return Some(candidate)
+    const target = env.target_os()
+    const windows = target.as_str() == "windows"
+    for dir in path_dirs(target.as_str(), p.as_str()) {
+        const candidate = if windows { "{dir}/{windows_exe(program)}" } else { "{dir}/{program}" }
+        if metadata(candidate.as_str()) is Ok(m) && m.is_file() && may_execute(candidate.as_str()) {
+            return absolute_path_for(candidate.as_str())
         }
     }
     None
+}
+
+/// The directories `find_on_path` looks in for `program`, absolute and in
+/// order, up to and including the one that has it. A change to one of them
+/// can change which file is found.
+pub fn dirs_searched(program: str) -> List[String] {
+    var out = List[String].new()
+    const found = find_on_path(program)
+    const value = env.get("PATH").unwrap_or(String.new())
+    for dir in path_dirs(env.target_os().as_str(), value.as_str()) {
+        const Some(at) = absolute_path_for(dir.as_str()) else { continue }
+        const here = "{at}/{program}"
+        out.push(take at)
+        if found is Some(f) && f == here {
+            break
+        }
+    }
+    out
+}
+
+/// A command named `name`: a path as given, with `.exe` appended on
+/// Windows when its final component has no dot, or a bare name through
+/// `PATH`. `None` when a bare name does not resolve.
+pub fn resolve_command(name: str) -> String? {
+    var has_sep = false
+    for b in name.bytes() {
+        if b == 0x2f || (env.target_os().as_str() == "windows" && (b == 0x5c || b == 0x3a)) {
+            has_sep = true
+        }
+    }
+    if has_sep {
+        return Some(windows_exe(name))
+    }
+    find_on_path(name)
+}
+
+/// `ANDLANG_COMPILER`, resolved: a path as given, or a bare name
+/// through `PATH`. `None` when unset; an unresolved bare name is
+/// returned as named, so the failure names it.
+pub fn compiler_selection() -> String? {
+    match env.get("ANDLANG_COMPILER") {
+        Some(named) => match resolve_command(named.as_str()) {
+            Some(p) => Some(p),
+            None => Some(named),
+        },
+        None => None,
+    }
+}
+
+/// `cc` as the CC of an Andlang compiler run in `cwd`.
+pub fn archive_cc(cc: [String], cwd: str) -> Result[String, String] {
+    var text = archive_program(cc[0].as_str(), cwd)?
+    for word in cc[1..cc.len()] {
+        text.push_str(" {word}".as_str())
+    }
+    Ok(text)
+}
+
+// The compiler splits CC at blanks and has no quoting, so a path with one
+// is written from `cwd`, or as the bare name when PATH finds the same file
+// by it.
+fn archive_program(path: str, cwd: str) -> Result[String, String] {
+    if !has_blank(path) {
+        return Ok(path.to_string())
+    }
+    const under = "{cwd}/"
+    if path.starts_with(under.as_str()) && !has_blank(path[under.len()..path.len()]) {
+        return Ok("./{path[under.len()..path.len()]}")
+    }
+    const name = final_component(path)
+    if !has_blank(name.as_str()) && resolve_command(name.as_str()) is Some(found) && absolute_path_for(found.as_str()) is Some(same) && same.as_str() == path {
+        return Ok(name)
+    }
+    Err("the C compiler's path `{path}` has a blank in it, which the Andlang compiler cannot be given; put its directory on PATH and name it alone")
+}
+
+fn has_blank(s: str) -> bool {
+    for c in s.chars() {
+        if c.is_whitespace() {
+            return true
+        }
+    }
+    false
+}
+
+/// `keyed` with `LD_LIBRARY_PATH` set to `value`, replacing any
+/// ambient entry; other entries keep their order. The normalized
+/// value always appears, even when empty, so the key records it.
+pub fn with_ld_library_path(keyed: [(String, String)], value: str) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for kv in keyed {
+        if kv.0.as_str() != "LD_LIBRARY_PATH" {
+            out.push((kv.0.clone(), kv.1.clone()))
+        }
+    }
+    out.push(("LD_LIBRARY_PATH".to_string(), value.to_string()))
+    out
 }
 
 /// The values of `CC_KEYED` set in this process, in the list's order.
@@ -76,13 +222,29 @@ pub fn keyed_environment() -> List[(String, String)] {
     out
 }
 
+/// `value`, a PATH, with its relative directories made absolute: the C
+/// tools run in directories of their own, where a wrapper would find
+/// another program by it than the one that was hashed.
+pub fn absolute_search_path(value: str) -> String {
+    const target = env.target_os()
+    if target.as_str() == "windows" {
+        return value.to_string()
+    }
+    var dirs = List[String].new()
+    for d in path_dirs(target.as_str(), value) {
+        dirs.push(absolute_path_for(d.as_str()).unwrap_or(d.clone()))
+    }
+    dirs.join(":")
+}
+
 /// `cmd` with the environment the C tools get: CC_PASSED from this
 /// process, and `keyed`.
 pub fn with_cc_environment(take cmd: Command, keyed: [(String, String)]) -> Command {
     var c = cmd.env_clear()
     for name in CC_PASSED {
         if env.get(name) is Some(v) {
-            c = c.env(name, v.as_str())
+            const value = if name == "PATH" { absolute_search_path(v.as_str()) } else { take v }
+            c = c.env(name, value.as_str())
         }
     }
     for kv in keyed {
@@ -95,8 +257,25 @@ pub struct Toolchain {
     pub compiler: String
     pub std_dir: String
     pub runtime_dir: String
-    /// The C compiler command, `CC` split at spaces, or `cc`.
+    /// The C compiler command as it is run: the words of `CC`, the program
+    /// an absolute path.
     pub cc: List[String]
+    /// The same command as `CC` spells it, which keys and stamps name.
+    pub cc_named: List[String]
+    /// The C compiler and the files the words of `CC` name, each with its
+    /// identity before it was hashed; from `detect_archive`, also the headers the archive's C
+    /// reads. Their digests are in `cc_identity`.
+    pub cc_files: List[(String, String)]
+    /// The compiler, the std and runtime directories and their files, each
+    /// with its identity before it was hashed for `compiler_identity`.
+    pub compiler_files: List[(String, String)]
+    /// The files of `ld_paths`, likewise for `ld_identity`.
+    pub ld_files: List[(String, String)]
+    /// For an archive, the directories of the caller's headers in which a
+    /// new file could be read instead of one in `cc_files`.
+    pub cc_beside: List[String]
+    /// For an archive, a header tests for another whose name is unknown.
+    pub cc_computed: bool
     /// Digest of the compiler, std and runtime digests, for keys.
     pub compiler_identity: String
     /// Digest of the C compiler command and its `--version` output.
@@ -106,6 +285,7 @@ pub struct Toolchain {
     /// The linker the C compiler runs, by path and digest, for link keys:
     /// another `ld` on PATH beside the same `cc` links differently.
     pub ld_identity: String
+    pub ld_paths: List[String]
     /// The target the C compiler builds for, as `cc -dumpmachine` names
     /// it, for the keys of the actions it runs; empty if it cannot say.
     pub target: String
@@ -127,6 +307,22 @@ fn required(name: str) -> Result[String, String] {
     }
 }
 
+/// The path the variable `name` holds, made absolute: the compiler runs in
+/// the package's directory, where a relative path names something else.
+fn required_path(name: str) -> Result[String, String] {
+    const named = required(name)?
+    const Some(path) = absolute_path_for(named.as_str()) else { return Err("cannot find the working directory, which {name} is relative to") }
+    Ok(path)
+}
+
+/// The compiler ANDLANG_COMPILER names, as an absolute path.
+fn required_compiler() -> Result[String, String] {
+    const named = required("ANDLANG_COMPILER")?
+    const Some(found) = resolve_command(named.as_str()) else { return Err("cannot find the compiler `{named}` on PATH (ANDLANG_COMPILER names it)") }
+    const Some(path) = absolute_path_for(found.as_str()) else { return Err("cannot find the working directory, which ANDLANG_COMPILER is relative to".to_string()) }
+    Ok(path)
+}
+
 fn digest_of(path: str) -> Result[String, String] {
     match read_bytes(path) {
         Ok(b) => Ok(hex(digest(b[..])[..])),
@@ -135,10 +331,8 @@ fn digest_of(path: str) -> Result[String, String] {
 }
 
 /// The digest of a tool binary, remembered by its file identity. A file
-/// with the same path, device, inode, size and modification time is taken
-/// to have the same contents, as ccache's default `compiler_check` does.
-/// Tools are replaced, not edited in place, so a new tool has a new
-/// identity. The memo lives in the store, so every worktree shares it.
+/// with the same path and identity is taken to have the same contents. The
+/// memo lives in the store, so every worktree shares it.
 pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
     const m = match metadata(path) {
         Ok(m) => m,
@@ -156,10 +350,26 @@ pub fn tool_digest(mut st: Store, path: str) -> Result[String, String] {
     Ok(d)
 }
 
-/// A file's identity: device, inode, size and modification time, which
-/// change when the file is replaced or rewritten.
+/// A file's identity: device, inode, size, modification time and change
+/// time. A program can set the modification time back after rewriting the
+/// file, but not the change time.
 pub fn file_identity(m: Metadata) -> String {
-    "{m.dev}\n{m.ino}\n{m.len}\n{m.modified_ns}"
+    "{m.dev}\n{m.ino}\n{m.len}\n{m.modified_ns}\n{m.changed_ns}"
+}
+
+/// The first of `reads`, paths with their identities, that is no longer
+/// the file that was hashed.
+pub fn changed_read(reads: [(String, String)]) -> String? {
+    for r in reads {
+        const now = match metadata(r.0.as_str()) {
+            Ok(m) => file_identity(m),
+            Err(_) => String.new(),
+        }
+        if now != r.1 {
+            return Some(r.0.clone())
+        }
+    }
+    None
 }
 
 /// Writes the memo at `memo`, a file under the store's `memo` directory
@@ -169,14 +379,15 @@ pub fn file_identity(m: Metadata) -> String {
 /// or is replacing it (`MoveFileEx`: access denied). So a memo is only
 /// created, never replaced: a memo already there with the same text was
 /// written by another build. One with other text is stale or damaged, and
-/// is removed and written once more.
+/// is removed and written again. Another build doing the same can remove
+/// it between any two of these steps. After MEMO_TRIES of them the memo is
+/// left as it is: the next build that finds no use for it makes its own.
 pub fn publish_memo(mut st: Store, memo: str, text: str) -> Result[(), String] {
     match fs.create_dir_all("{st.root()}/memo".as_str()) {
         Ok(()) => {},
         Err(e) => return Err("create {st.root()}/memo: {e}"),
     }
-    var replaced = false
-    loop {
+    for _ in 0..MEMO_TRIES {
         const tmp = st.scratch_path(".memo")
         match create_atomic_str(memo, tmp.as_str(), text) {
             Ok(()) => return Ok(()),
@@ -186,27 +397,33 @@ pub fn publish_memo(mut st: Store, memo: str, text: str) -> Result[(), String] {
                 }
             },
         }
-        const there = match fs.read_to_string(memo) {
-            Ok(t) => t,
-            Err(e) => return Err("read {memo}: {e}"),
+        const there = match read_bytes(memo) {
+            Ok(b) => from_utf8(b[..]),
+            Err(e) => {
+                if e.is_not_found() {
+                    continue
+                }
+                return Err("{e}")
+            },
         }
-        if there.as_str() == text {
+        if there is Some(t) && t.as_str() == text {
             return Ok(())
-        }
-        if replaced {
-            return Err("{memo} was written again with other text while this build replaced it")
         }
         match remove_file(memo) {
             Ok(()) => {},
             Err(e) => if !e.is_not_found() { return Err("{e}") },
         }
-        replaced = true
     }
+    Ok(())
 }
 
-/// Every file in `dir` with `suffix`, as [name, digest] pairs.
-fn directory_identity(dir: str, suffix: str) -> Result[Value, String] {
+const MEMO_TRIES: usize = 8
+
+/// Every file in `dir` with `suffix`, as [name, digest] pairs. Adds `dir`
+/// and those files to `reads`, with their identities before they were read.
+fn directory_identity(dir: str, suffix: str, mut reads: List[(String, String)]) -> Result[Value, String] {
     var out = Value.array()
+    reads.push(program_read(dir)?)
     const names = match read_dir(dir) {
         Ok(n) => n,
         Err(e) => return Err("{e}"),
@@ -215,6 +432,7 @@ fn directory_identity(dir: str, suffix: str) -> Result[Value, String] {
         if name.as_str().ends_with(suffix) {
             var pair = Value.array()
             pair.push(Value.str(name.as_str()))
+            reads.push(program_read("{dir}/{name}".as_str())?)
             const d = digest_of("{dir}/{name}".as_str())?
             pair.push(Value.str(d.as_str()))
             out.push(take pair)
@@ -223,13 +441,26 @@ fn directory_identity(dir: str, suffix: str) -> Result[Value, String] {
     Ok(out)
 }
 
-fn cc_words() -> List[String] {
+/// The words of the C compiler command, split at ASCII whitespace
+/// the same way the pinned compiler splits `CC` (its `cc_command`
+/// tests `c.is_whitespace`), or the platform default when `CC` is
+/// unset or only whitespace. All words are kept.
+pub fn cc_words_from(value: String?) -> List[String] {
     var words = List[String].new()
-    if env.get("CC") is Some(v) {
-        for w in v.as_str().split(" ") {
-            if !w.is_empty() {
-                words.push(w.to_string())
+    if value is Some(v) {
+        var word = String.new()
+        for c in v.as_str().chars() {
+            if c.is_whitespace() {
+                if !word.is_empty() {
+                    words.push(word.clone())
+                    word = String.new()
+                }
+            } else {
+                word.push(c)
             }
+        }
+        if !word.is_empty() {
+            words.push(word.clone())
         }
     }
     if words.is_empty() {
@@ -239,7 +470,9 @@ fn cc_words() -> List[String] {
 }
 
 /// The C compiler's identity: its command and what it says it is.
-fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[(String, CcFamily), String] {
+/// The selected executable's content digest is part of it, so a
+/// replacement that says the same changes the identity.
+fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str, cc_digest: String?) -> Result[(String, CcFamily), String] {
     var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
     var i: usize = 1
     while i < cc.len() {
@@ -264,14 +497,87 @@ fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[
         h.update_str("\n")
     }
     h.update_str(text.as_str())
-    const family = if text.as_str().contains("clang") {
+    if cc_digest is Some(d) {
+        h.update_str("\n")
+        h.update_str(d.as_str())
+    }
+    const home = env.get("HOME").unwrap_or(String.new())
+    h.update_str("\nHOME={home}".as_str())
+    Ok((hex(h.finish()[..]), family_of(text.as_str())))
+}
+
+/// The family of the C compiler whose `--version` says `text`.
+fn family_of(text: str) -> CcFamily {
+    if text.contains("clang") {
         CcFamily.Clang
-    } else if text.as_str().contains("Free Software Foundation") {
+    } else if text.contains("Free Software Foundation") {
         CcFamily.Gcc
     } else {
         CcFamily.Other
     }
-    Ok((hex(h.finish()[..]), family))
+}
+
+/// The commands that together list every header `cc` reads: its words and
+/// the options that list them, once for each `-arch`, since clang lists the
+/// headers of one at a time. `-M` lists the system's headers even if CC has
+/// `-MMD`. GCC would name a header by its resolved path, which stays the
+/// same when a symlink on the way to it is changed.
+pub fn listing_commands(cc: [String], family: CcFamily) -> List[List[String]] {
+    var words = List[String].new()
+    var arches = List[String].new()
+    var next = false
+    var open = List[String].new()
+    for w in with_arches_shown(cc, mut open) {
+        if next {
+            if !arches.contains(w) {
+                arches.push(w.clone())
+            }
+            next = false
+        } else if w == "-arch" {
+            next = true
+        } else {
+            words.push(w.clone())
+        }
+    }
+    if family is .Gcc {
+        words.push("-fno-canonical-system-headers".to_string())
+    }
+    words.push("-M".to_string())
+    var out = List[List[String]].new()
+    for a in arches {
+        var one = words.clone()
+        one.push("-arch".to_string())
+        one.push(a.clone())
+        out.push(take one)
+    }
+    if out.is_empty() {
+        out.push(take words)
+    }
+    out
+}
+
+/// `words` with each response file that has an `-arch` replaced by its
+/// words. `open` holds the files being read, since they can name each other.
+fn with_arches_shown(words: [String], mut open: List[String]) -> List[String] {
+    var out = List[String].new()
+    for w in words {
+        if w.as_str().starts_with("@") {
+            const file = w.as_str()[1..w.len()].to_string()
+            if !open.contains(file) && fs.read_to_string(file.as_str()) is Ok(text) {
+                open.push(file.clone())
+                const inner = with_arches_shown(response_words(text.as_str())[..], mut open)
+                const _ = open.pop()
+                if inner.contains("-arch".to_string()) {
+                    for i in inner {
+                        out.push(i.clone())
+                    }
+                    continue
+                }
+            }
+        }
+        out.push(w.clone())
+    }
+    out
 }
 
 /// The linker `cc` runs, by path and digest: what `cc -print-prog-name=ld`
@@ -280,28 +586,34 @@ fn cc_identity(cc: [String], keyed: [(String, String)], scratch: str) -> Result[
 /// Ubuntu runner it names `/usr/bin/x86_64-linux-gnu-ld` and runs the `ld`
 /// first on PATH), so for GCC the first `ld` on PATH is recorded too.
 /// Empty if the compiler cannot say, as with a wrapper script that only
-/// handles compiling; the C compiler's identity then stands.
-fn linker_identity(mut st: Store, cc: [String], cc_id: str, family: CcFamily, keyed: [(String, String)], scratch: str) -> Result[String, String] {
+/// handles compiling; the C compiler's identity then stands. Adds each
+/// linker to `reads`, with its identity before it was hashed.
+fn linker_identity(mut st: Store, cc: [String], cc_id: str, family: CcFamily, keyed: [(String, String)], scratch: str, mut reads: List[(String, String)]) -> Result[(String, List[String]), String] {
+    var paths = List[String].new()
     var out = String.new()
     const name = linker_name(mut st, cc, cc_id, keyed, scratch)?
     if !name.is_empty() {
-        const file = if name.as_str().contains("/") { Some(name.clone()) } else { find_on_path(name.as_str()) }
+        const file = resolve_command(name.as_str())
         match file {
             Some(f) => {
+                reads.push(program_read(f.as_str())?)
                 const d = tool_digest(mut st, f.as_str())?
+                paths.push(f.clone())
                 out.push_str("{f} {d}".as_str())
             },
             None => out.push_str(name.as_str()),
         }
     }
     if family is .Gcc && find_on_path("ld") is Some(f) {
+        reads.push(program_read(f.as_str())?)
         const d = tool_digest(mut st, f.as_str())?
         if !out.is_empty() {
             out.push_str("; ")
         }
+        push_once(mut paths, f.as_str())
         out.push_str("on PATH {f} {d}".as_str())
     }
-    Ok(out)
+    Ok((out, paths))
 }
 
 /// What `cc -print-prog-name=ld` prints, remembered in the store under
@@ -315,7 +627,10 @@ fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)
         basis.push_str("{kv.0}={kv.1}\n".as_str())
     }
     const memo = "{st.root()}/memo/{hex(digest_str(basis.as_str())[..])}"
-    if fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("ld:") {
+    // With arguments or these variables the compiler can look in other
+    // directories than PATH's, where a new linker would not show here.
+    const elsewhere = cc.len() > 1 || env.get("COMPILER_PATH").is_some() || env.get("GCC_EXEC_PREFIX").is_some()
+    if !elsewhere && fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("ld:") {
         return Ok(text.as_str()[3..text.len()].to_string())
     }
     var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
@@ -327,8 +642,14 @@ fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)
     const ran = cmd.arg("-print-prog-name=ld").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status()
     const said = fs.read_to_string(scratch).unwrap_or(String.new())
     const _ = remove_file(scratch)
-    const name = if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
-    publish_memo(mut st, memo.as_str(), "ld:{name}".as_str())?
+    // A probe that failed may work next time, so only an answer is kept.
+    if !(ran is Ok(e) && e.success()) || said.as_str().trim().is_empty() {
+        return Ok(String.new())
+    }
+    const name = said.as_str().trim().to_string()
+    if !elsewhere {
+        publish_memo(mut st, memo.as_str(), "ld:{name}".as_str())?
+    }
     Ok(name)
 }
 
@@ -341,7 +662,7 @@ fn linker_name(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)
 /// clang includes the kernel version, which `--version` shows too.
 fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[String, String] {
     const path = env.get("PATH").unwrap_or(String.new())
-    var basis = "cc-target\n{cc_id}\n{path}\n"
+    var basis = "cc-target 2\n{cc_id}\n{path}\n"
     for kv in keyed {
         basis.push_str("{kv.0}={kv.1}\n".as_str())
     }
@@ -349,18 +670,31 @@ fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)],
     if fs.read_to_string(memo.as_str()) is Ok(text) && text.as_str().starts_with("target:") {
         return Ok(text.as_str()[7..text.len()].to_string())
     }
+    const name = dump_machine(cc, keyed, scratch)
+    // As in `linker_name`, only an answer is kept.
+    if !name.is_empty() {
+        publish_memo(mut st, memo.as_str(), "target:{name}".as_str())?
+    }
+    Ok(name)
+}
+
+fn dump_machine(cc: [String], keyed: [(String, String)], scratch: str) -> String {
     var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
-    var i: usize = 1
-    while i < cc.len() {
-        cmd = cmd.arg(cc[i].as_str())
-        i += 1
+    for w in cc[1..cc.len()] {
+        cmd = cmd.arg(w.as_str())
     }
     const ran = cmd.arg("-dumpmachine").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status()
     const said = fs.read_to_string(scratch).unwrap_or(String.new())
     const _ = remove_file(scratch)
-    const name = if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
-    publish_memo(mut st, memo.as_str(), "target:{name}".as_str())?
-    Ok(name)
+    if ran is Ok(e) && e.success() { said.as_str().trim().to_string() } else { String.new() }
+}
+
+/// The C compiler's command and target, for when `detect` fails: one for
+/// another target often lacks the headers `detect` lists.
+pub fn cc_and_target(mut st: Store) -> Result[(List[String], String), String] {
+    const cc = cc_command(cc_words_from(env.get("CC"))[..])?
+    const target = dump_machine(cc[..], keyed_environment()[..], st.scratch_path(".cc-target").as_str())
+    Ok((cc, target))
 }
 
 /// The directories the linker searches for a `-l` library, other than
@@ -372,10 +706,11 @@ fn cc_target(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)],
 /// say, as with a wrapper that only compiles; `LIBRARY_PATH` is then all
 /// the link keys see. Order does not matter to a key, which names every
 /// candidate library in every directory.
-fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String)], scratch: str) -> Result[List[String], String] {
+fn library_dirs(mut st: Store, cc: [String], cc_id: str, ld_identity: str, keyed: [(String, String)], scratch: str) -> Result[List[String], String] {
     const path = env.get("PATH").unwrap_or(String.new())
-    // Version 2: version 1 took GNU ld's banner for a directory.
-    var basis = "library-dirs 2\n{cc_id}\n{path}\n"
+    // Version 2: version 1 took GNU ld's banner for a directory. Version 4:
+    // the ones before it kept the list of a probe that failed.
+    var basis = "library-dirs 4\n{cc_id}\n{ld_identity}\n{path}\n"
     for kv in keyed {
         basis.push_str("{kv.0}={kv.1}\n".as_str())
     }
@@ -393,6 +728,9 @@ fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String
         return Ok(dirs)
     }
     var dirs = List[String].new()
+    // A list without the directories of a linker that did not answer is
+    // used, but not remembered.
+    var whole = true
     if env.target_os().as_str() == "macos" {
         // The linker fails for want of `main`, after listing its paths.
         const said = cc_says(cc, keyed, ["-Wl,-v", "-x", "c", "/dev/null", "-o", "/dev/null"][..], scratch)
@@ -419,10 +757,12 @@ fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String
             }
         }
         const ld = linker_name(mut st, cc, cc_id, keyed, scratch)?
+        whole = false
         if !ld.is_empty() {
             var ld_words = List[String].new()
             ld_words.push(ld.clone())
             const script = cc_says(ld_words[..], keyed, ["--verbose"][..], scratch)
+            whole = !script.is_empty()
             for d in search_dirs(script.as_str()) {
                 push_once(mut dirs, d.as_str())
             }
@@ -432,7 +772,9 @@ fn library_dirs(mut st: Store, cc: [String], cc_id: str, keyed: [(String, String
     for d in dirs {
         text.push_str("{d}\n".as_str())
     }
-    publish_memo(mut st, memo.as_str(), text.as_str())?
+    if whole && !dirs.is_empty() {
+        publish_memo(mut st, memo.as_str(), text.as_str())?
+    }
     Ok(dirs)
 }
 
@@ -498,39 +840,741 @@ fn cc_says(cc: [String], keyed: [(String, String)], args: [str], scratch: str) -
     said
 }
 
-/// The toolchain this process is configured with.
+/// The C compiler's words with the program as an absolute path: jobs run
+/// in directories of their own, where a relative one names nothing.
+fn cc_command(named: [String]) -> Result[List[String], String] {
+    var cc = named.to_list()
+    const Some(found) = resolve_command(cc[0].as_str()) else { return Err("cannot find C compiler `{cc[0]}` on PATH (set CC to choose another)") }
+    const Some(path) = absolute_path_for(found.as_str()) else { return Err("cannot find the working directory, which `{cc[0]}` is relative to") }
+    cc[0] = path
+    Ok(cc)
+}
+
+/// The digest covers every program and file the words of CC name. A program
+/// that a wrapper script picks itself is known only by what `--version`
+/// says. The headers a unit reads are in its own key (headers.and).
 pub fn detect(mut st: Store) -> Result[Toolchain, String] {
+    const compiler = required_compiler()?
+    const named = cc_words_from(env.get("CC"))
+    const cc = cc_command(named[..])?
+    const program = program_read(cc[0].as_str())?
+    var cc_digest = tool_digest(mut st, cc[0].as_str())?
+    var reads = List[(String, String)].new()
+    if !given_words(cc[..]).is_empty() {
+        const files = cc_word_files(cc[..], false)?
+        reads = digest_files(files[..], mut cc_digest)?
+        // A response file rewritten before it was hashed can name others.
+        if cc_word_files(cc[..], false)? != files {
+            return Err("the files that CC names changed while they were read; build again".to_string())
+        }
+    }
+    reads.push(take program)
+    var tc = detect_with(mut st, take compiler, take cc, take named, None, Some(take cc_digest))?
+    tc.cc_files = reads
+    Ok(tc)
+}
+
+/// `path` with its identity.
+fn program_read(path: str) -> Result[(String, String), String] {
+    match metadata(path) {
+        Ok(m) => Ok((path.to_string(), file_identity(m))),
+        Err(e) => Err("{path}: {e}"),
+    }
+}
+
+/// Whether `needle` occurs in `hay`.
+pub fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    const first = needle[0]
+    const last = hay.len() - needle.len()
+    var i: usize = 0
+    while i <= last {
+        if hay[i] == first {
+            var k: usize = 1
+            while k < needle.len() && hay[i + k] == needle[k] {
+                k += 1
+            }
+            if k == needle.len() {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `bytes` are text with `__TIMESTAMP__` in them, which stands for
+/// the modification time of the file it is used in. A compiler has the
+/// name in it too, but is not text.
+pub fn has_timestamp(bytes: [u8]) -> bool {
+    var name = List[u8].new()
+    for b in "__TIMESTAMP__".bytes() {
+        name.push(b)
+    }
+    !contains_bytes(bytes, [0][..]) && contains_bytes(bytes, name[..])
+}
+
+/// Adds the digest of each of `files` to `digests`, and returns the files
+/// with the identities they had before they were read.
+fn digest_files(files: [String], mut digests: String) -> Result[List[(String, String)], String] {
+    var reads = List[(String, String)].new()
+    var times = String.new()
+    var stamped = false
+    for f in files {
+        const m = match metadata(f.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{f}: {e}"),
+        }
+        const bytes = match read_bytes(f.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err("{e}"),
+        }
+        digests.push_str("\n{f} {hex(digest(bytes[..])[..])}".as_str())
+        times.push_str("\n{f} modified {m.modified_ns}".as_str())
+        stamped = stamped || has_timestamp(bytes[..])
+        reads.push((f.clone(), file_identity(m)))
+    }
+    if stamped {
+        digests.push_str(times.as_str())
+    }
+    Ok(reads)
+}
+
+/// Resolve the tools once for the archive key, watches and build.
+/// `release` picks the C flags, which decide the headers it reads.
+pub fn detect_archive(mut st: Store, ld_library_path: String?, release: bool) -> Result[Toolchain, String] {
+    const compiler = required_compiler()?
+    const named = cc_words_from(env.get("CC"))
+    const cc = cc_command(named[..])?
+    const program = program_read(cc[0].as_str())?
+    var cc_digest = tool_digest(mut st, cc[0].as_str())?
+    var cc_env = keyed_environment()
+    if ld_library_path is Some(v) {
+        cc_env = with_ld_library_path(cc_env[..], v.as_str())
+    }
+    const scratch = st.scratch_path(".cc-files")
+    var inputs = archive_inputs(cc[..], cc_env[..], scratch.as_str(), release, mut cc_digest)?
+    inputs.reads.push(take program)
+    var tc = detect_with(mut st, take compiler, take cc, take named, ld_library_path, Some(take cc_digest))?
+    tc.cc_files = inputs.reads
+    tc.cc_beside = inputs.beside
+    tc.cc_computed = inputs.computed
+    Ok(tc)
+}
+
+/// The flags the compiler's `build --lib` gives the C compiler
+/// (`cc_flags` and `build_library` in its driver).
+fn library_cc_flags(release: bool) -> List[String] {
+    var flags = List[String].new()
+    for f in ["-std=c11", "-g", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off", "-w", "-fPIC", "-fvisibility=hidden"] {
+        flags.push(f.to_string())
+    }
+    if release {
+        flags.push("-O2".to_string())
+        flags.push("-DAND_CONTRACTS=1".to_string())
+    } else {
+        flags.push("-O1".to_string())
+        flags.push("-DAND_CONTRACTS=2".to_string())
+        flags.push("-DAND_COUNT_ALLOCS".to_string())
+    }
+    flags
+}
+
+const RUNTIME_DIR: str = "ANDLANG_RUNTIME_DIR"
+const LAYOUT_ERROR: str = "andlang: struct layout is not the C ABI's"
+
+/// C that starts with the runtime, as a library's does, then checks that every
+/// scalar a `@repr(C)` struct can hold is at its natural alignment, as
+/// Rust places it.
+fn layout_probe(runtime: str) -> String {
+    var c = "#define AND_LIBRARY\n{runtime}\n"
+    var k: usize = 0
+    for t in [("bool", 1), ("int8_t", 1), ("int16_t", 2), ("int32_t", 4), ("int64_t", 8), ("size_t", 8), ("float", 4), ("double", 8), ("void *", 8)] {
+        const s = "struct and_layout_{k}"
+        c.push_str("{s} {{ char a; {t.0} b; char c; }};\n_Static_assert(sizeof({t.0}) == {t.1} && offsetof({s}, b) == {t.1} && sizeof({s}) == 3 * {t.1}, \"{LAYOUT_ERROR}\");\n".as_str())
+        k += 1
+    }
+    c
+}
+
+/// Options that change how arguments and results are passed. The layout
+/// probe cannot see them, and Rust's side of the call does not change.
+const CALL_OPTIONS: [str; 9] = ["-m32", "-mx32", "-mrtd", "-msoft-float", "-mno-sse", "-mno-sse2", "-mgeneral-regs-only", "-fpcc-struct-return", "-freg-struct-return"]
+/// Those written with a value.
+const CALL_VALUES: [str; 4] = ["-mabi=", "-mregparm=", "-mfloat-abi=", "-ffixed-"]
+
+pub fn changes_calls(word: str) -> bool {
+    for o in CALL_OPTIONS {
+        if word == o {
+            return true
+        }
+    }
+    for o in CALL_VALUES {
+        if word.starts_with(o) {
+            return true
+        }
+    }
+    false
+}
+
+/// Options followed by a file the C compiler or its linker writes.
+const WRITES_NEXT: [str; 13] = ["-MF", "-MJ", "--serialize-diagnostics", "-serialize-diagnostics", "-map", "-Map", "--Map", "-out-implib", "--out-implib", "--output-def", "--dependency-file", "-dependency_info", "-object_path_lto"]
+/// Those with the file after `=`.
+const WRITES_VALUE: [str; 8] = ["-Map=", "--Map=", "-out-implib=", "--out-implib=", "--output-def=", "--dependency-file=", "-ftime-trace=", "-foptimization-record-file="]
+
+/// The files `words` tell the C compiler or its linker to write. A build
+/// changes them itself, so they are not inputs.
+pub fn written_files(words: [String]) -> List[String] {
+    var out = List[String].new()
+    var next = false
+    for w in linker_words(words) {
+        const word = w.as_str()
+        if next {
+            out.push(w.clone())
+            next = false
+            continue
+        }
+        for o in WRITES_NEXT {
+            if word == o {
+                next = true
+            }
+        }
+        for o in WRITES_VALUE {
+            if word.starts_with(o) {
+                out.push(word[o.len()..word.len()].to_string())
+            }
+        }
+    }
+    out
+}
+
+/// The files the words of `cc` name (`push_word_files`), without those it
+/// writes. For a `library`, refuses a word that changes how functions are
+/// called.
+fn cc_word_files(cc: [String], library: bool) -> Result[List[String], String] {
+    var files = List[String].new()
+    const words = given_words(cc)
+    for w in words {
+        push_word_files(mut files, w.as_str(), library)?
+        // `ccache cc` finds its compiler on PATH.
+        if !w.as_str().starts_with("-") && resolve_command(w.as_str()) is Some(program) {
+            const _ = push_file(mut files, program.as_str())
+        }
+        if library && changes_calls(w.as_str()) {
+            return Err("CC has `{w}`, which changes how C functions are called; Rust would call the library wrongly, so remove it")
+        }
+    }
+    var list = false
+    for w in linker_words(words[..]) {
+        if list {
+            push_file_list(mut files, w.as_str())?
+        }
+        list = w == "-filelist"
+    }
+    const written = written_files(words[..])
+    var read = List[String].new()
+    for f in files {
+        if !written.contains(f) {
+            read.push(f.clone())
+        }
+    }
+    Ok(read)
+}
+
+/// Listings before headers that keep changing are reported.
+const LISTINGS: usize = 4
+
+struct ArchiveInputs {
+    /// Each file with its identity, and with an empty one each path where
+    /// a new file would be read instead.
+    reads: List[(String, String)]
+    beside: List[String]
+    computed: bool
+}
+
+/// The files the C compiler or its linker reads for a library's archive
+/// besides its source: those the words of `cc` name, and the headers the
+/// runtime and an `-include` reach under the flags of the real build.
+/// Refuses a compiler whose structs or calls would not match Rust's.
+fn archive_inputs(cc: [String], keyed: [(String, String)], scratch: str, release: bool, mut digests: String) -> Result[ArchiveInputs, String] {
+    const files = cc_word_files(cc, true)?
+    var cmd = with_cc_environment(Command.new(cc[0].as_str()), keyed)
+    for w in cc[1..cc.len()] {
+        cmd = cmd.arg(w.as_str())
+    }
+    for f in library_cc_flags(release) {
+        cmd = cmd.arg(f.as_str())
+    }
+    const probe = "{scratch}.c"
+    const errors = "{scratch}.err"
+    const header = "{required(RUNTIME_DIR)?}/andlang_rt.h"
+    const runtime = match fs.read_to_string(header.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("{header}: {e}"),
+    }
+    const line = cc.to_list().join(" ")
+    match fs.write_file(probe.as_str(), layout_probe(runtime.as_str()).as_str()) {
+        Ok(()) => {},
+        Err(e) => return Err("{probe}: {e}"),
+    }
+    const ran = cmd.arg("-fsyntax-only").arg(probe.as_str()).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(errors.as_str()).status()
+    const why = log_text(errors.as_str())
+    const listed = match ran {
+        Ok(e) if e.success() => settled_inputs(cc, keyed, files[..], library_cc_flags(release)[..], probe.as_str(), scratch, mut digests),
+        _ => Err(String.new()),
+    }
+    for f in [scratch, probe.as_str(), errors.as_str()] {
+        const _ = remove_file(f)
+    }
+    match ran {
+        Ok(e) if e.success() => {},
+        Ok(_) if why.as_str().contains(LAYOUT_ERROR) => return Err("the C compiler `{line}` does not lay out structs as the C ABI does, so Rust would read them wrongly; remove the option that packs or realigns them"),
+        Ok(e) => return Err("cannot list the files the C compiler `{line}` reads: {e}: {why.as_str().trim()}"),
+        Err(e) => return Err("cannot run the C compiler `{cc[0]}`: {e}"),
+    }
+    listed
+}
+
+/// Lists the headers of `probe` until a listing gives the files the one
+/// before it did and none of them changed in between. Adds to `digests`.
+fn settled_inputs(cc: [String], keyed: [(String, String)], named_files: [String], flags: [String], probe: str, scratch: str, mut digests: String) -> Result[ArchiveInputs, String] {
+    const named = include_dirs(cc)
+    const source = match fs.read_to_string(probe) {
+        Ok(t) => t,
+        Err(e) => return Err("{probe}: {e}"),
+    }
+    var (headers, said) = listed_headers(cc, keyed, flags, probe, scratch)?
+    for _ in 0..LISTINGS {
+        var own = List[String].new()
+        var files = named_files.to_list()
+        for h in headers {
+            if !is_built_in(h.as_str(), said.as_str(), named[..]) {
+                own.push(h.clone())
+            }
+            const _ = push_file(mut files, h.as_str())
+        }
+        const dirs = search_order(said.as_str(), named[..], framework_dirs(cc)[..])
+        const places = other_places([source.clone()][..], headers[..], own[..], dirs[..])?
+        var reads = List[(String, String)].new()
+        for p in places.paths {
+            reads.push((p.clone(), match metadata(p.as_str()) {
+                Ok(m) => file_identity(m),
+                Err(_) => String.new(),
+            }))
+        }
+        var found = String.new()
+        for r in digest_files(files[..], mut found)? {
+            reads.push((r.0.clone(), r.1.clone()))
+        }
+        found.push_str("\ntested {tested_key(places)}".as_str())
+        const (again, more) = listed_headers(cc, keyed, flags, probe, scratch)?
+        if again == headers && changed_read(reads[..]) is None {
+            digests.push_str(found.as_str())
+            return Ok(ArchiveInputs { reads, beside: places.beside.clone(), computed: places.computed })
+        }
+        headers = take again
+        said = take more
+    }
+    const line = cc.to_list().join(" ")
+    Err("the headers the C compiler `{line}` reads kept changing while they were listed")
+}
+
+/// The headers `cc` reads for `probe` with `flags`, and what it said of
+/// where it searches. `scratch` is written.
+fn listed_headers(cc: [String], keyed: [(String, String)], flags: [String], probe: str, scratch: str) -> Result[(List[String], String), String] {
+    const line = cc.to_list().join(" ")
+    const errors = "{scratch}.err"
+    var version = with_cc_environment(Command.new(cc[0].as_str()), keyed)
+    for w in cc[1..cc.len()] {
+        version = version.arg(w.as_str())
+    }
+    const _ = version.arg("--version").stdin_from("/dev/null").stdout_to(scratch).stderr_to("/dev/null").status()
+    const family = family_of(fs.read_to_string(scratch).unwrap_or(String.new()).as_str())
+    var headers = List[String].new()
+    var said = String.new()
+    for words in listing_commands(cc, family) {
+        var cmd = with_cc_environment(Command.new(words[0].as_str()), keyed)
+        for w in words[1..words.len()] {
+            cmd = cmd.arg(w.as_str())
+        }
+        for f in flags {
+            cmd = cmd.arg(f.as_str())
+        }
+        const _ = remove_file(scratch)
+        match cmd.arg("-v").arg("-MF").arg(scratch).arg(probe).stdin_from("/dev/null").stdout_to("/dev/null").stderr_to(errors.as_str()).status() {
+            Ok(e) if e.success() => {},
+            Ok(e) => return Err("cannot list the files the C compiler `{line}` reads: {e}: {log_text(errors.as_str()).as_str().trim()}"),
+            Err(e) => return Err("cannot run the C compiler `{cc[0]}`: {e}"),
+        }
+        said.push_str(log_text(errors.as_str()).as_str())
+        const text = match fs.read_to_string(scratch) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read the dependencies `{cc[0]}` wrote: {e}"),
+        }
+        var complete = false
+        for f in make_prerequisites(text.as_str()) {
+            if f == probe {
+                complete = true
+            } else if !headers.contains(f) {
+                headers.push(f.clone())
+            }
+        }
+        // The rule ends its last line. One cut off can lack headers.
+        if !complete || !text.ends_with("\n") {
+            return Err("the C compiler `{line}` wrote no complete dependency rule for {probe}, so the headers it reads cannot be keyed")
+        }
+    }
+    Ok((headers, said))
+}
+
+/// The files one word names: alone, after `=`, between the commas of
+/// `-Wl,`, or in the response file after `@`, whose own words count too.
+/// A `library` is built in this directory. A program's C is compiled in one
+/// of the store's, where a relative path does not name the file here.
+fn push_word_files(mut files: List[String], word: str, library: bool) -> Result[(), String] {
+    if library || is_absolute(word) {
+        const _ = push_file(mut files, word)
+    }
+    if word.starts_with("-Wl,") {
+        for part in word[4..word.len()].split(",") {
+            push_word_files(mut files, part, library)?
+        }
+        return Ok(())
+    }
+    if word.starts_with("@") {
+        const list = word[1..word.len()]
+        // `@loader_path/..` after `-rpath` is no response file.
+        if !library && !is_absolute(list) && metadata(list) is Ok(m) && m.is_file() {
+            return Err("CC names the response file `{list}` by a relative path; the C compiler runs in a directory of the store, so name it by its full path")
+        }
+        push_listed_files(mut files, list, library)?
+    }
+    // What follows `=` in `-DNAME=1` is a value, whatever files there are.
+    if !word.starts_with("-D") && word.find("=") is Some(at) && (library || is_absolute(word[at + 1..word.len()])) {
+        const _ = push_file(mut files, word[at + 1..word.len()])
+    }
+    Ok(())
+}
+
+/// `path` and the files its words name. A file already listed is not read
+/// again, so response files that name each other end.
+fn push_listed_files(mut files: List[String], path: str, library: bool) -> Result[(), String] {
+    if !push_file(mut files, path) {
+        return Ok(())
+    }
+    const text = match fs.read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return Err("{path}: {e}"),
+    }
+    for w in response_words(text.as_str()) {
+        if library && changes_calls(w.as_str()) {
+            return Err("{path} has `{w}`, which changes how C functions are called; Rust would call the library wrongly, so remove it")
+        }
+        push_word_files(mut files, w.as_str(), library)?
+    }
+    Ok(())
+}
+
+/// The words `cc` is run with, and those Clang adds to them from
+/// CCC_OVERRIDE_OPTIONS.
+pub fn given_words(cc: [String]) -> List[String] {
+    var words = cc[1..cc.len()].to_list()
+    if env.get("CCC_OVERRIDE_OPTIONS") is Some(edits) {
+        for w in override_words(edits.as_str()) {
+            words.push(w.clone())
+        }
+    }
+    words
+}
+
+/// The words the edits in CCC_OVERRIDE_OPTIONS can add: after `+` at the
+/// end, after `^` at the front, so the last of those comes first, and the
+/// replacement in `s/PATTERN/REPLACEMENT/`. The other edits only remove. A
+/// `#` before the first edit keeps Clang from printing them.
+pub fn override_words(edits: str) -> List[String] {
+    var front = List[String].new()
+    var back = List[String].new()
+    const listed = if edits.starts_with("#") { edits[1..edits.len()] } else { edits }
+    for e in listed.split(" ") {
+        if e.starts_with("^") {
+            front.push(e[1..e.len()].to_string())
+        } else if e.starts_with("+") {
+            back.push(e[1..e.len()].to_string())
+        } else if e.starts_with("s/") && e.ends_with("/") {
+            const rest = e[2..e.len()]
+            if rest.find("/") is Some(at) && at + 2 < rest.len() {
+                back.push(rest[at + 1..rest.len() - 1].to_string())
+            }
+        }
+    }
+    var words = List[String].new()
+    var k = front.len()
+    while k > 0 {
+        k -= 1
+        words.push(front[k].clone())
+    }
+    for w in back {
+        words.push(w.clone())
+    }
+    words
+}
+
+/// `words` as the linker gets them: those the C compiler passes on with
+/// `-Wl,` or `-Xlinker` stand alone, and a response file is replaced by
+/// its words. A file that cannot be read is left for the tool to report.
+pub fn linker_words(words: [String]) -> List[String] {
+    var out = List[String].new()
+    var files = List[String].new()
+    for w in words {
+        push_linker_words(mut out, mut files, w.as_str())
+    }
+    out
+}
+
+fn push_linker_words(mut out: List[String], mut files: List[String], word: str) {
+    if word == "-Xlinker" {
+        return
+    }
+    if word.starts_with("-Wl,") {
+        for part in word[4..word.len()].split(",") {
+            push_linker_words(mut out, mut files, part)
+        }
+        return
+    }
+    if word.starts_with("@") {
+        const file = word[1..word.len()].to_string()
+        // Response files can name each other.
+        if files.contains(file) {
+            return
+        }
+        files.push(file.clone())
+        if fs.read_to_string(file.as_str()) is Ok(text) {
+            for w in response_words(text.as_str()) {
+                push_linker_words(mut out, mut files, w.as_str())
+            }
+            return
+        }
+    }
+    out.push(word.to_string())
+}
+
+/// Adds the files in the linker's file list `spec`: a path to a line, blanks
+/// included, under the directory after a comma if there is one.
+fn push_file_list(mut files: List[String], spec: str) -> Result[(), String] {
+    var (list, dir) = (spec, "")
+    if !(metadata(spec) is Ok(m) && m.is_file()) {
+        var k = spec.len()
+        while k > 0 {
+            k -= 1
+            if spec.byte_at(k) == 0x2c {
+                list = spec[0..k]
+                dir = spec[k + 1..spec.len()]
+                break
+            }
+        }
+    }
+    const _ = push_file(mut files, list)
+    const text = match fs.read_to_string(list) {
+        Ok(t) => t,
+        Err(e) => return Err("{list}: {e}"),
+    }
+    for line in text.as_str().lines() {
+        const _ = push_file(mut files, (if dir.is_empty() { line.to_string() } else { "{dir}/{line}" }).as_str())
+    }
+    Ok(())
+}
+
+/// The directories `cc` is told to search for frameworks.
+pub fn framework_dirs(cc: [String]) -> List[String] {
+    dirs_after(cc, ["-F", "-iframework"][..])
+}
+
+fn dirs_after(cc: [String], options: [str]) -> List[String] {
+    var dirs = List[String].new()
+    var next = false
+    for w in linker_words(given_words(cc)[..]) {
+        const word = w.as_str()
+        if next {
+            dirs.push(w.clone())
+            next = false
+            continue
+        }
+        for option in options {
+            if word == option {
+                next = true
+            } else if word.starts_with(option) {
+                dirs.push(word[option.len()..word.len()].to_string())
+            }
+        }
+    }
+    dirs
+}
+
+/// The directories `cc` is told to search for headers, with the ones in
+/// the environment. A header new in one of them can be taken instead of
+/// the one the last build read.
+pub fn include_dirs(cc: [String]) -> List[String] {
+    var dirs = dirs_after(cc, ["-I", "-isystem", "-iquote", "-idirafter", "-F", "-iframework"][..])
+    for name in ["CPATH", "C_INCLUDE_PATH"] {
+        if env.get(name) is Some(v) {
+            for d in v.as_str().split(if env.target_os().as_str() == "windows" { ";" } else { ":" }) {
+                if !d.is_empty() {
+                    dirs.push(d.to_string())
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// The words of a response file: split at blanks outside quotes, with a
+/// backslash taking the next character as it is outside single quotes.
+pub fn response_words(text: str) -> List[String] {
+    var words = List[String].new()
+    var word = String.new()
+    var quote: char? = None
+    var escaped = false
+    for c in text.chars() {
+        if escaped {
+            word.push(c)
+            escaped = false
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true
+        } else if quote is Some(q) {
+            if c == q {
+                quote = None
+            } else {
+                word.push(c)
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c)
+        } else if c.is_whitespace() {
+            if !word.is_empty() {
+                words.push(word.clone())
+                word = String.new()
+            }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() {
+        words.push(take word)
+    }
+    words
+}
+
+/// Adds `path` if it names a file and is not in the list yet.
+fn push_file(mut files: List[String], path: str) -> bool {
+    for f in files {
+        if f.as_str() == path {
+            return false
+        }
+    }
+    if metadata(path) is Ok(m) && m.is_file() {
+        files.push(path.to_string())
+        return true
+    }
+    false
+}
+
+/// The prerequisites of the first rule `cc -M` prints. With `-MP` a rule
+/// without prerequisites follows for each header. A backslash escapes a
+/// space, `#` or line end; before anything else it is part of a Windows path.
+/// `$$` is one dollar sign.
+pub fn make_prerequisites(rule: str) -> List[String] {
+    var out = List[String].new()
+    const Some(at) = rule.find(": ") else { return out }
+    var word = String.new()
+    var slash = false
+    var dollar = false
+    for c in rule[at + 2..rule.len()].chars() {
+        const space = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        if dollar && c == '$' {
+            dollar = false
+            continue
+        }
+        dollar = c == '$'
+        if slash {
+            if c == '\r' {
+                continue
+            }
+            slash = false
+            if c == ' ' || c == '#' {
+                word.push(c)
+                continue
+            }
+            if !space {
+                word.push('\\')
+            }
+        } else if c == '\n' {
+            break
+        }
+        if c == '\\' {
+            slash = true
+        } else if space {
+            if !word.is_empty() {
+                out.push(std.mem.replace(mut word, String.new()))
+            }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() {
+        out.push(take word)
+    }
+    out
+}
+
+fn detect_with(mut st: Store, take compiler: String, take cc: List[String], take cc_named: List[String], ld_library_path: String?, cc_digest: String?) -> Result[Toolchain, String] {
     const scratch = st.scratch_path(".cc-version")
-    const compiler = required("ANDLANG_COMPILER")?
-    const std_dir = required("ANDLANG_STD_DIR")?
-    const runtime_dir = required("ANDLANG_RUNTIME_DIR")?
+    const std_dir = required_path("ANDLANG_STD_DIR")?
+    const runtime_dir = required_path("ANDLANG_RUNTIME_DIR")?
     var identity = Value.object()
     var timings = [0u64; 4]
     var clock = Instant.now()
+    var compiler_files = List[(String, String)].new()
+    compiler_files.push(program_read(compiler.as_str())?)
     const compiler_digest = tool_digest(mut st, compiler.as_str())?
     identity.set("compiler", Value.str(compiler_digest.as_str()))
     timings[0] = clock.elapsed_ns()
     clock = Instant.now()
-    identity.set("std", directory_identity(std_dir.as_str(), ".and")?)
+    identity.set("std", directory_identity(std_dir.as_str(), ".and", mut compiler_files)?)
     timings[1] = clock.elapsed_ns()
     clock = Instant.now()
-    identity.set("runtime", directory_identity(runtime_dir.as_str(), ".h")?)
+    identity.set("runtime", directory_identity(runtime_dir.as_str(), ".h", mut compiler_files)?)
     timings[2] = clock.elapsed_ns()
     clock = Instant.now()
-    const cc = cc_words()
-    const cc_env = keyed_environment()
-    const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str())?
-    const ld_identity = linker_identity(mut st, cc[..], cc_id.as_str(), cc_family, cc_env[..], scratch.as_str())?
+    var cc_env = keyed_environment()
+    // The static Linux shim normalizes LD_LIBRARY_PATH before
+    // detection, so the key and the probes use the normalized
+    // value. Other callers pass None and keep the ambient value.
+    if ld_library_path is Some(v) {
+        cc_env = with_ld_library_path(cc_env[..], v.as_str())
+    }
+    const (cc_id, cc_family) = cc_identity(cc[..], cc_env[..], scratch.as_str(), cc_digest)?
+    var ld_files = List[(String, String)].new()
+    const (ld_identity, ld_paths) = linker_identity(mut st, cc[..], cc_id.as_str(), cc_family, cc_env[..], scratch.as_str(), mut ld_files)?
     const target = cc_target(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
-    const library_dirs = library_dirs(mut st, cc[..], cc_id.as_str(), cc_env[..], scratch.as_str())?
+    const library_dirs = library_dirs(mut st, cc[..], cc_id.as_str(), ld_identity.as_str(), cc_env[..], scratch.as_str())?
     timings[3] = clock.elapsed_ns()
     const id = hex(digest_str(identity.to_json().as_str())[..])
-    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, target, library_dirs, cc_family, timings })
+    Ok(Toolchain { compiler, std_dir, runtime_dir, cc, cc_named, cc_files: List.new(), compiler_files, ld_files, cc_beside: List.new(), cc_computed: false, compiler_identity: id, cc_identity: cc_id, cc_env, ld_identity, ld_paths, target, library_dirs, cc_family, timings })
 }
 
 /// `dsymutil`'s identity, for keying the debug-info bundles it makes on
-/// macOS: its command and what `--version` says.
-pub fn dsymutil_identity(mut st: Store) -> Result[String, String] {
+/// macOS: the program's bytes and what `--version` says, since Apple's
+/// /usr/bin/dsymutil only starts the one in the selected Xcode. Also the
+/// program with its file identity, to check after it ran.
+pub fn dsymutil_identity(mut st: Store) -> Result[(String, List[(String, String)]), String] {
+    const Some(program) = find_on_path("dsymutil") else { return Err("cannot find `dsymutil` on PATH, which --dsym needs".to_string()) }
+    var reads = List[(String, String)].new()
+    reads.push(program_read(program.as_str())?)
+    const digest = tool_digest(mut st, program.as_str())?
     const scratch = st.scratch_path(".dsymutil-version")
     const status = match Command.new("dsymutil").arg("--version").stdin_from("/dev/null").stdout_to(scratch.as_str()).stderr_to("/dev/null").status() {
         Ok(s) => s,
@@ -545,7 +1589,7 @@ pub fn dsymutil_identity(mut st: Store) -> Result[String, String] {
         return Err("`dsymutil --version` failed: {status}")
     }
     var h = Sha256.new()
-    h.update_str("dsymutil\n")
+    h.update_str("dsymutil\n{digest}\n".as_str())
     h.update_str(text.as_str())
-    Ok(hex(h.finish()[..]))
+    Ok((hex(h.finish()[..]), reads))
 }

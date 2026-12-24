@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2027"
 
 [dependencies]
+build = { path = "../../pkgs/build" }
 sys = { path = "../../pkgs/sys" }
 json = { path = "../../pkgs/json" }
 sha256 = { path = "../../pkgs/sha256" }

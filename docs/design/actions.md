@@ -18,7 +18,7 @@ keyed and stored in the shared store (`pkgs/build/src/actions.and`):
 | Kind | Key inputs | Outputs |
 |---|---|---|
 | `emit-c` | the package graph (each package's manifest and `.and` files, by digest), the compiler's identity (compiler, top-level `std/*.and`, top-level `runtime/*.h`), the profile, `ANDLANG_SPLIT_FUNCTIONS` | the C units, `common.h`, `units`, `libraries`, `cflags`, `ldflags` |
-| `cc-compile` | `common.h` and one unit, by digest; the C compiler's identity and command; the args; the keyed environment; the target | one object |
+| `cc-compile` | `common.h` and one unit, by digest; every header the unit includes, by digest; the C compiler's identity and command; the args; the keyed environment; the target | one object |
 | `link` | the objects in unit order, by digest; the args; the C compiler's and linker's identities; the keyed environment; the target; every library file its `-l` names can find | the program |
 
 Only andlang-build can ask for them. Another build system can run
@@ -92,11 +92,13 @@ andlang-build accepts, and the request's `version` chooses.
 
 The C compiler is the one a build uses: `CC`, split at spaces, or `cc`,
 with the variables of `CC_KEYED`. A compiler whose path contains a space
-cannot be named. The command words are in the C keys, so a request and a
-build share results only when `CC` is spelled the same way. A C compiler
-whose `-dumpmachine` names another OS or architecture than the host's, or
-a `CC` with `-arch` or `--target`, is refused with `unsupported`: the
-compiler evaluates `@cfg` for the host, and the emit-c key has no target.
+cannot be named. The files its arguments name, such as a response file, are
+in the stamp by their bytes. The command words are in the C keys, so a
+request and a build share results only when `CC` is spelled the same way. A
+C compiler whose `-dumpmachine` names another OS or architecture than the
+host's, or a `CC` with `-arch` or `--target`, also inside a response file,
+is refused with `unsupported`: the compiler evaluates `@cfg` for the host,
+and the emit-c key has no target.
 
 ### `--describe`
 
@@ -121,6 +123,9 @@ cannot be run:
 - `toolchain` is a digest of `components`, `target`, `keyed_environment`
   and `split_functions`: what the keys depend on about the toolchain,
   plus andlang-build itself, which decides how keys are made.
+  `keyed_environment` also has `PATH`, which is in no key: it decides which
+  program a generator named without a path is. A request made with another
+  `PATH` runs again, and its steps are hits if the tools are the same.
 - `target` is `null` when the C compiler does not name one.
 - `store` is the canonical store root and `store_from` one of
   `option`, `environment`, `config` or `default`. They are for diagnosis
@@ -181,10 +186,10 @@ The request runs in this order:
    response, `RESPONSE.json.failed`, the depfile, and the program, its
    record and its lock must not overlap one another, and none may overlap
    a package's `src` or `andlang.toml`, a package's `target/andl`, a
-   generator's directory, a Cargo package's directory, the store root, or the std or runtime
-   directories. With a depfile, `RESPONSE.json.always` (below) is one of
-   the driver's paths too. A path the depfile
-   must name that it cannot write (below) is refused.
+   generator's directory, a Cargo package's directory, the store root, or
+   the std or runtime directories. With a depfile, `RESPONSE.json.always`
+   (below) is one of the driver's paths too. A path the depfile must name
+   that it cannot write (below) is refused.
 5. Remove the old `RESPONSE.json`, `RESPONSE.json.failed`, depfile and
    `RESPONSE.json.always`.
 6. Run the program's steps and place it (below). A relative library
@@ -193,12 +198,13 @@ The request runs in this order:
    program is placed.
 7. Check what was read: load the graph again and compare its sources with
    what was hashed (`first_change`); compute each generator's key again
-   from its declaration, program and inputs as they are now, and compare
-   it with the key its step had; compare the compiler, std, runtime,
-   andlang-build, the link's library files, the request and the stamp
-   with their identities. Drivers that use `restat` date an edge by its
-   newest output, which is the program, placed after any edit made during
-   step 6; without this check that edit would never be built.
+   from its declaration, program and inputs as they are now, and compare it
+   with the key its step had; compare the compiler, std, runtime,
+   andlang-build, the headers the units read, the link's library files, the
+   request and the stamp with their identities. Drivers that use `restat`
+   date an edge by its newest output, which is the program, placed after
+   any edit made during step 6; without this check that edit would never be
+   built.
 8. Collect, if due, as after a build.
 9. Write the depfile, then the response.
 
@@ -318,23 +324,33 @@ one response at once is a driver error.
 ```
 
 - `read` lists, as absolute paths, normalized, and only those that exist:
-  each package's `andlang.toml`, `src` and every directory under it,
-  every `.and` file under it whose name does not begin with `.`, and the
-  link's library files; instead of each library directory searched, the
-  nearest existing ancestor of one that does not exist, whose time changes
-  when it is made. For each generator: its `generate.toml`, its program,
-  its declared input files, and its directory and every directory under
-  it but `target`, whose times change when a file a glob could match is
-  added or removed. For each Cargo package: its directory, every file in
-  it that the provider hashes (all but `target` and `.git` at the top)
-  and the directories holding them; and the program's
-  `andlang.cargo.lock`, if it has one. A missing path would make every build run the request
-  again. The toolchain's own files are not listed: the stamp covers them.
-- `always_run` lists why the request must run on every build, and is
-  empty when it need not: a generator with `cache = false`, whose inputs
-  are not declared, or one that reads a variable (`[inputs] env`), which
-  a depfile cannot name; and any `cargo` provider, since the Rust
-  toolchain (rustup can change it per directory) and the variables Cargo
+  each package's `andlang.toml`, `src` and every directory under it, every
+  `.and` file under it whose name does not begin with `.`; every header the
+  units include, the system's too; and the link's library files. A header or
+  library that would be used instead if it were made is listed as its
+  nearest existing ancestor, whose time changes when the file or the first
+  missing directory above it is made. So is a library directory that does
+  not exist. The headers are those in the keys of the compiles
+  (`build-v0.md` says how they are found, and what is not known of one named
+  through a macro). For each generator: its `generate.toml`, its program,
+  the directories of `PATH` up to the one that has it when it is named
+  without a path (or the nearest existing ancestor of one), since a program
+  added to one may come first; its declared input files, and its directory
+  and every directory under it but `target`, whose times change when a file
+  a glob could match is added or removed. For each Cargo package: its
+  directory, every file in it that the provider hashes (all but `target` and
+  `.git` at the top) and the directories holding them; and the program's
+  `andlang.cargo.lock`, if it has one. A missing path would make every build
+  run the request again. The C compiler, the linker and the andlang
+  toolchain are not listed: the stamp covers them.
+- `always_run` lists why the request must run on every build, and is empty
+  when it need not: a generator with `cache = false`, whose inputs are not
+  declared, one that reads a variable (`[inputs] env`), which a depfile
+  cannot name, or one whose program is found on `PATH` past a directory
+  whose name a depfile cannot hold; a C header that tests for another
+  through a macro, since its name is then not known; and any `cargo`
+  provider, since the Rust toolchain (rustup can change it per directory)
+  and the variables Cargo
   reads are not in the toolchain stamp. A Cargo package whose library is
   stored is a hit on each run, with no Cargo process; one Cargo builds on
   every build anyway (the ordinary fallback, `docs/design/cargo.md`) is
@@ -478,6 +494,13 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   written by `file(GENERATE)`, which evaluates `andlang_release` for each
   configuration; a source directory whose path holds `"` or `\` would
   need escaping, which this does not do.
+  With the Makefile generator, CMake 3 keeps a name among the command's
+  dependencies after the depfile drops it. If no such file exists, every
+  later build runs the request again, all hits. This happens after a source
+  is deleted, and after a request that had to run on every build no longer
+  does. A new build directory ends it. A CMake project without Andlang does
+  the same for a deleted source with 3.28.4, 3.31.6 and 3.31.10, and does
+  not with 4.0.0 or later.
 
 ## Behaviour shared with builds
 
@@ -590,8 +613,13 @@ that make's jobserver reaches the request (it runs more than one compile
 under `make -j4`); and, under Ninja, and under make once 2 seconds have
 passed, that a build with nothing changed runs no request. The program
 uses a generated package: a change to its declared input reaches the
-copy, an edit to an undeclared file in its directory runs no request, and
-with `[inputs] env` every build runs the request. The tool versions are
+copy, an edit to an undeclared file in its directory runs no request
+(skipped for CMake 3 with Make), and with `[inputs] env` every build runs
+the request. A generator found on `PATH` is replaced by one installed in a
+directory searched earlier, then by a change of `PATH`; the copy follows
+both, and a build with nothing changed runs no request. A library added to
+an empty directory that the link searches first is linked by the next build.
+The tool versions are
 recorded with the results.
 
 Negative controls: placing by hard link fails 2 and 11; backdating the

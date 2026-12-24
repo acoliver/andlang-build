@@ -18,7 +18,7 @@ import json.{Value}
 import toml.{parse as parse_toml}
 import sys.fs.{read_dir, metadata, read_bytes}
 import sys.dirs.{canonical}
-import sha256.{digest, hex}
+import sha256.{digest, digest_str, hex}
 
 pub struct SourceFile {
     /// Relative to the package's `src` directory, `/`-separated.
@@ -141,14 +141,14 @@ fn sources(base: str, rel: str, mut out: List[SourceFile]) -> Result[(), String]
     Ok(())
 }
 
-fn manifest(dir: str) -> Result[Value, String] {
+fn manifest(dir: str) -> Result[(Value, String), String] {
     const path = "{dir}/andlang.toml"
     const text = match fs.read_to_string(path.as_str()) {
         Ok(t) => t,
         Err(e) => return Err("{path}: {e}"),
     }
     match parse_toml(text.as_str()) {
-        Ok(v) => Ok(v),
+        Ok(v) => Ok((v, text)),
         Err(e) => Err("{path}: {e}"),
     }
 }
@@ -208,8 +208,12 @@ pkg fn valid_generate_name(name: str) -> bool {
 }
 
 /// The provider dependencies a manifest declares. The compiler checks the
-/// entry's keys; this reads the ones a build needs.
-fn declared_providers(m: Value, dir: str, root: bool) -> Result[List[Provider], String] {
+/// entry's keys; this reads the ones a build needs. Public so the
+/// captured-manifest parser in `build.cargo_export` reads declarations
+/// the same way the producer does, instead of re-parsing them. `dir`
+/// is only a label in error messages and the base for `path` joins;
+/// `root` gates `generate` entries.
+pub fn declared_providers(m: Value, dir: str, root: bool) -> Result[List[Provider], String] {
     var out = List[Provider].new()
     // `declared_deps` reports a [dependencies] that is not a table.
     const table = match m.get("dependencies") {
@@ -339,13 +343,13 @@ fn visit(mut g: Graph, mut stack: List[String], dir: str) -> Result[usize, Strin
         }
         i += 1
     }
-    const m = manifest(dir)?
+    const (m, text) = manifest(dir)?
     const index = g.packages.len()
     var files = List[SourceFile].new()
     sources("{dir}/src".as_str(), "", mut files)?
     g.packages.push(Package {
         name: package_name(m, dir)?, dir: dir.to_string(),
-        manifest_digest: file_digest("{dir}/andlang.toml".as_str())?, files, deps: List.new(),
+        manifest_digest: hex(digest_str(text.as_str())[..]), files, deps: List.new(),
         providers: declared_providers(m, dir, index == 0)?, generated: List.new(),
     })
     stack.push(dir.to_string())

@@ -40,6 +40,10 @@ pub extern "C" fn shout(g: Glyph) -> Glyph {
 }
 
 /// How many of `text`'s characters are ASCII capitals.
+///
+/// # Safe slices
+///
+/// Reads `len` characters during the call.
 @export("calc_capitals")
 pub extern "C" fn capitals(text: *char, len: usize) -> usize {
     var n: usize = 0
