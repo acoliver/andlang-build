@@ -156,7 +156,7 @@ The shared store (#20) defaults to the platform's per-user cache directory:
 | Platform | Default |
 |---|---|
 | macOS | `~/Library/Caches/andlang` |
-| Linux and BSD | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
+| Linux | `$XDG_CACHE_HOME/andlang`, or `~/.cache/andlang` |
 | Windows | `%LOCALAPPDATA%\andlang` |
 
 `--cache-dir`, then `ANDLANG_CACHE_DIR`, then `dir` in the `[store]` table

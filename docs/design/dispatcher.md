@@ -43,7 +43,7 @@ from the toolchain side until the compiler finds std itself.
 | Invocation | Goes to |
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
-| `andlang build`, `run`, `test`, `check` or `fmt` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
+| `andlang build`, `run`, `test`, `check` or `fmt` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, for the selected packages ([workspaces](workspaces.md)); all but `fmt` go through the shared store |
 | `andlang metadata`, `lock`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate`, `install`, `uninstall`, `bench`, `package`, `metrics`, `lint`, `doc` | `andlang-build`, the same command |
 | `andlang cargo run`, `andlang cargo test` | `andlang-build cargo ...`, the managed edit loop ([cargo-andlang.md](cargo-andlang.md)); `cargo andlang ...` arrives here too |
 | `andlang cargo-shim ...` | `andlang-build cargo-shim ...`, which the build script of an exported crate runs ([cargo-export.md](cargo-export.md)) |
