@@ -5234,7 +5234,14 @@ fn cargo_command(args: [String]) -> i32 {
         (saved.workspace.clone(), saved.roots.clone())
     }
     var vars = List[(String, String)].new()
-    for kv in environment() {
+    const captured = match environment() {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln("andlang-build: {e}")
+            return 2
+        },
+    }
+    for kv in captured {
         match kv.as_str().find("=") {
             Some(at) => {
                 const name = kv.as_str()[0..at]

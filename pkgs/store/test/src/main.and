@@ -147,6 +147,32 @@ fn a_damaged_blob_is_replaced_when_its_bytes_are_stored_again() {
     remove_dir_all(root.as_str()).unwrap()
 }
 
+@test
+fn a_blob_with_wrong_bytes_of_the_right_size_is_replaced() {
+    const root = scratch("replace-file")
+    var s = Store.open(root.as_str()).unwrap()
+    const src = "{root}/src"
+    write_bytes(src.as_str(), hello()[..]).unwrap()
+    const (d, _) = s.put_file(src.as_str(), false).unwrap()
+    const blob = s.blob_path(d.as_str())
+    var wrong = hello()
+    wrong[0] = 0u8
+    set_permissions(blob.as_str(), 0o644).unwrap()
+    write_bytes(blob.as_str(), wrong[..]).unwrap()
+    const _ = s.put_file(src.as_str(), false).unwrap()
+    assert(read_bytes(blob.as_str()).unwrap() == wrong)
+    const (again, size) = s.replace_file(src.as_str()).unwrap()
+    assert(again == d && size == hello().len() as u64)
+    assert(read_bytes(blob.as_str()).unwrap() == hello())
+    assert_eq(metadata(blob.as_str()).unwrap().permissions, 0o444)
+    // The right bytes are left alone.
+    const before = metadata(blob.as_str()).unwrap().ino
+    const _ = s.replace_file(src.as_str()).unwrap()
+    assert_eq(metadata(blob.as_str()).unwrap().ino, before)
+    assert(read_dir("{root}/v1/tmp".as_str()).unwrap().is_empty())
+    remove_dir_all(root.as_str()).unwrap()
+}
+
 @test(should_panic)
 fn publishing_before_outputs_exist_is_a_bug() {
     const root = scratch("early")

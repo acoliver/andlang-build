@@ -1,5 +1,7 @@
 // Errors, errno, C paths and the per-target constants and struct offsets.
 
+import std.env
+
 extern "C" {
     fn strerror(code: i32) -> *u8
 }
@@ -76,8 +78,10 @@ pub const EPERM: i32 = 1
 pub const ENOENT: i32 = 2
 pub const EINTR: i32 = 4
 pub const EIO: i32 = 5
+pub const EPIPE: i32 = 32
 pub const EACCES: i32 = 13
 pub const EEXIST: i32 = 17
+pub const ENOTDIR: i32 = 20
 pub const EXDEV: i32 = 18
 pub const EINVAL: i32 = 22
 pub const ENOSPC: i32 = 28
@@ -91,6 +95,20 @@ pub const EAGAIN: i32 = 11
 pub const ENOTSUP: i32 = 45
 @cfg(target_os = "linux")
 pub const ENOTSUP: i32 = 95
+
+@cfg(target_os = "macos")
+pub const ENAMETOOLONG: i32 = 63
+@cfg(target_os = "linux")
+pub const ENAMETOOLONG: i32 = 36
+@cfg(target_os = "windows")
+pub const ENAMETOOLONG: i32 = 38
+
+@cfg(target_os = "macos")
+pub const ELOOP: i32 = 62
+@cfg(target_os = "linux")
+pub const ELOOP: i32 = 40
+@cfg(target_os = "windows")
+pub const ELOOP: i32 = 114
 
 @cfg(target_os = "macos")
 pub const EILSEQ: i32 = 92
@@ -112,6 +130,10 @@ impl Error {
     pub fn code(self) -> i32 { self.code }
 
     pub fn is_not_found(self) -> bool { self.code == ENOENT }
+
+    /// Nothing can be at the path: it is not found, or a part of the path
+    /// that would hold it is not a directory.
+    pub fn is_absent(self) -> bool { self.code == ENOENT || self.code == ENOTDIR }
 
     pub fn already_exists(self) -> bool { self.code == EEXIST }
 
@@ -141,6 +163,17 @@ pub fn last_error(what: str) -> Error {
     Error.new(errno(), what)
 }
 
+/// Refuses a name no environment entry can have. `A=B` with value `v`
+/// would reach a child as `A` with value `B=v`. Windows itself names
+/// drive entries `=C:`, so one leading `=` is part of a name there.
+pkg fn check_env_name(name: str) -> Result[(), Error] {
+    const rest = if env.target_os().as_str() == "windows" && name.starts_with("=") { name[1..] } else { name }
+    if rest.is_empty() || rest.contains("=") || rest.contains("\0") {
+        return Err(Error.new(EINVAL, "environment name `{name}`: empty or contains `=` or NUL"))
+    }
+    Ok(())
+}
+
 /// `path` as a C string; a NUL inside it is EINVAL.
 pub fn cpath(path: str, what: str) -> Result[CString, Error] {
     match CString.new(path) {
@@ -149,14 +182,14 @@ pub fn cpath(path: str, what: str) -> Result[CString, Error] {
     }
 }
 
-/// Windows wide calls take NUL-terminated UTF-16. The narrow calls
-/// would interpret UTF-8 file names in the system code page.
+/// Windows wide calls take UTF-16. The narrow calls would interpret
+/// UTF-8 text in the system code page.
 @cfg(target_os = "windows")
-pkg fn wpath(path: str, what: str) -> Result[List[u16], Error] {
+pkg fn utf16(text: str, what: str) -> Result[List[u16], Error] {
     var units = List[u16].new()
-    for c in path.chars() {
+    for c in text.chars() {
         if c == '\0' {
-            return Err(Error.new(EINVAL, "{what} {path}: path contains NUL"))
+            return Err(Error.new(EINVAL, "{what} {text}: contains NUL"))
         }
         const code = c as u32
         if code < 0x10000 {
@@ -167,8 +200,61 @@ pkg fn wpath(path: str, what: str) -> Result[List[u16], Error] {
             units.push((0xdc00 + (v & 0x3ff)) as! u16)
         }
     }
+    Ok(units)
+}
+
+/// A NUL-terminated UTF-16 string, for the wide calls.
+@cfg(target_os = "windows")
+pkg fn wpath(path: str, what: str) -> Result[List[u16], Error] {
+    var units = utf16(path, what)?
     units.push(0)
     Ok(units)
+}
+
+/// The UTF-16 units as a string, or `None` for a lone surrogate.
+@cfg(target_os = "windows")
+pkg fn from_utf16(units: [u16]) -> String? {
+    var out = String.new()
+    var i: usize = 0
+    while i < units.len() {
+        const u = units[i]
+        if u >= 0xd800 && u < 0xdc00 {
+            if i + 1 >= units.len() { return None }
+            const low = units[i + 1]
+            if low < 0xdc00 || low >= 0xe000 { return None }
+            const code = 0x10000 + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00))
+            match char.from_u32(code) {
+                Some(c) => out.push(c),
+                None => return None,
+            }
+            i += 2
+        } else if u >= 0xdc00 && u < 0xe000 {
+            return None
+        } else {
+            match char.from_u32(u as u32) {
+                Some(c) => out.push(c),
+                None => return None,
+            }
+            i += 1
+        }
+    }
+    Some(out)
+}
+
+// Use the same ordinal comparison for environment overrides and sorting.
+@cfg(target_os = "windows")
+pkg fn compare_name_fold(a: str, b: str) -> Result[Ordering, Error] {
+    if a.is_empty() || b.is_empty() {
+        return Ok(a.cmp(b))
+    }
+    const left = utf16(a, "environment name")?
+    const right = utf16(b, "environment name")?
+    match unsafe { CompareStringOrdinal(left[..].as_ptr(), left.len() as! i32, right[..].as_ptr(), right.len() as! i32, 1) } {
+        1 => Ok(Ordering.Less),
+        2 => Ok(Ordering.Equal),
+        3 => Ok(Ordering.Greater),
+        _ => Err(win_error(win_code(), "CompareStringOrdinal")),
+    }
 }
 
 /// Reads a value of a C struct held in an 8-byte-aligned buffer.
@@ -197,6 +283,7 @@ extern "C" {
     fn _errno() -> *mut i32
     fn _putenv_s(name: *u8, value: *u8) -> i32
     fn GetLastError() -> u32
+    fn CompareStringOrdinal(a: *u16, na: i32, b: *u16, nb: i32, ignore_case: i32) -> i32
 }
 @cfg(target_os = "windows")
 fn errno_ptr() -> *mut i32 { unsafe { _errno() } }
@@ -207,18 +294,29 @@ pub const ENOTSUP: i32 = 129
 @cfg(target_os = "windows")
 pub const EILSEQ: i32 = 42
 
+/// As on other systems, except that an empty value is refused: the C
+/// runtime here removes the variable instead of setting it.
 @cfg(target_os = "windows")
 pub fn set_env(name: str, value: str) -> Result[(), Error] {
+    check_env_name(name)?
+    if value.is_empty() {
+        return Err(Error.new(EINVAL, "setenv {name}: Windows cannot set an empty value"))
+    }
     const n = cpath(name, "setenv")?
     const v = cpath(value, "setenv")?
     const code = unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) }
     if code == 0 { Ok(()) } else { Err(Error.new(code, "setenv {name}")) }
 }
 
+/// The last Windows error of this thread. Read it right after the call
+/// that failed: any later call, also one that succeeds, may change it.
 @cfg(target_os = "windows")
-pub fn win_error(what: str) -> Error {
-    const code = unsafe { GetLastError() }
-    const mapped = match code {
+pub fn win_code() -> u32 { unsafe { GetLastError() } }
+
+/// The errno for the Windows error `code`.
+@cfg(target_os = "windows")
+pub fn win_errno(code: u32) -> i32 {
+    match code {
         2 | 3 => ENOENT,
         // Access denied, and a sharing violation: as the C runtime maps
         // them.
@@ -229,7 +327,13 @@ pub fn win_error(what: str) -> Error {
         33 => EAGAIN,
         _ => EIO,
     }
-    Error.new(mapped, "{what} (Windows error {code})")
+}
+
+/// The error for `code`, from `win_code`, in the operation `what`. As the
+/// first argument, `win_code()` is read before `what` is formatted.
+@cfg(target_os = "windows")
+pub fn win_error(code: u32, what: str) -> Error {
+    Error.new(win_errno(code), "{what} (Windows error {code})")
 }
 
 @cfg(target_os = "windows")
