@@ -513,7 +513,7 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     const key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     if g.cache {
-        match lookup_and_pin(st, key.as_str(), pins)? {
+        match lookup_package(st, key.as_str(), pins)? {
             .Hit(m) => {
                 const now = origin.elapsed_ns()
                 return Ok(step_of(key.as_str(), key_inputs.as_str(), "hit", label, None, asked, now, now, None, take m.outputs))
@@ -530,7 +530,7 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     } else {
         None
     }
-    if g.cache && lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if g.cache && lookup_package(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
         return Ok(step_of(key.as_str(), key_inputs.as_str(), "waited", label, None, asked, now, now, None, take m.outputs))
     }
@@ -541,6 +541,43 @@ pub fn generate(mut st: Store, g: Generator, label: str, pins: str, origin: Inst
     st.discard(work.as_str())
     const (outputs, used) = ran?
     Ok(step_of(key.as_str(), key_inputs.as_str(), "built", label, take damaged, asked, begin, origin.elapsed_ns(), Some(used), take outputs))
+}
+
+/// As `lookup_and_pin`, for a generated package. Which sources it has is up
+/// to the generator, so this checks only what `validate_output` asks of
+/// every package.
+fn lookup_package(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
+    const found = lookup_and_pin(st, key, pins)?
+    if found is .Hit(m) {
+        match not_a_package(m.outputs[..]) {
+            Some(why) => return Ok(Lookup.Damaged(why)),
+            None => {},
+        }
+    }
+    Ok(found)
+}
+
+/// Why `outputs` cannot be a generated package's files, if they cannot.
+pub fn not_a_package(outputs: [Output]) -> String? {
+    var manifest = false
+    var sources = 0
+    for o in outputs {
+        const name = o.name.as_str()
+        if name == "andlang.toml" {
+            manifest = true
+        } else if name.starts_with("src/") && name.ends_with(".and") {
+            sources += 1
+        } else {
+            return Some("the result has output {name}, which no generated package has")
+        }
+    }
+    if !manifest {
+        return Some("the result has no andlang.toml".to_string())
+    }
+    if sources == 0 {
+        return Some("the result has no src/**/*.and file".to_string())
+    }
+    None
 }
 
 /// Copies the generator `program`, whose digest is `tool`, to `to` as an

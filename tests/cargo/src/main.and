@@ -5845,6 +5845,17 @@ fn main() {
     const s7_did = newest_file("{second}/target", "andlang-build.txt")
     const a3 = newest_digest("{second}/target", "libandlang_calc.a")
     expect(mut failed, cleaned.ok && s7.ok && s7_did == "built {first_key}" && a3 != hex(digest(wrong[..])[..]) && s7.out.as_str().contains(a3.as_str()), "a stored archive with wrong bytes at the right size is built again, not linked ({s7_did}; {s7.err})")
+    // A result that is well formed but names another output.
+    const stored_result = "{store}/v1/actions/{first_key[0..2]}/{first_key}"
+    const result_text = fs.read_to_string(stored_result.as_str()).unwrap()
+    const own_name = "\"name\":\"archive\""
+    const name_at = result_text.as_str().find(own_name).unwrap()
+    remove_file(stored_result.as_str()).unwrap()
+    fs.write_file(stored_result.as_str(), "{result_text[0..name_at]}\"name\":\"other\"{result_text[name_at + own_name.len()..result_text.len()]}".as_str()).unwrap()
+    const cleaned_again = ran(c, second.as_str(), "cargo", ["clean", "--offline", "-p", "calc"][..], senv[..])
+    const s8 = ran(c, second.as_str(), "cargo", ["run", "-q", "--offline"][..], senv[..])
+    const s8_did = newest_file("{second}/target", "andlang-build.txt")
+    expect(mut failed, cleaned_again.ok && s8.ok && s8_did == "built {first_key}" && fs.read_to_string(stored_result.as_str()).unwrap().as_str().contains(own_name), "a stored result with an output of another name is built again and replaced ({s8_did}; {s8.err})")
 
     println("15i. The shim reruns when its inputs change, and only then")
     // The roots are watched as directories, so files added, removed or

@@ -428,7 +428,7 @@ pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, Str
     }
     discard_staged(staged_root.as_str(), built.as_str())
     var outputs = List[Output].new()
-    outputs.push(Output { name: "archive".to_string(), digest: digest.clone(), size })
+    outputs.push(Output { name: STORED_ARCHIVE.to_string(), digest: digest.clone(), size })
     match st.publish(key, Manifest { outputs, created_ns: wall_ns() }) {
         Ok(()) => {},
         Err(e) => return Err(("build store: {e}", 2)),
@@ -438,6 +438,9 @@ pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, Str
         Err(m) => Err(("build store: {m}", 2)),
     }
 }
+
+/// The one output of a stored Cargo archive.
+const STORED_ARCHIVE: str = "archive"
 
 /// Places the stored archive for `key` at `archive` if there is one. A
 /// damaged one is a miss, and the producer replaces it.
@@ -452,7 +455,7 @@ fn place_stored(st: Store, key: str, archive: str, reads: [(String, String)], sn
     }
     match found {
         .Hit(m) => {
-            if m.outputs.len() != 1 {
+            if m.outputs.len() != 1 || m.outputs[0].name.as_str() != STORED_ARCHIVE {
                 return Ok(false)
             }
             // A consumer may have waited behind the producer while its own crate changed.

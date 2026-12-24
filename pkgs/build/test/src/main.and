@@ -5,7 +5,7 @@ import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, confi
 import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
 import json.{parse, Value}
-import build.generate.{path_matches, declaration, validate_output, substitute}
+import build.generate.{path_matches, declaration, validate_output, substitute, not_a_package}
 import build.cargo_export.{check_crate_identity, check_cargo_dependencies, captured_dependency, carries_ptr, snapshot_fold, CStruct, TypeRef, settle_structs, Param, pair_slices, promises_slices, tuple_field_prefix, crate_name, rust_ident, sys_ident, exports_of, Export, Skipped, without_target_dirs, structs_of, import_targets, reachable_modules, visible_structs, link_libraries, package_target, manifest_rust_deps, merge_rust_dep, RustDep, SnapFile, rust_link_flags}
 import build.graph.{declared_providers}
 import toml.{parse as parse_toml}
@@ -27,13 +27,13 @@ import build.shim.{snapshot_sources, snapshot_changed, write_snapshot, validate_
 import sys.fs.{rename_file, hard_link, symlink_to, remove_file, set_modified, set_permissions, metadata, open_polled, read_byte, write_bytes}
 import sys.proc.{Command}
 import sys.os.{set_env, effective_uid}
-import build.actions.{library_words, also, Failure, Reason}
+import build.actions.{library_words, also, unlike, Failure, Reason}
 import build.toolchain.{linker_words, override_words, include_dirs, written_files, listing_commands, CcFamily}
 import build.headers.{directives}
 import build.header_search.{searched_dirs, search_order, earlier_places, tested_headers, other_places}
 import sys.time.{sleep_ns}
 import sys.dirs.{canonical, current_dir}
-import store.{Store}
+import store.{Store, Output as StoredOutput}
 
 fn main() {}
 
@@ -2977,4 +2977,29 @@ fn a_kept_unit_is_known_by_its_note() {
     make_unit(inside.as_str())
     const plain = unit_report(one.as_str(), inside.as_str(), true)
     assert(foreign_unit(plain.0.as_str(), plain.1.as_str()).unwrap().unknown.is_none())
+}
+
+fn outputs_named(names: [str]) -> List[StoredOutput] {
+    var out = List[StoredOutput].new()
+    for n in names {
+        out.push(StoredOutput { name: n.to_string(), digest: String.new(), size: 0 })
+    }
+    out
+}
+
+@test
+fn a_result_with_other_outputs_is_not_the_actions() {
+    const wanted = ["a".to_string(), "b".to_string()]
+    assert(unlike(outputs_named(["a", "b"][..])[..], wanted[..]) is None)
+    assert_eq(unlike(outputs_named([][..])[..], wanted[..]).unwrap(), "the result has 0 outputs, expected 2".to_string())
+    assert_eq(unlike(outputs_named(["a", "b", "c"][..])[..], wanted[..]).unwrap(), "the result has 3 outputs, expected 2".to_string())
+    assert_eq(unlike(outputs_named(["b", "a"][..])[..], wanted[..]).unwrap(), "the result has output b, expected a".to_string())
+}
+
+@test
+fn a_generated_package_has_a_manifest_and_sources_only() {
+    assert(not_a_package(outputs_named(["andlang.toml", "src/lib.and"][..])[..]) is None)
+    assert_eq(not_a_package(outputs_named([][..])[..]).unwrap(), "the result has no andlang.toml".to_string())
+    assert_eq(not_a_package(outputs_named(["andlang.toml"][..])[..]).unwrap(), "the result has no src/**/*.and file".to_string())
+    assert_eq(not_a_package(outputs_named(["andlang.toml", "src/lib.and", "NOTES"][..])[..]).unwrap(), "the result has output NOTES, which no generated package has".to_string())
 }

@@ -685,6 +685,13 @@ still be used. `cache verify` rehashes every blob under the exclusive lock
 and removes those that no longer match their name. The results that named
 them then read as damaged, and the next build remakes them.
 
+The store does not know which outputs an action should have, so each
+action checks that itself. A result whose outputs are not the ones the
+action writes, by name and order, is damaged like any other: the action
+runs again and its result replaces the stored one. A generated package's
+sources vary, so there the check is for a manifest, at least one source,
+and nothing else.
+
 ## Still to design
 
 - Job slots and collection for the libraries that `cargo-shim` and
