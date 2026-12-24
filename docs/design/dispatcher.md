@@ -6,11 +6,29 @@
 
 ```
 PREFIX/bin/andlang                 the dispatcher
+PREFIX/bin/cargo-andlang           `cargo andlang`, which runs `andlang cargo`
 PREFIX/lib/andlang/compiler        the compiler
 PREFIX/lib/andlang/compiler.rev    the compiler's source revision
 PREFIX/lib/andlang/andlang-build   the store-backed build tool
 PREFIX/lib/andlang/std, runtime    the standard library and runtime
+PREFIX/lib/andlang/files           what the installation put in PREFIX
 ```
+
+An install replaces `PREFIX` whole and keeps its mode. It is refused
+if `PREFIX` holds any other file, at any depth, before the builds or after
+them. An `andlang-NAME` extension is such a file. `files` lists what the
+installation owns, and `lint/files` what `scripts/install-lint.sh` added.
+An installation from before these lists may hold what the new one installs.
+`.DS_Store` files are not counted. A tree that cannot be listed, or holds a
+file name with a newline, is refused too. Only listed files are deleted from
+the earlier tree: if a program adds one after the last check, the rest of
+that tree is kept and the install says where.
+
+The replacement is two moves, so for a moment there is no `PREFIX`. An
+install killed there leaves the earlier tree in `PREFIX.install.XXXXXX/old`.
+The next install stops and names it, as does one that finds another between
+its moves. There is no lock: installs into one `PREFIX` are to be run one at
+a time.
 
 The installed tree needs nothing from this repository. The dispatcher
 finds the rest from its own resolved path (`_NSGetExecutablePath` on
@@ -25,14 +43,16 @@ from the toolchain side until the compiler finds std itself.
 | Invocation | Goes to |
 |---|---|
 | Anything the compiler accepts, and every usage error it reports today | the compiler, unchanged |
-| `andlang build`, `run`, `test` or `check` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
-| `andlang metadata`, `lock`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate`, `install`, `uninstall` | `andlang-build`, the same command |
+| `andlang build`, `run`, `test`, `check` or `fmt` with no file, in or below a directory holding `andlang.toml` | `andlang-build`, through the shared store, for the selected packages ([workspaces](workspaces.md)) |
+| `andlang metadata`, `lock`, `tree`, `why`, `new`, `init`, `clean`, `add`, `remove`, `explain`, `ledger`, `generate`, `install`, `uninstall`, `bench`, `package`, `metrics`, `lint`, `doc` | `andlang-build`, the same command |
+| `andlang cargo run`, `andlang cargo test` | `andlang-build cargo ...`, the managed edit loop ([cargo-andlang.md](cargo-andlang.md)); `cargo andlang ...` arrives here too |
+| `andlang cargo-shim ...` | `andlang-build cargo-shim ...`, which the build script of an exported crate runs ([cargo-export.md](cargo-export.md)) |
 | `andlang cache ...` | `andlang-build cache ...` |
 | `andlang action ...` | `andlang-build action ...`, the action protocol for other build systems ([actions.md](actions.md)) |
 | `andlang --version`, `andlang version` | the dispatcher: its version and tool protocol, the compiler's path and revision, the build tool's path |
 | `andlang NAME ...`, `NAME` not a built-in command | `PREFIX/lib/andlang/andlang-NAME`, if installed |
 
-Every route ends in `execve`, so the process id, arguments, environment,
+On Unix every route ends in `execve`, so the process id, arguments, environment,
 working directory, standard streams, signals and exit status are those of
 the tool. The dispatcher only takes over invocations the compiler rejects:
 `build`, `run` and `check` without a file were usage errors, and a
@@ -45,11 +65,12 @@ the working directory, so a checkout cannot put a program behind a
 command. A built-in command cannot be shadowed by an installed tool of the
 same name, and a name with `/` or a leading `.` is never a tool. The
 compiler's commands are `run`, `build`, `check`, `emit-c`, `test`, `ir`,
-`decls`, `types`, `flow`, `interp`, `core`, `facts`, `fmt`, `lex` and
-`parse`. `cmd/andlang` keeps this list in step with the pinned compiler, so
-a new compiler command needs an entry there. Section 3 of `tests/cli`
-installs `andlang-check` and `andlang-facts` and checks that the compiler
-still answers both.
+`decls`, `types`, `flow`, `interp`, `core`, `facts`, `og`, `og-census`,
+`oc`, `oc-mir`, `oc-census`, `fmt`, `lex` and `parse`. `cmd/andlang` holds
+this list, and `scripts/cli.sh` fails if the pinned compiler has a command
+that is not in it. Section 3 of `tests/cli` installs `andlang-check`,
+`andlang-facts` and `andlang-og` and checks that the compiler still answers
+all three.
 
 ## The tool protocol, version 1
 
@@ -63,7 +84,7 @@ other. Version 1 is what the dispatcher has always done, written down:
 | Request | The arguments after `andlang`, unchanged, for `andlang-build`; the arguments after `NAME` for `andlang-NAME`. The working directory and environment of the caller |
 | Added environment | `ANDLANG_PROTOCOL=1`, replacing any value the caller had; `ANDLANG_COMPILER`, the installed compiler, unless the caller names one; `ANDLANG_STD_DIR` and `ANDLANG_RUNTIME_DIR`, the installed copies, unless the caller names others |
 | Response | The tool's own exit status: 0 success; 1 the work failed (a test, a compile error); 2 a usage or setup error; 101 a panic; a signal as the shell reports it. Standard output carries results (program output, `metadata` JSON, test reports), standard error carries progress and diagnostics |
-| Cancellation | The tool is the process the caller started, so its signals reach it directly |
+| Cancellation | On Unix the tool is the process the caller started, so its signals reach it directly. On Windows the tool is a child of that process, and ending the dispatcher does not end it |
 | Diagnostics | The compiler's `--error-format=short`, or its JSON lines with `--error-format=json`, passed through unchanged |
 
 The formats a tool writes carry their own versions: `metadata` JSON
@@ -82,8 +103,10 @@ install the toolchain again so they match
 Run directly, with `ANDLANG_PROTOCOL` unset, a tool works as before. A
 missing tool is named: "this installation is incomplete:
 `PREFIX/lib/andlang/andlang-build` is missing. Install the toolchain
-again". Tools from elsewhere (`andlang-NAME`) receive the variable and
-may check it the same way.
+again". A compiler named by `ANDLANG_COMPILER` that cannot be run is
+reported as that, and `--version` gives its revision as unknown. Tools from
+elsewhere (`andlang-NAME`) receive the variable and may check it the same
+way.
 
 ## Tests
 
@@ -129,8 +152,9 @@ adds about 1.8 ms to a compiler call on a loaded M4 Max and 0.14 ms in a
 Linux container.
 
 On Windows x64 the dispatcher uses CreateProcess, waits for the child and
-forwards its status. The compiler and driver have the same installed
-locations with an .exe suffix.
+forwards its status. The tool has a process id of its own, and it and the
+processes it started keep running if the dispatcher is terminated. The
+compiler and driver have the same installed locations with an .exe suffix.
 
 ## Not yet
 

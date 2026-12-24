@@ -23,6 +23,7 @@ fn main() {
         k += 1
     }
     const e = cmd.exec()
-    eprintln("cargo-andlang: cannot run `{andlang}`: {e}. Install the Andlang toolchain, or set ANDLANG to its `andlang`")
+    const hint = if e.is_not_found() { ". Install the Andlang toolchain, or set ANDLANG to its `andlang`" } else { "" }
+    eprintln("cargo-andlang: cannot run `{andlang}`: {e}{hint}")
     process.exit(2)
 }
