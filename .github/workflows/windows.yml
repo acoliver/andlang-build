@@ -294,7 +294,7 @@ jobs:
           $crate = (Resolve-Path 'export lib/target/andl/package/cargo/calc-0.3.0').Path -replace '\\', '/'
           New-Item -ItemType Directory -Force -Path 'export use/src'
           Set-Content 'export use/Cargo.toml' "[package]`nname = `"consumer`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ncalc = { path = `"$crate`" }"
-          Set-Content 'export use/src/main.rs' 'fn main() { println!("add {} upper {} capitals {}", calc::add(2, 3), calc::upper(''q''), calc::capitals(&[''A'' as u32, ''b'' as u32])); }'
+          Set-Content 'export use/src/main.rs' 'fn main() { println!("add {} upper {} capitals {}", calc::add(2, 3), calc::upper(''q''), unsafe { calc::capitals(&[''A'' as u32, ''b'' as u32]) }); }'
           $env:ANDLANG = $tool
           Push-Location 'export use'
           cargo run -q 2> run.log | Tee-Object -Variable out
