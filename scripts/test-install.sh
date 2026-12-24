@@ -21,6 +21,7 @@ printf '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\necho new > "$2"\n' > "$
 chmod +x "$repo/scripts/bootstrap.sh" "$repo/scripts/andlang"
 echo new > "$repo/out/bin/andlang"
 echo new > "$repo/out/bin/andlang.rev"
+echo "new $(cksum < "$repo/out/bin/andlang")" > "$repo/out/bin/andlang.sum"
 real_mv=$(command -v mv)
 # Fails to move a new tree into place.
 cat > "$work/bin/mv" <<END
@@ -166,7 +167,7 @@ expect "$([ "$s1$s2" = 00 ] && echo yes || echo no)" "both succeed"
 [ "$s1$s2" = 00 ] || cat "$work/err1" "$work/err2"
 expect "$([ "$(cat "$two/out/bin/andlang")" = "#!/bin/sh
 # whole" ] && echo yes || echo no)" "the compiler is whole"
-expect "$([ "$(ls "$two/out/bin" | tr '\n' ' ')" = "andlang andlang.rev " ] && echo yes || echo no)" "no partial file is left"
+expect "$([ "$(ls "$two/out/bin" | tr '\n' ' ')" = "andlang andlang.rev andlang.sum " ] && echo yes || echo no)" "no partial file is left"
 
 echo "9. Files that are not the toolchain's, at any depth"
 kept() { [ "$(cat "$1" 2> /dev/null)" = keep ]; }
@@ -243,6 +244,12 @@ echo keep > "$work/version-only/prefix/lib/andlang/lint/VERSION"
 with_tools "$work/no-such" "$work/version-only/prefix"
 expect "$([ "$status" = 2 ] && answer kept "$work/version-only/prefix/lib/andlang/lint/VERSION" || echo no)" "a lint file that no list names is refused"
 
+mkdir "$work/pair"; previous "$work/pair/prefix"
+status=0
+MEANWHILE="echo other > '$repo/out/bin/andlang'" sh "$repo/scripts/install.sh" "$work/pair/prefix" > /dev/null 2>&1 || status=$?
+echo new > "$repo/out/bin/andlang"
+expect "$([ "$status" != 0 ] && answer holds "$work/pair/prefix" old || echo no)" "a compiler that is not the recorded revision's is not installed"
+
 echo "11. A private installation"
 mkdir "$work/m"; previous "$work/m/prefix"; chmod 700 "$work/m/prefix"
 (umask 022; succeeds sh "$repo/scripts/install.sh" "$work/m/prefix"; exit "$failed") || failed=1
@@ -289,6 +296,27 @@ rm -rf "$two/out"
 expect "$(if boot "$work/overtaken" || [ -e "$two/out/bin/andlang.rev" ]; then echo no; else echo yes; fi)" "another build's compiler is not recorded as this revision"
 rm -rf "$two/out"
 boot "$work/slow"
+
+# A bootstrap for `next` stops before its moves while one for `pinned`
+# finishes, then is killed once its compiler is in place.
+mkdir "$work/crossed"
+cat > "$work/crossed/mv" <<END
+#!/bin/sh
+case \$2 in
+*/bin/andlang)
+    printf '#!/bin/sh\necho pinned\n' > "$work/slow/git"
+    PATH="$work/slow:$PATH" CC=cc sh "$two/scripts/bootstrap.sh" > /dev/null 2>&1 || exit
+    echo "# next" >> "\$1"
+    "$real_mv" "\$@"
+    kill -KILL "\$PPID" ;;
+*) exec "$real_mv" "\$@" ;;
+esac
+END
+chmod +x "$work/crossed/mv"
+printf '#!/bin/sh\necho next\n' > "$work/slow/git"
+{ boot "$work/crossed"; } 2> /dev/null || true
+expect "$([ "$(cat "$two/out/bin/andlang.rev")" = pinned ] && grep -q '^# next' "$two/out/bin/andlang" && echo yes || echo no)" "a killed build leaves its compiler beside another's revision"
+expect "$(if boot "$work/slow" && ! grep -q '^# next' "$two/out/bin/andlang"; then echo yes; else echo no; fi)" "the next build does not take that pair as current"
 
 mv "$two/out/bin/andlang" "$work/whole"; mkdir "$two/out/bin/andlang"
 expect "$(if boot "$work/slow"; then echo no; else echo yes; fi)" "a directory in the compiler's place is refused"
