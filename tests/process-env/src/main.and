@@ -240,11 +240,29 @@ fn check_drive_entries_survive() {
     check(!has_name_ci("C:"), "hidden drive entry is not mistaken for a C: entry")
 }
 
+// Windows uses a drive's entry only if it names a directory that exists,
+// written with backslashes. That directory may be on another drive, so the
+// test needs no second one.
+fn drive_seed() -> String {
+    const program = exe()
+    var out = String.new()
+    for c in path.parent(program.as_str()).unwrap().chars() {
+        out.push(if c == '/' { '\\' } else { c })
+    }
+    out
+}
+
 fn win_drive_child() {
+    const seed = drive_seed()
     check(has_entry("ANDLANG_OTHER", "1"), "the unrelated variable is set")
-    check(has_entry("=Q:", "Q:\\seeded"), "an inherited drive entry arrives with its value")
+    check(has_entry("=Q:", seed.as_str()), "an inherited drive entry arrives with its value")
+    check(has_entry("=R:", "R:\\missing"), "an entry for a missing directory arrives with its value")
+    const program = exe()
+    const dir = path.parent(program.as_str()).unwrap()
     const under = absolute("Q:a", "C:/x")
-    check(under.as_str() == "Q:/seeded/a", "a path relative to another drive is under that drive's directory: {under}")
+    check(under.as_str() == "{dir}/a", "a path relative to another drive is under that drive's directory: {under}")
+    const root = absolute("R:a", "C:/x")
+    check(root.as_str() == "R:/a", "it is under the drive's root if that directory is missing: {root}")
 }
 
 fn win_mixed_child() {
@@ -313,7 +331,8 @@ fn set_parent(name: str, value: str) {
 }
 
 fn run_windows() {
-    run_child(Command.new(exe().as_str()).arg("--spawn-drive").env("=Q:", "Q:\\seeded"), "drive child failed")
+    run_child(Command.new(exe().as_str()).arg("--spawn-drive")
+        .env("=Q:", drive_seed().as_str()).env("=R:", "R:\\missing"), "drive child failed")
     // The removal is only a check if the variable was there to remove.
     const shell = env.get("ComSpec").unwrap_or(String.new())
     set_parent("ComSpec", "removed-by-fixture")

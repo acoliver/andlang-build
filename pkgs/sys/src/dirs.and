@@ -174,7 +174,7 @@ pub fn absolute(path: str, base: str) -> String {
 }
 
 /// The working directory Windows keeps for `drive`, such as `D:`; the
-/// drive's root if none was set.
+/// drive's root if none was set or it does not exist.
 @cfg(target_os = "windows")
 fn drive_dir(drive: str) -> String {
     const name = os.wpath(drive, "drive").unwrap()
