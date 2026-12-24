@@ -4,7 +4,7 @@
 # store. Optional second argument: where to write the results as JSON.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/build-driver.sh"
 "$root/scripts/andlang" build --release --error-format=short "$root/tests/worktrees" -o "$root/out/bin/worktrees"
 src="$root/third_party/andlang"
 ANDLANG_COMPILER="$root/out/bin/andlang"

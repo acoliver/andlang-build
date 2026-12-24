@@ -6,16 +6,20 @@
 #   scripts/scenarios.sh [RUNS]
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Builds andlang-build and checks it starts; its usage message goes nowhere.
-"$root/scripts/andlang-build" > /dev/null 2>&1 || true
+"$root/scripts/build-driver.sh"
 "$root/scripts/andlang" build --error-format=short "$root/tests/scenarios" -o "$root/out/bin/scenarios"
 src="$root/third_party/andlang"
+# Read first: a failure inside `echo` would be lost.
+own=$(git -C "$root" rev-parse --short HEAD)
+changes=$(git -C "$root" status --porcelain -- cmd pkgs)
+pin=$(git -C "$src" rev-parse --short HEAD)
 echo "== pins"
-echo "  andlang-build  $(git -C "$root" rev-parse --short HEAD)$(git -C "$root" diff --quiet HEAD -- cmd pkgs || echo ' (with local changes)')"
-echo "  compiler       $(git -C "$src" rev-parse --short HEAD)"
+echo "  andlang-build  $own${changes:+ (with local changes)}"
+echo "  compiler       $pin"
 echo "  cc             $(cc --version | head -1)"
 echo "== machine"
-"$root/scripts/machine.sh" | sed 's/^/  /'
+machine=$("$root/scripts/machine.sh")
+printf '%s\n' "$machine" | sed 's/^/  /'
 echo "== scenarios"
 ANDLANG_COMPILER="$root/out/bin/andlang"
 . "$(dirname "$0")/compiler-layout.sh"

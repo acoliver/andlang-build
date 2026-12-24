@@ -18,6 +18,9 @@ Linux)
     echo "memory     $(( $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1048576 )) GiB"
     ;;
 esac
-echo "cc         $(cc --version 2>/dev/null | head -1)"
-echo "free       $(df -Pk "${TMPDIR:-/tmp}" | awk 'NR==2 {printf "%d GiB in %s", $4 / 1048576, $6}')"
-echo "load       $(uptime | sed 's/.*load average[s]*: *//')"
+compiler=$(cc --version 2>/dev/null | head -1)
+echo "cc         ${compiler:-unknown}"
+free=$(df -Pk "${TMPDIR:-/tmp}" | awk 'NR==2 {printf "%d GiB in %s", $4 / 1048576, $6}')
+echo "free       ${free:-unknown}"
+load=$(uptime | sed 's/.*load average[s]*: *//')
+echo "load       ${load:-unknown}"

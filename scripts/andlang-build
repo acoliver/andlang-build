@@ -5,17 +5,8 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 src="$root/third_party/andlang"
-"$root/scripts/bootstrap.sh" > /dev/null
+"$root/scripts/build-driver.sh"
 tool="$root/out/bin/andlang-build"
-# Rebuilt only when a source or the compiler is newer than the tool. The
-# compiler's own cache stays in out/cache: ANDLANG_CACHE_DIR, if set, names
-# the store the tool is about to use, not a place for the compiler's files.
-if [ ! -x "$tool" ] || [ -n "$(find "$root/cmd" "$root/pkgs" "$root/out/bin/andlang" \
-        -newer "$tool" \( -name '*.and' -o -name 'andlang.toml' -o -name andlang \) 2>/dev/null | head -1)" ]; then
-    ANDLANG_CACHE_DIR="$root/out/cache" "$root/scripts/andlang" build --release --error-format=short \
-        "$root/cmd/andlang-build" -o "$tool.tmp" >&2
-    mv "$tool.tmp" "$tool"
-fi
 ANDLANG_COMPILER="$root/out/bin/andlang"
 . "$(dirname "$0")/compiler-layout.sh"
 resolve_layout "$src" andlang-build
