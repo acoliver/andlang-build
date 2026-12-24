@@ -388,7 +388,7 @@ impl Tokens {
         var h = self.helper.take_out().unwrap()
         const ended = match h.try_wait() {
             Ok(e) => e,
-            Err(e) => return Err("waiting for the jobserver helper: {e}"),
+            Err(e) => return Err(wait_failed(h, "{e}".as_str())),
         }
         if ended is Some(e) {
             return self.give(self.reported(e)?)
@@ -404,7 +404,7 @@ impl Tokens {
         }
         const e = match h.wait() {
             Ok(e) => e,
-            Err(e) => return Err("waiting for the jobserver helper: {e}"),
+            Err(e) => return Err(wait_failed(h, "{e}".as_str())),
         }
         if self.reported(e) is Err(m) {
             // One that ended by itself took no token, so the loan is
@@ -415,6 +415,17 @@ impl Tokens {
             return Err(m)
         }
         Ok(())
+    }
+}
+
+/// The message for a wait for helper `h` that failed with `e`. The helper is
+/// ended first if it still runs, or it could take a token after this build.
+/// Whether it took one is not known, so none is given back.
+fn wait_failed(h: Child, e: str) -> String {
+    if h.settle() {
+        "waiting for the jobserver helper: {e}"
+    } else {
+        "waiting for the jobserver helper: {e}; it could not be ended and may still take a token"
     }
 }
 

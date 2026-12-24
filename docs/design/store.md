@@ -361,9 +361,11 @@ Windows failed with status 2 (`cannot read the jobserver`).
   lends one token to the pipe and then waits for its helper, whose token
   repays the loan. If the helper fails instead, the build takes a token
   back itself and reports the failure. A helper that something else killed
-  may or may not have taken one, so then the build takes none. If no token
-  can be lent, because the pipe to return them on is broken, the build ends
-  its helper, which would otherwise outlive it and take one more.
+  may or may not have taken one, so then the build takes none. The same holds
+  if waiting for the helper fails: the build reports that, and on Windows
+  ends the helper first. If no token can be lent, because the pipe to return
+  them on is broken, the build ends its helper, which would otherwise outlive
+  it and take one more.
 - **Not passed down:** make passes the descriptors only to recipes it knows
   run make, such as lines starting with `+`. If they are not open, or are
   not pipes because the recipe opened something else at those numbers, or
