@@ -105,13 +105,16 @@ Running it:
 4. **Validate the whole output before storing anything.** `out` must hold
    `andlang.toml` naming the declared package, `src/**/*.and` and nothing
    else, with no links and no files outside `src` except the manifest. The
-   manifest must have a `[package]` table with the declared name, a version
-   and an edition, describe a library, and have no `[dependencies]` of its
-   own (a generated package is a leaf, for now). The source is not compiled
-   here, so an error in it is reported by the build that uses the package.
+   manifest must have a `[package]` table with the declared name and a
+   version and edition that are not empty, describe a library, and have no
+   `[dependencies]` of its own (a generated package is a leaf, for now). The
+   source is not compiled here, so an error in it is reported by the build
+   that uses the package.
 5. **Hash the inputs again.** If one changed while the tool ran, say so.
    The result still matches the key, since the tool read the copies, and
-   the next build picks the edit up.
+   the next build picks the edit up. An input deleted meanwhile, or a new
+   file that a glob matches, is not reported here. The next build expands
+   the globs again and sees both.
 6. **Store each output file as a blob, then publish the result's manifest**
    whole, by a hard link to a finished file, so a result is either complete
    or absent.
@@ -131,9 +134,10 @@ generator without being in its key. One whose output depends on them must
 declare them in `env`. So:
 
 - `cache = false` in `[tool]` marks a generator whose inputs cannot be
-  declared. It runs on every build and its result is never stored.
+  declared. It runs on every build. Its files are stored for that build,
+  without a manifest, so no other build reuses them.
 - `andlang generate DIR --check` runs a generator twice in separate work
-  directories, stores neither, and fails naming the files that differ, so
+  directories, publishes neither, and fails naming the files that differ, so
   a nondeterministic tool is found before its results are shared.
 
 ## What the tests show
