@@ -391,7 +391,7 @@ runs `andlang cargo-shim`, which:
    Without the clean, a stored fingerprint taken before the new
    watches were added can stay Fresh on the first build.
 
-   Three limits remain. A file whose contents change while its
+   Five limits remain. A file whose contents change while its
    modification time is restored stays Fresh: `rerun-if-changed`
    compares timestamps, and the check takes no other input from a
    file it did not hash. A higher-priority executable newly
@@ -400,7 +400,19 @@ runs `andlang cargo-shim`, which:
    ahead of the previous first match changes what a bare name
    resolves to without changing any watched input. A revision file
    that does not exist when the script runs is not watched, so
-   creating it is not seen until some other input changes.
+   creating it is not seen until some other input changes. A symbolic
+   link above a watched path, such as `current` in `current/include`, can
+   be pointed at another tree unseen if nothing there is newer than the
+   last run; a link that is itself the watched path is seen. A file that
+   only becomes executable is not seen either, because that does not
+   change its modification time.
+
+   The directories on `PATH` are left out because Cargo compiles the
+   crate, and what depends on it, again each time the script runs.
+   Watching them would do that whenever any program is installed in one
+   of them, and on every build if one does not exist or holds the target
+   directory. After installing a new `cc`, `ar`, `objcopy` or linker ahead
+   of the old one, run `cargo clean -p` with the crate's name.
 
    For a multiword `CC` such as `ccache cc`, the probe, key and build use
    all the words. The files the words name are hashed and watched: a path

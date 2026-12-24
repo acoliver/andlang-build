@@ -3738,6 +3738,31 @@ fn library_found_earlier(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, found.ok && !hidden.ok && hidden.err.as_str().contains("the first header"), "so is a header ({found.err.as_str().trim()}; {hidden.out.as_str().trim()})")
 }
 
+fn tested_header_appears(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("157. A header tested for by its full path is read once it appears")
+    const root = "{work}/tested"
+    const vars = export_env(c, root.as_str())
+    const app = aux_app(mut failed, c, root.as_str(), vars[..])
+    const wanted = if ran(c, root.as_str(), "uname", [][..], vars[..]).out == "Darwin\n" { "_aux_value" } else { "aux_value" }
+    for d in ["lib", "config", "later"] {
+        fs.create_dir_all("{root}/{d}".as_str()).unwrap()
+    }
+    write("{root}/aux.c".as_str(), "int aux_value(void) {{ return 19; }}\n")
+    const compiled = ran(c, root.as_str(), "cc", ["-c", "aux.c", "-o", "aux.o"][..], vars[..])
+    const archived = ran(c, root.as_str(), "ar", ["rcs", "lib/libaux.a", "aux.o"][..], vars[..])
+    // No option names the directory `later`; only the test in the header does.
+    const late = "{root}/later/extra.h"
+    write("{root}/config/knob.h".as_str(), "#if __has_include(\"{late}\")\n#include \"{late}\"\n#endif\n".as_str())
+    const with_cc = set_var(vars[..], "CC", "cc -Wl,-u,{wanted} -L{root}/lib -laux -include {root}/config/knob.h".as_str())
+    const without = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], with_cc[..])
+    expect(mut failed, compiled.ok && archived.ok && without.ok && without.out == "19\n", "without it the program builds ({without.out.as_str().trim()}; {without.err.as_str().trim()})")
+    const again = ran(c, app.as_str(), "cargo", ["build", "-v", "--offline"][..], with_cc[..])
+    expect(mut failed, again.ok && again.err.as_str().contains("Fresh auxlib"), "while it is absent, nothing is built again ({again.err.as_str().trim()})")
+    write(late.as_str(), "#error the late header\n")
+    const appeared = ran(c, app.as_str(), "cargo", ["run", "-q", "--offline"][..], with_cc[..])
+    expect(mut failed, !appeared.ok && appeared.err.as_str().contains("the late header"), "once it exists, the next build reads it ({appeared.out.as_str().trim()}; {appeared.err.as_str().trim()})")
+}
+
 fn identity_is_checked(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("127. A crate whose Cargo.toml has another identity is refused")
     const root = "{work}/identity"
@@ -7411,6 +7436,7 @@ fn main() {
         parameters_named_as_constants(mut failed, c, work.as_str(), args[2].as_str())
         listed_objects(mut failed, c, work.as_str(), args[2].as_str())
         library_found_earlier(mut failed, c, work.as_str(), args[2].as_str())
+        tested_header_appears(mut failed, c, work.as_str(), args[2].as_str())
         rustup_selection_with_its_time_kept(mut failed, c, work.as_str(), args[2].as_str())
         relative_path_tools(mut failed, c, work.as_str(), args[2].as_str())
     }
