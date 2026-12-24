@@ -24,8 +24,14 @@ compared=$(grep 'args\[1\].as_str() ==' "$root/third_party/andlang/compiler/src/
     echo "cli: no commands in the compiler's main.and" >&2
     exit 1
 }
-commands=$(printf '%s\n%s\n' "${listed##*= }" "$compared" | grep -o '"[a-z][a-z0-9_-]*"' | sort -u)
-[ -n "$commands" ]
+named=$(printf '%s\n' "${listed##*= }" | grep -o '"[^"]*"')
+count=$(printf '%s\n' "$listed" | sed 's/^const COMMANDS: \[str; \([0-9]*\)\].*/\1/')
+if [ "$(printf '%s\n' "$named" | wc -l | tr -d ' ')" != "$count" ]; then
+    echo "cli: cannot read the $count commands in the compiler's driver.and" >&2
+    exit 1
+fi
+handled=$(printf '%s\n' "$compared" | grep -o 'args\[1\].as_str() == "[^"]*"' | grep -o '"[^"]*"')
+commands=$(printf '%s\n%s\n' "$named" "$handled" | sort -u)
 for name in $commands; do
     if ! grep -Fq "$name" "$work/reserved"; then
         echo "cli: the compiler's command $name is not in COMPILER_COMMANDS of cmd/andlang" >&2
