@@ -109,8 +109,9 @@ build() {
 }
 cp "$root/out/bin/andlang" "$stage/lib/andlang/compiler"
 cp "$root/out/bin/andlang.rev" "$stage/lib/andlang/compiler.rev"
-# Another bootstrap may have replaced one between the two copies.
-if ! cmp "$root/out/bin/andlang" "$stage/lib/andlang/compiler" || ! cmp "$root/out/bin/andlang.rev" "$stage/lib/andlang/compiler.rev"; then
+# Another bootstrap may have replaced the compiler and not yet its revision.
+copied="$(cat "$stage/lib/andlang/compiler.rev") $(cksum < "$stage/lib/andlang/compiler")"
+if [ "$(cat "$root/out/bin/andlang.sum")" != "$copied" ]; then
     echo "install: the compiler was replaced during the install; run it again" >&2
     exit 1
 fi

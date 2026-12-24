@@ -8,6 +8,8 @@
 # The compiler is built twice: the seed (bootstrap/andlang.c) gives
 # andlang0, and andlang0 builds compiler/ at the pinned revision. The pinned
 # revision is recorded in out/bin/andlang.rev so later runs can skip work.
+# out/bin/andlang.sum holds the revision and the compiler's checksum, since a
+# bootstrap for another pin can replace one file and not the other.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,16 +23,22 @@ if [ ! -f "$src/bootstrap/andlang.c" ]; then
 fi
 
 # mv would put the new file inside it.
-for file in "$out/bin/andlang" "$out/bin/andlang.rev"; do
+for file in "$out/bin/andlang" "$out/bin/andlang.rev" "$out/bin/andlang.sum"; do
     if [ -d "$file" ]; then
         echo "bootstrap: $file is a directory" >&2
         exit 1
     fi
 done
 
+# Whether the published compiler is the one built from $rev.
+current() {
+    [ -x "$out/bin/andlang" ] \
+        && [ "$(cat "$out/bin/andlang.rev" 2>/dev/null)" = "$rev" ] \
+        && [ "$(cat "$out/bin/andlang.sum" 2>/dev/null)" = "$rev $(cksum < "$out/bin/andlang")" ]
+}
+
 rev=$(git -C "$src" rev-parse HEAD)
-if [ "${1:-}" != "--force" ] && [ -x "$out/bin/andlang" ] \
-    && [ "$(cat "$out/bin/andlang.rev" 2>/dev/null)" = "$rev" ]; then
+if [ "${1:-}" != "--force" ] && current; then
     echo "bootstrap: out/bin/andlang is current ($rev)"
     exit 0
 fi
@@ -59,6 +67,8 @@ echo "bootstrap: andlang0 -> andlang (compiler/ at $rev)"
     -o "$work/andlang"
 "$work/andlang" run --error-format=short "$src/tests/run/hello.and"
 echo "$rev" > "$work/andlang.rev"
+sum=$(cksum < "$work/andlang")
+echo "$rev $sum" > "$work/andlang.sum"
 # A build of the earlier pin must not replace one of the new pin.
 if [ "$(git -C "$src" rev-parse HEAD)" != "$rev" ]; then
     echo "bootstrap: $src moved from $rev during the build; run it again" >&2
@@ -67,11 +77,11 @@ fi
 # Without a revision the compiler is not current, so a run cut short here
 # leaves nothing that a later one would accept.
 rm -f "$out/bin/andlang.rev"
-cp "$work/andlang" "$work/built"
 mv "$work/andlang" "$out/bin/andlang"
+mv "$work/andlang.sum" "$out/bin/andlang.sum"
 mv "$work/andlang.rev" "$out/bin/andlang.rev"
-# One for another pin may have put its compiler there between the two moves.
-if ! cmp "$work/built" "$out/bin/andlang"; then
+# One for another pin may have put its files there between the moves.
+if ! current; then
     rm -f "$out/bin/andlang.rev"
     echo "bootstrap: another bootstrap replaced out/bin/andlang; run it again" >&2
     exit 1
