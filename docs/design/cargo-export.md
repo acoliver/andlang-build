@@ -402,6 +402,13 @@ runs `andlang cargo-shim`, which:
    that does not exist when the script runs is not watched, so
    creating it is not seen until some other input changes.
 
+   The directories on `PATH` are left out because Cargo compiles the
+   crate, and what depends on it, again each time the script runs.
+   Watching them would do that whenever any program is installed in one
+   of them, and on every build if one does not exist or holds the target
+   directory. After installing a new `cc`, `ar`, `objcopy` or linker ahead
+   of the old one, run `cargo clean -p` with the crate's name.
+
    For a multiword `CC` such as `ccache cc`, the probe, key and build use
    all the words. The files the words name are hashed and watched: a path
    alone or after `=`, each part of a `-Wl,` list, a response file
