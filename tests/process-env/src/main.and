@@ -21,7 +21,7 @@ import std.io
 import std.io.{Error}
 import std.path
 import std.process
-import sys.dirs.{current_exe}
+import sys.dirs.{absolute, current_exe}
 import sys.fs.{read_bytes, remove_dir_all, remove_file, symlink_metadata, write_bytes}
 import sys.os.{set_env}
 import sys.proc.{Command, env_name_equal, environment}
@@ -243,6 +243,8 @@ fn check_drive_entries_survive() {
 fn win_drive_child() {
     check(has_entry("ANDLANG_OTHER", "1"), "the unrelated variable is set")
     check(has_entry("=Q:", "Q:\\seeded"), "an inherited drive entry arrives with its value")
+    const under = absolute("Q:a", "C:/x")
+    check(under.as_str() == "Q:/seeded/a", "a path relative to another drive is under that drive's directory: {under}")
 }
 
 fn win_mixed_child() {

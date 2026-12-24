@@ -783,14 +783,16 @@ fn current_dir_and_absolute_paths() {
         ("\\a", "C:/x", "C:/a"),
         ("/a", "C:/x", "C:/a"),
         ("c:a", "C:/x", "C:/x/a"),
-        ("D:a", "C:/x", "D:/a"),
+        ("D:a", "C:/x", "D:/work/a"),
+        ("D:a", "d:/y", "d:/y/a"),
     ] {
-        assert_eq(absolute_for("windows", c.0, c.1), c.2)
+        assert_eq(absolute_for("windows", c.0, c.1, "D:/work"), c.2)
     }
+    assert_eq(absolute_for("windows", "D:a", "C:/x", "D:/"), "D:/a")
     assert(!is_absolute_for("windows", "C:a") && is_absolute_for("windows", "C:\\a"))
     // Only a letter names a drive.
     assert(!is_absolute_for("windows", "1:/a"))
-    assert_eq(absolute_for("windows", "1:a", "C:/x"), "C:/x/1:a")
+    assert_eq(absolute_for("windows", "1:a", "C:/x", "D:/work"), "C:/x/1:a")
     assert(!is_absolute_for("linux", "C:/a") && !is_absolute_for("linux", "\\a"))
 }
 

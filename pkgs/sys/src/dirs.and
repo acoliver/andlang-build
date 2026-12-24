@@ -105,6 +105,7 @@ pub fn user_cache_dir() -> String? {
 @cfg(target_os = "windows")
 extern "C" {
     fn GetCurrentDirectoryW(size: u32, out: *mut u16) -> u32
+    fn GetFullPathNameW(name: *u16, size: u32, out: *mut u16, file: *usize) -> u32
 }
 
 @cfg(not(target_os = "windows"))
@@ -166,14 +167,36 @@ fn has_drive(path: str) -> bool {
 /// `path` made absolute against `base`. Purely textual: `.` and `..` are
 /// kept, and symbolic links are not resolved.
 pub fn absolute(path: str, base: str) -> String {
-    absolute_for(env.target_os().as_str(), path, base)
+    const system = env.target_os()
+    const elsewhere = system.as_str() == "windows" && has_drive(path) && !is_absolute(path)
+    const there = if elsewhere { drive_dir(path[0..2]) } else { String.new() }
+    absolute_for(system.as_str(), path, base, there.as_str())
+}
+
+/// The working directory Windows keeps for `drive`, such as `D:`; the
+/// drive's root if none was set.
+@cfg(target_os = "windows")
+fn drive_dir(drive: str) -> String {
+    const name = os.wpath(drive, "drive").unwrap()
+    var buf = List[u16].new()
+    for _ in 0..32768 { buf.push(0) }
+    const n = unsafe { GetFullPathNameW(name[..].as_ptr(), 32768, std.ptr.addr_of_mut(mut buf[0]), std.ptr.null[usize]()) } as usize
+    if n == 0 || n >= buf.len() {
+        const e = os.win_error(os.win_code(), "working directory of {drive}")
+        panic("{e}")
+    }
+    slashes(os.from_utf16(buf[0..n]).unwrap().as_str())
+}
+
+@cfg(not(target_os = "windows"))
+fn drive_dir(drive: str) -> String {
+    drive.to_string()
 }
 
 /// `absolute` by the rules of `os`. On Windows a path with a root but no
 /// drive is on the drive of `base`. `C:dir` is under `base` if that is on
-/// drive C, and otherwise under the root of C: a drive's own working
-/// directory is not known here.
-pub fn absolute_for(os: str, path: str, base: str) -> String {
+/// drive C, and otherwise under `there`, the working directory of C.
+pub fn absolute_for(os: str, path: str, base: str, there: str) -> String {
     if os != "windows" {
         return if path.starts_with("/") { path.to_string() } else { joined(base, path) }
     }
@@ -187,7 +210,7 @@ pub fn absolute_for(os: str, path: str, base: str) -> String {
         return joined(base, p)
     }
     const same = has_drive(base) && lower(p.byte_at(0)) == lower(base.byte_at(0))
-    if same { joined(base, p[2..p.len()]) } else { "{p[0..2]}/{p[2..p.len()]}" }
+    joined(if same { base } else { there }, p[2..p.len()])
 }
 
 fn lower(b: u8) -> u8 {
