@@ -86,7 +86,17 @@ Known limits:
   `PATH`. So a
   different `ld` first on `PATH` relinks under GCC and changes nothing
   under clang, as `tests/cli` checks against a direct `cc` link. Other
-  programs found on `PATH`, such as an assembler, are not recorded.
+  programs found on `PATH`, such as an assembler, are not recorded. Nor is
+  a compiler that a wrapper script picks from `PATH`, unless the wrapper's
+  `--version` or `-dumpmachine` output changes with it.
+- **`TMPDIR`** is not in the key of a compile or a link. A wrapper that
+  behaves differently for another `TMPDIR` still gets the results stored
+  before.
+- **`HOME`** unset and `HOME` empty give the C compiler the same identity,
+  though a wrapper can tell them apart.
+- **`-MD -MF FILE` in `CC`** on macOS: when no list of the linker's search
+  directories is remembered, the tool gets one by running `CC` on an empty
+  file. That run writes FILE too, which then describes the empty file.
 - **The target** is what `cc -dumpmachine` names, remembered in the store
   the same way, and recorded in the keys of the actions that run the C
   compiler: `cc-compile`, `link`, and the C parts of a managed provider and

@@ -59,7 +59,7 @@ without a word. Each part of #20's sentence maps to one field:
 | environment | `[inputs] env`: the only variables the tool gets, besides `PATH`, `HOME` and `TMPDIR` |
 | directory membership | the tool runs in a directory holding copies of the declared input files only |
 | outputs | `[outputs]`: what `{out}` must contain, and nothing else |
-| host/target roles | the tool runs on the host and the output is for the target. The key records both, which are the same machine until `--target` exists |
+| host/target roles | the tool runs on the host and the output is for the target, which are the same machine until `--target` exists. The key records the roles as fixed text, not the operating system or architecture |
 
 ## The generate action
 
@@ -84,7 +84,7 @@ Its key holds:
 - each input file's path relative to the declaration, with its digest;
 - each declared variable's name and value (unset ones as unset);
 - the declared output;
-- the host and target the tool and output are for.
+- the host and target roles, as fixed text.
 
 No other absolute path is in it. Checkouts share the result if they use a
 program of their own directory, which runs from a copy, or find the same
@@ -128,7 +128,9 @@ reads, which are the usual mistake, as failures. It does not catch the
 rest, and portable process isolation does not exist on macOS and Linux
 alike without root. `PATH`, `HOME` and `TMPDIR` are also passed to every
 generator without being in its key. One whose output depends on them must
-declare them in `env`. So:
+declare them in `env`. The operating system and architecture are not in the
+key either. A script that writes different files on each has one key for
+all of them, so do not share a store between such machines. So:
 
 - `cache = false` in `[tool]` marks a generator whose inputs cannot be
   declared. It runs on every build and its result is never stored.
