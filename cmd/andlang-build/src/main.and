@@ -5617,6 +5617,8 @@ fn cargo_command(args: [String]) -> i32 {
     // 3: Cargo, only if something it reads changed.
     const tests = ca.sub.as_str() == "test"
     const profile = if ca.release { "release" } else { "debug" }
+    // Without the option Cargo cleans only the dev profile.
+    const clean = if ca.release { "cargo clean --release" } else { "cargo clean" }
     var which = if tests { "test-{profile}" } else { "run-{profile}" }
     // Lengths keep a binary named p-foo distinct from package foo.
     var selection = String.new()
@@ -5629,11 +5631,12 @@ fn cargo_command(args: [String]) -> i32 {
     if ca.lib {
         selection.push_str("lib")
     }
+    const recorded_for = "{which} {selection}"
     if !selection.is_empty() {
         which.push_str("-{archive_key(selection.as_str())}".as_str())
     }
     const state_path = "{managed}/state-{which}.txt"
-    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
+    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str(), recorded_for.as_str())
     // The local packages, as `cargo metadata` last named them for any
     // kind of run.
     const roots_path = "{managed}/roots.txt"
@@ -5641,7 +5644,7 @@ fn cargo_command(args: [String]) -> i32 {
         Some(c) if !c.is_empty() => c,
         _ => "cargo".to_string(),
     }
-    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
+    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str(), ROOTS)
     // Older state records did not identify the workspace.
     const discover = saved.workspace.is_empty() || saved.roots.is_empty()
     // The saved target, when known, is locked before any hash, so an
@@ -5919,6 +5922,8 @@ fn cargo_command(args: [String]) -> i32 {
         var possible: String? = None
         var unknown: String? = None
         var untold: String? = None
+        var edited: (String, String)? = None
+        var dep_info: List[(String, String)] = List.new()
         const missing = missing_artifact(messages_text.as_str(), build_meta.as_str(), program.as_str(), ca)
         // A unit the report leaves out gets no note, so the run's note has
         // to stay and tell whose it is. A failed build leaves out the units
@@ -5938,6 +5943,11 @@ fn cargo_command(args: [String]) -> i32 {
                 if owners.why is Some(m) {
                     eprintln("cargo      cannot tell which workspace built what: {m}")
                 }
+                if owners.no_skip is Some(m) && no_skip is None {
+                    no_skip = Some(if owners.clean is Some(p) { "{m}; `{clean} -p {p}` has it built again".to_string() } else { m.clone() })
+                }
+                edited = owners.edited
+                dep_info = owners.dep_info
                 if !cut_short && !left_out && owners.noted {
                     const _ = remove_file(run_note.as_str())
                 }
@@ -5963,11 +5973,15 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         }
         if unknown is Some(package) {
-            eprintln("andlang-build: Cargo kept a build of `{package}` in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}, which is outside this workspace, and there is no record of which checkout it was built for; run `cargo clean -p {package}` and try again, or give each checkout a directory of its own. Nothing was published or launched")
+            eprintln("andlang-build: Cargo kept a build of `{package}` in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}, which is outside this workspace, and there is no record of which checkout it was built for; run `{clean} -p {package}` and try again, or give each checkout a directory of its own. Nothing was published or launched")
             return 2
         }
         if untold is Some(m) {
             eprintln("andlang-build: cannot tell which workspace built what: {m}; nothing was published or launched")
+            return 2
+        }
+        if edited is Some(unit) {
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `{clean} -p {unit.0}` and try again; nothing was published or launched")
             return 2
         }
         built = match executables(messages_text.as_str(), tests) {
@@ -6065,6 +6079,7 @@ fn cargo_command(args: [String]) -> i32 {
         var recorded_outputs = List[Output].new()
         var fresh = Freshness.new(program.as_str(), copy_sources(before.sources[..]))
         fresh.began = began
+        fresh.dep_info = dep_info
         // Cargo may have kept a stale unit whether or not the next run can
         // skip it.
         const read = tracked_inputs(messages_text.as_str(), new_meta.as_str(), inventory[..], skip[..], mut fresh)
@@ -6093,7 +6108,7 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         }
         if fresh.unchecked is Some(unit) {
-            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `cargo clean -p {unit.0}` and try again; nothing was published or launched")
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `{clean} -p {unit.0}` and try again; nothing was published or launched")
             return 2
         }
         if no_skip is Some(reason) {
@@ -6108,12 +6123,12 @@ fn cargo_command(args: [String]) -> i32 {
                 Err(m) => eprintln("cargo      cannot record inputs: {m}"),
             }
         }
-        const roots_text = state_text(State { program: program.clone(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), sources: List.new() })
+        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), sources: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), sources: copy_sources(fresh.now[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), sources: copy_sources(fresh.now[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
@@ -6220,6 +6235,9 @@ fn release(mut locks: List[Held]) {
 /// ANDLANG_MANAGED for build scripts: a command that Cargo, a wrapper of it
 /// or a build script starts must not wait for a lock held for them.
 const NESTED: str = "ANDLANG_LOCKS_HELD"
+
+/// The selection of `roots.txt`, which every kind of run shares.
+const ROOTS: str = "roots"
 
 /// Held while the crates in `dir/target/andl/package` are written or read.
 /// The file is outside `target/andl`, which `clean` deletes.

@@ -188,12 +188,38 @@ so a body edit leaves both files byte for byte the same.
    are off, or for a package that `-p` gives as a URL or a pattern. Invalid
    dep-info prevents a skip on the next invocation.
 
-   The state file starts with its format and a SHA-256 of the rest, and
-   names the program directory it was written for. A file that is damaged or
-   in another format counts as absent, and the driver asks Cargo. Skipping
-   one bad record could drop a test. Of a file copied from another checkout,
-   only the records of the sources Cargo last used are kept, with their paths
-   relative to the program directory, and the driver asks Cargo. A copied
+   Cargo keeps its own copy of what a unit's dep-info says, so it also keeps
+   a unit whose dep-info was edited since. After each build the driver notes
+   the digest of each reported unit's dep-info in `.andlang-dep-info` in the
+   build directory, with the time the unit's compilation started. If Cargo
+   kept a local unit whose dep-info does not have the noted digest, or whose
+   note is damaged, the driver launches nothing and gives the `cargo clean`
+   command for the package, with `--release` for a release build. A source
+   that the edit removed could have changed unseen. The sources of a registry
+   or Git package are fixed, so for one of those the driver launches the build
+   but records no skip, and the next run asks Cargo again. It does the same if
+   it cannot write a note. When it later reads the dep-info for the inputs, it
+   checks that the file still has the digest it compared.
+
+   A kept unit with no note, or with a note for another start time, is noted
+   as the driver finds it. The dep-info of a `cdylib` or an MSVC program can
+   have a name without a hash, which does not say which unit wrote it. For
+   those the driver takes the latest start time of any unit of the package in
+   that profile. So a rebuild by plain Cargo is not taken for an edit, but an
+   edit goes unnoticed if another unit of the package was compiled after the
+   note.
+
+   The state file starts with its format and a SHA-256 of the rest. It names
+   the program directory it was written for, and the command, profile and
+   targets. Each record is one line, with a backslash or line break in a path
+   escaped. A file that has a second program, selection, input digest, target,
+   build directory or workspace is taken as empty. A file that is damaged or
+   in another format counts as absent, and the driver asks Cargo.
+   Skipping one bad record could drop a test. Of a file copied from another
+   checkout, or from another profile or binary of this one, only the records
+   of the sources Cargo last used are kept, with their paths relative to the
+   program directory, and the driver asks Cargo. The same goes for a file in
+   the format before this one, which did not name the command. A copied
    target directory keeps Cargo's own records too, so an edit in the copy
    that sets an old modification time is still refused.
 
@@ -669,6 +695,15 @@ Sections 136 to 140 cover links, removals and libraries of two types:
   Cargo is not started and nothing is launched. When the state file cannot
   be written, nothing is launched and the last launch manifest stays. The
   same holds when Cargo keeps a unit whose dep-info is gone.
+- 158: the debug state is copied over the release one. The release run asks
+  Cargo and starts the release program. The state of one binary copied over
+  that of another does not start the wrong one. Then the line that names a
+  variable is deleted from a program's dep-info. Cargo keeps the program, and
+  the driver refuses it each time and names the package to clean. A run with
+  another value of the variable rebuilds it. A release run is refused the same
+  way, and the command it gives cleans the release build. A data file deleted
+  from the dep-info and edited with an old modification time is refused too. A
+  `cdylib` that plain Cargo built again is accepted.
 
 `tests/process-env` spawns itself to check Unicode names and values,
 inheritance, variables the parent set after it started, redirected files,
@@ -811,10 +846,22 @@ Cargo run again. That is the intended behavior.
   library later (issue #190).
 - `test` starts the test programs in the order their compilation finished,
   not in Cargo's order (issue #188).
-- The driver trusts Cargo's dep-info files, and a state file whose SHA-256
-  matches its contents. Deleting a line of dep-info, or putting back an
-  older state file whole, can start an old program (issue #191). A state
-  file with a line changed or deleted counts as absent.
+- The driver trusts a state file that names the same program directory and
+  selection and whose SHA-256 matches its contents. An older one put back
+  whole is accepted.
+- The driver trusts the dep-info of a kept unit that has no note for its
+  start time. That is so if plain Cargo built the unit, if a driver from
+  before these notes did, if the driver was killed before it wrote the note,
+  if the note was deleted or not copied with the build directory, or if
+  Cargo's `invoked.timestamp` for the unit was changed. For dep-info whose
+  name has no hash, it is also so if another unit of the package was compiled
+  since the note. If the dep-info was also edited, a variable or file the edit
+  removed is not tracked until the unit is built again.
+- Plain Cargo does not take the driver's locks. It writes a unit's start time
+  before it compiles and the dep-info after. If it compiles a unit while the
+  driver writes the notes, the note can pair the new start time with the old
+  dep-info. The next run then refuses the unit until it is cleaned as the
+  message says.
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in

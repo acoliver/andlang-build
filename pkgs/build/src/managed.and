@@ -8,7 +8,7 @@ import std.path
 import sys.dirs.{canonical, is_absolute, current_exe}
 import sys.proc.{env_name_equal}
 import sys.text.{from_utf8}
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic_str, File}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_atomic_str, remove_file, File}
 import json.{Value, parse as parse_json}
 import toml.{parse as parse_toml}
 import self.package.{sha256_hex}
@@ -1128,11 +1128,18 @@ fn check_input(raw: str, base: str, origin: (String, bool), skip: [String], outp
     }
 }
 
-fn collect_dep(p: str, mut names: List[String], mut files: List[String]) -> Result[(), String] {
-    const text = match fs.read_to_string(p) {
-        Ok(t) => t,
+fn collect_dep(p: str, expected: [(String, String)], mut names: List[String], mut files: List[String]) -> Result[(), String] {
+    const bytes = match read_bytes(p) {
+        Ok(b) => b,
         Err(e) => return Err("dep-info {p}: {e}"),
     }
+    const digest = sha256_hex(bytes[..])
+    for item in expected {
+        if item.0 == p && item.1 != digest {
+            return Err("dep-info {p} changed during the build")
+        }
+    }
+    const Some(text) = from_utf8(bytes[..]) else { return Err("dep-info {p} is not UTF-8") }
     if !text.ends_with("\n") {
         return Err("incomplete dep-info {p}")
     }
@@ -1386,19 +1393,55 @@ fn unit_started(dep: str, package: str) -> Result[i64, String] {
     }
 }
 
+// Whether the name of `dep` has no hash to find a start time by, as that of a
+// cdylib or an MSVC program can.
+fn names_no_start(dep: str) -> bool {
+    const Some(dir) = path.parent(dep) else { return false }
+    !unit_out(dir) && path.file_stem(dep) is Some(stem) && last_dash(stem) is None
+}
+
 // The latest time at which a source of the unit whose dep-info is `dep`
 // can have changed and still be what rustc read. An MSVC name has no hash
 // to find the start by; an edit while that unit compiled changes the
 // inputs' digest, so the end of the compilation serves.
 fn compiled_since(dep: str, package: str) -> Result[i64, String] {
-    const Some(dir) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
-    if !unit_out(dir) && path.file_stem(dep) is Some(stem) && last_dash(stem) is None {
+    if names_no_start(dep) {
         return match metadata(dep) {
             Ok(m) => Ok(m.modified_ns),
             Err(e) => Err("{e}"),
         }
     }
     unit_started(dep, package)
+}
+
+// When Cargo last started rustc for the unit whose dep-info is `dep`. A name
+// without a hash tells only the package, so for one of those it is the latest
+// start of any of the package's units.
+fn last_started(dep: str, package: str) -> Result[i64, String] {
+    if !names_no_start(dep) {
+        return unit_started(dep, package)
+    }
+    const Some(dir) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
+    const Some(above) = path.parent(dir) else { return Err("dep-info names no directory: {dep}") }
+    const units = "{above}/.fingerprint"
+    const entries = match read_dir(units.as_str()) {
+        Ok(e) => e,
+        Err(e) => return Err("no start time for {dep}: {e}"),
+    }
+    var latest: i64? = None
+    for entry in entries {
+        const e = entry.as_str()
+        if !e.starts_with(package) || last_dash(e) != Some(package.len()) {
+            continue
+        }
+        if metadata("{units}/{e}/invoked.timestamp".as_str()) is Ok(m) && (latest is None || latest is Some(t) && m.modified_ns > t) {
+            latest = Some(m.modified_ns)
+        }
+    }
+    match latest {
+        Some(t) => Ok(t),
+        None => Err("no start time for {dep}"),
+    }
 }
 
 // The time Cargo noted in the file `began` before it ran a build script.
@@ -1493,11 +1536,14 @@ pub struct Freshness {
     /// What the build scripts of this build watch, and when each started
     /// and ended.
     pub scripts: List[(String, i64, i64)]
+    /// The dep-info files `foreign_unit` compared with their notes, and the
+    /// digest each had then.
+    pub dep_info: List[(String, String)]
 }
 
 impl Freshness {
     pub fn new(program: str, take before: List[Source]) -> Freshness {
-        Freshness { program: program.to_string(), before, now: List.new(), stale: List.new(), unsure: List.new(), unread: List.new(), unchecked: None, began: 9223372036854775807, scripts: List.new() }
+        Freshness { program: program.to_string(), before, now: List.new(), stale: List.new(), unsure: List.new(), unread: List.new(), unchecked: None, began: 9223372036854775807, scripts: List.new(), dep_info: List.new() }
     }
 }
 
@@ -1918,11 +1964,21 @@ pub fn check_library_identity(metadata: str, selected: [(String, String)]) -> Re
 
 // Where the drivers that share a build directory note whose units it holds.
 fn notes_dir(meta: Value) -> Result[String, String] {
+    made_in_build_dir(meta, ".andlang-units")
+}
+
+// Where they note the digest of each unit's dep-info. Not among the notes
+// above, each of which a driver takes to name a workspace.
+fn dep_notes_dir(meta: Value) -> Result[String, String] {
+    made_in_build_dir(meta, ".andlang-dep-info")
+}
+
+fn made_in_build_dir(meta: Value, name: str) -> Result[String, String] {
     const build_dir = match message_field(meta, "build_directory") {
         Ok(d) => d,
         Err(_) => message_field(meta, "target_directory")?,
     }
-    const notes = "{build_dir}/.andlang-units"
+    const notes = "{build_dir}/{name}"
     if fs.create_dir_all(notes.as_str()) is Err(e) {
         return Err("cannot create {notes}: {e}")
     }
@@ -1974,7 +2030,7 @@ fn unfinished_runs(notes: str) -> Result[List[(i64, String)], String] {
             continue
         }
         const file = "{notes}/{name}"
-        match (metadata(file.as_str()), fs.read_to_string(file.as_str())) {
+        match (metadata(file.as_str()), note_text(file.as_str())) {
             (Ok(m), Ok(owner)) => runs.push((m.modified_ns, take owner)),
             _ => return Err("cannot read {file}"),
         }
@@ -1996,6 +2052,18 @@ pub struct Owners {
     pub why: String?
     /// Whether every unit Cargo just compiled has a note.
     pub noted: bool
+    /// Why the dep-info of a unit cannot be relied on to name what the unit
+    /// read, which rules out a run without Cargo.
+    pub no_skip: String?
+    /// The package to clean if that is to end `no_skip`.
+    pub clean: String?
+    /// A local package whose unit Cargo kept although its dep-info was
+    /// edited, and what shows that. Cargo goes by times, and a source the
+    /// edit removed is not checked for a change that kept its time.
+    pub edited: (String, String)?
+    /// Each unit's dep-info and the digest it had here, or an empty one if
+    /// it could not be read.
+    pub dep_info: List[(String, String)]
 }
 
 /// Finds the workspaces that built the units Cargo used. Cargo names a
@@ -2005,6 +2073,8 @@ pub struct Owners {
 /// compiled. A unit with no note belongs to the last unfinished run that
 /// began before it. If there is none, Cargo built it without the driver: it
 /// counts as this workspace's only in a build directory inside the workspace.
+/// It also notes the dep-info of each unit, and compares that of a unit Cargo
+/// kept with its note.
 pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -2012,9 +2082,10 @@ pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
     }
     const workspace = workspace_of(meta)?
     const notes = notes_dir(meta)?
+    const dep_notes = dep_notes_dir(meta)
     const unfinished = unfinished_runs(notes.as_str())?
     const own_dir = under_dir(notes.as_str(), workspace.as_str())
-    var o = Owners { foreign: None, possible: None, unknown: None, why: None, noted: true }
+    var o = Owners { foreign: None, possible: None, unknown: None, why: None, noted: true, no_skip: None, clean: None, edited: None, dep_info: List.new() }
     for line in messages.lines() {
         if line.is_empty() {
             continue
@@ -2028,8 +2099,38 @@ pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
             continue
         }
         const kept = v.get("fresh") is Some(f) && f.as_bool() == Some(true)
+        const named = reported_dep(meta, v)
+        // `tracked_inputs` refuses a skip for a unit whose dep-info it
+        // cannot find.
+        if named is Ok(dep) {
+            const package = package_name(meta, v)?
+            var digest = String.new()
+            const doubt = match contents_digest(dep.as_str()) {
+                Ok(d) => {
+                    digest = d.clone()
+                    match dep_notes {
+                        Ok(dir) => dep_info_doubt(dep.as_str(), d.as_str(), package.as_str(), dir.as_str(), kept),
+                        Err(m) => Some(Doubt { why: m.clone(), edited: false }),
+                    }
+                },
+                Err(m) => Some(Doubt { why: m.clone(), edited: false }),
+            }
+            o.dep_info.push((dep.clone(), digest))
+            if doubt is Some(d) {
+                const origin = origin_of(meta, v)?
+                if d.edited && !origin.1 && o.edited is None {
+                    o.edited = Some((package.clone(), d.why.clone()))
+                }
+                if o.no_skip is None {
+                    o.no_skip = Some(d.why.clone())
+                    if d.edited {
+                        o.clean = Some(package.clone())
+                    }
+                }
+            }
+        }
         // One unit that cannot be told says nothing about the others.
-        match unit_owner(meta, v, workspace.as_str(), notes.as_str(), unfinished[..], kept) {
+        match unit_owner(meta, v, take named, workspace.as_str(), notes.as_str(), unfinished[..], kept) {
             Ok(Some(owner)) => if owner != workspace && o.foreign is None {
                 o.foreign = Some(owner)
             },
@@ -2054,35 +2155,138 @@ pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
     Ok(o)
 }
 
-// The workspace that built the unit of the message `v`, if that is known.
-// Notes it if that was just now.
-fn unit_owner(meta: Value, v: Value, workspace: str, notes: str, unfinished: [(i64, String)], kept: bool) -> Result[String?, String] {
-    const root = message_field(meta, "workspace_root")?
+// The dep-info of the unit of the message `v`.
+fn reported_dep(meta: Value, v: Value) -> Result[String, String] {
     const target_dir = message_field(meta, "target_directory")?
     const build_dir = match message_field(meta, "build_directory") {
         Ok(d) => d,
         Err(_) => target_dir.clone(),
     }
+    const package = package_name(meta, v)?
+    var several = false
+    unit_dep(v, package.as_str(), target_dir.as_str(), build_dir.as_str(), mut several)
+}
+
+// `dep` by its path in the build directory that holds `notes`, which can be
+// renamed.
+fn unit_in(dep: str, notes: str) -> Result[String, String] {
+    const Some(held) = path.parent(notes) else { return Err("{notes} is in no directory") }
+    const Some(parent) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
+    const name = dep[parent.len() + 1..dep.len()]
+    // Not of the file: a link in its place would have another note.
+    const dir = match canonical(parent) {
+        Ok(d) => d,
+        Err(e) => return Err("{e}"),
+    }
+    Ok(below("{dir}/{name}".as_str(), held).to_string())
+}
+
+// The text of a note. std's reader cannot open every Windows path.
+fn note_text(file: str) -> Result[String, String] {
+    match read_bytes(file) {
+        Ok(b) => match from_utf8(b[..]) {
+            Some(text) => Ok(text),
+            None => Err("{file} is not UTF-8"),
+        },
+        Err(e) => Err("{e}"),
+    }
+}
+
+// Writes a unit's note. The caller holds the output locks, so a temporary
+// file already there is one that a killed driver left.
+fn write_note(note: str, text: str) -> Result[(), String] {
+    const temp = "{note}.tmp"
+    if remove_file(temp.as_str()) is Err(e) && !e.is_absent() {
+        return Err("{e}")
+    }
+    match write_atomic_str(note, temp.as_str(), text) {
+        Ok(()) => Ok(()),
+        Err(e) => Err("{e}"),
+    }
+}
+
+// Why a unit's dep-info cannot be relied on.
+struct Doubt {
+    why: String
+    /// Whether it is not known to be what the build wrote, rather than only
+    /// lacking a note.
+    edited: bool
+}
+
+// What is wrong with the dep-info `dep`, whose contents have `digest`: Cargo
+// kept the unit, and the file is not what it was when the unit was noted. A
+// kept unit with no note for this compilation is noted as it is now.
+fn dep_info_doubt(dep: str, digest: str, package: str, notes: str, kept: bool) -> Doubt? {
+    const since = match last_started(dep, package) {
+        Ok(t) => "{t}".to_string(),
+        Err(m) => return Some(Doubt { why: m, edited: false }),
+    }
+    const unit = match unit_in(dep, notes) {
+        Ok(u) => u,
+        Err(m) => return Some(Doubt { why: m, edited: false }),
+    }
+    const note = "{notes}/{hex(digest_str(unit.as_str())[..])}"
+    if kept {
+        match read_bytes(note.as_str()) {
+            Ok(b) => {
+                const Some(noted) = noted_digest(b[..]) else { return Some(Doubt { why: "the note {note} for {dep} is damaged".to_string(), edited: true }) }
+                if noted.1 == digest && noted.0 == since {
+                    return None
+                }
+                if noted.1 != digest && noted.0 == since {
+                    return Some(Doubt { why: "{dep} is not as its build left it".to_string(), edited: true })
+                }
+            },
+            Err(e) => if !e.is_absent() {
+                return Some(Doubt { why: "{e}".to_string(), edited: true })
+            },
+        }
+    }
+    match write_note(note.as_str(), "{since} {digest}".as_str()) {
+        Ok(()) => None,
+        Err(m) => Some(Doubt { why: m, edited: false }),
+    }
+}
+
+// The start time and the digest in a dep-info note, or None if it is damaged.
+fn noted_digest(bytes: [u8]) -> (String, String)? {
+    const Some(text) = from_utf8(bytes) else { return None }
+    const Some(at) = text.find(" ") else { return None }
+    const (time, digest) = (text[0..at], text[at + 1..text.len()])
+    const digits = if time.starts_with("-") { time[1..time.len()] } else { time }
+    if digits.is_empty() || digest.len() != 64 {
+        return None
+    }
+    for c in digits.chars() {
+        if !(c >= '0' && c <= '9') {
+            return None
+        }
+    }
+    for c in digest.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+            return None
+        }
+    }
+    Some((time.to_string(), digest.to_string()))
+}
+
+// The workspace that built the unit of the message `v`, whose dep-info is
+// `reported`, if that is known. Notes it if that was just now.
+fn unit_owner(meta: Value, v: Value, take reported: Result[String, String], workspace: str, notes: str, unfinished: [(i64, String)], kept: bool) -> Result[String?, String] {
+    const root = message_field(meta, "workspace_root")?
     const origin = origin_of(meta, v)?
     if origin.1 || !under_dir(origin.0.as_str(), root.as_str()) {
         return Ok(Some(workspace.to_string()))
     }
+    const named = reported?
     const package = package_name(meta, v)?
-    var several = false
-    const named = unit_dep(v, package.as_str(), target_dir.as_str(), build_dir.as_str(), mut several)?
     const since = compiled_since(named.as_str(), package.as_str())?
-    const dep = match canonical(named.as_str()) {
-        Ok(d) => d,
-        Err(e) => return Err("{e}"),
-    }
-    // Named by its path in the build directory, which can be renamed.
+    const unit = unit_in(named.as_str(), notes)?
     const Some(held) = path.parent(notes) else { return Err("{notes} is in no directory") }
-    const inside = "{held}/"
-    const unit = if dep.as_str().starts_with(inside.as_str()) { dep[inside.len()..dep.len()] } else { dep.as_str() }
-    const note = "{notes}/{hex(digest_str(unit)[..])}"
+    const note = "{notes}/{hex(digest_str(unit.as_str())[..])}"
     const place = hex(digest_str(held)[..])
     if !kept {
-        return match write_atomic_str(note.as_str(), "{note}.tmp".as_str(), "{since} {place} {workspace}".as_str()) {
+        return match write_note(note.as_str(), "{since} {place} {workspace}".as_str()) {
             Ok(()) => Ok(Some(workspace.to_string())),
             Err(e) => Err("{e}"),
         }
@@ -2091,7 +2295,7 @@ fn unit_owner(meta: Value, v: Value, workspace: str, notes: str, unfinished: [(i
     // when the directory was elsewhere came with a rename or a copy. Only a
     // rename leaves the unit with the workspace it was built for.
     const prefix = "{since} "
-    if fs.read_to_string(note.as_str()) is Ok(text) && text.as_str().starts_with(prefix.as_str()) {
+    if note_text(note.as_str()) is Ok(text) && text.as_str().starts_with(prefix.as_str()) {
         const owner = noted_workspace(text.as_str())
         if owner == workspace || text[prefix.len()..text.len()].starts_with(place.as_str()) {
             return Ok(Some(owner.to_string()))
@@ -2129,7 +2333,7 @@ fn other_workspace(notes: str, workspace: str) -> Result[String?, String] {
         if name.as_str().ends_with(".tmp") {
             continue
         }
-        const text = match fs.read_to_string("{notes}/{name}".as_str()) {
+        const text = match note_text("{notes}/{name}".as_str()) {
             Ok(t) => t,
             Err(e) => return Err("{e}"),
         }
@@ -2345,7 +2549,7 @@ fn artifact_inputs(meta: Value, v: Value, workspace: str, target_dir: str, build
     }
     var names = List[String].new()
     var files = List[String].new()
-    const listed = collect_dep(dep.as_str(), mut names, mut files)
+    const listed = collect_dep(dep.as_str(), fresh.dep_info[..], mut names, mut files)
     const started = if origin.1 { Ok(0) } else { compiled_since(dep.as_str(), package.as_str()) }
     if kept && !origin.1 && fresh.unchecked is None {
         if listed is Err(m) {
@@ -2470,6 +2674,9 @@ pub struct State {
     /// The directory of the Rust program this was recorded for. A
     /// copied checkout carries the file, and its paths name the original.
     pub program: String
+    /// The command, profile and targets it was recorded for. The file's name
+    /// says so too, but a copy can have any name.
+    pub selection: String
     pub inputs: String
     pub tracked: List[String]
     pub target_dir: String
@@ -2499,64 +2706,107 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-5"
+const STATE_FORMAT: str = "andlang-state-6"
+
+// The format before, which escaped nothing and named no selection.
+const UNESCAPED_FORMAT: str = "andlang-state-5"
+
+// Adds the line for one record. A path can hold a line break, which would
+// start a record of its own.
+fn record(mut out: String, text: str) {
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\n')
+}
+
+// The text `record` was given for `line`, or None if it wrote no such line.
+fn recorded(line: str) -> String? {
+    var out = String.new()
+    var escape = false
+    for c in line.chars() {
+        if !escape {
+            if c == '\\' { escape = true } else { out.push(c) }
+            continue
+        }
+        match c {
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            _ => return None,
+        }
+        escape = false
+    }
+    if escape { None } else { Some(out) }
+}
 
 /// The text of a state file: a line with the digest of the rest, then
 /// one record a line.
 pub fn state_text(s: State) -> String {
-    var out = "program {s.program}\ninputs {s.inputs}\n".to_string()
+    var out = String.new()
+    record(mut out, "program {s.program}".as_str())
+    record(mut out, "selection {s.selection}".as_str())
+    record(mut out, "inputs {s.inputs}".as_str())
     for name in s.tracked {
-        out.push_str("tracked {name}\n")
+        record(mut out, "tracked {name}".as_str())
     }
     if !s.target_dir.is_empty() {
-        out.push_str("target {s.target_dir}\n")
+        record(mut out, "target {s.target_dir}".as_str())
     }
     if !s.build_dir.is_empty() {
-        out.push_str("build {s.build_dir}\n")
+        record(mut out, "build {s.build_dir}".as_str())
     }
     if !s.workspace.is_empty() {
-        out.push_str("workspace {s.workspace}\n")
+        record(mut out, "workspace {s.workspace}".as_str())
     }
     for r in s.roots {
-        out.push_str("root {r}\n")
+        record(mut out, "root {r}".as_str())
     }
     for b in s.built {
         const kind = if b.launch { "exe" } else { "aux" }
-        out.push_str("{kind} {b.name} {b.stamp} {b.path}\n")
+        record(mut out, "{kind} {b.name} {b.stamp} {b.path}".as_str())
         if !b.dir.is_empty() {
-            out.push_str("dir {b.dir}\n")
+            record(mut out, "dir {b.dir}".as_str())
         }
         if b.doctests {
-            out.push_str("doctests\n")
+            record(mut out, "doctests")
         }
     }
     for o in s.outputs {
-        out.push_str("output {o.stamp} {o.path}\n")
+        record(mut out, "output {o.stamp} {o.path}".as_str())
     }
     for i in s.sources {
-        out.push_str("source {i.unit} {i.digest} {i.path}\n")
+        record(mut out, "source {i.unit} {i.digest} {i.path}".as_str())
     }
     "{STATE_FORMAT} {hex(digest_str(out.as_str())[..])}\n{out}"
 }
 
 fn empty_state() -> State {
-    State { program: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), sources: List.new() }
+    State { program: String.new(), selection: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), sources: List.new() }
 }
 
-/// The state `text` records for `program`, or an empty one, which makes
-/// the driver ask Cargo. A damaged file, another format and another
-/// program's file all count as empty: dropping only the bad record
-/// could drop a test. Of another program's file the sources are kept:
-/// each names the start time of the unit that read it, which a copied
-/// target directory keeps too.
-pub fn read_state(text: str, program: str) -> State {
+/// The state `text` records for `program` and `selection`, or an empty one,
+/// which makes the driver ask Cargo. A damaged file, another format and
+/// another program's or selection's file all count as empty: dropping only
+/// the bad record could drop a test. Of another program's or selection's
+/// file the sources are kept: each names the unit that read it and that
+/// unit's start time, which a copied target directory keeps too. So are those
+/// of a file in the format before this one.
+pub fn read_state(text: str, program: str, selection: str) -> State {
     const Some(first) = text.find("\n") else { return empty_state() }
     const body = text[first + 1..text.len()]
-    if text[0..first] != "{STATE_FORMAT} {hex(digest_str(body)[..])}" {
+    const digest = hex(digest_str(body)[..])
+    const escaped = text[0..first] == "{STATE_FORMAT} {digest}"
+    if !escaped && text[0..first] != "{UNESCAPED_FORMAT} {digest}" {
         return empty_state()
     }
-    match parse_state(body) {
-        Some(s) if s.program.as_str() == program => s,
+    match parse_state(body, escaped) {
+        Some(s) if escaped && s.program.as_str() == program && s.selection.as_str() == selection => s,
         Some(s) => {
             var other = empty_state()
             other.sources = copy_sources(s.sources[..])
@@ -2567,11 +2817,24 @@ pub fn read_state(text: str, program: str) -> State {
 }
 
 /// The records in `body`, or None if any line is not one.
-fn parse_state(body: str) -> State? {
+fn parse_state(body: str, escaped: bool) -> State? {
     var s = empty_state()
-    for line in body.lines() {
+    var once = List[String].new()
+    for written in body.lines() {
+        const Some(text) = if escaped { recorded(written) } else { Some(written.to_string()) } else { return None }
+        const line = text.as_str()
+        for kind in ["program ", "selection ", "inputs ", "target ", "build ", "workspace "] {
+            if line.starts_with(kind) {
+                if once.contains(kind.to_string()) {
+                    return None
+                }
+                once.push(kind.to_string())
+            }
+        }
         if line.starts_with("program ") {
             s.program = line[8..line.len()].to_string()
+        } else if line.starts_with("selection ") {
+            s.selection = line[10..line.len()].to_string()
         } else if line.starts_with("inputs ") {
             s.inputs = line[7..line.len()].to_string()
         } else if line.starts_with("tracked ") {
