@@ -197,9 +197,9 @@ so a body edit leaves both files byte for byte the same.
    command for the package, with `--release` for a release build. A source
    that the edit removed could have changed unseen. The sources of a registry
    or Git package are fixed, so for one of those the driver launches the build
-   but records no digest. It does the same if it cannot write a note. When it
-   later reads the dep-info for the inputs, it checks that the file still has
-   the digest it compared.
+   but records no skip, and the next run asks Cargo again. It does the same if
+   it cannot write a note. When it later reads the dep-info for the inputs, it
+   checks that the file still has the digest it compared.
 
    A kept unit with no note, or with a note for another start time, is noted
    as the driver finds it. The dep-info of a `cdylib` or an MSVC program can
@@ -209,12 +209,12 @@ so a body edit leaves both files byte for byte the same.
    edit goes unnoticed if another unit of the package was compiled after the
    note.
 
-   The state file starts with its format and a SHA-256 of the rest. Each
-   record is one line, with a backslash or line break in a path escaped. A
-   file that has a second program, selection, input digest, target, build
-   directory or workspace is taken as empty. It names the program directory
-   it was written for, and the command, profile and targets. A file that is
-   damaged or in another format counts as absent, and the driver asks Cargo.
+   The state file starts with its format and a SHA-256 of the rest. It names
+   the program directory it was written for, and the command, profile and
+   targets. Each record is one line, with a backslash or line break in a path
+   escaped. A file that has a second program, selection, input digest, target,
+   build directory or workspace is taken as empty. A file that is damaged or
+   in another format counts as absent, and the driver asks Cargo.
    Skipping one bad record could drop a test. Of a file copied from another
    checkout, or from another profile or binary of this one, only the records
    of the sources Cargo last used are kept, with their paths relative to the
@@ -857,6 +857,11 @@ Cargo run again. That is the intended behavior.
   name has no hash, it is also so if another unit of the package was compiled
   since the note. If the dep-info was also edited, a variable or file the edit
   removed is not tracked until the unit is built again.
+- Plain Cargo does not take the driver's locks. It writes a unit's start time
+  before it compiles and the dep-info after. If it compiles a unit while the
+  driver writes the notes, the note can pair the new start time with the old
+  dep-info. The next run then refuses the unit until it is cleaned as the
+  message says.
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in
