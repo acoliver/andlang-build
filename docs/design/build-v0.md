@@ -26,7 +26,8 @@ one of these files changed while it was made; the build starts again and
 reads them again, three times at most. A file that an option tells the tools
 to write, such as the one after `-MF` or in `-Wl,-map,FILE`, is not an
 input. It is not an output either: only a run of the tool writes it, so a
-build that takes the object from the store does not.
+build that takes the object from the store does not. Every unit is compiled
+with the same `CC`, so each compile writes over the file the last one left.
 
 The C compiler runs in a directory of the store, where a relative path in
 `CC` does not name the file it names in the package. A response file named

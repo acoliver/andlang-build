@@ -2694,6 +2694,7 @@ fn main() {
     files_cc_writes(mut failed, c)
     headers_cc_reads(mut failed, c)
     files_changed_meanwhile(mut failed, c)
+    results_without_outputs(mut failed, c)
 
     println("25. action --describe")
     // What a driver's stamp records about the toolchain: the same target a
@@ -3243,6 +3244,57 @@ fn files_cc_writes(mut failed: u64, c: Ctx) {
         // only the compile's file shows what a stored result does.
         if t.0 == "rule" {
             expect(mut failed, !restored, "a build that takes the object from the store does not write {t.2} again")
+        }
+    }
+}
+
+/// Rewrites every result in `store`, each still well formed: with no
+/// outputs, or with its first output under another name. Returns how many.
+fn spoil_results(store: str, empty: bool) -> usize {
+    var n: usize = 0
+    const actions = "{store}/v1/actions"
+    for b in read_dir(actions.as_str()).unwrap() {
+        for k in read_dir("{actions}/{b}".as_str()).unwrap() {
+            const file = "{actions}/{b}/{k}"
+            const text = fs.read_to_string(file.as_str()).unwrap()
+            var v = parse(text.as_str()).unwrap()
+            var spoiled = swap(text.as_str(), "\"name\":\"", "\"name\":\"not-")
+            if empty {
+                v.put("outputs", Value.array())
+                spoiled = v.to_json()
+            }
+            fs.remove_file(file.as_str()).unwrap()
+            write(file.as_str(), spoiled.as_str())
+            n += 1
+        }
+    }
+    n
+}
+
+/// A stored result that is well formed but is not the action's own is
+/// damaged: the action runs again and its result replaces it.
+fn results_without_outputs(mut failed: u64, c: Ctx) {
+    const root = "{c.scratch}/no-outputs"
+    const app = "{root}/app"
+    request_app(app.as_str(), "app", 42)
+    const maker = "{root}/tables"
+    fs.create_dir_all(maker.as_str()).unwrap()
+    write("{maker}/gen.sh".as_str(), "mkdir -p \"$1/src\"\nprintf '[package]\\nname = \"tables\"\\nversion = \"0.1.0\"\\nedition = \"2027\"\\n' > \"$1/andlang.toml\"\necho 'pub fn one() -> i32 {{ 1 }}' > \"$1/src/lib.and\"\n")
+    write("{maker}/generate.toml".as_str(), "[tool]\nprogram = \"sh\"\nargs = [\"gen.sh\", \"{{out}}\"]\n\n[inputs]\nfiles = [\"gen.sh\"]\n\n[outputs]\npackage = \"tables\"\n")
+    for t in [("build", app.as_str()), ("check", app.as_str()), ("generate", maker.as_str())] {
+        const store = "{c.scratch}/no-outputs-{t.0}"
+        var vars = List[(String, String)].new()
+        vars.push(("ANDLANG_CACHE_DIR".to_string(), store.clone()))
+        const args = if t.0 == "generate" { strs(["generate", t.1][..]) } else { strs([t.0][..]) }
+        const first = run(c, c.andlang.as_str(), args[..], t.1, "/dev/null", vars[..])
+        expect(mut failed, first.status == "exit status 0", "{t.0} with a new store ({first.err.as_str().trim()})")
+        for empty in [true, false] {
+            const spoiled = spoil_results(store.as_str(), empty)
+            const again = run(c, c.andlang.as_str(), args[..], t.1, "/dev/null", vars[..])
+            const after = run(c, c.andlang.as_str(), args[..], t.1, "/dev/null", vars[..])
+            const what = if empty { "no outputs" } else { "an output of another name" }
+            expect(mut failed, spoiled > 0 && again.status == "exit status 0" && again.err.as_str().contains("stored result unusable: the result has"), "{t.0} runs again for a stored result with {what} ({again.status}; {again.err.as_str().trim()})")
+            expect(mut failed, after.status == "exit status 0" && !after.err.as_str().contains("unusable") && !after.err.as_str().contains(" built "), "and the new result replaces it ({after.err.as_str().trim()})")
         }
     }
 }

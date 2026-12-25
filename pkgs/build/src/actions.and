@@ -282,6 +282,36 @@ pkg fn lookup_and_pin(st: Store, key: str, pins: str) -> Result[Lookup, Failure]
     Ok(found)
 }
 
+/// Why `outputs` are not the ones named `wanted`, in that order, if they
+/// are not.
+pub fn unlike(outputs: [Output], wanted: [String]) -> String? {
+    if outputs.len() != wanted.len() {
+        return Some("the result has {outputs.len()} outputs, expected {wanted.len()}")
+    }
+    var at: usize = 0
+    for o in outputs {
+        if o.name != wanted[at] {
+            return Some("the result has output {o.name}, expected {wanted[at]}")
+        }
+        at += 1
+    }
+    None
+}
+
+/// As `lookup_and_pin`, for an action that writes the outputs `wanted`, in
+/// that order. The store checks that a result is well formed, not that it
+/// is this action's, so one with other outputs is damaged too.
+pkg fn lookup_outputs(st: Store, key: str, pins: str, wanted: [String]) -> Result[Lookup, Failure] {
+    const found = lookup_and_pin(st, key, pins)?
+    if found is .Hit(m) {
+        match unlike(m.outputs[..], wanted) {
+            Some(why) => return Ok(Lookup.Damaged(why)),
+            None => {},
+        }
+    }
+    Ok(found)
+}
+
 /// One file an action wrote, to be stored as its output.
 pub struct Produced {
     pub name: String
@@ -395,6 +425,40 @@ const VERSION: str = "version"
 const UNITS_VERSION: str = "1"
 const COMMON: str = "common.h"
 
+/// What emit-c writes after the units.
+fn after_units() -> List[String] {
+    var out = List[String].new()
+    for name in [COMMON, UNIT_LIST, LIBRARY_LIST, CFLAGS, LDFLAGS] {
+        out.push(name.to_string())
+    }
+    out
+}
+
+/// As `lookup_outputs`, for emit-c, whose unit list names the rest of its
+/// outputs.
+fn lookup_units(st: Store, key: str, pins: str) -> Result[Lookup, Failure] {
+    const found = lookup_and_pin(st, key, pins)?
+    if found is .Hit(m) {
+        var wanted = List[String].new()
+        for o in m.outputs {
+            if o.name.as_str() == UNIT_LIST {
+                match fs.read_to_string(pinned(pins, o.digest.as_str()).as_str()) {
+                    Ok(t) => { wanted = lines(t.as_str()) },
+                    Err(e) => return Ok(Lookup.Damaged("cannot read the unit list: {e}")),
+                }
+            }
+        }
+        for name in after_units() {
+            wanted.push(name.clone())
+        }
+        match unlike(m.outputs[..], wanted[..]) {
+            Some(why) => return Ok(Lookup.Damaged(why)),
+            None => {},
+        }
+    }
+    Ok(found)
+}
+
 /// The program as C, from the store or by running the compiler. The step's
 /// outputs are the units in link order, then the common header, the list
 /// of units and the list of libraries.
@@ -403,7 +467,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
     const inputs = emit_c_inputs(g, tc, p)
     const key = key_of_text(inputs.as_str())
     var damaged: String? = None
-    match lookup_and_pin(st, key.as_str(), pins)? {
+    match lookup_units(st, key.as_str(), pins)? {
         .Hit(m) => {
             const now = origin.elapsed_ns()
             return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
@@ -415,7 +479,7 @@ pub fn emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: str, ori
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
-    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if lookup_units(st, key.as_str(), pins)? is .Hit(m) {
         const now = origin.elapsed_ns()
         return Ok(Step { kind: "emit-c".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
     }
@@ -488,8 +552,8 @@ fn run_emit_c(mut st: Store, g: Graph, tc: Toolchain, p: Profile, key: str, work
     if version.as_str().trim() != UNITS_VERSION {
         return Err(fail("the compiler writes units format `{version.as_str().trim()}`; this andlang-build reads `{UNITS_VERSION}`"))
     }
-    for name in [COMMON, UNIT_LIST, LIBRARY_LIST, CFLAGS, LDFLAGS] {
-        files.push(Produced { name: name.to_string(), path: "{dir}/{name}", executable: false })
+    for name in after_units() {
+        files.push(Produced { name: name.clone(), path: "{dir}/{name}", executable: false })
     }
     Ok((store_and_publish(mut st, key, files[..], pins)?, exit))
 }
@@ -508,7 +572,8 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
     const inputs = check_inputs(g, tc, p)
     const key = key_of_text(inputs.as_str())
     var damaged: String? = None
-    match lookup_and_pin(st, key.as_str(), pins)? {
+    const wanted = [DIAGNOSTICS.to_string()]
+    match lookup_outputs(st, key.as_str(), pins, wanted[..])? {
         .Hit(m) => {
             const now = origin.elapsed_ns()
             return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "hit".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
@@ -520,7 +585,7 @@ pub fn check_package(mut st: Store, g: Graph, tc: Toolchain, p: Profile, pins: s
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
-    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if lookup_outputs(st, key.as_str(), pins, wanted[..])? is .Hit(m) {
         const now = origin.elapsed_ns()
         return Ok(Step { kind: "check".to_string(), label: String.new(), key, outcome: "waited".to_string(), damaged: None, asked_ns: asked, begin_ns: now, end_ns: now, cpu_ns: 0, max_rss_bytes: 0, outputs: m.outputs, inputs: inputs.clone() })
     }
@@ -1280,7 +1345,11 @@ fn run_jobs_with(mut st: Store, jobs: [Job], tc: Toolchain, parallel: usize, pin
 /// because another process holds its lock.
 fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, origin: Instant, asked: u64, have_slot: bool) -> Result[Start, Failure] {
     var damaged: String? = None
-    match lookup_and_pin(st, j.key.as_str(), pins)? {
+    var wanted = List[String].new()
+    for o in j.outputs {
+        wanted.push(o.0.clone())
+    }
+    match lookup_outputs(st, j.key.as_str(), pins, wanted[..])? {
         .Hit(m) => return Ok(Start.Found(found_step(j, if seen { "waited" } else { "hit" }, take m.outputs, origin, asked))),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -1293,7 +1362,7 @@ fn try_start(mut st: Store, j: Job, tc: Toolchain, pins: str, seen: bool, origin
         Ok(None) => return Ok(Start.Busy),
         Err(e) => return Err(store_error(e)),
     }
-    if lookup_and_pin(st, j.key.as_str(), pins)? is .Hit(m) {
+    if lookup_outputs(st, j.key.as_str(), pins, wanted[..])? is .Hit(m) {
         return Ok(Start.Found(found_step(j, "waited", take m.outputs, origin, asked)))
     }
     const (child, work) = start_job(mut st, j, tc, pins)?

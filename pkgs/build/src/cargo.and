@@ -66,7 +66,7 @@ import sys.dirs.{absolute, canonical, is_absolute}
 import sys.proc.{Command, Exit}
 import sys.time.{Instant}
 import self.graph.{Graph, Provider}
-import self.actions.{Step, Failure, Reason, Produced, fail, key_of, key_of_text, store_error, lookup_and_pin, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
+import self.actions.{Step, Failure, Reason, Produced, fail, key_of, key_of_text, store_error, lookup_outputs, work_dir, wait_for_slot, store_outputs, pinned, lines, parallelism}
 
 /// Bump when the meaning of the cargo key's inputs or Cargo's command line
 /// changes.
@@ -95,6 +95,14 @@ pub const CRATES: str = "crates"
 /// `andlang_NAME CRATE VERSION`, from the build scripts of crates that
 /// `package --for cargo` made (they link `static=andlang_NAME`).
 const ANDLANG_LIBS: str = "andlang-libs"
+
+fn cargo_outputs() -> List[String] {
+    var out = List[String].new()
+    for name in [ARCHIVE, NATIVE_LIBS, WARNINGS, CRATES, ANDLANG_LIBS] {
+        out.push(name.to_string())
+    }
+    out
+}
 
 /// The environment Cargo runs with, taken from the caller's: where the
 /// tools and their homes are, which toolchain rustup selects, how to reach
@@ -1484,7 +1492,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
     var key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
     var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
-    match lookup_and_pin(st, key.as_str(), pins)? {
+    match lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? {
         .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
         .Miss => {},
         .Damaged(why) => { damaged = Some(why) },
@@ -1500,7 +1508,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         key_inputs = cargo_inputs(toolchain.as_str(), release, pr.features[..], inputs)
         key = key_of_text(key_inputs.as_str())
         damaged = None
-        match lookup_and_pin(st, key.as_str(), pins)? {
+        match lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? {
             .Hit(m) => return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
@@ -1510,7 +1518,7 @@ pub fn provide(mut st: Store, pr: Provider, release: bool, jobs: Jobs, pins: str
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
-    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? is .Hit(m) {
         return stored(pr.alias.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     match check_self_contained(mut st, pr) {
@@ -2793,7 +2801,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     var key = key_of_text(key_inputs.as_str())
     var damaged: String? = None
     if have_lock || registry.is_empty() {
-        match lookup_and_pin(st, key.as_str(), pins)? {
+        match lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? {
             .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
@@ -2810,7 +2818,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         key = key_of_text(key_inputs.as_str())
         damaged = None
         if have_lock || registry.is_empty() {
-            match lookup_and_pin(st, key.as_str(), pins)? {
+            match lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? {
                 .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "hit", take m.outputs, pins, origin, asked),
                 .Miss => {},
                 .Damaged(why) => { damaged = Some(why) },
@@ -2821,7 +2829,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         Ok(l) => l,
         Err(e) => return Err(store_error(e)),
     }
-    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? is .Hit(m) {
         return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     var names = List[String].new()
@@ -2838,7 +2846,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
     }
     // A build that had to resolve its pins first stores under this key
     // holding only the area.
-    if lookup_and_pin(st, key.as_str(), pins)? is .Hit(m) {
+    if lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? is .Hit(m) {
         return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked)
     }
     const area = match st.scratch_area(area_name.as_str()) {
@@ -2877,7 +2885,7 @@ pub fn provide_together(mut st: Store, prs: [Provider], release: bool, jobs: Job
         key_inputs = together_inputs(toolchain.as_str(), release, members[..], registry[..], resolved[..], settings)
         key = key_of_text(key_inputs.as_str())
         damaged = None
-        match lookup_and_pin(st, key.as_str(), pins)? {
+        match lookup_outputs(st, key.as_str(), pins, cargo_outputs()[..])? {
             .Hit(m) => return stored(label.as_str(), key.as_str(), key_inputs.as_str(), "waited", take m.outputs, pins, origin, asked),
             .Miss => {},
             .Damaged(why) => { damaged = Some(why) },
