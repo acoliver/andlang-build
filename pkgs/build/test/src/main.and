@@ -1580,6 +1580,17 @@ fn a_state_with_a_record_twice_is_empty() {
 }
 
 @test
+fn a_state_in_the_last_format_keeps_only_its_sources() {
+    const body = "program C:\\Users\\w\ninputs abc\ntarget C:\\Users\\w\\target\nsource 1-2 ab src\\main.rs\n"
+    for (format, kept) in [("andlang-state-5", 1usize), ("andlang-state-4", 0usize)] {
+        const s = read_state("{format} {text_digest(body)}\n{body}".as_str(), "C:\\Users\\w", "")
+        assert(s.inputs.is_empty() && s.target_dir.is_empty())
+        assert_eq(s.sources.len(), kept)
+        assert(kept == 0 || s.sources[0].path == "src\\main.rs")
+    }
+}
+
+@test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
     built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
@@ -3037,7 +3048,7 @@ fn a_kept_unit_has_the_dep_info_its_build_wrote() {
     // The note stays as it was, so a second look finds the same.
     for _ in 0..2 {
         const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
-        assert(o.no_skip is Some(m) && m.as_str().contains("app-12ab.d") && m.as_str().contains("cargo clean -p app"))
+        assert(o.no_skip is Some(m) && m.as_str().contains("app-12ab.d") && o.clean is Some(p) && p == "app")
         assert(o.edited is Some(u) && u.0 == "app" && u.1.as_str().contains("app-12ab.d"))
     }
     fs.write_file(dep.as_str(), whole).unwrap()
@@ -3173,7 +3184,7 @@ fn a_dep_info_note_that_is_damaged_or_cut_short_is_told() {
 }
 
 @test
-fn an_unhashed_unit_is_edited_whatever_its_time() {
+fn an_unhashed_unit_is_edited_unless_its_package_was_built() {
     const d = scratch_dir("dep-unhashed")
     const (root, build) = ("{d}/one", "{d}/one/target")
     fs.create_dir_all("{build}/debug/deps".as_str()).unwrap()
@@ -3184,18 +3195,31 @@ fn an_unhashed_unit_is_edited_whatever_its_time() {
     const whole = "x: main.rs\n# env-dep:WHICH=one\n"
     fs.write_file(dep.as_str(), whole).unwrap()
     set_modified(dep.as_str(), 1_600_000_000).unwrap()
+    const (start, other) = ("{build}/debug/.fingerprint/app-12ab/invoked.timestamp", "{build}/debug/.fingerprint/app-extra-34cd/invoked.timestamp")
+    for file in [start.as_str(), other.as_str()] {
+        fs.create_dir_all(path.parent(file).unwrap()).unwrap()
+        fs.write_file(file, "").unwrap()
+        set_modified(file, 1_600_000_000).unwrap()
+    }
     const at = json_path(build.as_str())
     const meta = "{{\"workspace_root\":\"{json_path(root.as_str())}\",\"target_directory\":\"{at}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{json_path(root.as_str())}/Cargo.toml\"}}]}}"
     const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"filenames\":[\"{at}/debug/my-app.exe\"],\"executable\":\"{at}/debug/my-app.exe\",\"fresh\":true}}\n"
     assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().no_skip.is_none())
-    // Only the time changed, so the note takes the new one.
-    set_modified(dep.as_str(), 1_600_000_100).unwrap()
-    assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().no_skip.is_none())
-    assert(fs.read_to_string(only_note(build.as_str()).as_str()).unwrap().as_str().starts_with("1600000100"))
+    // An edit gives the file another time, and so may a build of another
+    // package its own start.
     fs.write_file(dep.as_str(), "x: main.rs\n").unwrap()
+    set_modified(other.as_str(), 1_600_000_100).unwrap()
     for _ in 0..2 {
         assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().edited is Some(u) && u.0 == "app")
     }
+    // Plain Cargo built it again, and keeps it now.
+    set_modified(start.as_str(), 1_600_000_100).unwrap()
+    for _ in 0..2 {
+        const o = foreign_unit(said.as_str(), meta.as_str()).unwrap()
+        assert(o.edited.is_none() && o.no_skip.is_none())
+    }
+    fs.write_file(dep.as_str(), whole).unwrap()
+    assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().edited.is_some())
     remove_dir_all(d.as_str()).unwrap()
 }
 

@@ -1393,7 +1393,8 @@ fn unit_started(dep: str, package: str) -> Result[i64, String] {
     }
 }
 
-// Whether `dep` has an MSVC name, which has no hash to find a start time by.
+// Whether the name of `dep` has no hash to find a start time by, as that of a
+// cdylib or an MSVC program can.
 fn names_no_start(dep: str) -> bool {
     const Some(dir) = path.parent(dep) else { return false }
     !unit_out(dir) && path.file_stem(dep) is Some(stem) && last_dash(stem) is None
@@ -1411,6 +1412,36 @@ fn compiled_since(dep: str, package: str) -> Result[i64, String] {
         }
     }
     unit_started(dep, package)
+}
+
+// When Cargo last started rustc for the unit whose dep-info is `dep`. A name
+// without a hash tells only the package, so for one of those it is the latest
+// start of any of the package's units.
+fn last_started(dep: str, package: str) -> Result[i64, String] {
+    if !names_no_start(dep) {
+        return unit_started(dep, package)
+    }
+    const Some(dir) = path.parent(dep) else { return Err("dep-info names no directory: {dep}") }
+    const Some(above) = path.parent(dir) else { return Err("dep-info names no directory: {dep}") }
+    const units = "{above}/.fingerprint"
+    const entries = match read_dir(units.as_str()) {
+        Ok(e) => e,
+        Err(e) => return Err("no start time for {dep}: {e}"),
+    }
+    var latest: i64? = None
+    for entry in entries {
+        const e = entry.as_str()
+        if !e.starts_with(package) || last_dash(e) != Some(package.len()) {
+            continue
+        }
+        if metadata("{units}/{e}/invoked.timestamp".as_str()) is Ok(m) && (latest is None || latest is Some(t) && m.modified_ns > t) {
+            latest = Some(m.modified_ns)
+        }
+    }
+    match latest {
+        Some(t) => Ok(t),
+        None => Err("no start time for {dep}"),
+    }
 }
 
 // The time Cargo noted in the file `began` before it ran a build script.
@@ -2024,6 +2055,8 @@ pub struct Owners {
     /// Why the dep-info of a unit cannot be relied on to name what the unit
     /// read, which rules out a run without Cargo.
     pub no_skip: String?
+    /// The package to clean if that is to end `no_skip`.
+    pub clean: String?
     /// A local package whose unit Cargo kept although its dep-info was
     /// edited, and what shows that. Cargo goes by times, and a source the
     /// edit removed is not checked for a change that kept its time.
@@ -2052,7 +2085,7 @@ pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
     const dep_notes = dep_notes_dir(meta)
     const unfinished = unfinished_runs(notes.as_str())?
     const own_dir = under_dir(notes.as_str(), workspace.as_str())
-    var o = Owners { foreign: None, possible: None, unknown: None, why: None, noted: true, no_skip: None, edited: None, dep_info: List.new() }
+    var o = Owners { foreign: None, possible: None, unknown: None, why: None, noted: true, no_skip: None, clean: None, edited: None, dep_info: List.new() }
     for line in messages.lines() {
         if line.is_empty() {
             continue
@@ -2089,7 +2122,10 @@ pub fn foreign_unit(messages: str, metadata: str) -> Result[Owners, String] {
                     o.edited = Some((package.clone(), d.why.clone()))
                 }
                 if o.no_skip is None {
-                    o.no_skip = Some(if d.edited { "{d.why}; `cargo clean -p {package}` has it built again".to_string() } else { d.why.clone() })
+                    o.no_skip = Some(d.why.clone())
+                    if d.edited {
+                        o.clean = Some(package.clone())
+                    }
                 }
             }
         }
@@ -2181,7 +2217,7 @@ struct Doubt {
 // kept the unit, and the file is not what it was when the unit was noted. A
 // kept unit with no note for this compilation is noted as it is now.
 fn dep_info_doubt(dep: str, digest: str, package: str, notes: str, kept: bool) -> Doubt? {
-    const since = match compiled_since(dep, package) {
+    const since = match last_started(dep, package) {
         Ok(t) => "{t}".to_string(),
         Err(m) => return Some(Doubt { why: m, edited: false }),
     }
@@ -2197,8 +2233,7 @@ fn dep_info_doubt(dep: str, digest: str, package: str, notes: str, kept: bool) -
                 if noted.1 == digest && noted.0 == since {
                     return None
                 }
-                // An edit gives a unit timed by its dep-info another time.
-                if noted.1 != digest && (noted.0 == since || names_no_start(dep)) {
+                if noted.1 != digest && noted.0 == since {
                     return Some(Doubt { why: "{dep} is not as its build left it".to_string(), edited: true })
                 }
             },
@@ -2671,7 +2706,10 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-5"
+const STATE_FORMAT: str = "andlang-state-6"
+
+// The format before, which escaped nothing and named no selection.
+const UNESCAPED_FORMAT: str = "andlang-state-5"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -2757,15 +2795,18 @@ fn empty_state() -> State {
 /// another program's or selection's file all count as empty: dropping only
 /// the bad record could drop a test. Of another program's or selection's
 /// file the sources are kept: each names the unit that read it and that
-/// unit's start time, which a copied target directory keeps too.
+/// unit's start time, which a copied target directory keeps too. So are those
+/// of a file in the format before this one.
 pub fn read_state(text: str, program: str, selection: str) -> State {
     const Some(first) = text.find("\n") else { return empty_state() }
     const body = text[first + 1..text.len()]
-    if text[0..first] != "{STATE_FORMAT} {hex(digest_str(body)[..])}" {
+    const digest = hex(digest_str(body)[..])
+    const escaped = text[0..first] == "{STATE_FORMAT} {digest}"
+    if !escaped && text[0..first] != "{UNESCAPED_FORMAT} {digest}" {
         return empty_state()
     }
-    match parse_state(body) {
-        Some(s) if s.program.as_str() == program && s.selection.as_str() == selection => s,
+    match parse_state(body, escaped) {
+        Some(s) if escaped && s.program.as_str() == program && s.selection.as_str() == selection => s,
         Some(s) => {
             var other = empty_state()
             other.sources = copy_sources(s.sources[..])
@@ -2776,11 +2817,11 @@ pub fn read_state(text: str, program: str, selection: str) -> State {
 }
 
 /// The records in `body`, or None if any line is not one.
-fn parse_state(body: str) -> State? {
+fn parse_state(body: str, escaped: bool) -> State? {
     var s = empty_state()
     var once = List[String].new()
     for written in body.lines() {
-        const Some(text) = recorded(written) else { return None }
+        const Some(text) = if escaped { recorded(written) } else { Some(written.to_string()) } else { return None }
         const line = text.as_str()
         for kind in ["program ", "selection ", "inputs ", "target ", "build ", "workspace "] {
             if line.starts_with(kind) {

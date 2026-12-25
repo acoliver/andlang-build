@@ -5617,6 +5617,8 @@ fn cargo_command(args: [String]) -> i32 {
     // 3: Cargo, only if something it reads changed.
     const tests = ca.sub.as_str() == "test"
     const profile = if ca.release { "release" } else { "debug" }
+    // Without the option Cargo cleans only the dev profile.
+    const clean = if ca.release { "cargo clean --release" } else { "cargo clean" }
     var which = if tests { "test-{profile}" } else { "run-{profile}" }
     // Lengths keep a binary named p-foo distinct from package foo.
     var selection = String.new()
@@ -5942,7 +5944,7 @@ fn cargo_command(args: [String]) -> i32 {
                     eprintln("cargo      cannot tell which workspace built what: {m}")
                 }
                 if owners.no_skip is Some(m) && no_skip is None {
-                    no_skip = Some(m.clone())
+                    no_skip = Some(if owners.clean is Some(p) { "{m}; `{clean} -p {p}` has it built again".to_string() } else { m.clone() })
                 }
                 edited = owners.edited
                 dep_info = owners.dep_info
@@ -5971,7 +5973,7 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         }
         if unknown is Some(package) {
-            eprintln("andlang-build: Cargo kept a build of `{package}` in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}, which is outside this workspace, and there is no record of which checkout it was built for; run `cargo clean -p {package}` and try again, or give each checkout a directory of its own. Nothing was published or launched")
+            eprintln("andlang-build: Cargo kept a build of `{package}` in {if build_dir.is_empty() { target.as_str() } else { build_dir.as_str() }}, which is outside this workspace, and there is no record of which checkout it was built for; run `{clean} -p {package}` and try again, or give each checkout a directory of its own. Nothing was published or launched")
             return 2
         }
         if untold is Some(m) {
@@ -5979,7 +5981,7 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         }
         if edited is Some(unit) {
-            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `cargo clean -p {unit.0}` and try again; nothing was published or launched")
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `{clean} -p {unit.0}` and try again; nothing was published or launched")
             return 2
         }
         built = match executables(messages_text.as_str(), tests) {
@@ -6106,7 +6108,7 @@ fn cargo_command(args: [String]) -> i32 {
             return 2
         }
         if fresh.unchecked is Some(unit) {
-            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `cargo clean -p {unit.0}` and try again; nothing was published or launched")
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `{clean} -p {unit.0}` and try again; nothing was published or launched")
             return 2
         }
         if no_skip is Some(reason) {

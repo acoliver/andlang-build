@@ -4268,7 +4268,31 @@ fn records_changed_by_hand(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, settled.ok && settled.out == "release one 6\n" && settled.err.as_str().contains("cargo      skipped"), "and the next one skips it ({settled.out.as_str().trim()}; {settled.err.as_str().trim()})")
 
     // Cargo has a copy of its own, so it keeps the unit.
-    const found = ran(c, app.as_str(), "find", ["{root}/target/debug".as_str(), "-name", "reg1*.d", "-type", "f"][..], vars[..])
+    const cut = variable_cut_from_dep_info(c, "{root}/target/debug".as_str(), vars[..])
+    for turn in ["first", "second"] {
+        const asked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
+        expect(mut failed, cut == 1 && !asked.ok && asked.out.is_empty() && !asked.err.as_str().contains("Compiling reg1") && asked.err.as_str().contains(".d is not as its build left it") && asked.err.as_str().contains("cargo clean -p reg1"), "the {turn} run refuses a kept program whose dep-info lost a line ({cut} cut; {asked.out.as_str().trim()}; {asked.err.as_str().trim()})")
+    }
+    const two = with_var(vars[..], "WHICH", "two")
+    const changed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
+    expect(mut failed, changed.ok && changed.out == "debug two 6\n", "a new value of the variable it named is still seen ({changed.out.as_str().trim()}; {changed.err.as_str().trim()})")
+    const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
+    expect(mut failed, again.ok && again.out == "debug two 6\n" && again.err.as_str().contains("cargo      skipped"), "once Cargo has built it again a repeat skips Cargo ({again.out.as_str().trim()}; {again.err.as_str().trim()})")
+    // Without --release `cargo clean` leaves a release build in place.
+    const cut_release = variable_cut_from_dep_info(c, "{root}/target/release".as_str(), vars[..])
+    const refused = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release", "--cargo"][..], vars[..])
+    const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-q", "--offline", "--release", "-p", "reg1"][..], vars[..])
+    const rebuilt = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], vars[..])
+    expect(mut failed, cut_release == 1 && !refused.ok && refused.out.is_empty() && refused.err.as_str().contains("`cargo clean --release -p reg1`") && cleaned.ok && rebuilt.ok && rebuilt.out == "release one 6\n", "a release run names the command that cleans a release build ({cut_release} cut; {refused.err.as_str().trim()}; {rebuilt.out.as_str().trim()}; {rebuilt.err.as_str().trim()})")
+    source_cut_from_dep_info(mut failed, c, "{work}/by-hand-data".as_str(), fixture)
+    state_of_another_binary(mut failed, c, "{work}/by-hand-bins".as_str(), fixture)
+    library_built_by_plain_cargo(mut failed, c, "{work}/by-hand-plain".as_str(), fixture)
+}
+
+// Deletes the line for WHICH from the program's dep-info below `dir`, keeping
+// the file's time, and returns how many files had one.
+fn variable_cut_from_dep_info(c: Ctx, dir: str, vars: [(String, String)]) -> usize {
+    const found = ran(c, dir, "find", [dir, "-name", "reg1*.d", "-type", "f"][..], vars)
     var cut: usize = 0
     for file in found.out.as_str().lines() {
         const text = read(file)
@@ -4285,17 +4309,26 @@ fn records_changed_by_hand(mut failed: u64, c: Ctx, work: str, fixture: str) {
             cut += 1
         }
     }
-    for turn in ["first", "second"] {
-        const asked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
-        expect(mut failed, cut == 1 && !asked.ok && asked.out.is_empty() && !asked.err.as_str().contains("Compiling reg1") && asked.err.as_str().contains(".d is not as its build left it") && asked.err.as_str().contains("cargo clean -p reg1"), "the {turn} run refuses a kept program whose dep-info lost a line ({cut} cut; {asked.out.as_str().trim()}; {asked.err.as_str().trim()})")
-    }
-    const two = with_var(vars[..], "WHICH", "two")
-    const changed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
-    expect(mut failed, changed.ok && changed.out == "debug two 6\n", "a new value of the variable it named is still seen ({changed.out.as_str().trim()}; {changed.err.as_str().trim()})")
-    const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
-    expect(mut failed, again.ok && again.out == "debug two 6\n" && again.err.as_str().contains("cargo      skipped"), "once Cargo has built it again a repeat skips Cargo ({again.out.as_str().trim()}; {again.err.as_str().trim()})")
-    source_cut_from_dep_info(mut failed, c, "{work}/by-hand-data".as_str(), fixture)
-    state_of_another_binary(mut failed, c, "{work}/by-hand-bins".as_str(), fixture)
+    cut
+}
+
+// Cargo gives a cdylib no hash, so its dep-info has the same name after every
+// build.
+fn library_built_by_plain_cargo(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    const (app, plug) = ("{root}/app", "{root}/app/plug")
+    // Outside the workspace a unit that plain Cargo built has no known owner.
+    const vars = with_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR", "{app}/target".as_str())
+    fs.create_dir_all("{plug}/src".as_str()).unwrap()
+    const manifest = "{app}/Cargo.toml"
+    write(manifest.as_str(), "{read(manifest.as_str())}\n[workspace]\nmembers = [\"plug\"]\ndefault-members = [\".\", \"plug\"]\n".as_str())
+    write("{plug}/Cargo.toml".as_str(), "[package]\nname = \"plug\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"cdylib\"]\n")
+    write("{plug}/src/lib.rs".as_str(), "pub fn a() {{}}\n")
+    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    write("{plug}/src/extra.rs".as_str(), "pub fn b() {{}}\n")
+    write("{plug}/src/lib.rs".as_str(), "pub mod extra;\npub fn a() {{}}\n")
+    const plain = ran(c, app.as_str(), "cargo", ["build", "--offline", "-p", "plug"][..], vars[..])
+    const kept = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
+    expect(mut failed, first.ok && first.err.as_str().contains("Compiling plug") && plain.ok && plain.err.as_str().contains("Compiling plug") && kept.ok && kept.out == "area 6\n" && !kept.err.as_str().contains("Compiling plug"), "a library that plain Cargo built again is not taken for an edited one ({first.err.as_str().trim()}; {plain.err.as_str().trim()}; {kept.out.as_str().trim()}; {kept.err.as_str().trim()})")
 }
 
 fn source_cut_from_dep_info(mut failed: u64, c: Ctx, root: str, fixture: str) {
