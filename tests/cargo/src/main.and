@@ -4279,17 +4279,74 @@ fn records_changed_by_hand(mut failed: u64, c: Ctx, work: str, fixture: str) {
             }
         }
         if rest.len() < text.len() {
+            const time = (metadata(file).unwrap().modified_ns / 1_000_000_000) as! u64
             write(file, rest.as_str())
+            set_modified(file, time).unwrap()
             cut += 1
         }
     }
-    const asked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
-    expect(mut failed, cut == 1 && asked.ok && asked.out == "debug one 6\n" && !asked.err.as_str().contains("Compiling reg1") && asked.err.as_str().contains("cannot record a skip"), "Cargo keeps a program whose dep-info lost a line, and no skip is recorded ({cut} cut; {asked.out.as_str().trim()}; {asked.err.as_str().trim()})")
+    for turn in ["first", "second"] {
+        const asked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
+        expect(mut failed, cut == 1 && !asked.ok && asked.out.is_empty() && !asked.err.as_str().contains("Compiling reg1") && asked.err.as_str().contains(".d is not as its build left it") && asked.err.as_str().contains("cargo clean -p reg1"), "the {turn} run refuses a kept program whose dep-info lost a line ({cut} cut; {asked.out.as_str().trim()}; {asked.err.as_str().trim()})")
+    }
     const two = with_var(vars[..], "WHICH", "two")
     const changed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
     expect(mut failed, changed.ok && changed.out == "debug two 6\n", "a new value of the variable it named is still seen ({changed.out.as_str().trim()}; {changed.err.as_str().trim()})")
     const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
     expect(mut failed, again.ok && again.out == "debug two 6\n" && again.err.as_str().contains("cargo      skipped"), "once Cargo has built it again a repeat skips Cargo ({again.out.as_str().trim()}; {again.err.as_str().trim()})")
+    source_cut_from_dep_info(mut failed, c, "{work}/by-hand-data".as_str(), fixture)
+    state_of_another_binary(mut failed, c, "{work}/by-hand-bins".as_str(), fixture)
+}
+
+fn source_cut_from_dep_info(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    const vars = geom_app(c, root, fixture)
+    const app = "{root}/app"
+    const data = "{app}/src/data.txt"
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", include_str!(\"data.txt\"), geom::area(geom::make(2.0, 3.0))); }}\n")
+    write(data.as_str(), "old")
+    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const found = ran(c, app.as_str(), "find", ["{root}/target/debug/deps".as_str(), "-name", "reg1*.d", "-type", "f"][..], vars[..])
+    const dep = found.out.as_str().trim().to_string()
+    const text = read(dep.as_str())
+    var rest = String.new()
+    for line in text.as_str().lines() {
+        if !line.starts_with("src/data.txt:") {
+            const kept = if line.contains(" src/data.txt") { replaced(line, " src/data.txt", "") } else { line.to_string() }
+            rest.push_str("{kept}\n")
+        }
+    }
+    write(dep.as_str(), rest.as_str())
+    write(data.as_str(), "new")
+    set_modified(data.as_str(), 1_600_000_000).unwrap()
+    const stale = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, first.ok && first.out == "old 6\n" && text.as_str().contains("data.txt") && !rest.as_str().contains("data.txt") && !stale.ok && stale.out.is_empty() && stale.err.as_str().contains("cargo clean -p reg1"), "a changed file that the dep-info no longer names stops the launch ({first.err.as_str().trim()}; {stale.out.as_str().trim()}; {stale.err.as_str().trim()})")
+    const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-q", "--offline", "-p", "reg1"][..], vars[..])
+    const fresh = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, cleaned.ok && fresh.ok && fresh.out == "new 6\n", "once that is cleaned the new program runs ({cleaned.err.as_str().trim()}; {fresh.out.as_str().trim()}; {fresh.err.as_str().trim()})")
+}
+
+fn state_of_another_binary(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    const vars = geom_app(c, root, fixture)
+    const app = "{root}/app"
+    fs.create_dir_all("{app}/src/bin".as_str()).unwrap()
+    for name in ["one", "two"] {
+        write("{app}/src/bin/{name}.rs".as_str(), "fn main() {{ println!(\"{name} {{}}\", geom::area(geom::make(2.0, 3.0))); }}\n".as_str())
+    }
+    const managed = "{app}/target/andl/managed"
+    const states = [managed.as_str(), "-name", "state-run-debug*.txt"]
+    const two = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "two"][..], vars[..])
+    const theirs = ran(c, app.as_str(), "find", states[..], vars[..]).out.as_str().trim().to_string()
+    const one = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "one"][..], vars[..])
+    const all = ran(c, app.as_str(), "find", states[..], vars[..])
+    var swapped: usize = 0
+    for file in all.out.as_str().lines() {
+        if file != theirs.as_str() {
+            write(file, read(theirs.as_str()).as_str())
+            swapped += 1
+        }
+    }
+    const copied = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "one"][..], vars[..])
+    expect(mut failed, two.ok && two.out == "two 6\n" && one.ok && one.out == "one 6\n" && swapped == 1 && copied.ok && copied.out == one.out && copied.err.as_str().contains("cargo      ran"), "with another binary's state in its place a binary still runs itself ({two.err.as_str().trim()}; {swapped} replaced; {copied.out.as_str().trim()}; {copied.err.as_str().trim()})")
 }
 
 fn resolving_beside_a_locked_build(mut failed: u64, c: Ctx, work: str, fixture: str) {

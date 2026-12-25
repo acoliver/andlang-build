@@ -5920,6 +5920,8 @@ fn cargo_command(args: [String]) -> i32 {
         var possible: String? = None
         var unknown: String? = None
         var untold: String? = None
+        var edited: (String, String)? = None
+        var dep_info: List[(String, String)] = List.new()
         const missing = missing_artifact(messages_text.as_str(), build_meta.as_str(), program.as_str(), ca)
         // A unit the report leaves out gets no note, so the run's note has
         // to stay and tell whose it is. A failed build leaves out the units
@@ -5942,6 +5944,8 @@ fn cargo_command(args: [String]) -> i32 {
                 if owners.no_skip is Some(m) && no_skip is None {
                     no_skip = Some(m.clone())
                 }
+                edited = owners.edited
+                dep_info = owners.dep_info
                 if !cut_short && !left_out && owners.noted {
                     const _ = remove_file(run_note.as_str())
                 }
@@ -5972,6 +5976,10 @@ fn cargo_command(args: [String]) -> i32 {
         }
         if untold is Some(m) {
             eprintln("andlang-build: cannot tell which workspace built what: {m}; nothing was published or launched")
+            return 2
+        }
+        if edited is Some(unit) {
+            eprintln("andlang-build: Cargo kept a build of `{unit.0}`, and what it was built from cannot be told: {unit.1}; run `cargo clean -p {unit.0}` and try again; nothing was published or launched")
             return 2
         }
         built = match executables(messages_text.as_str(), tests) {
@@ -6069,6 +6077,7 @@ fn cargo_command(args: [String]) -> i32 {
         var recorded_outputs = List[Output].new()
         var fresh = Freshness.new(program.as_str(), copy_sources(before.sources[..]))
         fresh.began = began
+        fresh.dep_info = dep_info
         // Cargo may have kept a stale unit whether or not the next run can
         // skip it.
         const read = tracked_inputs(messages_text.as_str(), new_meta.as_str(), inventory[..], skip[..], mut fresh)

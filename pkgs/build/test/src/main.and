@@ -1547,6 +1547,39 @@ fn a_copied_state_keeps_only_its_sources() {
 }
 
 @test
+fn a_path_in_a_state_adds_no_record() {
+    // Cargo builds in a directory with any of these names.
+    for dir in ["/b\nselection run-release ", "/b\r\nbuild /c", "C:\\new\\r"] {
+        const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: dir.to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), outputs: List.new(), sources: List.new() })
+        const back = read_state(text.as_str(), "/w", "run-debug ")
+        assert(back.inputs == "abc" && back.build_dir == dir)
+        assert(read_state(text.as_str(), "/w", "run-release ").inputs.is_empty())
+    }
+}
+
+fn text_digest(text: str) -> String {
+    var bytes = List[u8].new()
+    for b in text.bytes() {
+        bytes.push(b)
+    }
+    sha256_hex(bytes[..])
+}
+
+@test
+fn a_state_with_a_record_twice_is_empty() {
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), outputs: List.new(), sources: List.new() })
+    const Some(end) = text.find("\n") else { panic("a state has a first line") }
+    const (head, body) = (text[0..end], text[end + 1..text.len()])
+    const digest = text_digest(body)
+    const Some(at) = head.find(digest.as_str()) else { panic("the first line has the digest of the rest") }
+    for (added, found) in [("", true), ("selection run-debug \n", false), ("build /c\n", false), ("tracked \\x\n", false), ("tracked \\\n", false)] {
+        const longer = "{body}{added}"
+        const signed = "{head[0..at]}{text_digest(longer.as_str())}{head[at + digest.len()..head.len()]}\n{longer}"
+        assert_eq(read_state(signed.as_str(), "/w", "run-debug ").inputs == "abc", found)
+    }
+}
+
+@test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
     built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
@@ -3005,9 +3038,11 @@ fn a_kept_unit_has_the_dep_info_its_build_wrote() {
     for _ in 0..2 {
         const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
         assert(o.no_skip is Some(m) && m.as_str().contains("app-12ab.d") && m.as_str().contains("cargo clean -p app"))
+        assert(o.edited is Some(u) && u.0 == "app" && u.1.as_str().contains("app-12ab.d"))
     }
     fs.write_file(dep.as_str(), whole).unwrap()
-    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    const restored = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
+    assert(restored.no_skip.is_none() && restored.edited.is_none())
     // Built again, by the driver and then by plain Cargo.
     fs.write_file(dep.as_str(), "x: lib.rs\n").unwrap()
     assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
@@ -3027,6 +3062,140 @@ fn a_kept_unit_has_the_dep_info_its_build_wrote() {
     fs.write_file(other.as_str(), "x: lib.rs\n").unwrap()
     const later = hashed_unit_report(root.as_str(), build.as_str(), "34cd", true)
     assert(foreign_unit(later.0.as_str(), later.1.as_str()).unwrap().no_skip is Some(m) && m.as_str().contains("app-34cd.d"))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+// The path of the only dep-info note in `build`.
+fn only_note(build: str) -> String {
+    const dir = "{build}/.andlang-dep-info"
+    const names = fs.read_dir(dir.as_str()).unwrap()
+    assert_eq(names.len(), 1)
+    "{dir}/{names[0]}"
+}
+
+@test
+fn a_registry_unit_with_edited_dep_info_only_rules_out_a_skip() {
+    const d = scratch_dir("dep-registry")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    make_unit(build.as_str())
+    const dep = "{build}/debug/deps/app-12ab.d"
+    const meta = "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":\"registry+https://github.com/rust-lang/crates.io-index\",\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
+    const built = unit_report(root.as_str(), build.as_str(), false)
+    const kept = unit_report(root.as_str(), build.as_str(), true)
+    assert(foreign_unit(built.0.as_str(), meta.as_str()).unwrap().no_skip.is_none())
+    fs.write_file(dep.as_str(), "x: lib.rs\n").unwrap()
+    const o = foreign_unit(kept.0.as_str(), meta.as_str()).unwrap()
+    assert(o.no_skip.is_some() && o.edited.is_none())
+    // Without a start time two compilations of it look the same.
+    remove_file("{build}/debug/.fingerprint/app-12ab/invoked.timestamp".as_str()).unwrap()
+    const untimed = foreign_unit(kept.0.as_str(), meta.as_str()).unwrap()
+    assert(untimed.no_skip.is_some() && untimed.edited.is_none())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn dep_info_changed_after_it_was_compared_is_not_read() {
+    const d = scratch_dir("dep-raced")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    make_unit(build.as_str())
+    const source = "{root}/lib.rs"
+    fs.write_file(source.as_str(), "").unwrap()
+    const dep = "{build}/debug/deps/app-12ab.d"
+    fs.write_file(dep.as_str(), "x: {source}\n# env-dep:WHICH=one\n").unwrap()
+    const kept = unit_report(root.as_str(), build.as_str(), true)
+    for edited in [false, true] {
+        const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
+        assert(o.no_skip.is_none() && o.edited.is_none())
+        if edited {
+            fs.write_file(dep.as_str(), "x: {source}\n").unwrap()
+        }
+        var fresh = Freshness.new("", List.new())
+        fresh.dep_info = o.dep_info
+        const read = tracked_inputs(kept.0.as_str(), kept.1.as_str(), [source.clone()][..], [][..], mut fresh)
+        assert_eq(read.is_err(), edited)
+        assert_eq(fresh.unchecked is Some(u) && u.0 == "app", edited)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_link_to_an_edited_copy_has_the_note_of_the_dep_info() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("dep-link")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    make_unit(build.as_str())
+    const (dep, other) = ("{build}/debug/deps/app-12ab.d", "{build}/copy.d")
+    const built = unit_report(root.as_str(), build.as_str(), false)
+    const kept = unit_report(root.as_str(), build.as_str(), true)
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
+    fs.write_file(other.as_str(), "x: lib.rs\n").unwrap()
+    remove_file(dep.as_str()).unwrap()
+    symlink_to(other.as_str(), dep.as_str()).unwrap()
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().edited.is_some())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_dep_info_note_that_is_damaged_or_cut_short_is_told() {
+    const d = scratch_dir("dep-damaged")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    make_unit(build.as_str())
+    const built = unit_report(root.as_str(), build.as_str(), false)
+    const kept = unit_report(root.as_str(), build.as_str(), true)
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
+    const note = only_note(build.as_str())
+    const whole = fs.read_to_string(note.as_str()).unwrap()
+    for text in [String.new(), "1".to_string(), whole[0..whole.len() - 1].to_string(), "x{whole}", "{whole}\n"] {
+        fs.write_file(note.as_str(), text.as_str()).unwrap()
+        for _ in 0..2 {
+            assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().edited is Some(u) && u.1.as_str().contains("is damaged"))
+        }
+    }
+    // A driver killed while it wrote the note left the temporary file.
+    remove_file(note.as_str()).unwrap()
+    fs.write_file("{note}.tmp".as_str(), "1").unwrap()
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    assert_eq(only_note(build.as_str()), note.clone())
+    fs.write_file(note.as_str(), "").unwrap()
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
+    assert_eq(fs.read_to_string(note.as_str()).unwrap(), whole)
+    // Without a place for notes the program still starts.
+    const dir = "{build}/.andlang-dep-info"
+    remove_dir_all(dir.as_str()).unwrap()
+    fs.write_file(dir.as_str(), "").unwrap()
+    const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
+    assert(o.no_skip.is_some() && o.edited.is_none())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn an_unhashed_unit_is_edited_whatever_its_time() {
+    const d = scratch_dir("dep-unhashed")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all("{build}/debug/deps".as_str()).unwrap()
+    for file in ["my-app.exe", "deps/my_app.exe"] {
+        fs.write_file("{build}/debug/{file}".as_str(), "EXE").unwrap()
+    }
+    const dep = "{build}/debug/deps/my_app.d"
+    const whole = "x: main.rs\n# env-dep:WHICH=one\n"
+    fs.write_file(dep.as_str(), whole).unwrap()
+    set_modified(dep.as_str(), 1_600_000_000).unwrap()
+    const at = json_path(build.as_str())
+    const meta = "{{\"workspace_root\":\"{json_path(root.as_str())}\",\"target_directory\":\"{at}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{json_path(root.as_str())}/Cargo.toml\"}}]}}"
+    const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"my-app\",\"kind\":[\"bin\"]}},\"filenames\":[\"{at}/debug/my-app.exe\"],\"executable\":\"{at}/debug/my-app.exe\",\"fresh\":true}}\n"
+    assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().no_skip.is_none())
+    // Only the time changed, so the note takes the new one.
+    set_modified(dep.as_str(), 1_600_000_100).unwrap()
+    assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().no_skip.is_none())
+    assert(fs.read_to_string(only_note(build.as_str()).as_str()).unwrap().as_str().starts_with("1600000100"))
+    fs.write_file(dep.as_str(), "x: main.rs\n").unwrap()
+    for _ in 0..2 {
+        assert(foreign_unit(said.as_str(), meta.as_str()).unwrap().edited is Some(u) && u.0 == "app")
+    }
     remove_dir_all(d.as_str()).unwrap()
 }
 
