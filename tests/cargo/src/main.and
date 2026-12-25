@@ -4305,21 +4305,27 @@ fn source_cut_from_dep_info(mut failed: u64, c: Ctx, root: str, fixture: str) {
     write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", include_str!(\"data.txt\"), geom::area(geom::make(2.0, 3.0))); }}\n")
     write(data.as_str(), "old")
     const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    const found = ran(c, app.as_str(), "find", ["{root}/target/debug/deps".as_str(), "-name", "reg1*.d", "-type", "f"][..], vars[..])
-    const dep = found.out.as_str().trim().to_string()
-    const text = read(dep.as_str())
-    var rest = String.new()
-    for line in text.as_str().lines() {
-        if !line.starts_with("src/data.txt:") {
-            const kept = if line.contains(" src/data.txt") { replaced(line, " src/data.txt", "") } else { line.to_string() }
-            rest.push_str("{kept}\n")
+    // Cargo's copy beside the program has absolute paths, so it is not cut.
+    const found = ran(c, app.as_str(), "find", ["{root}/target/debug".as_str(), "-name", "reg1*.d", "-type", "f"][..], vars[..])
+    var cut: usize = 0
+    for file in found.out.as_str().lines() {
+        const text = read(file)
+        if text.as_str().contains("\nsrc/data.txt:") {
+            var rest = String.new()
+            for line in text.as_str().lines() {
+                if !line.starts_with("src/data.txt:") {
+                    const kept = if line.contains(" src/data.txt") { replaced(line, " src/data.txt", "") } else { line.to_string() }
+                    rest.push_str("{kept}\n")
+                }
+            }
+            write(file, rest.as_str())
+            cut += 1
         }
     }
-    write(dep.as_str(), rest.as_str())
     write(data.as_str(), "new")
     set_modified(data.as_str(), 1_600_000_000).unwrap()
     const stale = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, first.ok && first.out == "old 6\n" && text.as_str().contains("data.txt") && !rest.as_str().contains("data.txt") && !stale.ok && stale.out.is_empty() && stale.err.as_str().contains("cargo clean -p reg1"), "a changed file that the dep-info no longer names stops the launch ({first.err.as_str().trim()}; {stale.out.as_str().trim()}; {stale.err.as_str().trim()})")
+    expect(mut failed, first.ok && first.out == "old 6\n" && cut == 1 && !stale.ok && stale.out.is_empty() && stale.err.as_str().contains("cargo clean -p reg1"), "a changed file that the dep-info no longer names stops the launch ({first.err.as_str().trim()}; {cut} cut; {stale.out.as_str().trim()}; {stale.err.as_str().trim()})")
     const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-q", "--offline", "-p", "reg1"][..], vars[..])
     const fresh = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, cleaned.ok && fresh.ok && fresh.out == "new 6\n", "once that is cleaned the new program runs ({cleaned.err.as_str().trim()}; {fresh.out.as_str().trim()}; {fresh.err.as_str().trim()})")
