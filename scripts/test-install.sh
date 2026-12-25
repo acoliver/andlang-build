@@ -392,6 +392,19 @@ lint_status "$work/n"
 expect "$([ "$status" = 2 ] && [ ! -e "$work/n/lib/andlang/lint" ] && echo yes || echo no)" "files another run moved aside are not replaced"
 mv "$work/n/lib/andlang/lint.install.other/old" "$work/n/lib/andlang/lint"
 rmdir "$work/n/lib/andlang/lint.install.other"
+cp -R "$work/n" "$work/lint-race"
+status=0
+PATH="$work/race:$work/node:$PATH" sh "$lint/scripts/install-lint.sh" "$work/lint-race" > /dev/null 2>&1 || status=$?
+expect "$([ "$status" != 0 ] && [ "$(ls -A "$work/lint-race/lib/andlang/lint")" = bin ] && answer holds "$work/lint-race/lib/andlang/lint" other || echo no)" "a directory made just before the last move gets nothing"
+expect "$(if cmp -s "$work/version" "$work"/lint-race/lib/andlang/lint.install.*/old/VERSION; then echo yes; else echo no; fi)" "the previous files are kept"
+cp -R "$work/n" "$work/lint-killed"
+{ TMPDIR="$work" PATH="$work/kill:$work/node:$PATH" sh "$lint/scripts/install-lint.sh" "$work/lint-killed"; } > /dev/null 2>&1 || true
+status=0
+PATH="$work/node:$PATH" sh "$lint/scripts/install-lint.sh" "$work/lint-killed" > /dev/null 2> "$work/err" || status=$?
+aside=$(cd "$work/lint-killed/lib/andlang" && echo lint.install.*/old)
+expect "$([ "$status" = 2 ] && [ ! -e "$work/lint-killed/lib/andlang/lint" ] && grep -Fq "$aside" "$work/err" && cmp -s "$work/version" "$work/lint-killed/lib/andlang/$aside/VERSION" && echo yes || echo no)" "after a run killed between its moves, the next one names the previous files"
+mv "$work/lint-killed/lib/andlang/$aside" "$work/lint-killed/lib/andlang/lint"
+succeeds env PATH="$work/node:$PATH" sh "$lint/scripts/install-lint.sh" "$work/lint-killed"
 echo keep > "$work/n/lib/andlang/lint/mine"
 lint_status "$work/n"
 expect "$([ "$status" = 2 ] && answer kept "$work/n/lib/andlang/lint/mine" || echo no)" "a file that is not the installer's: refused and untouched"
