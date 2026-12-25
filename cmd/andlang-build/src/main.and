@@ -5629,11 +5629,12 @@ fn cargo_command(args: [String]) -> i32 {
     if ca.lib {
         selection.push_str("lib")
     }
+    const recorded_for = "{which} {selection}"
     if !selection.is_empty() {
         which.push_str("-{archive_key(selection.as_str())}".as_str())
     }
     const state_path = "{managed}/state-{which}.txt"
-    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
+    const before = read_state(fs.read_to_string(state_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str(), recorded_for.as_str())
     // The local packages, as `cargo metadata` last named them for any
     // kind of run.
     const roots_path = "{managed}/roots.txt"
@@ -5641,7 +5642,7 @@ fn cargo_command(args: [String]) -> i32 {
         Some(c) if !c.is_empty() => c,
         _ => "cargo".to_string(),
     }
-    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str())
+    const saved = read_state(fs.read_to_string(roots_path.as_str()).unwrap_or(String.new()).as_str(), program.as_str(), ROOTS)
     // Older state records did not identify the workspace.
     const discover = saved.workspace.is_empty() || saved.roots.is_empty()
     // The saved target, when known, is locked before any hash, so an
@@ -5938,6 +5939,9 @@ fn cargo_command(args: [String]) -> i32 {
                 if owners.why is Some(m) {
                     eprintln("cargo      cannot tell which workspace built what: {m}")
                 }
+                if owners.no_skip is Some(m) && no_skip is None {
+                    no_skip = Some(m.clone())
+                }
                 if !cut_short && !left_out && owners.noted {
                     const _ = remove_file(run_note.as_str())
                 }
@@ -6108,12 +6112,12 @@ fn cargo_command(args: [String]) -> i32 {
                 Err(m) => eprintln("cargo      cannot record inputs: {m}"),
             }
         }
-        const roots_text = state_text(State { program: program.clone(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), sources: List.new() })
+        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), sources: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), sources: copy_sources(fresh.now[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), sources: copy_sources(fresh.now[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
@@ -6220,6 +6224,9 @@ fn release(mut locks: List[Held]) {
 /// ANDLANG_MANAGED for build scripts: a command that Cargo, a wrapper of it
 /// or a build script starts must not wait for a lock held for them.
 const NESTED: str = "ANDLANG_LOCKS_HELD"
+
+/// The selection of `roots.txt`, which every kind of run shares.
+const ROOTS: str = "roots"
 
 /// Held while the crates in `dir/target/andl/package` are written or read.
 /// The file is outside `target/andl`, which `clean` deletes.

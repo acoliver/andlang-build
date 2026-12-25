@@ -4251,6 +4251,47 @@ fn unreadable_input(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, cleaned.ok && rebuilt.ok && rebuilt.out == "area 106\n", "once that is cleaned the program runs ({cleaned.err.as_str().trim()}; {rebuilt.out.as_str().trim()}; {rebuilt.err.as_str().trim()})")
 }
 
+fn records_changed_by_hand(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("158. A state copied from another profile, or dep-info with a line deleted, starts no old program")
+    const root = "{work}/by-hand"
+    const vars = with_var(geom_app(c, root.as_str(), fixture)[..], "WHICH", "one")
+    const app = "{root}/app"
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}} {{}}\", if cfg!(debug_assertions) {{ \"debug\" }} else {{ \"release\" }}, env!(\"WHICH\"), geom::area(geom::make(2.0, 3.0))); }}\n")
+    const debug = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const release = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], vars[..])
+    expect(mut failed, debug.ok && debug.out == "debug one 6\n" && release.ok && release.out == "release one 6\n", "each profile runs its own program ({debug.err.as_str().trim()}; {release.err.as_str().trim()})")
+    const managed = "{app}/target/andl/managed"
+    write("{managed}/state-run-release.txt".as_str(), read("{managed}/state-run-debug.txt".as_str()).as_str())
+    const copied = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], vars[..])
+    expect(mut failed, copied.ok && copied.out == "release one 6\n" && copied.err.as_str().contains("cargo      ran"), "with the debug state in its place a release run asks Cargo ({copied.out.as_str().trim()}; {copied.err.as_str().trim()})")
+    const settled = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--release"][..], vars[..])
+    expect(mut failed, settled.ok && settled.out == "release one 6\n" && settled.err.as_str().contains("cargo      skipped"), "and the next one skips it ({settled.out.as_str().trim()}; {settled.err.as_str().trim()})")
+
+    // Cargo has a copy of its own, so it keeps the unit.
+    const found = ran(c, app.as_str(), "find", ["{root}/target/debug".as_str(), "-name", "reg1*.d", "-type", "f"][..], vars[..])
+    var cut: usize = 0
+    for file in found.out.as_str().lines() {
+        const text = read(file)
+        var rest = String.new()
+        for line in text.as_str().lines() {
+            if !line.starts_with("# env-dep:WHICH") {
+                rest.push_str("{line}\n")
+            }
+        }
+        if rest.len() < text.len() {
+            write(file, rest.as_str())
+            cut += 1
+        }
+    }
+    const asked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
+    expect(mut failed, cut == 1 && asked.ok && asked.out == "debug one 6\n" && !asked.err.as_str().contains("Compiling reg1") && asked.err.as_str().contains("cannot record a skip"), "Cargo keeps a program whose dep-info lost a line, and no skip is recorded ({cut} cut; {asked.out.as_str().trim()}; {asked.err.as_str().trim()})")
+    const two = with_var(vars[..], "WHICH", "two")
+    const changed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
+    expect(mut failed, changed.ok && changed.out == "debug two 6\n", "a new value of the variable it named is still seen ({changed.out.as_str().trim()}; {changed.err.as_str().trim()})")
+    const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], two[..])
+    expect(mut failed, again.ok && again.out == "debug two 6\n" && again.err.as_str().contains("cargo      skipped"), "once Cargo has built it again a repeat skips Cargo ({again.out.as_str().trim()}; {again.err.as_str().trim()})")
+}
+
 fn resolving_beside_a_locked_build(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("153. A build resolving its registry pins and one that has them both finish")
     const root = "{work}/pins-order"
@@ -7389,6 +7430,7 @@ fn main() {
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
+    records_changed_by_hand(mut failed, c, work.as_str(), args[2].as_str())
     if env.target_os().as_str() != "windows" {
         kept_from_other_contents(mut failed, c, work.as_str(), args[2].as_str())
         report_without_a_test(mut failed, c, work.as_str(), args[2].as_str())

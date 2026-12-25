@@ -848,7 +848,7 @@ fn the_driver_state_round_trips_with_stamps_and_spaces() {
     tracked.push("APP_MODE".to_string())
     var sources = List[Source].new()
     sources.push(Source { unit: "u1".to_string(), digest: "d1".to_string(), path: "/w/my app/src/main.rs".to_string() })
-    const back = read_state(state_text(State { program: "/w/my app".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, outputs: List.new(), sources }).as_str(), "/w/my app")
+    const back = read_state(state_text(State { program: "/w/my app".to_string(), selection: "run-debug bin:3:app".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, outputs: List.new(), sources }).as_str(), "/w/my app", "run-debug bin:3:app")
     assert(back.sources.len() == 1 && back.sources[0].unit.as_str() == "u1" && back.sources[0].digest.as_str() == "d1" && back.sources[0].path.as_str() == "/w/my app/src/main.rs")
     assert(back.target_dir.as_str() == "/build here")
     assert(back.tracked.len() == 1 && back.tracked[0].as_str() == "APP_MODE")
@@ -1536,10 +1536,14 @@ fn a_copied_state_keeps_only_its_sources() {
     built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
     var sources = List[Source].new()
     sources.push(Source { unit: "u".to_string(), digest: "d".to_string(), path: "src/main.rs".to_string() })
-    const text = state_text(State { program: "/w".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), sources })
-    const moved = read_state(text.as_str(), "/copy")
-    assert(moved.inputs.is_empty() && moved.built.is_empty() && moved.target_dir.is_empty() && moved.workspace.is_empty())
-    assert(moved.sources.len() == 1 && moved.sources[0].path.as_str() == "src/main.rs")
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), sources })
+    assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
+    // Another checkout, another profile, and another binary.
+    for t in [("/copy", "run-debug "), ("/w", "run-release "), ("/w", "run-debug bin:3:app")] {
+        const moved = read_state(text.as_str(), t.0, t.1)
+        assert(moved.inputs.is_empty() && moved.built.is_empty() && moved.target_dir.is_empty() && moved.workspace.is_empty())
+        assert(moved.sources.len() == 1 && moved.sources[0].path.as_str() == "src/main.rs")
+    }
 }
 
 @test
@@ -1548,19 +1552,19 @@ fn a_cut_or_damaged_state_is_empty() {
     built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
     var outs = List[Output].new()
     outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
-    const text = state_text(State { program: "/w".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, sources: List.new() })
-    const back = read_state(text.as_str(), "/w")
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, sources: List.new() })
+    const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
     // Another program's file, as a copied checkout carries.
-    assert(read_state(text.as_str(), "/copy").built.is_empty())
+    assert(read_state(text.as_str(), "/copy", "run-debug ").built.is_empty())
     // Cut anywhere, the file is not a state.
     for n in 0..text.len() {
-        assert(read_state(text[0..n], "/w").inputs.is_empty())
+        assert(read_state(text[0..n], "/w", "run-debug ").inputs.is_empty())
     }
     // One damaged record drops them all, not just its own.
     const at = text.find("\nexe").unwrap()
     const damaged = "{text[0..at]}\nexx{text[at + 4..text.len()]}"
-    const none = read_state(damaged.as_str(), "/w")
+    const none = read_state(damaged.as_str(), "/w", "run-debug ")
     assert(none.inputs.is_empty() && none.built.is_empty() && none.outputs.is_empty())
 }
 
@@ -2866,8 +2870,12 @@ fn a_registry_or_git_source_is_fixed_by_the_lockfile() {
 // Cargo's metadata for the workspace `root`, which builds in `build`, and
 // its report of the workspace's library, compiled now or kept.
 fn unit_report(root: str, build: str, kept: bool) -> (String, String) {
+    hashed_unit_report(root, build, "12ab", kept)
+}
+
+fn hashed_unit_report(root: str, build: str, hash: str, kept: bool) -> (String, String) {
     const meta = "{{\"workspace_root\":\"{root}\",\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
-    const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{build}/debug/deps/libapp-12ab.rlib\"],\"executable\":null,\"fresh\":{kept}}}\n"
+    const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{build}/debug/deps/libapp-{hash}.rlib\"],\"executable\":null,\"fresh\":{kept}}}\n"
     (said, meta)
 }
 
@@ -2977,6 +2985,49 @@ fn a_kept_unit_is_known_by_its_note() {
     make_unit(inside.as_str())
     const plain = unit_report(one.as_str(), inside.as_str(), true)
     assert(foreign_unit(plain.0.as_str(), plain.1.as_str()).unwrap().unknown.is_none())
+}
+
+@test
+fn a_kept_unit_has_the_dep_info_its_build_wrote() {
+    const d = scratch_dir("dep-notes")
+    const (root, build) = ("{d}/one", "{d}/one/target")
+    fs.create_dir_all(root.as_str()).unwrap()
+    make_unit(build.as_str())
+    const (dep, start) = ("{build}/debug/deps/app-12ab.d", "{build}/debug/.fingerprint/app-12ab/invoked.timestamp")
+    const whole = "x: lib.rs\n# env-dep:WHICH=one\n"
+    const built = unit_report(root.as_str(), build.as_str(), false)
+    const kept = unit_report(root.as_str(), build.as_str(), true)
+    fs.write_file(dep.as_str(), whole).unwrap()
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    fs.write_file(dep.as_str(), "x: lib.rs\n").unwrap()
+    // The note stays as it was, so a second look finds the same.
+    for _ in 0..2 {
+        const o = foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap()
+        assert(o.no_skip is Some(m) && m.as_str().contains("app-12ab.d") && m.as_str().contains("cargo clean -p app"))
+    }
+    fs.write_file(dep.as_str(), whole).unwrap()
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    // Built again, by the driver and then by plain Cargo.
+    fs.write_file(dep.as_str(), "x: lib.rs\n").unwrap()
+    assert(foreign_unit(built.0.as_str(), built.1.as_str()).unwrap().no_skip.is_none())
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    set_modified(start.as_str(), 1_600_000_000).unwrap()
+    fs.write_file(dep.as_str(), whole).unwrap()
+    assert(foreign_unit(kept.0.as_str(), kept.1.as_str()).unwrap().no_skip.is_none())
+    // A unit reported after an edited one gets its note too.
+    const other = "{build}/debug/deps/app-34cd.d"
+    fs.create_dir_all("{build}/debug/.fingerprint/app-34cd".as_str()).unwrap()
+    fs.write_file("{build}/debug/.fingerprint/app-34cd/invoked.timestamp".as_str(), "").unwrap()
+    fs.write_file(other.as_str(), whole).unwrap()
+    fs.write_file(dep.as_str(), "x: lib.rs\n").unwrap()
+    const next = hashed_unit_report(root.as_str(), build.as_str(), "34cd", false)
+    const both = "{kept.0}{next.0}"
+    assert(foreign_unit(both.as_str(), kept.1.as_str()).unwrap().no_skip.is_some())
+    fs.write_file(other.as_str(), "x: lib.rs\n").unwrap()
+    const later = hashed_unit_report(root.as_str(), build.as_str(), "34cd", true)
+    assert(foreign_unit(later.0.as_str(), later.1.as_str()).unwrap().no_skip is Some(m) && m.as_str().contains("app-34cd.d"))
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 fn outputs_named(names: [str]) -> List[StoredOutput] {
