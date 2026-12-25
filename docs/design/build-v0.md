@@ -378,6 +378,9 @@ ran at once. A warm build took 0.126 s from start to program.
 
 ## Tests
 
+The [affected-test proposal](affected-tests.md) extends D022 with execution
+dependencies and an opt-in comparison against fresh runs (#72).
+
 `andlang-build test [-- FILTER]` builds the package's test program with
 `emit-c --test` (acoliver/andlang#32) through the same three actions, into
 `target/andl/PROFILE-test/`, and runs it as `andlang test` does
