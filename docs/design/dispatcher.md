@@ -28,7 +28,10 @@ The replacement is two moves, so for a moment there is no `PREFIX`. An
 install killed there leaves the earlier tree in `PREFIX.install.XXXXXX/old`.
 The next install stops and names it, as does one that finds another between
 its moves. There is no lock: installs into one `PREFIX` are to be run one at
-a time.
+a time. If another program makes a directory at `PREFIX` between the moves,
+`mv` puts the new tree inside it. The install takes it out again and fails,
+but one killed before that leaves a `stage-XXXXXX` directory there.
+`scripts/install-lint.sh` replaces `lint` in the same way.
 
 The installed tree needs nothing from this repository. The dispatcher
 finds the rest from its own resolved path (`_NSGetExecutablePath` on
