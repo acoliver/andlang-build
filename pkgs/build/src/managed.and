@@ -299,8 +299,13 @@ pub fn split_report(report: str) -> (String, String) {
 
 /// Cargo builds examples during `test` but only runs test harnesses.
 /// Reject a partial report before the driver publishes any selection.
-pub fn executables(lines: str, tests: bool) -> Result[List[Built], String] {
+pub fn executables(lines: str, tests: bool, metadata: str) -> Result[List[Built], String] {
+    const meta = match parse_json(metadata) {
+        Ok(v) => v,
+        Err(_) => return Err("`cargo metadata` did not print JSON".to_string()),
+    }
     var out = List[Built].new()
+    var ordered = List[(String, u8, Built)].new()
     var finished = false
     for line in lines.lines() {
         if line.is_empty() {
@@ -346,12 +351,45 @@ pub fn executables(lines: str, tests: bool) -> Result[List[Built], String] {
             }
         }
         const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
+        if tests && is_test {
+            const cargo_name = package_name(meta, v)?
+            const class = target_class(target)?
+            const kind = test_kind(class.as_str())
+            const built = Built { name, path: exe, dir, stamp: String.new(), launch: true, doctests: documented }
+            ordered.push((cargo_name, kind, built))
+            continue
+        }
         out.push(Built { name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
     }
+    if tests {
+        ordered.sort_by((a, b) => {
+            if a.0 != b.0 { a.0.cmp(b.0) }
+            else if a.1 != b.1 { a.1.cmp(b.1) }
+            else if a.2.name != b.2.name { a.2.name.cmp(b.2.name) }
+            else { a.2.path.cmp(b.2.path) }
+        })
+        var launch = List[Built].new()
+        for item in take ordered {
+            launch.push(take item.2)
+        }
+        for b in take out {
+            launch.push(take b)
+        }
+        out = take launch
+    }
     Ok(out)
+}
+
+/// Cargo runs unit-test targets before integration tests, examples and benches.
+fn test_kind(class: str) -> u8 {
+    if class == "lib" { 0 }
+    else if class == "bin" { 1 }
+    else if class == "test" { 2 }
+    else if class == "example" { 3 }
+    else { 4 }
 }
 
 // What Cargo calls a target when it chooses what to build. Every library
@@ -2446,8 +2484,9 @@ pub fn combined_digest_seen(inputs: str, names: [String], seen: [(String, String
         return String.new()
     }
     var lines = List[String].new()
-    // Older records missed workspaces inherited by path dependencies.
-    lines.push("tracked-v8".to_string())
+    // Older lists of test programs were in compilation order. Read the
+    // source records, but ask Cargo for the list once before reusing it.
+    lines.push("tracked-v9".to_string())
     for name in names {
         const key = env_name(name.as_str())
         var value: String? = None

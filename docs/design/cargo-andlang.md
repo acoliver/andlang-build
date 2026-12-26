@@ -365,8 +365,12 @@ so a body edit leaves both files byte for byte the same.
    `ANDLANG_LAUNCH_MANIFEST`, and removed when the program exits. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
-   first call. For `test`, each test executable is run in turn with its
-   own manifest. These manifests name the private links, while
+   first call. For `test`, the driver runs harnesses by package name, then
+   target kind, then target name. Library and binary unit tests come before
+   integration tests, examples and benches. Cargo reports the targets as
+   they finish compiling, so the driver sorts them before saving the list.
+   The first failure then stops the same run of tests on a build and on a
+   repeat. Each executable gets its own manifest naming the private links.
    `current.launch` names the published files in `providers/`. The driver
    removes the links after the last executable exits or on error.
 
@@ -809,8 +813,6 @@ Cargo run again. That is the intended behavior.
   that has not loaded its library yet fails if `clean` runs in its
   directory, and so does a process that outlives the program and loads the
   library later (issue #190).
-- `test` starts the test programs in the order their compilation finished,
-  not in Cargo's order (issue #188).
 - The driver trusts Cargo's dep-info files, and a state file whose SHA-256
   matches its contents. Deleting a line of dep-info, or putting back an
   older state file whole, can start an old program (issue #191). A state

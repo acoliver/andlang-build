@@ -5970,7 +5970,7 @@ fn cargo_command(args: [String]) -> i32 {
             eprintln("andlang-build: cannot tell which workspace built what: {m}; nothing was published or launched")
             return 2
         }
-        built = match executables(messages_text.as_str(), tests) {
+        built = match executables(messages_text.as_str(), tests, build_meta.as_str()) {
             Ok(list) => list,
             Err(m) => {
                 eprintln("andlang-build: {m}; nothing was published or launched")
