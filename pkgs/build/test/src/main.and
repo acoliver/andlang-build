@@ -802,37 +802,49 @@ fn a_target_cargo_did_not_report_is_named() {
 
 @test
 fn cargo_messages_give_the_programs_it_built() {
-    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
-    const bins = executables(lines, false).unwrap()
-    const tests = executables(lines, true).unwrap()
+    const lines = "{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"geom\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"app\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const bins = executables(lines, false, "{{\"packages\":[]}}").unwrap()
+    const meta = "{{\"packages\":[{{\"id\":\"path+file:///w/pkg#0.1.0\",\"name\":\"pkg\",\"manifest_path\":\"/w/pkg-directory/Cargo.toml\"}},{{\"id\":\"path+file:///a#0.1.0\",\"name\":\"pkg2\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
+    const tests = executables(lines, true, meta).unwrap()
     assert(bins.len() == 2 && bins[0].launch && !bins[1].launch && bins[0].path.as_str() == "/t/debug/app" && bins[0].name.as_str() == "app")
-    assert(tests.len() == 2 && !tests[0].launch && tests[1].launch && tests[1].path.as_str() == "/t/debug/deps/app-1")
+    assert(tests.len() == 2 && tests[0].launch && tests[0].path.as_str() == "/t/debug/deps/app-1" && !tests[1].launch)
     var with_example = String.new()
     with_example.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/examples/show\"}}\n")
-    assert(executables(with_example, true).is_err())
+    assert(executables(with_example, true, meta).is_err())
     with_example.push_str(lines)
-    const artifacts = executables(with_example, true).unwrap()
-    assert(artifacts.len() == 3 && !artifacts[0].launch && !artifacts[1].launch && artifacts[2].launch)
-    assert(executables("{lines}{lines}".as_str(), false).is_err())
-    assert(executables("not json".to_string().as_str(), false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":\"true\"}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":42}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).unwrap().is_empty())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":\"false\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":42}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
-    assert(executables("{{\"reason\":\"compiler-artifact\",\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false).is_err())
+    const artifacts = executables(with_example, true, meta).unwrap()
+    assert(artifacts.len() == 3 && artifacts[0].launch && !artifacts[1].launch && !artifacts[2].launch)
+    assert(executables("{lines}{lines}".as_str(), false, "{{\"packages\":[]}}").is_err())
+    assert(executables("not json".to_string().as_str(), false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\nnot json\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":\"true\"}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":42}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":\"\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":false}},\"executable\":null}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").unwrap().is_empty())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{\"test\":\"false\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"profile\":{{}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\"}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":42}},\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
+    assert(executables("{{\"reason\":\"compiler-artifact\",\"profile\":{{\"test\":false}},\"executable\":\"/t/debug/app\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n", false, "{{\"packages\":[]}}").is_err())
     var example_test = String.new()
-    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/show-1\"}}\n")
-    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"app\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n")
+    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"show\",\"kind\":[\"example\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/show-1\"}}\n")
+    example_test.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"app\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/deps/app-1\"}}\n")
     example_test.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
-    const selected = executables(example_test, true).unwrap()
-    assert(selected.len() == 2 && selected[0].name.as_str() == "show" && selected[0].launch && selected[1].name.as_str() == "app" && selected[1].launch)
+    const selected = executables(example_test, true, meta).unwrap()
+    assert(selected.len() == 2 && selected[0].name.as_str() == "app" && selected[0].launch && selected[1].name.as_str() == "show" && selected[1].launch)
+    var reordered = String.new()
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///a#0.1.0\",\"target\":{{\"name\":\"lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/other\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"zzz\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/zzz\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"app\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/bin\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"lib\",\"kind\":[\"lib\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/lib\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"aaa\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/aaa\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"aa\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/aa\"}}\n")
+    reordered.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/pkg#0.1.0\",\"target\":{{\"name\":\"a\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/a\"}}\n")
+    reordered.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const ordered = executables(reordered, true, meta).unwrap()
+    assert(ordered.len() == 7 && ordered[6].path.as_str() == "/t/other" && ordered[0].path.as_str() == "/t/lib" && ordered[1].path.as_str() == "/t/bin" && ordered[2].path.as_str() == "/t/a" && ordered[3].path.as_str() == "/t/aa" && ordered[4].path.as_str() == "/t/aaa" && ordered[5].path.as_str() == "/t/zzz")
     const (workspace, roots) = local_roots("{{\"workspace_root\":\"/w\",\"packages\":[{{\"source\":null,\"manifest_path\":\"/w/app/Cargo.toml\"}},{{\"source\":\"registry+https://x\",\"manifest_path\":\"/h/reg/Cargo.toml\"}},{{\"source\":null,\"manifest_path\":\"/w/geom/Cargo.toml\"}}]}}").unwrap()
     assert(workspace.as_str() == "/w")
     assert(roots.len() == 2 && roots[0].as_str() == "/w/app" && roots[1].as_str() == "/w/geom")
@@ -915,16 +927,16 @@ fn tracked_names_collects_dep_info_output_and_promoted_binaries() {
     // Valid artifacts, missing only the build-finished line: the
     // sole failure is the missing terminator, so a report with a
     // valid build-finished parses the same artifacts.
-    assert(executables(truncated, false).is_err())
+    assert(executables(truncated, false, "{{\"packages\":[]}}").is_err())
     var with_ok = truncated.clone()
     with_ok.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
-    match executables(with_ok.as_str(), false) {
+    match executables(with_ok.as_str(), false, "{{\"packages\":[]}}") {
         Ok(list) => assert(list.len() == 1),
         Err(e) => panic("valid artifacts must parse: {e}"),
     }
     var failed = truncated.clone()
     failed.push_str("{{\"reason\":\"build-finished\",\"success\":false}}\n")
-    assert(executables(failed, false).is_err())
+    assert(executables(failed, false, "{{\"packages\":[]}}").is_err())
     assert(tracked_names(messages, "{{}}", d.as_str()).is_err())
     assert(tracked_names(messages, "not json", d.as_str()).is_err())
     assert(tracked_names(messages, "{{\"target_directory\":\"{json_path(d.as_str())}/target\"}}", d.as_str()).is_err())
@@ -1382,12 +1394,10 @@ fn an_explicit_non_ancestor_workspace_changes_the_prebuild_digest() {
 }
 
 @test
-fn tracked_digest_version_is_v8() {
-    // The recorded digest folds explicit rerun-if-changed watches
-    // checked against pre-build evidence and rustup's settings.toml,
-    // so a v7 record must never compare equal to a v8 one.
+fn tracked_digest_version_is_v9() {
+    // A v8 list can be in compilation order. It must not be reused.
     var bytes = List[u8].new()
-    for b in "inputs\ntracked-v8".bytes() {
+    for b in "inputs\ntracked-v9".bytes() {
         bytes.push(b)
     }
     const got = combined_digest_seen("inputs", [][..], [][..])
