@@ -675,11 +675,13 @@ fn env_run_named(c: Ctx, dir: str, vars: [(String, String)], mode: str, build: s
     pairs.push(("ANDLANG_FIXTURE_MODE", mode))
     pairs.push(("ANDLANG_FIXTURE_BUILD", build))
     pairs.push(("ANDLANG_FIXTURE_SCRIPT", script))
-    var removed: [str] = [][..]
+    const keep: [str; 0] = []
+    const unset_opt = ["ANDLANG_FIXTURE_OPT"]
+    var removed = keep[..]
     if opt is Some(v) {
         pairs.push(("ANDLANG_FIXTURE_OPT", v))
     } else {
-        removed = ["ANDLANG_FIXTURE_OPT"][..]
+        removed = unset_opt[..]
     }
     for e in extra { pairs.push(e) }
     ran_removed(c, dir, c.tool.as_str(), ["cargo", "run"][..], with_vars(vars, pairs[..])[..], removed)

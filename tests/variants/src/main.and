@@ -271,7 +271,8 @@ fn main() {
     const c = Ctx { tool, work: work.clone(), store: "{work}/store" }
     var failed: u64 = 0
     var produced = List[String].new()
-    const none: [(str, str)] = [][..]
+    const no_vars: [(str, str); 0] = []
+    const none = no_vars[..]
 
     println("1. Identical trees in two repositories")
     const a = "{work}/repo-a/app"
