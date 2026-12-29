@@ -2522,7 +2522,11 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
         if root_package && ca.sub.as_str() == "test" && !ca.lib {
             for target in targets {
                 const kind = target_class(target)?
-                if (kind == "bench" || kind == "test") && test_harness(target, kind.as_str(), false) { helpers = true }
+                if kind != "bench" && kind != "test" { continue }
+                if test_harness(target, kind.as_str(), false) && !provably_inactive(meta, id.as_str(), target) {
+                    helpers = true
+                    break
+                }
             }
         }
         var others = List[String].new()

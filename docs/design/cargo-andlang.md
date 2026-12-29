@@ -398,8 +398,10 @@ so a body edit leaves both files byte for byte the same.
    each target that the build can use, and the `.rs` files beside it and in
    the directories below. For `cargo test`, a bench counts only if it sets
    `test = true`, and an integration test with `test = false` is left out.
-   Cargo also builds examples and, for integration tests and benches, the
-   package's binaries. With `--lib` or `--bin` the root files of
+   Cargo also builds examples. An active integration test or bench needs
+   the package's binaries even when they set `test = false`. A test or
+   bench disabled by `required-features` does not need those binaries.
+   With `--lib` or `--bin` the root files of
    the targets left out normally do not count. One can also be a module:
    `mod helper;` in `src/main.rs` can read `src/helper.rs` even when the
    command leaves out the binary defined there. If an unselected root under

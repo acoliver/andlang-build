@@ -6796,6 +6796,28 @@ fn disabled_integration_fifo(mut failed: u64, c: Ctx, root: str, fixture: str) {
     write(pipe.as_str(), "#[test] fn active_integration() {{}}\n")
     const after = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
     expect(mut failed, after.ok && after.out.as_str().contains("test active_library ... ok") && after.out.as_str().contains("test active_integration ... ok"), "with the source restored both tests run ({after.out.as_str().trim()}; {after.err.as_str().trim()})")
+
+    // Cargo builds test=false binaries for active integration tests.
+    fs.create_dir_all("{app}/tools".as_str()).unwrap()
+    const helper = "{app}/tools/helper.rs"
+    const fifo = ran(c, app.as_str(), "mkfifo", [helper.as_str()][..], vars[..])
+    const targets = "[[bin]]\nname = \"helper\"\npath = \"tools/helper.rs\"\ntest = false\n[[test]]\nname = \"check\"\npath = \"tests/check.rs\"\nrequired-features = [\"extra\"]\n"
+    write(manifest.as_str(), "{base}\n[features]\nextra = []\n{targets}".as_str())
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "test", "--cargo"][..], vars[..], "{root}/off.out".as_str(), "{root}/off.err".as_str())
+    const exit = wait_bounded(mut child)
+    const (out, err) = (read("{root}/off.out".as_str()), read("{root}/off.err".as_str()))
+    expect(mut failed, fifo.ok && exit is Some(e) && e.success() && out.as_str().contains("test active_library ... ok") && !out.as_str().contains("active_integration"), "a gated-off integration test needs no helper binary ({out.as_str().trim()}; {err.as_str().trim()})")
+    if exit is None { return }
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = metadata(launch.as_str()).unwrap().ino
+    write(manifest.as_str(), "{base}\n[features]\nextra = []\ndefault = [\"extra\"]\n{targets}".as_str())
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const active = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], probe[..])
+    expect(mut failed, active.status == "exit status 2" && active.out.is_empty() && active.err.as_str().contains("{helper} is not a regular file".as_str()) && !fs.exists("{root}/attempted".as_str()).unwrap() && metadata(launch.as_str()).unwrap().ino == before, "an active integration test needs a regular helper before compilation ({active.err.as_str().trim()})")
+    remove_file(helper.as_str()).unwrap()
+    write(helper.as_str(), "fn main() {{}}\n")
+    const restored = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, restored.ok && restored.out.as_str().contains("test active_library ... ok") && restored.out.as_str().contains("test active_integration ... ok") && fs.exists("{app}/target/debug/helper".as_str()).unwrap(), "enabling the feature builds the restored helper and runs both tests ({restored.out.as_str().trim()}; {restored.err.as_str().trim()})")
 }
 
 // Cargo's `**` finds the member at any depth, before the first build too.
