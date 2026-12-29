@@ -2674,7 +2674,7 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
             // modules. Check the overlap for each root, even on a second visit.
             for other in others {
                 const file = other.as_str()
-                if !file.ends_with(".rs") || !under_dir(file, dir) { continue }
+                if !under_dir(file, dir) || !module_name(file) { continue }
                 if regular_source(file) is Err(problem) {
                     // Only read Rust text in this exceptional case. A root
                     // without `mod` cannot declare an out-of-line module.
@@ -2818,6 +2818,15 @@ fn regular_source(file: str) -> Result[(), String] {
     Ok(())
 }
 
+// rustc looks up `.rs`. A different spelling of the extension only
+// counts if that lookup reaches this entry on the source volume.
+fn module_name(file: str) -> bool {
+    if file.ends_with(".rs") { return true }
+    if !file.ends_with(".RS") && !file.ends_with(".Rs") && !file.ends_with(".rS") { return false }
+    const lookup = "{file[0..file.len() - 2]}rs"
+    one_file(file, lookup.as_str()) is Ok(same) && same
+}
+
 fn regular_modules(dir: str, others: [String], mut seen: List[String]) -> Result[(), String] {
     // rustc follows a linked directory, which can lead back here.
     const Ok(real) = canonical(dir) else { return Ok(()) }
@@ -2829,7 +2838,7 @@ fn regular_modules(dir: str, others: [String], mut seen: List[String]) -> Result
         const file = "{dir}/{name}"
         if metadata(file.as_str()) is Ok(m) && m.is_dir() {
             regular_modules(file.as_str(), others, mut seen)?
-        } else if name.as_str().ends_with(".rs") && !contains(others, file.as_str()) {
+        } else if module_name(file.as_str()) && !contains(others, file.as_str()) {
             regular_source(file.as_str())?
         }
     }

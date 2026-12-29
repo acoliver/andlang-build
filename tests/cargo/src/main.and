@@ -6355,6 +6355,7 @@ fn reads_before_a_skip(mut failed: u64, c: Ctx, work: str, fixture: str) {
     obsolete_dependency_root(mut failed, c, "{work}/obsolete-root".as_str(), fixture)
     compiler_jobserver(mut failed, c, "{work}/jobserver".as_str(), fixture)
     dual_role_source(mut failed, c, "{work}/dual-role-source".as_str(), fixture)
+    module_extension_alias(mut failed, c, "{work}/module-extension-alias".as_str(), fixture)
     one_destination(mut failed, c, "{work}/one-destination".as_str(), fixture)
     multiline_values(mut failed, c, "{work}/multiline-values".as_str(), fixture)
     project_workspace(mut failed, c, "{work}/project-workspace".as_str(), fixture)
@@ -6854,6 +6855,59 @@ fn dual_role_source(mut failed: u64, c: Ctx, root: str, fixture: str) {
     write(source.as_str(), "pub fn value() -> i32 {{ 7 }}\n")
     const after = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
     expect(mut failed, after.ok && after.out == "value 7\n", "the selected binary uses the restored module ({after.err.as_str().trim()})")
+}
+
+fn module_extension_alias(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    const manifest = "{app}/Cargo.toml"
+    const plain = read(manifest.as_str())
+    const source = "{app}/src/helper.rs"
+    const pipe = "{app}/src/helper.RS"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const args = ["cargo", "run", "--bin", "reg1", "--cargo"]
+    const initial = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, initial.ok && initial.out == "area 6\n", "the regular initial run publishes a launch ({initial.err.as_str().trim()})")
+    if !initial.ok { return }
+    write(manifest.as_str(), "{plain}\n[[bin]]\nname = \"helper\"\npath = \"src/helper.RS\"\n".as_str())
+    const helper = "pub fn value() -> i32 {{ 7 }}\n"
+    write(source.as_str(), helper)
+    const aliases = fs.exists(pipe.as_str()).unwrap()
+    if aliases { remove_file(source.as_str()).unwrap() }
+    const made = ran(c, app.as_str(), "mkfifo", [pipe.as_str()][..], vars[..])
+    const upper = metadata(pipe.as_str()).unwrap()
+    const lower = metadata(source.as_str()).unwrap()
+    const same = upper.dev == lower.dev && upper.ino == lower.ino
+    expect(mut failed, made.ok && same == aliases, "the source volume resolves the two module names consistently (aliases={aliases})")
+    if !made.ok || same != aliases { return }
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), args[..], vars[..], "{root}/unused.out".as_str(), "{root}/unused.err".as_str())
+    const unused = wait_bounded(mut child)
+    expect(mut failed, unused is Some(e) && e.success() && read("{root}/unused.out".as_str()) == "area 6\n", "an unused binary with a mixed-case extension need not be regular")
+    if unused is None { return }
+    write("{app}/src/main.rs".as_str(), "mod helper;\nfn main() {{ println!(\"value {{}}\", helper::value()); }}\n")
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const attempted = "{root}/attempted"
+    for overlap in [true, false] {
+        if !overlap { write(manifest.as_str(), plain.as_str()) }
+        const before = metadata(launch.as_str()).unwrap().ino
+        const check = if aliases { probe[..] } else { vars[..] }
+        var module = spawn_held(c, app.as_str(), c.tool.as_str(), args[..], check, "{root}/module.out".as_str(), "{root}/module.err".as_str())
+        const exit = wait_bounded(mut module)
+        const out = read("{root}/module.out".as_str())
+        const err = read("{root}/module.err".as_str())
+        if aliases {
+            expect(mut failed, exit is Some(e) && "{e}" == "exit status 2" && out.is_empty() && err.as_str().contains("{pipe} is not a regular file".as_str()) && !fs.exists(attempted.as_str()).unwrap() && metadata(launch.as_str()).unwrap().ino == before, "the module alias stops before compilation and publication (overlap={overlap}; {err.as_str().trim()})")
+            if fs.exists(attempted.as_str()).unwrap() { remove_file(attempted.as_str()).unwrap() }
+        } else {
+            expect(mut failed, exit is Some(e) && e.success() && out == "value 7\n", "the distinct regular module launches despite the pipe (overlap={overlap}; {err.as_str().trim()})")
+        }
+        if exit is None { return }
+    }
+    remove_file(pipe.as_str()).unwrap()
+    write(source.as_str(), helper)
+    const after = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, after.ok && after.out == "value 7\n", "the module launches after regular-source recovery ({after.err.as_str().trim()})")
 }
 
 fn one_destination(mut failed: u64, c: Ctx, root: str, fixture: str) {

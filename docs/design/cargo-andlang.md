@@ -400,7 +400,9 @@ so a body edit leaves both files byte for byte the same.
    an include added after preflight. It also refuses a pipe among the Rust
    sources of local packages: the root file of
    each target that the build can use, and the `.rs` files beside it and in
-   the directories below. For `cargo test`, a bench counts only if it sets
+   the directories below. A file named `helper.RS` counts if `helper.rs`
+   names the same file on that volume. A distinct `helper.RS` does not.
+   For `cargo test`, a bench counts only if it sets
    `test = true`, and an integration test with `test = false` is left out.
    Cargo also builds examples. An active integration test or bench needs
    the package's binaries even when they set `test = false`. A test or

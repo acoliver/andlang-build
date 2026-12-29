@@ -5687,6 +5687,33 @@ fn a_source_the_request_does_not_compile_can_be_a_pipe() {
 }
 
 @test
+fn module_extensions_follow_the_source_volume() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("module-extensions")
+    fs.create_dir_all("{d}/src".as_str()).unwrap()
+    const main = "{d}/src/main.rs"
+    const lower = "{d}/src/helper.rs"
+    fs.write_file(main.as_str(), "mod helper;").unwrap()
+    const bin = "{{\"name\":\"app\",\"kind\":[\"bin\"],\"src_path\":\"{main}\"}}"
+    const lib = "{{\"name\":\"app\",\"kind\":[\"lib\"],\"src_path\":\"{d}/src/lib.rs\"}}"
+    fs.write_file("{d}/src/lib.rs".as_str(), "").unwrap()
+    const run = parse_cargo_args(["run".to_string(), "--bin".to_string(), "app".to_string()][..]).unwrap()
+    for ext in ["Rs", "rS", "RS"] {
+        const file = "{d}/src/helper.{ext}"
+        fs.write_file(lower.as_str(), "").unwrap()
+        const aliases = fs.exists(file.as_str()).unwrap()
+        if aliases { remove_file(lower.as_str()).unwrap() }
+        assert(Command.new("mkfifo").arg(file.as_str()).status().unwrap().success())
+        // The library visits src first. Only the binary declares helper.
+        const extra = "{{\"name\":\"extra\",\"kind\":[\"bin\"],\"src_path\":\"{file}\"}}"
+        const meta = parse("{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"app\"],\"packages\":[{{\"id\":\"app\",\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{lib},{bin},{extra}]}}]}}".as_str()).unwrap()
+        assert_eq(regular_sources(meta, run, d.as_str(), [][..], "", [][..]).is_err(), aliases)
+        remove_file(file.as_str()).unwrap()
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn inactive_required_feature_targets_do_not_block_source_preflight() {
     if env.target_os().as_str() == "windows" { return }
     const d = scratch_dir("gated-target-pipes")
