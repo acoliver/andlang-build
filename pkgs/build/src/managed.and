@@ -2469,25 +2469,32 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
     const roots = needed.len()
     var i: usize = 0
     while i < needed.len() {
-        const current = i
-        const node = package_index(nodes, needed[current].as_str())?
+        const node = package_index(nodes, needed[i].as_str())?
+        const parent = package_index(packages, needed[i].as_str())?
         const dev = tests && i < roots
         i += 1
         const Some(ds) = nodes[node].get("deps") else { continue }
         const Some(edges) = ds.as_array() else { return Err("invalid Cargo dependencies".to_string()) }
+        // Cargo can list build dependencies even when this package has
+        // no script to use them. Other roles on the same edge still count.
+        const Some(ts) = packages[parent].get("targets") else { return Err("missing Cargo targets".to_string()) }
+        const Some(targets) = ts.as_array() else { return Err("invalid Cargo targets".to_string()) }
+        var build = false
+        for target in targets {
+            if target_class(target)? == "custom-build" { build = true; break }
+        }
         for edge in edges {
             const other = message_field(edge, "pkg")?
             const Some(ks) = edge.get("dep_kinds") else { return Err("missing dependency kinds of {other}") }
             const Some(kinds) = ks.as_array() else { return Err("invalid dependency kinds of {other}") }
             for kind in kinds {
                 const role = dependency_kind(kind)
-                if !role.is_empty() && !(dev && role == "dev") && role != "build" { continue }
+                if !role.is_empty() && !(dev && role == "dev") && !(build && role == "build") { continue }
                 if !tree.is_empty() {
                     const dependency = package_index(packages, other.as_str())?
                     // An incomplete tree cannot excuse a required source.
                     if !active.contains(tree_package(packages[dependency])?) {
-                        const parent = package_index(packages, needed[current].as_str())?
-                        if !always_needed(packages[parent], edge, packages[dependency], dev, true)? { break }
+                        if !always_needed(packages[parent], edge, packages[dependency], dev, build)? { break }
                     }
                 }
                 add_exact(mut needed, other.as_str())

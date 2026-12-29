@@ -5748,6 +5748,27 @@ fn a_platform_dependency_needs_regular_sources_only_when_cargo_uses_it() {
 }
 
 @test
+fn build_edges_depend_on_the_package_that_declares_them() {
+    const run = parse_cargo_args(["run".to_string()][..]).unwrap()
+    const app = "{{\"id\":\"a\",\"name\":\"app\",\"version\":\"1.0.0\",\"manifest_path\":\"./Cargo.toml\",\"targets\":[]}}"
+    const side = "{{\"id\":\"s\",\"name\":\"side\",\"version\":\"1.0.0\",\"manifest_path\":\"./side/Cargo.toml\",\"targets\":[{{\"name\":\"side\",\"kind\":[\"lib\"]}}]}}"
+    const build = "{{\"name\":\"side\",\"kind\":\"build\",\"target\":null}}"
+    const normal = "{{\"name\":\"side\",\"kind\":null,\"target\":\"cfg(windows)\"}}"
+    const edge = "{{\"pkg\":\"s\",\"dep_kinds\":[{build},{normal}]}}"
+    const nodes = "[{{\"id\":\"a\",\"deps\":[{{\"pkg\":\"p\",\"dep_kinds\":[{{\"kind\":null}}]}}]}},{{\"id\":\"p\",\"deps\":[{edge}]}},{{\"id\":\"s\",\"deps\":[]}}]"
+    for script in [false, true] {
+        const targets = if script { "[{{\"kind\":[\"custom-build\"]}}]" } else { "[]" }
+        const parent = "{{\"id\":\"p\",\"name\":\"parent\",\"version\":\"1.0.0\",\"source\":\"registry\",\"targets\":{targets},\"dependencies\":[{build},{normal}]}}"
+        const meta = parse("{{\"workspace_root\":\".\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{parent},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
+        // The normal role is inactive here. Only the parent's script can
+        // require side's missing source when the tree omits that package.
+        const tree = "app v1.0.0\nparent v1.0.0\n"
+        assert_eq(regular_sources(meta, run, ".", [][..], tree).is_err(), script)
+        assert(regular_sources(meta, run, ".", [][..], "{tree}side v1.0.0\n".as_str()).is_err())
+    }
+}
+
+@test
 fn optional_edges_need_the_selected_tree_even_without_platform_filters() {
     for optional in [false, true] {
         const dep = "{{\"name\":\"side\",\"kind\":null,\"target\":null,\"optional\":{optional}}}"

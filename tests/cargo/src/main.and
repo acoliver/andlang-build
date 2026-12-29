@@ -5509,6 +5509,40 @@ fn pipe_permissions(mut failed: u64, c: Ctx, root: str, fixture: str, implicit: 
     }
 }
 
+fn unused_build_dependency(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const app = "{root}/app"
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const manifest = "{app}/Cargo.toml"
+    const plain = read(manifest.as_str())
+    fs.create_dir_all("{root}/side/src".as_str()).unwrap()
+    write("{root}/side/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    const source = "{root}/side/src/lib.rs"
+    const made = ran(c, app.as_str(), "mkfifo", [source.as_str()][..], vars[..])
+    const side = "side = {{ path = \"../side\" }}\n"
+    const build = "\n[build-dependencies]\n{side}"
+    write(manifest.as_str(), "{plain}{build}".as_str())
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..], "{root}/out".as_str(), "{root}/err".as_str())
+    const exit = wait_bounded(mut child)
+    const (out, err) = (read("{root}/out".as_str()), read("{root}/err".as_str()))
+    expect(mut failed, made.ok && exit is Some(e) && e.success() && out == "area 6\n", "without a build script Cargo leaves the build dependency unused ({out.as_str().trim()}; {err.as_str().trim()})")
+    if exit is None { return }
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    for (role, action) in [("normal", "run"), ("dev", "test"), ("build", "run")] {
+        const also = if role == "normal" { side.to_string() } else if role == "dev" { "\n[dev-dependencies]\n{side}" } else { String.new() }
+        write(manifest.as_str(), "{plain}{also}{build}".as_str())
+        if role == "build" { write("{app}/build.rs".as_str(), "fn main() {{ side::check(); }}\n") }
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", action, "--cargo"][..], probe[..])
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("{source} is not a regular file".as_str()) && !fs.exists("{root}/attempted".as_str()).unwrap() && (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }) == before, "an active {role} dependency stops {action} before compilation or publication ({got.err.as_str().trim()})")
+    }
+    remove_file(source.as_str()).unwrap()
+    write(source.as_str(), "pub fn check() {{}}\n")
+    const restored = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, restored.ok && restored.out == "area 6\n", "the build script uses the restored dependency ({restored.err.as_str().trim()})")
+}
+
 fn inactive_target_dependency_source(mut failed: u64, c: Ctx, root: str, fixture: str) {
     if env.target_os().as_str() == "windows" { return }
     const app = "{root}/app"
@@ -5848,6 +5882,7 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     external_watch_parent(mut failed, c, "{work}/external-watch-parent".as_str(), fixture)
     cross_package_harness(mut failed, c, "{work}/cross-package-harness".as_str(), fixture)
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
+    unused_build_dependency(mut failed, c, "{work}/unused-build-dependency".as_str(), fixture)
     inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
     gated_target_sources(mut failed, c, "{work}/gated-target-sources".as_str(), fixture)
     optional_source_pipe(mut failed, c, "{work}/optional-source-pipe".as_str(), fixture)

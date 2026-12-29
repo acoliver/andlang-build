@@ -413,7 +413,10 @@ so a body edit leaves both files byte for byte the same.
    with dependency feature gates or incomplete feature information.
    Source preflight resolves Cargo's package selection first, then checks
    those packages and reachable local dependencies, including their library
-   and build-script sources. For platform-specific or optional dependencies,
+   and build-script sources. Cargo can list a build dependency even if the
+   package that declares it has no build script. In that case the driver
+   skips the build dependency unless another role needs it.
+   For platform-specific or optional dependencies,
    the driver asks `cargo tree` which packages the request uses. A feature
    enabled only by another workspace member can put a dependency in the
    metadata graph without selecting it for this build. Cargo applies the
