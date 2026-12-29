@@ -6289,6 +6289,7 @@ fn reads_before_a_skip(mut failed: u64, c: Ctx, work: str, fixture: str) {
     dual_role_source(mut failed, c, "{work}/dual-role-source".as_str(), fixture)
     one_destination(mut failed, c, "{work}/one-destination".as_str(), fixture)
     multiline_values(mut failed, c, "{work}/multiline-values".as_str(), fixture)
+    managed_manifest_location(mut failed, c, "{work}/managed-manifest-location".as_str(), fixture)
     workspace_literal_preflight(mut failed, c, "{work}/workspace-literal-preflight".as_str(), fixture)
     disabled_integration_fifo(mut failed, c, "{work}/disabled-integration-fifo".as_str(), fixture)
     pipe_in_a_nested_member(mut failed, c, "{work}/member-pipe".as_str(), fixture)
@@ -6818,6 +6819,37 @@ fn multiline_values(mut failed: u64, c: Ctx, root: str, fixture: str) {
         const how = if mode == "warm" { "cargo      skipped" } else { "cargo      ran" }
         expect(mut failed, result.ok && result.out == "same\n" && result.err.as_str().contains(how), "the {mode} run preserves Cargo's multiline bytes at launch ({result.out.as_str().trim()}; {result.err.as_str().trim()})")
     }
+}
+
+fn managed_manifest_location(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    const sub = "{app}/sub"
+    fs.create_dir_all("{sub}/src".as_str()).unwrap()
+    fs.create_dir_all("{app}/dep".as_str()).unwrap()
+    write("{sub}/andlang-managed.toml".as_str(), "libraries = [\"../../geom\"]\n")
+    const outer = "{app}/Cargo.toml"
+    write(outer.as_str(), "{read(outer.as_str())}dep = {{ path = \"dep\" }}\n".as_str())
+    const made = ran(c, app.as_str(), "mkfifo", ["dep/Cargo.toml"][..], vars[..])
+    // Cargo would search upwards and read the dependency manifest. Stop
+    // at metadata so the regression cannot leave Cargo waiting on the pipe.
+    const wrapper = "{root}/cargo-probe"
+    const real = sh_quote(find_on_path("cargo").as_str())
+    write(wrapper.as_str(), "#!/bin/sh\nif [ \"$1\" = metadata ]; then echo attempted > ../attempted; exit 97; fi\nexec {real} \"$@\"\n".as_str())
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    const probe = set_var(vars[..], "CARGO", wrapper.as_str())
+    const manifest = "{sub}/Cargo.toml"
+    for action in ["run", "test"] {
+        var child = spawn_held(c, sub.as_str(), c.tool.as_str(), ["cargo", action, "--cargo"][..], probe[..], "{root}/out".as_str(), "{root}/err".as_str())
+        const exit = wait_bounded(mut child)
+        const err = read("{root}/err".as_str())
+        expect(mut failed, made.ok && exit is Some(e) && "{e}" == "exit status 2" && read("{root}/out".as_str()).is_empty() && err.as_str().contains(manifest.as_str()) && !fs.exists("{app}/attempted".as_str()).unwrap() && !fs.exists("{sub}/target/andl/managed/current.launch".as_str()).unwrap(), "{action} needs a local manifest before metadata ({err.as_str().trim()})")
+    }
+    write(manifest.as_str(), "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n")
+    write("{sub}/src/main.rs".as_str(), "fn main() {{ println!(\"inner\"); }}\n")
+    const good = ran(c, sub.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, good.ok && good.out == "inner\n", "a local workspace leaves the ancestor dependency alone ({good.err.as_str().trim()})")
 }
 
 // Cargo tries the literal path only when the joined pattern matches nothing.

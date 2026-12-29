@@ -2147,8 +2147,14 @@ fn fixed_members(workspace: str) -> Result[(), String] {
 /// current graph, since a saved root may no longer be a dependency. Cargo
 /// itself reports any manifest that cannot be read or parsed.
 pub fn regular_manifests(program: str) -> Result[(), String] {
+    // Without a local manifest Cargo would search upwards and could open
+    // manifests outside the graph checked here.
+    const manifest = "{program}/Cargo.toml"
+    if !(metadata(manifest.as_str()) is Ok(m) && m.is_file()) {
+        return Err("{manifest} is not a regular file; run the managed command in a directory with both Cargo.toml and andlang-managed.toml")
+    }
     var files = List[String].new()
-    files.push("{program}/Cargo.toml")
+    files.push(take manifest)
     files.push("{program}/Cargo.lock")
     // rustup can find a toolchain above the workspace root.
     var dir: str? = Some(program)

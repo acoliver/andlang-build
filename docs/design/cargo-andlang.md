@@ -51,7 +51,9 @@ large workspace they keep a test run from building every package's tests:
 that Cargo finds on `PATH` for `cargo andlang`. It runs `andlang cargo` with
 the same arguments, finding `andlang` the way a crate's build script does
 (`ANDLANG`, or `PATH`), so the work is done once, in `andlang-build`. Run
-from the Rust program's directory, which holds `andlang-managed.toml`:
+from the Rust program's directory, which holds both `Cargo.toml` and
+`andlang-managed.toml`. The driver requires a regular local manifest so
+Cargo cannot search upwards and read unchecked dependency manifests:
 
 ```toml
 # The Andlang libraries this program uses in managed mode.

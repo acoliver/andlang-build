@@ -5151,7 +5151,17 @@ fn a_watched_file_newer_than_its_script_stops_a_skip() {
 }
 
 @test
-fn a_manifest_that_is_a_directory_or_absent_is_left_to_cargo() {
+fn a_managed_command_needs_a_local_manifest() {
+    const d = scratch_dir("local-manifest")
+    const manifest = "{d}/Cargo.toml"
+    assert(regular_manifests(d.as_str()) is Err(m) && m.as_str().contains(manifest.as_str()))
+    fs.create_dir_all(manifest.as_str()).unwrap()
+    assert(regular_manifests(d.as_str()) is Err(m) && m.as_str().contains(manifest.as_str()))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_directory_in_place_of_the_lockfile_is_left_to_cargo() {
     const d = scratch_dir("regular-manifests")
     fs.create_dir_all("{d}/app/Cargo.lock".as_str()).unwrap()
     fs.write_file("{d}/app/Cargo.toml".as_str(), "[package]\n").unwrap()
