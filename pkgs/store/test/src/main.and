@@ -10,7 +10,7 @@ import store.gc.{Policy, Report, usage, collect, verify, collect_if_due, MEMO_AG
 import store.location.{choose_root, setting_in, Setting, Choice}
 import sys.dirs.{config_dir_for, canonical}
 import sys.time.{wall_ns, sleep_ns}
-import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions, available_space}
+import sys.fs.{File, metadata, write_bytes, read_bytes, read_dir, remove_dir_all, remove_file, hard_link, set_permissions}
 import sys.proc.{Command, Child}
 import sys.os.{effective_uid}
 import store.private.{octal}
@@ -832,16 +832,15 @@ fn a_reserve_the_store_cannot_restore_evicts_nothing() {
     var st = Store.open(root.as_str()).unwrap()
     const _ = publish_blob(mut st, "a", 200000)
     const _ = publish_blob(mut st, "b", 200000)
-    // A reserve 1 GiB above what the volume has free: even an empty store
-    // leaves it short, so collection evicts nothing for it and says that
-    // files outside the store hold the space.
-    const free = available_space(root.as_str()).unwrap()
-    const far = Policy { max_bytes: 1 << 40, max_entries: 1 << 40, target_percent: 50, min_free_bytes: free + (1 << 30), grace_ns: 0 }
+    // Another process can free space between this test and collection.
+    // Use a fixed reserve of 1 EiB, beyond what emptying the store could free.
+    const far = Policy { max_bytes: 1 << 40, max_entries: 1 << 40, target_percent: 50, min_free_bytes: 1 << 60, grace_ns: 0 }
     const r = collect(st, far, false, wall_ns()).unwrap()
     assert_eq(r.evicted_results, 0)
     assert_eq(r.freed_bytes, 0)
-    assert(r.short_bytes >= 1 << 30)
+    assert(r.short_bytes >= (1 << 30))
     assert_eq(r.holders.len(), 1)
+    assert_eq(r.holders[0].bytes, r.short_bytes)
     assert(r.holders[0].what.as_str().starts_with("files outside the store: the volume has "))
     assert(r.holders[0].what.as_str().contains("no collection can restore the reserve and none is evicted for it"))
     assert(st.lookup(key("a").as_str()).unwrap() is .Hit(_))
