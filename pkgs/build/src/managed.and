@@ -311,7 +311,12 @@ fn watch_info(file: str) -> Result[WatchInfo, String] {
             Ok(t) => t,
             Err(e) => return Err("cannot read link {file}: {e}"),
         }
-        link = "link:{hex(digest_str(target.as_str())[..])}:{own.modified_ns}"
+        // A link in the target can change without touching the watched link.
+        const resolved = match canonical(file) {
+            Ok(path) => path,
+            Err(e) => return Err("cannot resolve {file}: {e}"),
+        }
+        link = "link:{hex(digest_str(target.as_str())[..])}:{own.modified_ns}:{hex(digest_str(resolved.as_str())[..])}"
         m = match metadata(file) {
             Ok(info) => info,
             Err(e) => return Err("cannot inspect {file}: {e}"),

@@ -6204,17 +6204,27 @@ fn dangling_watched_link(mut failed: u64, c: Ctx, root: str, fixture: str) {
 // Both leaves predate the build. Cargo can keep the script even though
 // resolving its input now gives a different directory.
 fn watched_through_directory_link(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    for indirect in [false, true] {
+        const dir = if indirect { "leaf" } else { "parent" }
+        watched_link_parent(mut failed, c, "{root}/{dir}".as_str(), fixture, indirect)
+    }
+}
+
+fn watched_link_parent(mut failed: u64, c: Ctx, root: str, fixture: str, indirect: bool) {
     const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
     const app = "{root}/app"
-    const link = "{app}/current"
+    const base = if indirect { root } else { app.as_str() }
+    const watched = if indirect { "../watched" } else { "current/item" }
+    if indirect { symlink_to("current/item", "{root}/watched".as_str()).unwrap() }
+    const link = "{base}/current"
     for dir in ["alpha", "beta"] {
-        fs.create_dir_all("{app}/{dir}".as_str()).unwrap()
-        const file = "{app}/{dir}/item"
+        fs.create_dir_all("{base}/{dir}".as_str()).unwrap()
+        const file = "{base}/{dir}/item"
         write(file.as_str(), "same")
         set_modified(file.as_str(), 1_600_000_000).unwrap()
     }
     symlink_to("alpha", link.as_str()).unwrap()
-    write("{app}/build.rs".as_str(), "fn main() {{ println!(\"cargo:rerun-if-changed=current/item\"); let p = std::fs::canonicalize(\"current/item\").unwrap(); println!(\"cargo:rustc-env=VAL={{}}\", p.parent().unwrap().file_name().unwrap().to_str().unwrap()); }}\n")
+    write("{app}/build.rs".as_str(), "fn main() {{ println!(\"cargo:rerun-if-changed={watched}\"); let p = std::fs::canonicalize(\"{watched}\").unwrap(); println!(\"cargo:rustc-env=VAL={{}}\", p.parent().unwrap().file_name().unwrap().to_str().unwrap()); }}\n".as_str())
     write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
     const args = ["cargo", "run", "--cargo"]
     for turn in ["first", "second"] {
@@ -6223,13 +6233,15 @@ fn watched_through_directory_link(mut failed: u64, c: Ctx, root: str, fixture: s
     }
     const launch = "{app}/target/andl/managed/current.launch"
     const before = metadata(launch.as_str()).unwrap().ino
+    const state = "{app}/target/andl/managed/state-run-debug.txt"
+    const saved = fs.read_to_string(state.as_str()).unwrap_or(String.new())
     remove_file(link.as_str()).unwrap()
     symlink_to("beta", link.as_str()).unwrap()
     for n in [args.len() - 1, args.len()] {
         const got = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
-        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("current/item") && got.err.as_str().contains("touch") && before == metadata(launch.as_str()).unwrap().ino, "a new parent of a watched file stops publication and launch ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains(watched) && got.err.as_str().contains("touch") && before == metadata(launch.as_str()).unwrap().ino && fs.read_to_string(state.as_str()).unwrap_or(String.new()) == saved, "a new parent of {watched} stops publication and launch ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
     }
-    touch("{app}/beta/item".as_str()).unwrap()
+    touch("{base}/beta/item".as_str()).unwrap()
     const next = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
     expect(mut failed, next.ok && next.out == "beta 6\n", "touching the destination reruns the script with the new parent ({next.err.as_str().trim()})")
 }

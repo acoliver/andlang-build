@@ -343,8 +343,11 @@ so a body edit leaves both files byte for byte the same.
    Watching `current/item` through a directory link does not watch the
    whole directory. The script can still read which directory `current`
    names. The driver records the link text and resolved destination of
-   each parent link in the watched path. If Cargo keeps the script and
-   the metadata or links differ from its record, the driver refuses to
+   each parent link in the watched path and of the watched link itself.
+   For example, if `watched` points to `current/item`, changing `current`
+   redirects `watched` without changing its text or modification time.
+   If Cargo keeps the script and the recorded links or metadata differ,
+   the driver refuses to
    start the program. Run `touch current/item` to rerun the script. This
    also works if an older record lacks the parent link checks.
 
