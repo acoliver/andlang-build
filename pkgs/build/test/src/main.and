@@ -5657,6 +5657,27 @@ fn a_source_the_request_does_not_compile_can_be_a_pipe() {
 }
 
 @test
+fn inactive_required_feature_targets_do_not_block_source_preflight() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("gated-target-pipes")
+    fs.create_dir_all("{d}/src".as_str()).unwrap()
+    fs.create_dir_all("{d}/tools".as_str()).unwrap()
+    fs.write_file("{d}/src/main.rs".as_str(), "").unwrap()
+    const fifo = "{d}/tools/extra.rs"
+    assert(Command.new("mkfifo").arg(fifo.as_str()).status().unwrap().success())
+    const target = "{{\"name\":\"extra\",\"kind\":[\"bin\"],\"src_path\":\"{fifo}\",\"required-features\":[\"extra\"]}}"
+    const base = "{{\"workspace_root\":\"{d}\",\"workspace_members\":[\"app\"],\"workspace_default_members\":[\"app\"],\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{{\"name\":\"app\",\"kind\":[\"bin\"],\"src_path\":\"{d}/src/main.rs\"}},{target}]}}]}}"
+    const run = parse_cargo_args(["run".to_string()][..]).unwrap()
+    for (features, inactive) in [("[]", true), ("[\"extra\"]", false), ("[null]", false)] {
+        const meta = "{base[0..base.len() - 1]},\"resolve\":{{\"nodes\":[{{\"id\":\"app\",\"deps\":[],\"features\":{features}}}]}}}}"
+        assert_eq(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_ok(), inactive)
+    }
+    const uncertain = parse(base.as_str()).unwrap()
+    assert(regular_sources(uncertain, run, d.as_str(), [][..], "").is_err())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn records_that_cargo_would_wait_for_are_refused() {
     if env.target_os().as_str() == "windows" { return }
     const d = scratch_dir("record-pipes")

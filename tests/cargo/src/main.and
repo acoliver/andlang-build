@@ -3299,7 +3299,10 @@ fn script_writes_what_it_watches(mut failed: u64, c: Ctx, work: str, fixture: st
         const vars = geom_app(c, root.as_str(), fixture)
         const app = "{root}/app"
         fs.create_dir_all("{app}/include".as_str()).unwrap()
-        write("{app}/build.rs".as_str(), "fn main() {{\n    std::fs::write(\"include/reg.rs\", \"const REG: i32 = 7;\\n\").unwrap();\n{watch}}}\n")
+        // This case needs a same-bytes refresh newer than Cargo's start
+        // marker. The filesystem can give both writes the same timestamp.
+        const refresh = "std::fs::File::open(\"include/reg.rs\").unwrap().set_modified(std::time::SystemTime::now()).unwrap();"
+        write("{app}/build.rs".as_str(), "fn main() {{\n    std::fs::write(\"include/reg.rs\", \"const REG: i32 = 7;\\n\").unwrap();\n    {refresh}\n{watch}}}\n")
         write("{app}/src/main.rs".as_str(), "include!(\"../include/reg.rs\");\nfn main() {{ println!(\"reg {{}} area {{}}\", REG, geom::area(geom::make(2.0, 3.0))); }}\n")
         for turn in ["first", "second", "third"] {
             const r = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
@@ -5544,6 +5547,41 @@ fn inactive_target_dependency_source(mut failed: u64, c: Ctx, root: str, fixture
     expect(mut failed, fs.exists(attempted.as_str()).unwrap() && read(attempted.as_str()) == "build\n" && metadata(launch.as_str()).unwrap().ino == before, "a Windows build dependency and Unix normal dependency are both inactive for a Unix to Windows build ({inactive.err.as_str().trim()})")
 }
 
+fn gated_target_sources(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const app = "{root}/app"
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const manifest = "{app}/Cargo.toml"
+    const plain = read(manifest.as_str())
+    fs.create_dir_all("{app}/tools".as_str()).unwrap()
+    fs.create_dir_all("{app}/examples".as_str()).unwrap()
+    const bin_source = "{app}/tools/extra.rs"
+    const example_source = "{app}/examples/extra.rs"
+    const bin_pipe = ran(c, app.as_str(), "mkfifo", [bin_source.as_str()][..], vars[..])
+    const example_pipe = ran(c, app.as_str(), "mkfifo", [example_source.as_str()][..], vars[..])
+    const targets = "extra = []\n[[bin]]\nname = \"extra\"\npath = \"tools/extra.rs\"\nrequired-features = [\"extra\"]\n[[example]]\nname = \"extra\"\npath = \"examples/extra.rs\"\nrequired-features = [\"extra\"]\n"
+    write(manifest.as_str(), "{plain}\n[features]\ndefault = []\n{targets}".as_str())
+    for sub in ["run", "test"] {
+        var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", sub][..], vars[..], "{root}/out".as_str(), "{root}/err".as_str())
+        const exit = wait_bounded(mut child)
+        const (out, err) = (read("{root}/out".as_str()), read("{root}/err".as_str()))
+        const expected = if sub == "run" { out == "area 6\n" } else { out.as_str().contains("test result: ok") }
+        expect(mut failed, bin_pipe.ok && example_pipe.ok && exit is Some(e) && e.success() && expected, "{sub} skips target sources whose feature is off ({out.as_str().trim()}; {err.as_str().trim()})")
+        if exit is None { return }
+    }
+    write(manifest.as_str(), "{plain}\n[features]\ndefault = [\"extra\"]\n{targets}".as_str())
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const attempted = "{root}/attempted"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 })
+    const active_bin = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], probe[..])
+    expect(mut failed, active_bin.status == "exit status 2" && active_bin.out.is_empty() && active_bin.err.as_str().contains("{bin_source} is not a regular file".as_str()) && !fs.exists(attempted.as_str()).unwrap() && (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }) == before, "a default-enabled gated binary is checked before Cargo starts compilation ({active_bin.err.as_str().trim()})")
+    remove_file(bin_source.as_str()).unwrap()
+    write(bin_source.as_str(), "fn main() {{}}\n")
+    const active_example = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], probe[..])
+    expect(mut failed, active_example.status == "exit status 2" && active_example.out.is_empty() && active_example.err.as_str().contains("{example_source} is not a regular file".as_str()) && !fs.exists(attempted.as_str()).unwrap() && (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }) == before, "a default-enabled gated example is checked for tests before Cargo starts compilation ({active_example.err.as_str().trim()})")
+}
+
 fn inactive_records(mut failed: u64, c: Ctx, root: str, fixture: str) {
     if env.target_os().as_str() == "windows" { return }
     const app = "{root}/app"
@@ -5811,6 +5849,7 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     cross_package_harness(mut failed, c, "{work}/cross-package-harness".as_str(), fixture)
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
     inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
+    gated_target_sources(mut failed, c, "{work}/gated-target-sources".as_str(), fixture)
     optional_source_pipe(mut failed, c, "{work}/optional-source-pipe".as_str(), fixture)
     watched_pipe_mode(mut failed, c, "{work}/watched-pipe-mode".as_str(), fixture)
     split_conditional_gate(mut failed, c, "{work}/split-conditional-gate".as_str(), fixture)
@@ -6333,8 +6372,15 @@ fn created_watched_directory(mut failed: u64, c: Ctx, root: str, fixture: str) {
     const args = ["cargo", "run", "--cargo"]
     const first = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
     expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("Cargo inputs changed during the build") && !fs.exists("{app}/target/andl/managed/current.launch".as_str()).unwrap(), "creating the empty directory during the script prevents the first launch ({first.out.as_str().trim()}; {first.err.as_str().trim()})")
+    // Cargo can keep the script if the new entry is no newer than its
+    // start marker. That script still reports the directory as absent.
+    set_modified("{app}/assets/cache".as_str(), 1_600_000_000).unwrap()
+    set_modified("{app}/assets".as_str(), 1_600_000_000).unwrap()
+    const kept = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, kept.status == "exit status 2" && kept.out.is_empty() && kept.err.as_str().contains("assets") && kept.err.as_str().contains("touch") && !fs.exists("{app}/target/andl/managed/current.launch".as_str()).unwrap(), "a kept script cannot report the new directory as absent ({kept.out.as_str().trim()}; {kept.err.as_str().trim()})")
+    touch("{app}/assets".as_str()).unwrap()
     const next = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
-    expect(mut failed, next.ok && next.out == "true 6\n", "the next run sees the new directory ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
+    expect(mut failed, next.ok && next.out == "true 6\n", "touching the watch reruns the script and finds the new directory ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
 }
 
 fn watched_empty_directory(mut failed: u64, c: Ctx, root: str, fixture: str) {

@@ -405,6 +405,10 @@ so a body edit leaves both files byte for byte the same.
    command leaves out the binary defined there. If an unselected root under
    a selected source directory is a pipe, the driver checks the selected
    root for `mod`. Even a comment containing it can cause a refusal.
+   When a target requires a local feature absent from Cargo's resolved
+   feature list, its root can also be left out. It still counts if it
+   could be a module of another target. The driver keeps checking roots
+   with dependency feature gates or incomplete feature information.
    Source preflight resolves Cargo's package selection first, then checks
    those packages and reachable local dependencies, including their library
    and build-script sources. For platform-specific or optional dependencies,
@@ -574,8 +578,9 @@ so a body edit leaves both files byte for byte the same.
    link text or an old modification time can also change what the script
    reads. If the driver sees such a change during a build, even in a
    directory reached through a link, it will not use the new metadata as
-   evidence of what the script read on a retry. Touch
-   the file or the package manifest to have Cargo run the script again.
+   evidence of what the script read on a retry. A new directory entry can
+   share the script's start timestamp, so a retry alone need not rebuild.
+   Touch the watched path or the package manifest to rerun the script.
 
    This covers the files the driver hashes before the build. A watched
    file outside the local packages has no digest from before the build. If

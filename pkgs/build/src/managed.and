@@ -2527,10 +2527,12 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
         }
         var others = List[String].new()
         for target in targets {
-            if !can_compile(target, ca, root_package, helpers)? && target.get("src_path") is Some(p) && p.as_str() is Some(s) { others.push(s.to_string()) }
+            const selected_target = can_compile(target, ca, root_package, helpers)?
+            if (!selected_target || provably_inactive(meta, id.as_str(), target)) && target.get("src_path") is Some(p) && p.as_str() is Some(s) { others.push(s.to_string()) }
         }
         for target in targets {
             if !can_compile(target, ca, root_package, helpers)? { continue }
+            if provably_inactive(meta, id.as_str(), target) { continue }
             const source = message_field(target, "src_path")?
             regular_source(source.as_str())?
             const Some(dir) = path.parent(source.as_str()) else { continue }
@@ -2551,6 +2553,31 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
         }
     }
     Ok(())
+}
+
+// Workspace resolution can include features from other members. Absence
+// rules out a local feature, but says nothing about a dependency's features.
+fn provably_inactive(meta: Value, id: str, target: Value) -> bool {
+    const Some(gate) = target.get("required-features") else { return false }
+    const Some(required) = gate.as_array() else { return false }
+    const Some(resolve) = meta.get("resolve") else { return false }
+    const Some(list) = resolve.get("nodes") else { return false }
+    const Some(nodes) = list.as_array() else { return false }
+    const Ok(at) = package_index(nodes, id) else { return false }
+    const Some(values) = nodes[at].get("features") else { return false }
+    const Some(features) = values.as_array() else { return false }
+    var inactive = false
+    for one in required {
+        const Some(name) = one.as_str() else { return false }
+        if name.is_empty() || name.contains("/") { return false }
+        var enabled = false
+        for value in features {
+            const Some(feature) = value.as_str() else { return false }
+            enabled = enabled || feature == name
+        }
+        inactive = inactive || !enabled
+    }
+    inactive
 }
 
 // `--lib` selects the library explicitly. Otherwise Cargo's test flag
