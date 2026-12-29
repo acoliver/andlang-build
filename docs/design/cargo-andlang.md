@@ -392,7 +392,9 @@ so a body edit leaves both files byte for byte the same.
    left out unless `members` names it, or one above it, without a pattern.
    It also checks manifests in ancestor directories while locating a
    workspace, stopping at the first workspace manifest. It checks the
-   lockfile of the workspace that the program's package names. It follows
+   lockfile of the workspace that the program's package names. Both the
+   manifest check and the input inventory use `[package]`, or Cargo's
+   older `[project]` table if `[package]` is absent. The driver follows
    `patch` and `paths` in Cargo's configuration files too. A configuration
    with `include` is refused before Cargo runs; a final check also catches
    an include added after preflight. It also refuses a pipe among the Rust

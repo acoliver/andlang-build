@@ -2207,11 +2207,22 @@ pub fn regular_manifests(program: str) -> Result[(), String] {
     Ok(())
 }
 
+// Cargo still accepts [project], but [package] takes precedence even
+// when only the older table names a workspace.
+fn package_workspace(doc: Value) -> String? {
+    for table in ["package", "project"] {
+        const Some(info) = doc.get(table) else { continue }
+        if info.get("workspace") is Some(w) && w.as_str() is Some(s) { return Some(s.to_string()) }
+        return None
+    }
+    None
+}
+
 // Ancestors are candidates for the workspace root, not dependencies. Do
 // not expand their package lists unless we find the applicable workspace.
 fn workspace_above(doc: Value, dir: str) -> Result[String?, String] {
-    if doc.get("package") is Some(info) && info.get("workspace") is Some(w) && w.as_str() is Some(s) {
-        return Ok(Some(joined_dir(dir, s)))
+    if package_workspace(doc) is Some(s) {
+        return Ok(Some(joined_dir(dir, s.as_str())))
     }
     var parent = path.parent(dir)
     while parent is Some(up) && !up.is_empty() {
@@ -2888,8 +2899,7 @@ pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [Stri
             Ok(v) => v,
             Err(e) => return Err("{manifest}: {e}"),
         }
-        if doc.get("package") is Some(p) && p.get("workspace") is Some(w) && w.as_str() is Some(s) {
-            const target = s.to_string()
+        if package_workspace(doc) is Some(target) {
             if target.is_empty() {
                 return Err("{manifest}: empty `package.workspace`")
             }

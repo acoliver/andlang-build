@@ -6289,6 +6289,7 @@ fn reads_before_a_skip(mut failed: u64, c: Ctx, work: str, fixture: str) {
     dual_role_source(mut failed, c, "{work}/dual-role-source".as_str(), fixture)
     one_destination(mut failed, c, "{work}/one-destination".as_str(), fixture)
     multiline_values(mut failed, c, "{work}/multiline-values".as_str(), fixture)
+    project_workspace(mut failed, c, "{work}/project-workspace".as_str(), fixture)
     managed_manifest_location(mut failed, c, "{work}/managed-manifest-location".as_str(), fixture)
     workspace_literal_preflight(mut failed, c, "{work}/workspace-literal-preflight".as_str(), fixture)
     disabled_integration_fifo(mut failed, c, "{work}/disabled-integration-fifo".as_str(), fixture)
@@ -6819,6 +6820,41 @@ fn multiline_values(mut failed: u64, c: Ctx, root: str, fixture: str) {
         const how = if mode == "warm" { "cargo      skipped" } else { "cargo      ran" }
         expect(mut failed, result.ok && result.out == "same\n" && result.err.as_str().contains(how), "the {mode} run preserves Cargo's multiline bytes at launch ({result.out.as_str().trim()}; {result.err.as_str().trim()})")
     }
+}
+
+fn project_workspace(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    const ws = "{root}/ws"
+    fs.create_dir_all(ws.as_str()).unwrap()
+    const wrapper = "{root}/cargo-probe"
+    write(wrapper.as_str(), "#!/bin/sh\necho attempted > ../attempted\nexit 97\n")
+    set_permissions(wrapper.as_str(), 0o755).unwrap()
+    const probe = set_var(vars[..], "CARGO", wrapper.as_str())
+    const attempted = "{root}/attempted"
+    const workspace = "[workspace]\nmembers = [\"../app\"]\nresolver = \"2\"\n"
+    const manifest = "{app}/Cargo.toml"
+    const original = read(manifest.as_str())
+    const header = "[package]\n"
+    assert(original.as_str().starts_with(header))
+    for table in ["package", "project"] {
+        write(manifest.as_str(), "[{table}]\nworkspace = \"../ws\"\n{original[header.len()..original.len()]}".as_str())
+        for (file, action) in [("Cargo.toml", "run"), ("Cargo.lock", "test")] {
+            const pipe = "{ws}/{file}"
+            const made = ran(c, app.as_str(), "mkfifo", [pipe.as_str()][..], vars[..])
+            var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", action, "--cargo"][..], probe[..], "{root}/out".as_str(), "{root}/err".as_str())
+            const exit = wait_bounded(mut child)
+            const err = read("{root}/err".as_str())
+            expect(mut failed, made.ok && exit is Some(e) && "{e}" == "exit status 2" && read("{root}/out".as_str()).is_empty() && err.as_str().contains("{pipe} is not a regular file".as_str()) && !fs.exists(attempted.as_str()).unwrap(), "[{table}] names the workspace {file} before Cargo starts ({err.as_str().trim()})")
+            if fs.exists(attempted.as_str()).unwrap() { remove_file(attempted.as_str()).unwrap() }
+            remove_file(pipe.as_str()).unwrap()
+            if file == "Cargo.toml" { write(pipe.as_str(), workspace) }
+        }
+        if table == "package" { remove_file("{ws}/Cargo.toml".as_str()).unwrap() }
+    }
+    const good = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, good.ok && good.out == "area 6\n" && fs.exists("{ws}/Cargo.lock".as_str()).unwrap(), "[project] runs in the named workspace with regular files ({good.err.as_str().trim()})")
 }
 
 fn managed_manifest_location(mut failed: u64, c: Ctx, root: str, fixture: str) {

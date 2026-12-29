@@ -5326,6 +5326,26 @@ fn excluded_members_are_left_out_as_in_cargo() {
 }
 
 @test
+fn the_project_alias_names_a_workspace_unless_package_is_present() {
+    const d = scratch_dir("project-alias")
+    const app = "{d}/app"
+    const root = "{d}/top"
+    fs.create_dir_all(app.as_str()).unwrap()
+    fs.create_dir_all(root.as_str()).unwrap()
+    fs.write_file("{root}/Cargo.toml".as_str(), "[workspace]\nmembers = [\"../app\"]\n").unwrap()
+    const project = "[project]\nname = \"app\"\nworkspace = \"../top\"\n"
+    const package = "[package]\nname = \"app\"\n"
+    const lock = "{root}/Cargo.lock"
+    fs.write_file(lock.as_str(), "").unwrap()
+    for example in [(project.to_string(), true), ("{project}{package}", false), ("{package}{project}", false)] {
+        fs.write_file("{app}/Cargo.toml".as_str(), example.0.as_str()).unwrap()
+        const (_, files, _) = cargo_inputs(app.as_str(), app.as_str(), [app.clone()][..], [][..], [][..], [][..], [][..]).unwrap()
+        assert_eq(files.contains(lock), example.1)
+    }
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn the_lockfile_of_a_named_workspace_is_checked() {
     if env.target_os().as_str() == "windows" { return }
     const d = scratch_dir("named-lock")
