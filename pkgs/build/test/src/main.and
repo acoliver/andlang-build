@@ -5740,10 +5740,12 @@ fn a_platform_dependency_needs_regular_sources_only_when_cargo_uses_it() {
     const nodes = "[{{\"id\":\"a\",\"deps\":[{edge}]}},{{\"id\":\"s\",\"deps\":[]}}]"
     const meta = parse("{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
     const run = parse_cargo_args(["run".to_string()][..]).unwrap()
-    const root = "app v0.1.0 ({d})\n"
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}side v1.0.10\n".as_str()).is_ok())
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}side v1.0.0 ({d}/side) (*)\n".as_str()) is Err(m) && m.as_str().contains(fifo.as_str()))
-    assert(regular_sources(meta, run, d.as_str(), [][..], "side v1.0.0\n") is Err(m) && m.as_str().contains("did not report app"))
+    const root = "0:app v0.1.0 ({d})\n"
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}0:side v1.0.0\n".as_str()).is_ok())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}2:side v1.0.0\n".as_str()).is_err())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.10\n".as_str()).is_ok())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.0 ({d}/side) (*)\n".as_str()) is Err(m) && m.as_str().contains(fifo.as_str()))
+    assert(regular_sources(meta, run, d.as_str(), [][..], "0:side v1.0.0\n") is Err(m) && m.as_str().contains("did not report app"))
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -5762,9 +5764,9 @@ fn build_edges_depend_on_the_package_that_declares_them() {
         const meta = parse("{{\"workspace_root\":\".\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{parent},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
         // The normal role is inactive here. Only the parent's script can
         // require side's missing source when the tree omits that package.
-        const tree = "app v1.0.0\nparent v1.0.0\n"
+        const tree = "0:app v1.0.0\n1:parent v1.0.0\n"
         assert_eq(regular_sources(meta, run, ".", [][..], tree).is_err(), script)
-        assert(regular_sources(meta, run, ".", [][..], "{tree}side v1.0.0\n".as_str()).is_err())
+        assert(regular_sources(meta, run, ".", [][..], "{tree}2:side v1.0.0\n".as_str()).is_err())
     }
 }
 
@@ -5781,9 +5783,33 @@ fn optional_edges_need_the_selected_tree_even_without_platform_filters() {
         const run = parse_cargo_args(["run".to_string()][..]).unwrap()
         // The side package lacks a source path. Only an inactive optional
         // dependency may be left out when Cargo reports the root alone.
-        assert_eq(regular_sources(meta, run, ".", [][..], "app v1.0.0\n").is_ok(), optional)
-        assert(regular_sources(meta, run, ".", [][..], "app v1.0.0\nside v1.0.0\n").is_err())
+        assert_eq(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n").is_ok(), optional)
+        assert(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n1:side v1.0.0\n").is_err())
     }
+}
+
+@test
+fn workspace_target_selection_keeps_required_libraries() {
+    const d = scratch_dir("workspace-targets")
+    const main = "{d}/src/main.rs"
+    fs.create_dir_all("{d}/src".as_str()).unwrap()
+    fs.write_file(main.as_str(), "").unwrap()
+    const app = "{{\"id\":\"a\",\"name\":\"app\",\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{{\"kind\":[\"bin\"],\"name\":\"tool\",\"src_path\":\"{main}\"}}]}}"
+    const side = "{{\"id\":\"b\",\"name\":\"side\",\"manifest_path\":\"{d}/side/Cargo.toml\",\"targets\":[{{\"kind\":[\"lib\"],\"name\":\"side\"}}]}}"
+    const edge = "{{\"pkg\":\"b\",\"dep_kinds\":[{{\"kind\":null}}]}}"
+    for needed in [false, true] {
+        const deps = if needed { edge.to_string() } else { String.new() }
+        const nodes = "[{{\"id\":\"a\",\"deps\":[{deps}]}},{{\"id\":\"b\",\"deps\":[]}}]"
+        const meta = parse("{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"a\",\"b\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
+        // Only side lacks a source path. Select by binary name, not package.
+        for name in ["tool", "to*"] {
+            const run = parse_cargo_args(["run".to_string(), "--bin".to_string(), name.to_string()][..]).unwrap()
+            assert_eq(regular_sources(meta, run, d.as_str(), [][..], "").is_err(), needed)
+        }
+        const lib = parse_cargo_args(["test".to_string(), "--lib".to_string()][..]).unwrap()
+        assert(regular_sources(meta, lib, d.as_str(), [][..], "").is_err())
+    }
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 @test

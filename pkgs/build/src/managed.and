@@ -2446,16 +2446,54 @@ fn tree_package(info: Value) -> Result[String, String] {
     Ok("{name} v{version}")
 }
 
-fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests: bool, tree: str) -> Result[List[String], String] {
-    var active = List[String].new()
-    if !tree.is_empty() {
-        for line in tree.lines() {
-            if line.is_empty() { continue }
-            const Some(at) = line.find(" v") else { return Err("invalid package in `cargo tree`: {line}") }
-            const rest = line[at + 2..line.len()]
-            const version = if rest.find(" ") is Some(end) { rest[0..end] } else { rest }
-            active.push("{line[0..at]} v{version}")
+// Cargo resolves features for the package selection, but --bin and --lib
+// only start builds in members with matching targets. A different member
+// can still enter the graph as a dependency of one of those targets.
+fn source_roots(packages: [Value], take selected: List[String], ca: CargoArgs) -> Result[List[String], String] {
+    if ca.bin is None && !ca.lib { return Ok(take selected) }
+    var roots = List[String].new()
+    for id in selected {
+        const info = package_index(packages, id.as_str())?
+        const Some(ts) = packages[info].get("targets") else { return Err("missing Cargo targets for {id}") }
+        const Some(targets) = ts.as_array() else { return Err("invalid Cargo targets for {id}") }
+        for target in targets {
+            const kind = target_class(target)?
+            if (ca.lib && kind == "lib") || (kind == "bin" && can_compile(target, ca, true, false)?) {
+                roots.push(id.clone())
+                break
+            }
         }
+    }
+    Ok(roots)
+}
+
+// With --prefix depth and --format ':{p}', zero starts a workspace
+// member. Its presence alone says nothing about an edge from another
+// member. Record each edge, including references to repeated subtrees.
+fn tree_edges(tree: str) -> Result[List[String], String] {
+    var active = List[String].new()
+    var path = List[String].new()
+    for line in tree.lines() {
+        if line.is_empty() { continue }
+        const Some(colon) = line.find(":") else { return Err("missing depth in `cargo tree`: {line}") }
+        const Ok(number) = parse_json(line[0..colon]) else { return Err("invalid depth in `cargo tree`: {line}") }
+        const Some(depth) = number.as_i64() else { return Err("invalid depth in `cargo tree`: {line}") }
+        if depth < 0 || depth > path.len() as! i64 { return Err("invalid depth in `cargo tree`: {line}") }
+        while path.len() > depth as! usize { const _ = path.pop() }
+        const package = line[colon + 1..line.len()]
+        const Some(at) = package.find(" v") else { return Err("invalid package in `cargo tree`: {line}") }
+        const rest = package[at + 2..package.len()]
+        const version = if rest.find(" ") is Some(end) { rest[0..end] } else { rest }
+        const key = "{package[0..at]} v{version}"
+        if depth == 0 { active.push(key.clone()) } else { active.push("{path[path.len() - 1]} -> {key}") }
+        path.push(take key)
+    }
+    Ok(active)
+}
+
+fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests: bool, tree: str) -> Result[List[String], String] {
+    const active = tree_edges(tree)?
+    if !tree.is_empty() {
         for id in selected {
             const key = tree_package(packages[package_index(packages, id.as_str())?])?
             if !active.contains(key) { return Err("`cargo tree` did not report {key}") }
@@ -2493,7 +2531,9 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
                 if !tree.is_empty() {
                     const dependency = package_index(packages, other.as_str())?
                     // An incomplete tree cannot excuse a required source.
-                    if !active.contains(tree_package(packages[dependency])?) {
+                    const from = tree_package(packages[parent])?
+                    const to = tree_package(packages[dependency])?
+                    if !active.contains("{from} -> {to}") {
                         if !always_needed(packages[parent], edge, packages[dependency], dev, build)? { break }
                     }
                 }
@@ -2514,7 +2554,8 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
     var seen = List[String].new()
     const Some(ps) = meta.get("packages") else { return Ok(()) }
     const Some(packages) = ps.as_array() else { return Ok(()) }
-    const selected = selected_packages(meta, packages, program, ca, ids)?
+    const members = selected_packages(meta, packages, program, ca, ids)?
+    const selected = source_roots(packages, take members, ca)?
     const reachable = reachable_packages(meta, packages, selected[..], ca.sub.as_str() == "test", tree)?
     for info in packages {
         const id = message_field(info, "id")?

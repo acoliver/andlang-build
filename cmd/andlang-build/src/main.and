@@ -6700,7 +6700,7 @@ fn check_sources(cargo: str, program: str, work: str, metadata: str, ca: CargoAr
     var tree = String.new()
     if conditional_dependencies(meta) {
         const edges = if ca.sub.as_str() == "test" { "normal,build,dev" } else { "normal,build" }
-        var cmd = Command.new(cargo).arg("tree").arg("--offline").arg("--locked").arg("--color").arg("never").arg("--prefix").arg("none").arg("--format").arg("{{p}}").arg("--edges").arg(edges).env("CARGO_CACHE_RUSTC_INFO", "0")
+        var cmd = Command.new(cargo).arg("tree").arg("--offline").arg("--locked").arg("--color").arg("never").arg("--prefix").arg("depth").arg("--format").arg(":{{p}}").arg("--edges").arg(edges).env("CARGO_CACHE_RUSTC_INFO", "0")
         for name in ca.packages { cmd = cmd.arg("-p").arg(name.as_str()) }
         const out = "{work}/source-tree.txt"
         const err = "{work}/source-tree.err"

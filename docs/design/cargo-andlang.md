@@ -411,13 +411,16 @@ so a body edit leaves both files byte for byte the same.
    feature list, its root can also be left out. It still counts if it
    could be a module of another target. The driver keeps checking roots
    with dependency feature gates or incomplete feature information.
-   Source preflight resolves Cargo's package selection first, then checks
-   those packages and reachable local dependencies, including their library
-   and build-script sources. Cargo can list a build dependency even if the
+   Source preflight starts with Cargo's package selection. For `run --bin`,
+   it follows dependencies from members with a matching binary. For
+   `test --lib`, it starts with members that have a library. A member left
+   out this way still needs regular library and build-script sources if a
+   selected target depends on it. Cargo can list a build dependency even if the
    package that declares it has no build script. In that case the driver
    skips the build dependency unless another role needs it.
-   For platform-specific or optional dependencies,
-   the driver asks `cargo tree` which packages the request uses. A feature
+   For platform-specific or optional dependencies, the driver checks the
+   edges in `cargo tree`. A library listed as a workspace member need not
+   be a dependency of the requested binary. A feature
    enabled only by another workspace member can put a dependency in the
    metadata graph without selecting it for this build. Cargo applies the
    host platform to build dependencies and the destination to normal

@@ -5874,6 +5874,50 @@ fn omitted_gate(mut failed: u64, c: Ctx, root: str, vars: [(String, String)], pa
     }
 }
 
+fn workspace_binary_roots(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const app = "{root}/app"
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    for name in ["a", "b"] { fs.create_dir_all("{app}/{name}/src".as_str()).unwrap() }
+    write("{app}/Cargo.toml".as_str(), "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n")
+    const manifest = "{app}/a/Cargo.toml"
+    const plain = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+    write("{app}/a/src/main.rs".as_str(), "fn main() {{ println!(\"selected\"); }}\n")
+    write("{app}/b/Cargo.toml".as_str(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n")
+    const source = "{app}/b/src/lib.rs"
+    const made = ran(c, app.as_str(), "mkfifo", [source.as_str()][..], vars[..])
+    const dep = "b = {{ path = \"../b\" }}\n"
+    // Both members are defaults. Even a separate root in Cargo's tree need
+    // not be a dependency of the requested binary on this platform.
+    for conditional in [false, true] {
+        const extra = if conditional { "[target.'cfg(windows)'.dependencies]\n{dep}" } else { String.new() }
+        write(manifest.as_str(), "{plain}{extra}".as_str())
+        var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "a"][..], vars[..], "{root}/out".as_str(), "{root}/err".as_str())
+        const exit = wait_bounded(mut child)
+        const err = read("{root}/err".as_str())
+        expect(mut failed, made.ok && exit is Some(e) && e.success() && read("{root}/out".as_str()) == "selected\n", "run --bin a ignores an unused workspace library pipe (conditional={conditional}; {err.as_str().trim()})")
+        if exit is None { return }
+    }
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }
+    write(manifest.as_str(), "{plain}[dependencies]\n{dep}".as_str())
+    write("{app}/a/src/main.rs".as_str(), "fn main() {{ println!(\"selected {{}}\", b::value()); }}\n")
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const refused = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "a"][..], probe[..])
+    expect(mut failed, refused.status == "exit status 2" && refused.out.is_empty() && refused.err.as_str().contains("{source} is not a regular file".as_str()) && !fs.exists("{root}/attempted".as_str()).unwrap() && (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }) == before, "a required workspace library stops compilation and publication ({refused.err.as_str().trim()})")
+    remove_file(source.as_str()).unwrap()
+    write(source.as_str(), "pub fn value() -> &'static str {{ \"b\" }}\n#[test] fn selected() {{ assert_eq!(value(), \"b\"); }}\n")
+    const restored = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "a"][..], vars[..])
+    expect(mut failed, restored.ok && restored.out == "selected b\n", "the selected binary uses the restored library ({restored.err.as_str().trim()})")
+    // Cargo need not discover a pipe as an implicit build script.
+    write(manifest.as_str(), "{plain}build = \"build.rs\"\n".as_str())
+    const script = ran(c, app.as_str(), "mkfifo", ["a/build.rs"][..], vars[..])
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "test", "--lib"][..], vars[..], "{root}/lib.out".as_str(), "{root}/lib.err".as_str())
+    const exit = wait_bounded(mut child)
+    const err = read("{root}/lib.err".as_str())
+    expect(mut failed, script.ok && exit is Some(e) && e.success() && read("{root}/lib.out".as_str()).as_str().contains("test selected ... ok"), "test --lib ignores the binary-only member's build script ({err.as_str().trim()})")
+}
+
 fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("159. A kept unit needs evidence, and a selection takes what Cargo takes")
     kept_harness_replaced(mut failed, c, "{work}/kept-harness".as_str(), fixture)
@@ -5882,6 +5926,7 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     external_watch_parent(mut failed, c, "{work}/external-watch-parent".as_str(), fixture)
     cross_package_harness(mut failed, c, "{work}/cross-package-harness".as_str(), fixture)
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
+    workspace_binary_roots(mut failed, c, "{work}/workspace-binary-roots".as_str(), fixture)
     unused_build_dependency(mut failed, c, "{work}/unused-build-dependency".as_str(), fixture)
     inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
     gated_target_sources(mut failed, c, "{work}/gated-target-sources".as_str(), fixture)
