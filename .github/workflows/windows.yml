@@ -345,8 +345,8 @@ jobs:
           # The logs go beside the app: managed mode hashes every file of a
           # local Rust package, so a log inside it would be a changed input.
           Push-Location 'managed/app'
-          function Run-Managed($label, $expected, $must) {
-            $out = & $tool cargo run 2> "../$label.log"
+          function Run-Managed($label, $expected, $must, $options = @()) {
+            $out = & $tool cargo run @options 2> "../$label.log"
             $status = $LASTEXITCODE
             Get-Content "../$label.log"
             if ($status -ne 0) { throw "$label failed with status $status" }
@@ -414,6 +414,57 @@ jobs:
           Run-Managed 'settled' '0.2.0 106' @('cargo      skipped')
           Add-Content ../Cargo.lock '# lock edit'
           Run-Managed 'lock' '0.2.0 106' @('cargo      ran')
+          # Compare the exact path Cargo passed to rustc with the one the driver exports.
+          New-Item -ItemType Directory .cargo | Out-Null
+          Set-Content .cargo/config.toml '[env]', 'MYCFG = { value = "assets", relative = true, force = true }'
+          Set-Content src/main.rs 'fn main() { assert_eq!(env!("MYCFG"), std::env::var("MYCFG").unwrap()); println!("{} {}", env!("MYCFG"), geom::area(geom::make(2.0, 3.0))); }'
+          $expectedPath = Join-Path $PWD 'assets'
+          Run-Managed 'relative-first' "$expectedPath 106" @('cargo      ran')
+          Run-Managed 'relative-again' "$expectedPath 106" @('cargo      skipped')
+          Run-Managed 'relative-forced' "$expectedPath 106" @('cargo      ran') @('--cargo')
+          # Compare Cargo's multiline [env] bytes with the launch environment.
+          $config = '[env]' + "`r`n" + 'MYCFG = { value = """a' + "`r`n" + 'b""", force = true }' + "`r`n"
+          [IO.File]::WriteAllText("$PWD/.cargo/config.toml", $config)
+          Set-Content src/main.rs 'fn main() { assert_eq!(env!("MYCFG").as_bytes(), &[97, 13, 10, 98]); assert_eq!(env!("MYCFG"), std::env::var("MYCFG").unwrap()); println!("same"); }'
+          Run-Managed 'multiline-first' 'same' @('cargo      ran')
+          Run-Managed 'multiline-again' 'same' @('cargo      skipped')
+          # The build script reads the read-only attribute of a file it
+          # watches. Cargo does not see a change of the attribute alone.
+          Set-Content flag 'same'
+          Set-Content build.rs 'fn main() { println!("cargo:rerun-if-changed=flag"); let fixed = std::fs::metadata("flag").unwrap().permissions().readonly(); println!("cargo:rustc-env=VAL={}", if fixed { "NEW" } else { "OLD" }); }'
+          Set-Content src/main.rs 'fn main() { println!("{} {}", env!("VAL"), geom::area(geom::make(2.0, 3.0))); }'
+          Run-Managed 'attribute-first' 'OLD 106' @('cargo      ran')
+          Run-Managed 'attribute-again' 'OLD 106' @('cargo      skipped')
+          Set-ItemProperty flag -Name IsReadOnly -Value $true
+          foreach ($command in 'run', 'run --cargo') {
+            $words = $command -split ' '
+            $out = & $tool cargo @words 2> ../attribute.log
+            $status = $LASTEXITCODE
+            Get-Content ../attribute.log
+            if ($status -ne 2 -or "$out") { throw "cargo $command with a new attribute: status $status, printed: $out" }
+            if (!(Select-String -SimpleMatch 'flag changed after Cargo last used it' ../attribute.log)) { throw "cargo ${command}: missing reason" }
+          }
+          (Get-Item flag).LastWriteTime = Get-Date
+          Run-Managed 'attribute-touched' 'NEW 106' @('cargo      ran')
+          Run-Managed 'attribute-settled' 'NEW 106' @('cargo      skipped')
+          Set-ItemProperty flag -Name IsReadOnly -Value $false
+          # Both times predate the script. The bytes and mode stay the same.
+          Set-Content build.rs 'fn main() { println!("cargo:rerun-if-changed=flag"); let time = std::fs::metadata("flag").unwrap().modified().unwrap(); println!("cargo:rustc-env=VAL={}", time.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()); }'
+          (Get-Item flag).LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds(1650000000).UtcDateTime
+          Run-Managed 'time-first' '1650000000 106' @('cargo      ran')
+          Run-Managed 'time-again' '1650000000 106' @('cargo      skipped')
+          (Get-Item flag).LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds(1660000000).UtcDateTime
+          foreach ($command in 'run', 'run --cargo', 'run') {
+            $words = $command -split ' '
+            $out = & $tool cargo @words 2> ../time.log
+            $status = $LASTEXITCODE
+            Get-Content ../time.log
+            if ($status -ne 2 -or "$out") { throw "cargo $command with a changed time: status $status, printed: $out" }
+            if (!(Select-String -SimpleMatch 'flag changed after Cargo last used it' ../time.log)) { throw "cargo ${command}: missing reason" }
+          }
+          Add-Content build.rs '// rebuild'
+          Run-Managed 'time-rebuilt' '1660000000 106' @('cargo      ran')
+          Run-Managed 'time-settled' '1660000000 106' @('cargo      skipped')
           Pop-Location
           exit 0
       - name: A program with no Rust dependency, and a native workspace member
@@ -584,6 +635,114 @@ jobs:
           if ($status -ne 0 -or "$out" -ne 'area 306') { throw "after an edit, managed mode with MSVC printed: $out (status $status)" }
           foreach ($m in @('provider   geom: built', 'cargo      skipped')) { if (!(Select-String -SimpleMatch $m ../msvc-edit.log)) { throw "after an edit with MSVC: missing $m" } }
           Remove-Item Env:RUSTUP_TOOLCHAIN
+          Pop-Location
+          exit 0
+      - name: A managed state copied across profiles and a unit missing a variable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          foreach ($abi in 'gnu', 'msvc') {
+            $env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-$abi"
+            $root = "managed-dep-$abi"
+            New-Item -ItemType Directory "$root/app/src" -Force | Out-Null
+            Copy-Item -Recurse tests/cargo/export-structs/geom "$root/geom"
+            Set-Content "$root/app/Cargo.toml" "[package]`nname = `"probe`"`nversion = `"0.1.0`"`nedition = `"2021`""
+            Set-Content "$root/app/andlang-managed.toml" 'libraries = ["../geom"]'
+            Set-Content "$root/app/src/main.rs" 'fn main() { println!("{} {}", if cfg!(debug_assertions) { "debug" } else { "release" }, env!("WHICH")); }'
+            Push-Location "$root/app"
+            # On older MSVC layouts the program has an unhashed name. The
+            # check-only unit has another fingerprint with the same marker.
+            $env:WHICH = 'check'
+            cargo check --offline --bin probe
+            if ($LASTEXITCODE -ne 0) { throw "$abi cargo check failed" }
+            $env:WHICH = 'old'
+            $out = & $tool cargo run 2> ../first.log
+            $status = $LASTEXITCODE
+            Get-Content ../first.log
+            if ($status -ne 0 -or "$out" -ne 'debug old') { throw "$abi first run printed '$out' (status $status)" }
+            $managed = 'target/andl/managed'
+            $out = & $tool cargo run --release 2> ../release.log
+            $status = $LASTEXITCODE
+            if ($status -ne 0 -or "$out" -ne 'release old') { throw "$abi release printed '$out' (status $status)" }
+            Copy-Item "$managed/state-run-debug.txt" "$managed/state-run-release.txt" -Force -ErrorAction Stop
+            foreach ($what in 'ran', 'skipped') {
+              $out = & $tool cargo run --release 2> ../copied.log
+              $status = $LASTEXITCODE
+              Get-Content ../copied.log
+              if ($status -ne 0 -or "$out" -ne 'release old' -or !(Select-String -SimpleMatch "cargo      $what" ../copied.log)) {
+                throw "$abi copied state (cargo $what): status $status, printed '$out'"
+              }
+            }
+            $records = @("$managed/state-run-debug.txt", "$managed/current.launch")
+            $before = (Get-FileHash -LiteralPath $records -ErrorAction Stop).Hash
+            $units = @(Get-ChildItem target/debug -Recurse -File -Filter '*.d' | Where-Object {
+              Select-String -LiteralPath $_.FullName -CaseSensitive -Pattern '^# env-dep:WHICH=old$' -Quiet
+            })
+            if ($units.Count -ne 1) { throw "$abi expected one program dep-info, found $($units.Count)" }
+            $dep = $units[0].FullName
+            $time = $units[0].LastWriteTimeUtc
+            $text = [IO.File]::ReadAllText($dep)
+            $line = '(?m)^# env-dep:WHICH=old\r?\n'
+            if ([regex]::Matches($text, $line).Count -ne 1) { throw "expected one WHICH line in $dep" }
+            [IO.File]::WriteAllText($dep, ($text -creplace $line, ''))
+            (Get-Item -LiteralPath $dep).LastWriteTimeUtc = $time
+            foreach ($command in 'run --cargo', 'run') {
+              $words = $command -split ' '
+              $out = @(& $tool cargo @words 2> ../refusal.log)
+              $status = $LASTEXITCODE
+              $reason = Get-Content -Raw ../refusal.log
+              if ($status -ne 2 -or $out.Count -ne 0 -or !$reason.Contains('.d is not as its build left it') -or !$reason.Contains('`cargo clean -p probe`')) {
+                throw "$abi cargo ${command}: status $status, printed '$out': $reason"
+              }
+            }
+            $after = (Get-FileHash -LiteralPath $records -ErrorAction Stop).Hash
+            if (($before -join ':') -ne ($after -join ':')) { throw "$abi refused run changed state or publication" }
+            $env:WHICH = 'new'
+            foreach ($what in 'ran', 'skipped') {
+              $out = & $tool cargo run 2> ../recovery.log
+              $status = $LASTEXITCODE
+              Get-Content ../recovery.log
+              if ($status -ne 0 -or "$out" -ne 'debug new' -or !(Select-String -SimpleMatch "cargo      $what" ../recovery.log)) {
+                throw "$abi recovery (cargo $what): status $status, printed '$out'"
+              }
+            }
+            Pop-Location
+          }
+          exit 0
+      - name: An unsampled kept link watch is refused when symlinks are available
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tool = "$pwd/moved tools dir/bin/andlang.exe"
+          $root = 'managed-link-watch'
+          New-Item -ItemType Directory "$root/app/src" -Force | Out-Null
+          Set-Content "$root/app/Cargo.toml" "[package]`nname = `"linkwatch`"`nversion = `"0.1.0`"`nedition = `"2021`"`nbuild = `"build.rs`""
+          Copy-Item -Recurse tests/cargo/export-structs/geom "$root/geom"
+          Set-Content "$root/app/andlang-managed.toml" 'libraries = ["../geom"]'
+          Set-Content "$root/app/src/main.rs" 'fn main() { println!("ready"); }'
+          Set-Content "$root/app/build.rs" 'fn main() { let _ = std::fs::read_link("watched-link").unwrap(); println!("cargo:rerun-if-changed=watched-link"); }'
+          Set-Content "$root/app/target-data" 'target'
+          $target = (Resolve-Path "$root/app/target-data" -ErrorAction Stop).Path
+          try {
+            New-Item -ItemType SymbolicLink -Path "$root/app/watched-link" -Target $target -ErrorAction Stop | Out-Null
+          } catch {
+            # ERROR_PRIVILEGE_NOT_HELD or ERROR_NOT_SUPPORTED.
+            $cause = $_.Exception.GetBaseException()
+            $code = if ($cause -is [System.ComponentModel.Win32Exception]) { $cause.NativeErrorCode } else { $cause.HResult -band 0xffff }
+            if ($code -notin 1314, 50) { throw }
+            Write-Host "::notice::Skipping link-watch regression: symlink creation unavailable ($code): $cause"
+            exit 0
+          }
+          Push-Location "$root/app"
+          $out = & $tool cargo run 2> ../first.log
+          if ($LASTEXITCODE -ne 0 -or "$out" -ne 'ready') { throw "initial link-watch run failed: $out`n$(Get-Content -Raw ../first.log)" }
+          $out = @(& $tool cargo run 2> ../refusal.log)
+          $status = $LASTEXITCODE
+          $reason = Get-Content -Raw ../refusal.log
+          if ($status -ne 2 -or $out.Count -ne 0 -or !$reason.Contains('watched-link') -or !$reason.Contains('cannot sample metadata')) {
+            throw "kept link watch was not refused with its path: status $status, output '$out': $reason"
+          }
           Pop-Location
           exit 0
       - name: A second user of the machine, with a store of its own
