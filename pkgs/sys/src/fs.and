@@ -70,6 +70,12 @@ const OPEN_POLLED: i32 = 0x0100_0006
 @cfg(target_os = "linux")
 const OPEN_POLLED: i32 = 0x0008_0802
 
+// O_RDONLY | O_NONBLOCK | O_CLOEXEC.
+@cfg(target_os = "macos")
+const OPEN_READ_NOW: i32 = 0x0100_0004
+@cfg(target_os = "linux")
+const OPEN_READ_NOW: i32 = 0x0008_0800
+
 extern "C" {
     fn link(from: *u8, to: *u8) -> i32
     fn symlink(target: *u8, path: *u8) -> i32
@@ -176,7 +182,8 @@ pub copy struct Metadata {
     pub kind: Kind
     /// Length in bytes.
     pub len: u64
-    /// Permission bits (`mode & 0o7777`).
+    /// Permission bits (`mode & 0o7777`). On Windows 0o444 for a file with
+    /// the read-only attribute and 0o666 for any other.
     pub permissions: u32
     pub dev: u64
     pub ino: u64
@@ -394,7 +401,81 @@ pub fn open_polled(path: str) -> Result[File, Error] {
     Err(Error.new(ENOTSUP, "open {path}: a POSIX named pipe"))
 }
 
+@cfg(not(target_os = "windows"))
+fn open_read_now(path: str) -> Result[File, Error] {
+    const c = cpath(path, "open")?
+    const mode = cpath("rb", "open")?
+    const fd = unsafe { open(c.as_ptr(), OPEN_READ_NOW) }
+    if fd < 0 {
+        return Err(last_error("open {path}"))
+    }
+    const fp = unsafe { fdopen(fd, mode.as_ptr()) }
+    if fp.is_null() {
+        const e = last_error("open {path}")
+        unsafe { close(fd) }
+        return Err(e)
+    }
+    Ok(File { fp, path: path.to_string() })
+}
+
+@cfg(target_os = "windows")
+fn open_read_now(path: str) -> Result[File, Error] { File.open(path) }
+
+/// Opens the regular file `path` for reading. Anything else, such as a named
+/// pipe with no writer, is an error at once. The open file is what is
+/// checked, so a replacement of `path` cannot come between.
+pub fn open_regular(path: str) -> Result[File, Error] {
+    const f = open_read_now(path)?
+    const m = f.metadata()?
+    if !m.is_file() {
+        return Err(Error.new(EINVAL, "{path} is not a regular file"))
+    }
+    Ok(f)
+}
+
+/// Opens the regular file `path` to lock it, creating it if needed. Anything
+/// else there is an error at once, as in `open_regular`.
+pub fn open_lock(path: str) -> Result[File, Error] {
+    loop {
+        // Read and write access does not wait for a pipe's other end.
+        match File.open_both(path) {
+            Ok(f) => {
+                const m = f.metadata()?
+                if !m.is_file() {
+                    return Err(Error.new(EINVAL, "{path} is not a regular file"))
+                }
+                return Ok(f)
+            },
+            Err(e) if e.is_not_found() => {},
+            Err(e) => return Err(e),
+        }
+        match File.create_new(path) {
+            Ok(f) => return Ok(f),
+            // Another process made it just now, unless it is a dangling link.
+            Err(e) if e.already_exists() => if symlink_metadata(path) is Ok(m) && m.is_symlink() { return Err(e) },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The bytes of the regular file `path`; see `open_regular`.
+pub fn read_regular(path: str) -> Result[List[u8], Error] {
+    var f = open_regular(path)?
+    f.read_rest()
+}
+
 impl File {
+    /// The bytes from the current position to the end.
+    pub fn read_rest(mut self) -> Result[List[u8], Error] {
+        var out = List[u8].new()
+        var buf = [0u8; 8192]
+        loop {
+            const n = self.read(mut buf[..])?
+            if n == 0 { return Ok(out) }
+            for i in 0..n { out.push(buf[i]) }
+        }
+    }
+
     /// The file descriptor.
     pub fn fd(self) -> i32 { unsafe { fileno(self.fp) } }
 
@@ -1279,7 +1360,7 @@ fn decode_win_info(info: [u32], changed: i64, follow: bool) -> Metadata {
     const modified_ns = ((ticks as! i64) - 116444736000000000).wrapping_mul(100)
     const changed_ns = (changed - 116444736000000000).wrapping_mul(100)
     Metadata { kind, len, ino, modified_ns, changed_ns, dev: info[7] as u64, nlink: info[10] as u64,
-        blocks: (len + 511) / 512, permissions: 0, uid: 0 }
+        blocks: (len + 511) / 512, permissions: if (info[0] & 1) != 0 { 0o444 } else { 0o666 }, uid: 0 }
 }
 @cfg(target_os = "windows")
 pub fn metadata(path: str) -> Result[Metadata, Error] { win_info(path, true) }

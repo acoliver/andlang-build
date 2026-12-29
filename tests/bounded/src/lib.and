@@ -1,0 +1,48 @@
+// A time limit for unit tests that could wait for ever.
+
+import std.env
+import std.process
+import sys.dirs.{current_exe}
+import sys.proc.{Command, SIGKILL}
+import sys.time.{Instant, sleep_ns}
+
+@cfg(not(target_os = "windows"))
+extern "C" {
+    fn getppid() -> i32
+}
+
+@cfg(not(target_os = "windows"))
+fn parent_id() -> String {
+    const id = unsafe { getppid() }
+    "{id}"
+}
+
+// The callers do nothing on Windows.
+@cfg(target_os = "windows")
+fn parent_id() -> String { String.new() }
+
+/// Runs the calling test again in a child process, so that a read that waits
+/// for ever fails the test. True in the child, which does the work.
+pub fn in_bounded_child() -> bool {
+    // A value inherited from elsewhere must not take the limit away.
+    if env.get("ANDLANG_TEST_CHILD") is Some(starter) && starter == parent_id() { return true }
+    const me = current_exe().unwrap()
+    const again = env.args()
+    var c = Command.new(me.as_str())
+    for arg in again[1..] {
+        c = c.arg(arg.as_str())
+    }
+    var child = c.env("ANDLANG_TEST_CHILD", "{process.id()}".as_str()).own_process_group().spawn().unwrap()
+    const started = Instant.now()
+    while child.try_wait().unwrap() is None {
+        if started.elapsed_ns() > 120_000_000_000 {
+            const _ = child.kill(SIGKILL)
+            const _ = child.wait()
+            eprintln("the test did not end in time")
+            assert(false)
+        }
+        sleep_ns(20_000_000)
+    }
+    assert(child.wait().unwrap().success())
+    false
+}

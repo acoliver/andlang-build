@@ -4,12 +4,13 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
+import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, read_regular, open_regular, open_lock, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
 import sys.os.{EINVAL, ENOTDIR, effective_uid, cpath}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs}
 import sys.text.{from_utf8, from_utf8_lossy, log_text}
 import sys.proc.{Command, Child, Exit, wait_any, environment, SIGKILL}
+import bounded.{in_bounded_child}
 
 fn main() {}
 
@@ -952,6 +953,31 @@ fn a_modification_time_can_be_set_exactly() {
     assert_eq(m.modified_ns, 1_700_000_000_000_000_000)
     // The change time is when it was set, not what it was set to.
     assert(m.changed_ns > first.changed_ns)
+}
+
+@test
+fn only_a_regular_file_is_read_as_one() {
+    if env.target_os().as_str() == "windows" { return }
+    if !in_bounded_child() { return }
+    const d = scratch("regular")
+    const (file, link, pipe) = ("{d}/file", "{d}/link", "{d}/pipe")
+    fs.write_file(file.as_str(), "text").unwrap()
+    symlink_to(file.as_str(), link.as_str()).unwrap()
+    for name in [file.as_str(), link.as_str()] {
+        assert(from_utf8(read_regular(name).unwrap()[..]) is Some(text) && text == "text")
+    }
+    assert(read_regular("{d}/none".as_str()) is Err(e) && e.is_absent())
+    assert(open_regular(d.as_str()).is_err())
+    assert(sh("mkfifo '{pipe}'".as_str()).status().unwrap().success())
+    // Nothing writes to it, so a read that waits for a writer never ends.
+    assert(read_regular(pipe.as_str()) is Err(e) && e.code() == EINVAL)
+    assert(open_lock(pipe.as_str()) is Err(e) && e.code() == EINVAL)
+    const (lock, dangling) = ("{d}/lock", "{d}/dangling")
+    for _ in 0..2 { assert(open_lock(lock.as_str()).unwrap().metadata().unwrap().is_file()) }
+    symlink_to("{d}/none".as_str(), dangling.as_str()).unwrap()
+    assert(open_lock(dangling.as_str()).is_err())
+    assert(symlink_metadata("{d}/none".as_str()) is Err(e) && e.is_absent())
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 @test
