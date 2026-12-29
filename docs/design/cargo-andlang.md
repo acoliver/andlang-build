@@ -407,8 +407,10 @@ so a body edit leaves both files byte for byte the same.
    root for `mod`. Even a comment containing it can cause a refusal.
    Source preflight resolves Cargo's package selection first, then checks
    those packages and reachable local dependencies, including their library
-   and build-script sources. For platform-specific dependencies, the driver
-   asks `cargo tree` which packages the request uses. Cargo applies the
+   and build-script sources. For platform-specific or optional dependencies,
+   the driver asks `cargo tree` which packages the request uses. A feature
+   enabled only by another workspace member can put a dependency in the
+   metadata graph without selecting it for this build. Cargo applies the
    host platform to build dependencies and the destination to normal
    dependencies of the program. Only `test` includes dev dependencies.
    If two packages share a name and version, the driver checks both when
@@ -539,9 +541,12 @@ so a body edit leaves both files byte for byte the same.
    every run to Cargo, and so does the implicit package watch when a local
    build script emits neither kind of `rerun-if` directive. Cargo compares
    only times, so the driver also checks the files inside for an edit with
-   an old modification time, and refuses to launch if there is one. For a
-   kept implicit script, the driver also compares every current package
-   file with that script's source record, regardless of modification time.
+   an old modification time, and refuses to launch if there is one. For
+   pipes and other special entries, it records the kind, permissions,
+   modification time and links without opening the entry. It cannot check
+   data sent through a pipe. For a kept implicit script, the driver also
+   compares every current package file with that script's source record,
+   regardless of modification time.
    Cargo does not notice a file that was removed from the package under the
    implicit watch. The driver records the package's files and directories
    before the build, including empty directories and their permissions.

@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, platform_dependencies, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
+import build.managed.{names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6698,7 +6698,7 @@ impl Drop for ScratchGuard {
 fn check_sources(cargo: str, program: str, work: str, metadata: str, ca: CargoArgs, ids: [(String, String)]) -> Result[(), String] {
     const Ok(meta) = parse(metadata) else { return Err("`cargo metadata` did not print JSON".to_string()) }
     var tree = String.new()
-    if platform_dependencies(meta) {
+    if conditional_dependencies(meta) {
         const edges = if ca.sub.as_str() == "test" { "normal,build,dev" } else { "normal,build" }
         var cmd = Command.new(cargo).arg("tree").arg("--offline").arg("--locked").arg("--color").arg("never").arg("--prefix").arg("none").arg("--format").arg("{{p}}").arg("--edges").arg(edges).env("CARGO_CACHE_RUSTC_INFO", "0")
         for name in ca.packages { cmd = cmd.arg("-p").arg(name.as_str()) }

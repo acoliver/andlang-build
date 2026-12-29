@@ -1,6 +1,6 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
-import build.managed.{rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
+import build.managed.{rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
@@ -5724,6 +5724,24 @@ fn a_platform_dependency_needs_regular_sources_only_when_cargo_uses_it() {
     assert(regular_sources(meta, run, d.as_str(), [][..], "{root}side v1.0.0 ({d}/side) (*)\n".as_str()) is Err(m) && m.as_str().contains(fifo.as_str()))
     assert(regular_sources(meta, run, d.as_str(), [][..], "side v1.0.0\n") is Err(m) && m.as_str().contains("did not report app"))
     remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn optional_edges_need_the_selected_tree_even_without_platform_filters() {
+    for optional in [false, true] {
+        const dep = "{{\"name\":\"side\",\"kind\":null,\"target\":null,\"optional\":{optional}}}"
+        const app = "{{\"id\":\"a\",\"name\":\"app\",\"version\":\"1.0.0\",\"manifest_path\":\"./Cargo.toml\",\"targets\":[],\"dependencies\":[{dep}]}}"
+        const side = "{{\"id\":\"s\",\"name\":\"side\",\"version\":\"1.0.0\",\"manifest_path\":\"./side/Cargo.toml\",\"targets\":[{{\"name\":\"side\",\"kind\":[\"lib\"]}}]}}"
+        const edge = "{{\"pkg\":\"s\",\"dep_kinds\":[{{\"kind\":null,\"target\":null}}]}}"
+        const nodes = "[{{\"id\":\"a\",\"deps\":[{edge}]}},{{\"id\":\"s\",\"deps\":[]}}]"
+        const meta = parse("{{\"workspace_root\":\".\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
+        assert_eq(conditional_dependencies(meta), optional)
+        const run = parse_cargo_args(["run".to_string()][..]).unwrap()
+        // The side package lacks a source path. Only an inactive optional
+        // dependency may be left out when Cargo reports the root alone.
+        assert_eq(regular_sources(meta, run, ".", [][..], "app v1.0.0\n").is_ok(), optional)
+        assert(regular_sources(meta, run, ".", [][..], "app v1.0.0\nside v1.0.0\n").is_err())
+    }
 }
 
 @test

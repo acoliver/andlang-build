@@ -5434,6 +5434,78 @@ fn cross_package_harness(mut failed: u64, c: Ctx, root: str, fixture: str) {
     expect(mut failed, retry.ok && retry.out.as_str().contains("test from_app ... ok") && !retry.out.as_str().contains("from_side"), "the ordinary retry still runs the requested package ({retry.out.as_str().trim()}; {retry.err.as_str().trim()})")
 }
 
+fn optional_source_pipe(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const app = "{root}/app"
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const manifest = "{app}/Cargo.toml"
+    write(manifest.as_str(), "{read(manifest.as_str())}common = {{ path = \"common\" }}\n[workspace]\nresolver = \"2\"\nmembers = [\"other\", \"common\", \"side\"]\ndefault-members = [\".\"]\n".as_str())
+    for name in ["common", "side", "other"] {
+        fs.create_dir_all("{app}/{name}/src".as_str()).unwrap()
+        const dep = if name == "common" { "side = {{ path = \"../side\", optional = true }}" } else if name == "other" { "common = {{ path = \"../common\", features = [\"side\"] }}" } else { "" }
+        write("{app}/{name}/Cargo.toml".as_str(), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{dep}\n".as_str())
+    }
+    write("{app}/common/src/lib.rs".as_str(), "")
+    write("{app}/other/src/main.rs".as_str(), "fn main() {{}}\n")
+    const pipe = "{app}/side/src/lib.rs"
+    const made = ran(c, app.as_str(), "mkfifo", [pipe.as_str()][..], vars[..])
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "-p", "reg1"][..], vars[..], "{root}/run.out".as_str(), "{root}/run.err".as_str())
+    const exit = wait_bounded(mut child)
+    const err = read("{root}/run.err".as_str())
+    expect(mut failed, made.ok && exit is Some(e) && "{e}" == "exit status 0" && read("{root}/run.out".as_str()) == "area 6\n", "a feature enabled only by another member leaves the pipe unused ({err.as_str().trim()})")
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "-p", "other"][..], probe[..])
+    expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("{pipe} is not a regular file".as_str()) && !fs.exists("{root}/attempted".as_str()).unwrap() && (if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }) == before, "the member that enables the feature needs a regular source ({got.err.as_str().trim()})")
+}
+
+fn watched_pipe_mode(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    for implicit in [false, true] {
+        pipe_permissions(mut failed, c, "{root}/{implicit}".as_str(), fixture, implicit)
+    }
+}
+
+fn pipe_permissions(mut failed: u64, c: Ctx, root: str, fixture: str, implicit: bool) {
+    const app = "{root}/app"
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const dir = if implicit { "{app}/inputs" } else { "{root}/inputs" }
+    const watched = if implicit { "inputs/flag" } else { "../inputs/flag" }
+    const directive = if implicit { "" } else { "println!(\"cargo:rerun-if-changed=../inputs\");" }
+    const trigger = if implicit { "{app}/Cargo.toml" } else { dir.clone() }
+    fs.create_dir_all(dir.as_str()).unwrap()
+    const pipe = "{dir}/flag"
+    const made = ran(c, app.as_str(), "mkfifo", [pipe.as_str()][..], vars[..])
+    set_permissions(pipe.as_str(), 0o600).unwrap()
+    write("{app}/build.rs".as_str(), "use std::os::unix::fs::PermissionsExt;\nfn main() {{ {directive} let m = std::fs::metadata(\"{watched}\").unwrap(); println!(\"cargo:rustc-env=MODE={{:o}}\", m.permissions().mode() & 0o777); }}\n".as_str())
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}}\", env!(\"MODE\")); }}\n")
+    const args = ["cargo", "run", "--cargo"]
+    const launch = "{app}/target/andl/managed/current.launch"
+    const state = "{app}/target/andl/managed/state-run-debug.txt"
+    var saved: String? = None
+    var before: u64 = 0
+    for i in 0..5 {
+        if i == 2 { set_permissions(pipe.as_str(), 0o644).unwrap() }
+        if i == 4 { touch(trigger.as_str()).unwrap() }
+        const n = if i == 3 { args.len() } else { args.len() - 1 }
+        var child = spawn_held(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..], "{root}/run.out".as_str(), "{root}/run.err".as_str())
+        const exit = wait_bounded(mut child)
+        const (out, err) = (read("{root}/run.out".as_str()), read("{root}/run.err".as_str()))
+        const expected = if i < 2 || i == 4 {
+            exit is Some(e) && "{e}" == "exit status 0" && out == (if i < 2 { "600\n" } else { "644\n" })
+        } else {
+            exit is Some(e) && "{e}" == "exit status 2" && out.is_empty() && err.as_str().contains("inputs/flag") && err.as_str().contains("touch") && metadata(launch.as_str()).unwrap().ino == before && (if fs.exists(state.as_str()).unwrap() { Some(read(state.as_str())) } else { None }) == saved
+        }
+        expect(mut failed, made.ok && expected, "a recursive watch checks pipe permissions without opening the pipe (implicit: {implicit}, turn {i}; {out.as_str().trim()}; {err.as_str().trim()})")
+        if exit is None || (i < 2 && !expected) { return }
+        if i == 1 {
+            before = metadata(launch.as_str()).unwrap().ino
+            if fs.exists(state.as_str()).unwrap() { saved = Some(read(state.as_str())) }
+        }
+    }
+}
+
 fn inactive_target_dependency_source(mut failed: u64, c: Ctx, root: str, fixture: str) {
     if env.target_os().as_str() == "windows" { return }
     const app = "{root}/app"
@@ -5739,6 +5811,8 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     cross_package_harness(mut failed, c, "{work}/cross-package-harness".as_str(), fixture)
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
     inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
+    optional_source_pipe(mut failed, c, "{work}/optional-source-pipe".as_str(), fixture)
+    watched_pipe_mode(mut failed, c, "{work}/watched-pipe-mode".as_str(), fixture)
     split_conditional_gate(mut failed, c, "{work}/split-conditional-gate".as_str(), fixture)
     conditional_feature_gate(mut failed, c, "{work}/conditional-feature-gate".as_str(), fixture)
     unrelated_source_pipe(mut failed, c, "{work}/unrelated-source-pipe".as_str(), fixture)

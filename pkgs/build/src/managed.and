@@ -325,7 +325,7 @@ fn watch_info(file: str) -> Result[WatchInfo, String] {
             Err(e) => return Err("cannot inspect {file}: {e}"),
         }
     }
-    const kind = if m.is_dir() { "dir" } else { "file" }
+    const kind = if m.is_dir() { "dir" } else if m.is_file() { "file" } else if m.is_pipe() { "pipe" } else { "other" }
     const parents = parent_links(leaf.as_str())?
     Ok(WatchInfo { attributes: "{kind}:{m.permissions}:{link}:{parents}", modified: m.modified_ns })
 }
@@ -2422,8 +2422,9 @@ fn dirs_below(base: str, mut out: List[String]) {
     }
 }
 
-/// Whether a dependency's inclusion depends on the host or target platform.
-pub fn platform_dependencies(meta: Value) -> bool {
+/// Workspace metadata includes features enabled by other members and edges
+/// for other platforms. Only the selected tree tells which of those apply.
+pub fn conditional_dependencies(meta: Value) -> bool {
     const Some(ps) = meta.get("packages") else { return false }
     const Some(packages) = ps.as_array() else { return false }
     for package in packages {
@@ -2431,6 +2432,7 @@ pub fn platform_dependencies(meta: Value) -> bool {
         const Some(deps) = ds.as_array() else { continue }
         for dep in deps {
             if dep.get("target") is Some(t) && t.as_str() is Some(_) { return true }
+            if dep.get("optional") is Some(o) && o.as_bool() == Some(true) { return true }
         }
     }
     false
@@ -2467,7 +2469,8 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
     const roots = needed.len()
     var i: usize = 0
     while i < needed.len() {
-        const node = package_index(nodes, needed[i].as_str())?
+        const current = i
+        const node = package_index(nodes, needed[current].as_str())?
         const dev = tests && i < roots
         i += 1
         const Some(ds) = nodes[node].get("deps") else { continue }
@@ -2478,13 +2481,17 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
             const Some(kinds) = ks.as_array() else { return Err("invalid dependency kinds of {other}") }
             for kind in kinds {
                 const role = dependency_kind(kind)
-                if role.is_empty() || (dev && role == "dev") || role == "build" {
-                    if !tree.is_empty() && !unconditional(kind, role.as_str()) {
-                        const key = tree_package(packages[package_index(packages, other.as_str())?])?
-                        if !active.contains(key) { continue }
+                if !role.is_empty() && !(dev && role == "dev") && role != "build" { continue }
+                if !tree.is_empty() {
+                    const dependency = package_index(packages, other.as_str())?
+                    // An incomplete tree cannot excuse a required source.
+                    if !active.contains(tree_package(packages[dependency])?) {
+                        const parent = package_index(packages, needed[current].as_str())?
+                        if !always_needed(packages[parent], edge, packages[dependency], dev, true)? { break }
                     }
-                    add_exact(mut needed, other.as_str())
                 }
+                add_exact(mut needed, other.as_str())
+                break
             }
         }
     }
@@ -4127,7 +4134,10 @@ fn below(file: str, dir: str) -> str {
 // read, no time of the file shows that it read this.
 fn check_unchanged(file: str, since: i64, unit: str, kept: bool, required: bool, mut fresh: Freshness) -> Result[(), String] {
     // Read before the time is, so an edit in between shows in the time.
-    const digest = match contents_digest(file) {
+    // A script can inspect a pipe's mode without reading it. Its watch
+    // stamp carries the metadata. A rustc prerequisite still needs bytes.
+    const special = !required && metadata(file) is Ok(m) && !m.is_dir() && !m.is_file()
+    const digest = match (if special { Ok("special".to_string()) } else { contents_digest(file) }) {
         Ok(d) => d,
         Err(m) => {
             // A script can watch an absent path. A prerequisite rustc
@@ -6131,7 +6141,11 @@ fn linked_trees(dir: str, excluded: [String], mut above: List[String], mut files
             },
             Err(_) => continue,
         }
-        if !m.is_dir() { continue }
+        if !m.is_dir() {
+            // The package's byte inventory leaves out special files.
+            if !m.is_file() { files.push(take p) }
+            continue
+        }
         const Ok(real) = canonical(p.as_str()) else { continue }
         if contains(above[..], real.as_str()) || contains(excluded, real.as_str()) { continue }
         above.push(take real)
@@ -6232,7 +6246,7 @@ fn watched_tree(dir: str, excluded: [String], mut above: List[String], mut files
             },
         }
         if !m.is_dir() {
-            if m.is_file() { files.push(take p) }
+            files.push(take p)
             continue
         }
         const Ok(real) = canonical(p.as_str()) else { continue }
