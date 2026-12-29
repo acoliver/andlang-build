@@ -271,6 +271,34 @@ impl WatchInfo {
     fn stamp(self) -> String { "{self.attributes}:{self.modified}" }
 }
 
+// The script can resolve a parent link even when Cargo sees no change
+// to the leaf. A second link can redirect the first without changing its text.
+fn parent_links(file: str) -> Result[String, String] {
+    var links = String.new()
+    const forward = forward_slashes(file)
+    var at = forward.as_str()
+    while !at.is_empty() {
+        const Some(parent) = path.parent(at) else { break }
+        if parent.is_empty() || parent.len() >= at.len() { break }
+        at = parent
+        const own = match symlink_metadata(at) {
+            Ok(m) => m,
+            Err(e) => return Err("cannot inspect {at}: {e}"),
+        }
+        if !own.is_symlink() { continue }
+        const target = match read_link(at) {
+            Ok(t) => t,
+            Err(e) => return Err("cannot read link {at}: {e}"),
+        }
+        const resolved = match canonical(at) {
+            Ok(dir) => dir,
+            Err(e) => return Err("cannot resolve {at}: {e}"),
+        }
+        links.push_str("{at.len()}:{hex(digest_str(target.as_str())[..])}:{hex(digest_str(resolved.as_str())[..])};")
+    }
+    Ok(links)
+}
+
 fn watch_info(file: str) -> Result[WatchInfo, String] {
     const own = match symlink_metadata(file) {
         Ok(m) => m,
@@ -290,7 +318,8 @@ fn watch_info(file: str) -> Result[WatchInfo, String] {
         }
     }
     const kind = if m.is_dir() { "dir" } else { "file" }
-    Ok(WatchInfo { attributes: "{kind}:{m.permissions}:{link}", modified: m.modified_ns })
+    const parents = parent_links(file)?
+    Ok(WatchInfo { attributes: "{kind}:{m.permissions}:{link}:{parents}", modified: m.modified_ns })
 }
 
 /// Ask Cargo if a watched file is newer than its script or no longer has

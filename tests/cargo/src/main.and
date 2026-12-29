@@ -6074,6 +6074,7 @@ fn reads_before_a_skip(mut failed: u64, c: Ctx, work: str, fixture: str) {
     lost_script_inventory(mut failed, c, "{work}/lost-script-inventory".as_str(), fixture)
     dangling_link_text_changes(mut failed, c, "{work}/dangling-link-text-changes".as_str(), fixture)
     dangling_watched_link(mut failed, c, "{work}/dangling-watched-link".as_str(), fixture)
+    watched_through_directory_link(mut failed, c, "{work}/watched-through-link".as_str(), fixture)
     created_watched_directory(mut failed, c, "{work}/created-watched-directory".as_str(), fixture)
     watched_empty_directory(mut failed, c, "{work}/watched-empty-directory".as_str(), fixture)
 }
@@ -6159,6 +6160,39 @@ fn dangling_watched_link(mut failed: u64, c: Ctx, root: str, fixture: str) {
         const next = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
         expect(mut failed, next.ok && next.out == "gone 6\n", "the {turn} run after touching data sees the dangling link ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
     }
+}
+
+// Both leaves predate the build. Cargo can keep the script even though
+// resolving its input now gives a different directory.
+fn watched_through_directory_link(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    const link = "{app}/current"
+    for dir in ["alpha", "beta"] {
+        fs.create_dir_all("{app}/{dir}".as_str()).unwrap()
+        const file = "{app}/{dir}/item"
+        write(file.as_str(), "same")
+        set_modified(file.as_str(), 1_600_000_000).unwrap()
+    }
+    symlink_to("alpha", link.as_str()).unwrap()
+    write("{app}/build.rs".as_str(), "fn main() {{ println!(\"cargo:rerun-if-changed=current/item\"); let p = std::fs::canonicalize(\"current/item\").unwrap(); println!(\"cargo:rustc-env=VAL={{}}\", p.parent().unwrap().file_name().unwrap().to_str().unwrap()); }}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
+    const args = ["cargo", "run", "--cargo"]
+    for turn in ["first", "second"] {
+        const first = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
+        expect(mut failed, first.ok && first.out == "alpha 6\n", "the {turn} run sees the resolved parent ({first.err.as_str().trim()})")
+    }
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = metadata(launch.as_str()).unwrap().ino
+    remove_file(link.as_str()).unwrap()
+    symlink_to("beta", link.as_str()).unwrap()
+    for n in [args.len() - 1, args.len()] {
+        const got = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("current/item") && got.err.as_str().contains("touch") && before == metadata(launch.as_str()).unwrap().ino, "a new parent of a watched file stops publication and launch ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    touch("{app}/beta/item".as_str()).unwrap()
+    const next = ran(c, app.as_str(), c.tool.as_str(), args[0..2], vars[..])
+    expect(mut failed, next.ok && next.out == "beta 6\n", "touching the destination reruns the script with the new parent ({next.err.as_str().trim()})")
 }
 
 fn created_watched_directory(mut failed: u64, c: Ctx, root: str, fixture: str) {
@@ -8264,7 +8298,10 @@ fn main() {
         Some(t) => if t.is_empty() { "/tmp".to_string() } else { t },
         None => "/tmp".to_string(),
     }
-    const work = "{base}/andlang-cargo-{process.id()}"
+    // Use the same physical paths as Cargo for absolute workspace exclusions,
+    // dep-info edits and diagnostics, even when TMPDIR names a directory link.
+    const dir = canonical(base.as_str()).unwrap()
+    const work = "{dir}/andlang-cargo-{process.id()}"
     const _ = remove_dir_all(work.as_str())
     fs.create_dir_all("{work}/bin".as_str()).unwrap()
     fs.create_dir_all("{work}/a".as_str()).unwrap()

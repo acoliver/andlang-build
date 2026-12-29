@@ -338,9 +338,17 @@ so a body edit leaves both files byte for byte the same.
    package, which `Cargo.lock` does not fix. A change sends the driver back
    to Cargo. Cargo can keep a result when the file has a different time
    that still predates the script, or a link now points to a different file
-   with the same contents. The driver checks the metadata against the
-   script's own record before starting a program. If it differs, `touch`
-   the watched file to run the script again. On Windows the permission
+   with the same contents.
+
+   Watching `current/item` through a directory link does not watch the
+   whole directory. The script can still read which directory `current`
+   names. The driver records the link text and resolved destination of
+   each parent link in the watched path. If Cargo keeps the script and
+   the metadata or links differ from its record, the driver refuses to
+   start the program. Run `touch current/item` to rerun the script. This
+   also works if an older record lacks the parent link checks.
+
+   On Windows the permission
    check uses the read-only attribute. If a kept watch exists but its metadata
    cannot be sampled, the driver refuses to start and names the path and the
    reason. For example, on Windows the driver cannot read the text of a

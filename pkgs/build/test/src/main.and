@@ -5138,7 +5138,9 @@ fn a_watched_file_newer_than_its_script_stops_a_skip() {
     set_modified(file.as_str(), 1_600_000_000).unwrap()
     const mode = metadata(file.as_str()).unwrap().permissions
     const other = mode ^ 0o100
-    const cases = [("flag", "1600000000000000000-file:{mode}::1600000000000000000", false), ("flag", "1600000000000000000-file:{mode}::1599999999999999999", true), ("flag", "1600000000000000000-{mode}", true), ("flag", "1600000000000000000-file:{other}::1600000000000000000", true), ("flag", "1600000000000000000".to_string(), true), ("flag", "1599999999999999999-file:{mode}::1600000000000000000", true), ("flag", String.new(), true), ("missing", "1600000000000000000-{mode}", true)]
+    // A stamp without the parent-link field cannot establish that the
+    // original watch also had no parent links.
+    const cases = [("flag", "1600000000000000000-file:{mode}:::1600000000000000000", false), ("flag", "1600000000000000000-file:{mode}::1600000000000000000", true), ("flag", "1600000000000000000-file:{mode}:::1599999999999999999", true), ("flag", "1600000000000000000-{mode}", true), ("flag", "1600000000000000000-file:{other}:::1600000000000000000", true), ("flag", "1600000000000000000".to_string(), true), ("flag", "1599999999999999999-file:{mode}:::1600000000000000000", true), ("flag", String.new(), true), ("missing", "1600000000000000000-{mode}", true)]
     for i in 0..cases.len() {
         var watched = List[Output].new()
         watched.push(Output { path: "{d}/{cases[i].0}", stamp: cases[i].1.clone() })
