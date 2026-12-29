@@ -2414,9 +2414,43 @@ fn dirs_below(base: str, mut out: List[String]) {
     }
 }
 
-// Preflight includes optional and conditional edges: rustc may open a
-// source before the first artifact tells us whether that unit was built.
-fn reachable_packages(meta: Value, selected: [String], tests: bool) -> Result[List[String], String] {
+/// Whether a dependency's inclusion depends on the host or target platform.
+pub fn platform_dependencies(meta: Value) -> bool {
+    const Some(ps) = meta.get("packages") else { return false }
+    const Some(packages) = ps.as_array() else { return false }
+    for package in packages {
+        const Some(ds) = package.get("dependencies") else { continue }
+        const Some(deps) = ds.as_array() else { continue }
+        for dep in deps {
+            if dep.get("target") is Some(t) && t.as_str() is Some(_) { return true }
+        }
+    }
+    false
+}
+
+// Cargo prints `name vVERSION` followed by an optional source and repeat
+// marker. Keep all packages with the same name and version on ambiguity.
+fn tree_package(info: Value) -> Result[String, String] {
+    const name = message_field(info, "name")?
+    const version = message_field(info, "version")?
+    Ok("{name} v{version}")
+}
+
+fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests: bool, tree: str) -> Result[List[String], String] {
+    var active = List[String].new()
+    if !tree.is_empty() {
+        for line in tree.lines() {
+            if line.is_empty() { continue }
+            const Some(at) = line.find(" v") else { return Err("invalid package in `cargo tree`: {line}") }
+            const rest = line[at + 2..line.len()]
+            const version = if rest.find(" ") is Some(end) { rest[0..end] } else { rest }
+            active.push("{line[0..at]} v{version}")
+        }
+        for id in selected {
+            const key = tree_package(packages[package_index(packages, id.as_str())?])?
+            if !active.contains(key) { return Err("`cargo tree` did not report {key}") }
+        }
+    }
     var needed = List[String].new()
     for root in selected { add_exact(mut needed, root.as_str()) }
     const Some(graph) = meta.get("resolve") else { return Ok(needed) }
@@ -2437,6 +2471,10 @@ fn reachable_packages(meta: Value, selected: [String], tests: bool) -> Result[Li
             for kind in kinds {
                 const role = dependency_kind(kind)
                 if role.is_empty() || (dev && role == "dev") || role == "build" {
+                    if !tree.is_empty() && !unconditional(kind, role.as_str()) {
+                        const key = tree_package(packages[package_index(packages, other.as_str())?])?
+                        if !active.contains(key) { continue }
+                    }
                     add_exact(mut needed, other.as_str())
                 }
             }
@@ -2450,13 +2488,12 @@ fn reachable_packages(meta: Value, selected: [String], tests: bool) -> Result[Li
 /// packages that `ca` can compile, and at the `.rs` files beside them, which
 /// can be their modules. A module can itself be another target's root.
 /// rustc can also read a file that only the source names.
-pub fn regular_sources(metadata_text: str, ca: CargoArgs, program: str, ids: [(String, String)]) -> Result[(), String] {
-    const Ok(meta) = parse_json(metadata_text) else { return Err("`cargo metadata` did not print JSON".to_string()) }
+pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, String)], tree: str) -> Result[(), String] {
     var seen = List[String].new()
     const Some(ps) = meta.get("packages") else { return Ok(()) }
     const Some(packages) = ps.as_array() else { return Ok(()) }
     const selected = selected_packages(meta, packages, program, ca, ids)?
-    const reachable = reachable_packages(meta, selected[..], ca.sub.as_str() == "test")?
+    const reachable = reachable_packages(meta, packages, selected[..], ca.sub.as_str() == "test", tree)?
     for info in packages {
         const id = message_field(info, "id")?
         if !reachable.contains(id) { continue }
@@ -5944,7 +5981,9 @@ fn changed_in_run(file: str, since: i64, ended: i64, own: str, root: str, invent
         if !generated && !under_dir(plain.as_str(), root) && !contains(inventory, plain.as_str()) {
             var parent = path.parent(plain.as_str())
             while parent is Some(dir) && !dir.is_empty() && !under_dir(root, dir) {
-                if metadata(dir) is Ok(d) && d.changed_ns > since && !same_directory(dir, fresh.listed[..]) {
+                // A rename and Cargo's start marker can share one filesystem
+                // clock tick. Only an earlier time proves the directory predates it.
+                if metadata(dir) is Ok(d) && d.changed_ns >= since && !same_directory(dir, fresh.listed[..]) {
                     fresh.unsure.push(file.to_string())
                     return true
                 }

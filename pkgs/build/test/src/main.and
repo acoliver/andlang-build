@@ -5606,19 +5606,19 @@ fn a_source_that_is_a_pipe_is_refused_before_a_build() {
         const at = "{d}/{file}"
         remove_file(at.as_str()).unwrap()
         assert(Command.new("mkfifo").arg(at.as_str()).status().unwrap().success())
-        assert_eq(regular_sources(local.as_str(), running, d.as_str(), [][..]).is_err(), run)
-        assert_eq(regular_sources(local.as_str(), testing, d.as_str(), [][..]).is_err(), test)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), running, d.as_str(), [][..], "").is_err(), run)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_err(), test)
         remove_file(at.as_str()).unwrap()
         fs.write_file(at.as_str(), "").unwrap()
     }
-    assert(regular_sources(local.as_str(), testing, d.as_str(), [][..]).is_ok())
+    assert(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_ok())
     // `cargo test` also compiles a benchmark whose target says `test = true`.
     const bench = "{d}/benches/speed.rs"
     const tested = "{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"app\"],\"workspace_members\":[\"app\"],\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{{\"name\":\"app\",\"kind\":[\"bench\"],\"test\":true,\"src_path\":\"{bench}\"}}]}}]}}"
     remove_file(bench.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(bench.as_str()).status().unwrap().success())
-    assert(regular_sources(tested.as_str(), running, d.as_str(), [][..]).is_ok())
-    assert(regular_sources(tested.as_str(), testing, d.as_str(), [][..]).is_err())
+    assert(regular_sources(parse(tested.as_str()).unwrap(), running, d.as_str(), [][..], "").is_ok())
+    assert(regular_sources(parse(tested.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_err())
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -5641,13 +5641,13 @@ fn a_source_the_request_does_not_compile_can_be_a_pipe() {
         const at = "{d}/{file}"
         remove_file(at.as_str()).unwrap()
         assert(Command.new("mkfifo").arg(at.as_str()).status().unwrap().success())
-        assert_eq(regular_sources(local.as_str(), library, d.as_str(), [][..]).is_err(), tested)
-        assert_eq(regular_sources(local.as_str(), app, d.as_str(), [][..]).is_err(), ran)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "").is_err(), tested)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "").is_err(), ran)
         if file == "src/bin/extra.rs" {
             // src/lib.rs has already visited src/ when src/main.rs is checked.
             fs.write_file("{d}/src/main.rs".as_str(), "mod bin {{ pub mod extra; }}").unwrap()
-            assert(regular_sources(local.as_str(), library, d.as_str(), [][..]).is_ok())
-            assert(regular_sources(local.as_str(), app, d.as_str(), [][..]).is_err())
+            assert(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "").is_ok())
+            assert(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "").is_err())
             fs.write_file("{d}/src/main.rs".as_str(), "").unwrap()
         }
         remove_file(at.as_str()).unwrap()
@@ -5707,6 +5707,26 @@ fn records_that_cargo_would_wait_for_are_refused() {
 }
 
 @test
+fn a_platform_dependency_needs_regular_sources_only_when_cargo_uses_it() {
+    if env.target_os().as_str() == "windows" { return }
+    const d = scratch_dir("platform-pipe")
+    const fifo = "{d}/side/lib.rs"
+    fs.create_dir_all("{d}/side".as_str()).unwrap()
+    assert(Command.new("mkfifo").arg(fifo.as_str()).status().unwrap().success())
+    const app = "{{\"id\":\"a\",\"name\":\"app\",\"version\":\"0.1.0\",\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[]}}"
+    const side = "{{\"id\":\"s\",\"name\":\"side\",\"version\":\"1.0.0\",\"manifest_path\":\"{d}/side/Cargo.toml\",\"targets\":[{{\"name\":\"side\",\"kind\":[\"lib\"],\"src_path\":\"{fifo}\"}}]}}"
+    const edge = "{{\"pkg\":\"s\",\"dep_kinds\":[{{\"kind\":null,\"target\":\"cfg(unix)\"}}]}}"
+    const nodes = "[{{\"id\":\"a\",\"deps\":[{edge}]}},{{\"id\":\"s\",\"deps\":[]}}]"
+    const meta = parse("{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
+    const run = parse_cargo_args(["run".to_string()][..]).unwrap()
+    const root = "app v0.1.0 ({d})\n"
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}side v1.0.10\n".as_str()).is_ok())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}side v1.0.0 ({d}/side) (*)\n".as_str()) is Err(m) && m.as_str().contains(fifo.as_str()))
+    assert(regular_sources(meta, run, d.as_str(), [][..], "side v1.0.0\n") is Err(m) && m.as_str().contains("did not report app"))
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn only_selected_members_need_regular_program_sources() {
     if env.target_os().as_str() == "windows" { return }
     const d = scratch_dir("workspace-selection-pipes")
@@ -5720,12 +5740,12 @@ fn only_selected_members_need_regular_program_sources() {
     const fifo = "{d}/other/src/main.rs"
     remove_file(fifo.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(fifo.as_str()).status().unwrap().success())
-    assert(regular_sources(meta.as_str(), run, d.as_str(), [][..]).is_ok())
-    assert(regular_sources(meta.as_str(), defaults, d.as_str(), [][..]).is_ok())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_ok())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), defaults, d.as_str(), [][..], "").is_ok())
     remove_file(fifo.as_str()).unwrap()
     const selected = "{d}/app/src/main.rs"
     remove_file(selected.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(selected.as_str()).status().unwrap().success())
-    assert(regular_sources(meta.as_str(), run, d.as_str(), [][..]).is_err())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_err())
     remove_dir_all(d.as_str()).unwrap()
 }

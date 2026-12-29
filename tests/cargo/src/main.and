@@ -5434,6 +5434,44 @@ fn cross_package_harness(mut failed: u64, c: Ctx, root: str, fixture: str) {
     expect(mut failed, retry.ok && retry.out.as_str().contains("test from_app ... ok") && !retry.out.as_str().contains("from_side"), "the ordinary retry still runs the requested package ({retry.out.as_str().trim()}; {retry.err.as_str().trim()})")
 }
 
+fn inactive_target_dependency_source(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const app = "{root}/app"
+    const vars = without_var(without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")[..], "CARGO_BUILD_TARGET")
+    const manifest = "{app}/Cargo.toml"
+    const plain = read(manifest.as_str())
+    fs.create_dir_all("{app}/side/src".as_str()).unwrap()
+    write("{app}/side/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    const source = "{app}/side/src/lib.rs"
+    const made = ran(c, app.as_str(), "mkfifo", [source.as_str()][..], vars[..])
+    const side = "side = {{ path = \"side\" }}\n"
+    write(manifest.as_str(), "{plain}\n[target.'cfg(windows)'.dependencies]\n{side}".as_str())
+    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..], "{root}/run.out".as_str(), "{root}/run.err".as_str())
+    const exit = wait_bounded(mut child)
+    const started = made.ok && exit is Some(e) && "{e}" == "exit status 0" && read("{root}/run.out".as_str()) == "area 6\n"
+    const err = read("{root}/run.err".as_str())
+    expect(mut failed, started, "an inactive Windows dependency does not block a Unix run ({err.as_str().trim()})")
+    if !started { return }
+    const launch = "{app}/target/andl/managed/current.launch"
+    const before = metadata(launch.as_str()).unwrap().ino
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const attempted = "{root}/attempted"
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{app}/build.rs".as_str(), "fn main() {{}}\n")
+    // No cross toolchain is needed. Stop at compilation if preflight misses
+    // an active source, or if an inactive pair correctly gets through.
+    for test in [("unix", "dependencies", "run", false), ("unix", "dev-dependencies", "test", false), ("windows", "dependencies", "run", true), ("unix", "build-dependencies", "run", true)] {
+        const (platform, kind, action, cross) = test
+        if cross { write("{app}/.cargo/config.toml".as_str(), "[build]\ntarget = \"x86_64-pc-windows-msvc\"\n") }
+        write(manifest.as_str(), "{plain}\n[target.'cfg({platform})'.{kind}]\n{side}".as_str())
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", action, "--cargo", "-p", "reg1"][..], probe[..])
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("{source} is not a regular file".as_str()) && !fs.exists(attempted.as_str()).unwrap() && metadata(launch.as_str()).unwrap().ino == before, "active {platform} {kind} stop {action} before compilation and publication (cross={cross}; {got.err.as_str().trim()})")
+    }
+    write(manifest.as_str(), "{plain}\n[target.'cfg(windows)'.build-dependencies]\n{side}\n[target.'cfg(unix)'.dependencies]\n{side}".as_str())
+    const inactive = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], probe[..])
+    expect(mut failed, fs.exists(attempted.as_str()).unwrap() && read(attempted.as_str()) == "build\n" && metadata(launch.as_str()).unwrap().ino == before, "a Windows build dependency and Unix normal dependency are both inactive for a Unix to Windows build ({inactive.err.as_str().trim()})")
+}
+
 fn inactive_records(mut failed: u64, c: Ctx, root: str, fixture: str) {
     if env.target_os().as_str() == "windows" { return }
     const app = "{root}/app"
@@ -5700,6 +5738,7 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     external_watch_parent(mut failed, c, "{work}/external-watch-parent".as_str(), fixture)
     cross_package_harness(mut failed, c, "{work}/cross-package-harness".as_str(), fixture)
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
+    inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
     split_conditional_gate(mut failed, c, "{work}/split-conditional-gate".as_str(), fixture)
     conditional_feature_gate(mut failed, c, "{work}/conditional-feature-gate".as_str(), fixture)
     unrelated_source_pipe(mut failed, c, "{work}/unrelated-source-pipe".as_str(), fixture)

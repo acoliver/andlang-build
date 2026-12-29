@@ -400,10 +400,15 @@ so a body edit leaves both files byte for byte the same.
    command leaves out the binary defined there. If an unselected root under
    a selected source directory is a pipe, the driver checks the selected
    root for `mod`. Even a comment containing it can cause a refusal.
-   Source preflight resolves Cargo's
-   package selection first, then checks those packages and reachable local
-   dependencies, including their library and build-script sources. An
-   unrelated member's target sources do not block `-p` or a default-member
+   Source preflight resolves Cargo's package selection first, then checks
+   those packages and reachable local dependencies, including their library
+   and build-script sources. For platform-specific dependencies, the driver
+   asks `cargo tree` which packages the request uses. Cargo applies the
+   host platform to build dependencies and the destination to normal
+   dependencies of the program. Only `test` includes dev dependencies.
+   If two packages share a name and version, the driver checks both when
+   either matches. The full metadata graph still governs the build report.
+   An unrelated member's target sources do not block `-p` or a default-member
    build. Workspace manifests and metadata remain checked because Cargo reads
    them to resolve that selection. For a build script, or a target at the top
    of its package, the driver checks the root file only. The driver does not
