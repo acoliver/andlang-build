@@ -346,10 +346,12 @@ so a body edit leaves both files byte for byte the same.
    each parent link in the watched path and of the watched link itself.
    For example, if `watched` points to `current/item`, changing `current`
    redirects `watched` without changing its text or modification time.
-   If Cargo keeps the script and the recorded links or metadata differ,
-   the driver refuses to
-   start the program. Run `touch current/item` to rerun the script. This
-   also works if an older record lacks the parent link checks.
+   A directory watch such as `current/` includes the link itself. If Cargo
+   keeps the script and the recorded links or metadata differ, the driver
+   refuses to start the program. Touch the watched path to rerun the script.
+   This also works if an older record lacks the link checks. These checks
+   do not cover inode numbers. Replacing a file with a copy that preserves
+   its bytes, mode and modification time can go unnoticed.
 
    On Windows the permission
    check uses the read-only attribute. If a kept watch exists but its metadata

@@ -300,14 +300,17 @@ fn parent_links(file: str) -> Result[String, String] {
 }
 
 fn watch_info(file: str) -> Result[WatchInfo, String] {
-    const own = match symlink_metadata(file) {
+    // A trailing slash or `/.` makes lstat follow the last link. Inspect
+    // the link itself, but resolve the destination as the script named it.
+    const leaf = lexical_path(file)
+    const own = match symlink_metadata(leaf.as_str()) {
         Ok(m) => m,
         Err(e) => return Err("cannot inspect {file}: {e}"),
     }
     var m = own
     var link = String.new()
     if own.is_symlink() {
-        const target = match read_link(file) {
+        const target = match read_link(leaf.as_str()) {
             Ok(t) => t,
             Err(e) => return Err("cannot read link {file}: {e}"),
         }
@@ -323,7 +326,7 @@ fn watch_info(file: str) -> Result[WatchInfo, String] {
         }
     }
     const kind = if m.is_dir() { "dir" } else { "file" }
-    const parents = parent_links(file)?
+    const parents = parent_links(leaf.as_str())?
     Ok(WatchInfo { attributes: "{kind}:{m.permissions}:{link}:{parents}", modified: m.modified_ns })
 }
 
@@ -4047,7 +4050,8 @@ pub fn contents_digest(file: str) -> Result[String, String] {
 
 // Whether a link in the path `file` was made after `since`.
 fn link_changed(file: str, since: i64) -> bool {
-    var at = file
+    const leaf = lexical_path(file)
+    var at = leaf.as_str()
     while !at.is_empty() {
         if symlink_metadata(at) is Ok(m) && m.is_symlink() && m.changed_ns > since {
             return true
