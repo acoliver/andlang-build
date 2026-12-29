@@ -2781,11 +2781,20 @@ fn profile_records(dir: str) -> Result[(), String] {
     Ok(())
 }
 
+// Check the spelling the tool opens, not just the directory entry.
+// A distinct file on a case-sensitive volume does not count.
+fn extension_alias(file: str, extension: str) -> bool {
+    const lookup = "{file[0..file.len() - extension.len()]}{extension}"
+    one_file(file, lookup.as_str()) is Ok(same) && same
+}
+
 // rustc and Cargo would wait at a pipe in place of the dep-info they write.
 fn dep_infos_in(dir: str) -> Result[(), String] {
     const Ok(names) = read_dir(dir) else { return Ok(()) }
     for name in names {
-        if name.as_str().ends_with(".d") { regular_record("{dir}/{name}".as_str())? }
+        if !name.as_str().ends_with(".d") && !name.as_str().ends_with(".D") { continue }
+        const file = "{dir}/{name}"
+        if name.as_str().ends_with(".d") || extension_alias(file.as_str(), ".d") { regular_record(file.as_str())? }
     }
     Ok(())
 }
@@ -2818,13 +2827,10 @@ fn regular_source(file: str) -> Result[(), String] {
     Ok(())
 }
 
-// rustc looks up `.rs`. A different spelling of the extension only
-// counts if that lookup reaches this entry on the source volume.
 fn module_name(file: str) -> bool {
     if file.ends_with(".rs") { return true }
     if !file.ends_with(".RS") && !file.ends_with(".Rs") && !file.ends_with(".rS") { return false }
-    const lookup = "{file[0..file.len() - 2]}rs"
-    one_file(file, lookup.as_str()) is Ok(same) && same
+    extension_alias(file, ".rs")
 }
 
 fn regular_modules(dir: str, others: [String], mut seen: List[String]) -> Result[(), String] {

@@ -444,7 +444,8 @@ so a body edit leaves both files byte for byte the same.
    of its package, the driver checks the root file only. The driver does not
    look for a pipe that only a source names, for example in `include_str!`,
    and rustc waits for that one. Cargo also reads its records of earlier
-   builds, and both write dep-info there. The driver checks the requested
+   builds, and both write dep-info there. A `.D` pipe counts if the `.d`
+   path resolves to that pipe. The driver checks the requested
    profile on the host and for the configured target. If the targets are
    unknown, it checks that profile under every target directory. An unused
    `[workspace.dependencies]` entry does not add a manifest to the check.

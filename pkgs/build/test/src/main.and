@@ -5767,6 +5767,15 @@ fn records_that_cargo_would_wait_for_are_refused() {
     assert(regular_records(target.as_str(), build.as_str(), false, triples).is_ok())
     assert(regular_records(target.as_str(), build.as_str(), true, triples) is Err(m) && m.as_str().contains("inactive.d"))
     remove_file("{target}/release/deps/inactive.d".as_str()).unwrap()
+    const record = "{target}/release/deps/app.d"
+    const upper = "{target}/release/deps/app.D"
+    fs.write_file(record.as_str(), "").unwrap()
+    const aliases = fs.exists(upper.as_str()).unwrap()
+    if aliases { remove_file(record.as_str()).unwrap() }
+    assert(Command.new("mkfifo").arg(upper.as_str()).status().unwrap().success())
+    assert(regular_records(target.as_str(), build.as_str(), false, triples).is_ok())
+    assert_eq(regular_records(target.as_str(), build.as_str(), true, triples).is_err(), aliases)
+    remove_file(upper.as_str()).unwrap()
     for file in files {
         const at = "{d}/{file}"
         remove_file(at.as_str()).unwrap()

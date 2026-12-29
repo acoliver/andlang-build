@@ -6805,18 +6805,40 @@ fn pipe_in_place_of_dep_info(mut failed: u64, c: Ctx, root: str, fixture: str) {
     const app = "{root}/app"
     const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
     const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    const source = "{app}/src/main.rs"
-    write(source.as_str(), "{read(source.as_str())}\n".as_str())
     const found = ran(c, app.as_str(), "sh", ["-c", "find target/debug -name 'reg1*.d' \\( -path '*/deps/*' -o -path '*/out/*' \\)"][..], vars[..])
     const name = found.out.as_str().trim()
-    const swapped = ran(c, app.as_str(), "sh", ["-c", "rm \"$1\" && mkfifo \"$1\"", "sh", name][..], vars[..])
-    var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..], "{root}/pipe.out".as_str(), "{root}/pipe.err".as_str())
-    const exit = wait_bounded(mut child)
-    const (out, err) = (read("{root}/pipe.out".as_str()), read("{root}/pipe.err".as_str()))
-    expect(mut failed, first.ok && swapped.ok && exit is Some(e) && "{e}" == "exit status 2" && out.is_empty() && err.as_str().contains("{name} is not a regular file; remove it and run again".as_str()), "a pipe in place of dep-info is refused ({name}; {out.as_str().trim()}; {err.as_str().trim()})")
-    remove_file("{app}/{name}".as_str()).unwrap()
-    const after = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, after.ok && after.out == first.out, "without the pipe the program is built and runs ({after.out.as_str().trim()}; {after.err.as_str().trim()})")
+    const ready = first.ok && found.ok && name.ends_with(".d") && !name.contains("\n")
+    expect(mut failed, ready, "Cargo wrote the program's dep-info ({name}; {first.err.as_str().trim()})")
+    if !ready { return }
+    const dep = "{app}/{name}"
+    const upper = "{app}/{name[0..name.len() - 1]}D"
+    const source = "{app}/src/main.rs"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const attempted = "{root}/attempted"
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    for file in [dep.as_str(), upper.as_str()] {
+        write(source.as_str(), "{read(source.as_str())}\n".as_str())
+        const original = metadata(dep.as_str()).unwrap()
+        const active = metadata(file) is Ok(m) && m.dev == original.dev && m.ino == original.ino
+        if active { remove_file(dep.as_str()).unwrap() }
+        const made = ran(c, app.as_str(), "mkfifo", [file][..], vars[..])
+        const before = metadata(launch.as_str()).unwrap().ino
+        const check = if active { probe[..] } else { vars[..] }
+        var child = spawn_held(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], check, "{root}/pipe.out".as_str(), "{root}/pipe.err".as_str())
+        const exit = wait_bounded(mut child)
+        const (out, err) = (read("{root}/pipe.out".as_str()), read("{root}/pipe.err".as_str()))
+        if active {
+            expect(mut failed, made.ok && exit is Some(e) && "{e}" == "exit status 2" && out.is_empty() && err.as_str().contains("{file} is not a regular file; remove it and run again".as_str()) && !fs.exists(attempted.as_str()).unwrap() && metadata(launch.as_str()).unwrap().ino == before, "a pipe in place of dep-info is refused before compilation ({file}; {err.as_str().trim()})")
+            if fs.exists(attempted.as_str()).unwrap() { remove_file(attempted.as_str()).unwrap() }
+        } else {
+            expect(mut failed, made.ok && exit is Some(e) && e.success() && out == first.out, "a distinct .D pipe leaves the .d file usable ({file}; {err.as_str().trim()})")
+        }
+        if exit is None { return }
+        remove_file(file).unwrap()
+        const after = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+        expect(mut failed, after.ok && after.out == first.out && metadata(dep.as_str()) is Ok(m) && m.is_file(), "without the pipe the program is built and runs ({after.out.as_str().trim()}; {after.err.as_str().trim()})")
+        if !after.ok { return }
+    }
 }
 
 // Let Cargo answer metadata and version queries, but never start rustc on a pipe.
