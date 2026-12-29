@@ -7742,7 +7742,9 @@ fn watched_outside_the_package(mut failed: u64, c: Ctx, root: str, fixture: str)
     const next = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, next.ok && next.out == "new 6\n", "the next run uses the new ones ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
 
-    write("{app}/build.rs".as_str(), "fn main() {{\n    let file = format!(\"{{}}/made\", std::env::var(\"OUT_DIR\").unwrap());\n    std::fs::write(&file, \"made\").unwrap();\n    println!(\"cargo:rerun-if-changed={{file}}\");\n    println!(\"cargo:rustc-env=VAL=made\");\n}}\n")
+    // This case needs a time later than the script start. Linux can give
+    // the write and Cargo's start marker the same filesystem clock tick.
+    write("{app}/build.rs".as_str(), "fn main() {{\n    let file = format!(\"{{}}/made\", std::env::var(\"OUT_DIR\").unwrap());\n    std::fs::write(&file, \"made\").unwrap();\n    std::fs::File::open(&file).unwrap().set_modified(std::time::SystemTime::now()).unwrap();\n    println!(\"cargo:rerun-if-changed={{file}}\");\n    println!(\"cargo:rustc-env=VAL=made\");\n}}\n")
     for turn in ["first", "second"] {
         const made = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
         expect(mut failed, made.ok && made.out == "made 6\n", "a script can watch what it writes to OUT_DIR, the {turn} time ({made.out.as_str().trim()}; {made.err.as_str().trim()})")
