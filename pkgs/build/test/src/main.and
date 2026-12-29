@@ -5636,19 +5636,19 @@ fn a_source_that_is_a_pipe_is_refused_before_a_build() {
         const at = "{d}/{file}"
         remove_file(at.as_str()).unwrap()
         assert(Command.new("mkfifo").arg(at.as_str()).status().unwrap().success())
-        assert_eq(regular_sources(parse(local.as_str()).unwrap(), running, d.as_str(), [][..], "").is_err(), run)
-        assert_eq(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_err(), test)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), running, d.as_str(), [][..], "", [][..]).is_err(), run)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "", [][..]).is_err(), test)
         remove_file(at.as_str()).unwrap()
         fs.write_file(at.as_str(), "").unwrap()
     }
-    assert(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_ok())
+    assert(regular_sources(parse(local.as_str()).unwrap(), testing, d.as_str(), [][..], "", [][..]).is_ok())
     // `cargo test` also compiles a benchmark whose target says `test = true`.
     const bench = "{d}/benches/speed.rs"
     const tested = "{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"app\"],\"workspace_members\":[\"app\"],\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{d}/Cargo.toml\",\"targets\":[{{\"name\":\"app\",\"kind\":[\"bench\"],\"test\":true,\"src_path\":\"{bench}\"}}]}}]}}"
     remove_file(bench.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(bench.as_str()).status().unwrap().success())
-    assert(regular_sources(parse(tested.as_str()).unwrap(), running, d.as_str(), [][..], "").is_ok())
-    assert(regular_sources(parse(tested.as_str()).unwrap(), testing, d.as_str(), [][..], "").is_err())
+    assert(regular_sources(parse(tested.as_str()).unwrap(), running, d.as_str(), [][..], "", [][..]).is_ok())
+    assert(regular_sources(parse(tested.as_str()).unwrap(), testing, d.as_str(), [][..], "", [][..]).is_err())
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -5671,13 +5671,13 @@ fn a_source_the_request_does_not_compile_can_be_a_pipe() {
         const at = "{d}/{file}"
         remove_file(at.as_str()).unwrap()
         assert(Command.new("mkfifo").arg(at.as_str()).status().unwrap().success())
-        assert_eq(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "").is_err(), tested)
-        assert_eq(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "").is_err(), ran)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "", [][..]).is_err(), tested)
+        assert_eq(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "", [][..]).is_err(), ran)
         if file == "src/bin/extra.rs" {
             // src/lib.rs has already visited src/ when src/main.rs is checked.
             fs.write_file("{d}/src/main.rs".as_str(), "mod bin {{ pub mod extra; }}").unwrap()
-            assert(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "").is_ok())
-            assert(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "").is_err())
+            assert(regular_sources(parse(local.as_str()).unwrap(), library, d.as_str(), [][..], "", [][..]).is_ok())
+            assert(regular_sources(parse(local.as_str()).unwrap(), app, d.as_str(), [][..], "", [][..]).is_err())
             fs.write_file("{d}/src/main.rs".as_str(), "").unwrap()
         }
         remove_file(at.as_str()).unwrap()
@@ -5700,10 +5700,10 @@ fn inactive_required_feature_targets_do_not_block_source_preflight() {
     const run = parse_cargo_args(["run".to_string()][..]).unwrap()
     for (features, inactive) in [("[]", true), ("[\"extra\"]", false), ("[null]", false)] {
         const meta = "{base[0..base.len() - 1]},\"resolve\":{{\"nodes\":[{{\"id\":\"app\",\"deps\":[],\"features\":{features}}}]}}}}"
-        assert_eq(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_ok(), inactive)
+        assert_eq(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "", [][..]).is_ok(), inactive)
     }
     const uncertain = parse(base.as_str()).unwrap()
-    assert(regular_sources(uncertain, run, d.as_str(), [][..], "").is_err())
+    assert(regular_sources(uncertain, run, d.as_str(), [][..], "", [][..]).is_err())
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -5771,12 +5771,33 @@ fn a_platform_dependency_needs_regular_sources_only_when_cargo_uses_it() {
     const meta = parse("{{\"workspace_root\":\"{d}\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
     const run = parse_cargo_args(["run".to_string()][..]).unwrap()
     const root = "0:app v0.1.0 ({d})\n"
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}0:side v1.0.0\n".as_str()).is_ok())
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}2:side v1.0.0\n".as_str()).is_err())
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.10\n".as_str()).is_ok())
-    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.0 ({d}/side) (*)\n".as_str()) is Err(m) && m.as_str().contains(fifo.as_str()))
-    assert(regular_sources(meta, run, d.as_str(), [][..], "0:side v1.0.0\n") is Err(m) && m.as_str().contains("did not report app"))
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}0:side v1.0.0\n".as_str(), [][..]).is_ok())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}2:side v1.0.0\n".as_str(), [][..]).is_err())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.10\n".as_str(), [][..]).is_ok())
+    assert(regular_sources(meta, run, d.as_str(), [][..], "{root}1:side v1.0.0 ({d}/side) (*)\n".as_str(), [][..]) is Err(m) && m.as_str().contains(fifo.as_str()))
+    assert(regular_sources(meta, run, d.as_str(), [][..], "0:side v1.0.0\n", [][..]) is Err(m) && m.as_str().contains("did not report app"))
     remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_script_override_applies_only_to_its_build_platform() {
+    const run = parse_cargo_args(["run".to_string()][..]).unwrap()
+    const script = "{{\"kind\":[\"custom-build\"]}}"
+    const app = "{{\"id\":\"a\",\"source\":\"registry\",\"targets\":[{script}]}}"
+    // Only the linked package has a missing script source. A dependency
+    // used twice needs the script unless both platforms replace it.
+    const side = "{{\"id\":\"s\",\"manifest_path\":\"./side/Cargo.toml\",\"links\":\"stuff\",\"targets\":[{script}]}}"
+    const build = "{{\"kind\":\"build\"}}"
+    const normal = "{{\"kind\":null}}"
+    const both = "{build},{normal}"
+    for kinds in [normal, build, both.as_str()] {
+        const nodes = "[{{\"id\":\"a\",\"deps\":[{{\"pkg\":\"s\",\"dep_kinds\":[{kinds}]}}]}},{{\"id\":\"s\",\"deps\":[]}}]"
+        const meta = parse("{{\"workspace_root\":\".\",\"workspace_default_members\":[\"a\"],\"packages\":[{app},{side}],\"resolve\":{{\"nodes\":{nodes}}}}}".as_str()).unwrap()
+        const overrides = [("stuff".to_string(), false), ("stuff".to_string(), true)]
+        assert_eq(regular_sources(meta, run, ".", [][..], "", overrides[0..1]).is_ok(), kinds == normal)
+        assert_eq(regular_sources(meta, run, ".", [][..], "", overrides[1..2]).is_ok(), kinds == build)
+        assert(regular_sources(meta, run, ".", [][..], "", overrides[..]).is_ok())
+    }
 }
 
 @test
@@ -5795,8 +5816,8 @@ fn build_edges_depend_on_the_package_that_declares_them() {
         // The normal role is inactive here. Only the parent's script can
         // require side's missing source when the tree omits that package.
         const tree = "0:app v1.0.0\n1:parent v1.0.0\n"
-        assert_eq(regular_sources(meta, run, ".", [][..], tree).is_err(), script)
-        assert(regular_sources(meta, run, ".", [][..], "{tree}2:side v1.0.0\n".as_str()).is_err())
+        assert_eq(regular_sources(meta, run, ".", [][..], tree, [][..]).is_err(), script)
+        assert(regular_sources(meta, run, ".", [][..], "{tree}2:side v1.0.0\n".as_str(), [][..]).is_err())
     }
 }
 
@@ -5813,8 +5834,8 @@ fn optional_edges_need_the_selected_tree_even_without_platform_filters() {
         const run = parse_cargo_args(["run".to_string()][..]).unwrap()
         // The side package lacks a source path. Only an inactive optional
         // dependency may be left out when Cargo reports the root alone.
-        assert_eq(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n").is_ok(), optional)
-        assert(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n1:side v1.0.0\n").is_err())
+        assert_eq(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n", [][..]).is_ok(), optional)
+        assert(regular_sources(meta, run, ".", [][..], "0:app v1.0.0\n1:side v1.0.0\n", [][..]).is_err())
     }
 }
 
@@ -5834,10 +5855,10 @@ fn workspace_target_selection_keeps_required_libraries() {
         // Only side lacks a source path. Select by binary name, not package.
         for name in ["tool", "to*"] {
             const run = parse_cargo_args(["run".to_string(), "--bin".to_string(), name.to_string()][..]).unwrap()
-            assert_eq(regular_sources(meta, run, d.as_str(), [][..], "").is_err(), needed)
+            assert_eq(regular_sources(meta, run, d.as_str(), [][..], "", [][..]).is_err(), needed)
         }
         const lib = parse_cargo_args(["test".to_string(), "--lib".to_string()][..]).unwrap()
-        assert(regular_sources(meta, lib, d.as_str(), [][..], "").is_err())
+        assert(regular_sources(meta, lib, d.as_str(), [][..], "", [][..]).is_err())
     }
     remove_dir_all(d.as_str()).unwrap()
 }
@@ -5856,12 +5877,12 @@ fn only_selected_members_need_regular_program_sources() {
     const fifo = "{d}/other/src/main.rs"
     remove_file(fifo.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(fifo.as_str()).status().unwrap().success())
-    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_ok())
-    assert(regular_sources(parse(meta.as_str()).unwrap(), defaults, d.as_str(), [][..], "").is_ok())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "", [][..]).is_ok())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), defaults, d.as_str(), [][..], "", [][..]).is_ok())
     remove_file(fifo.as_str()).unwrap()
     const selected = "{d}/app/src/main.rs"
     remove_file(selected.as_str()).unwrap()
     assert(Command.new("mkfifo").arg(selected.as_str()).status().unwrap().success())
-    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "").is_err())
+    assert(regular_sources(parse(meta.as_str()).unwrap(), run, d.as_str(), [][..], "", [][..]).is_err())
     remove_dir_all(d.as_str()).unwrap()
 }

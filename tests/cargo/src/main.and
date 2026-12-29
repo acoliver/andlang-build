@@ -5543,6 +5543,73 @@ fn unused_build_dependency(mut failed: u64, c: Ctx, root: str, fixture: str) {
     expect(mut failed, restored.ok && restored.out == "area 6\n", "the build script uses the restored dependency ({restored.err.as_str().trim()})")
 }
 
+fn overridden_script(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    if env.target_os().as_str() == "windows" { return }
+    const host_out = ran(c, c.work.as_str(), "rustc", ["-vV"][..], base_env(c.tool.as_str())[..])
+    var host = String.new()
+    for line in host_out.out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    expect(mut failed, !host.is_empty(), "rustc reports the host target for Cargo's links override")
+    if host.is_empty() { return }
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    const manifest = "{app}/Cargo.toml"
+    const plain = read(manifest.as_str())
+    const with_links = replaced(plain.as_str(), "[dependencies]", "links = \"stuff\"\nbuild = \"build.rs\"\n[dependencies]")
+    const script = "{app}/build.rs"
+    const source = "{root}/side/src/lib.rs"
+    fs.create_dir_all("{root}/side/src".as_str()).unwrap()
+    write("{root}/side/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n")
+    const side = "side = {{ path = \"../side\" }}\n"
+    const build = "\n[build-dependencies]\n{side}"
+    write(manifest.as_str(), "{with_links}{build}".as_str())
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"override {{}}\", env!(\"OVERRIDE_VALUE\")); }}\n")
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    const config = "{app}/.cargo/config.toml"
+    const replacement = "[target.{host}.stuff]\nrustc-env = {{ OVERRIDE_VALUE = \"native\" }}\n"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const probe = set_var(vars[..], "CARGO", stop_compilation(root).as_str())
+    const args = ["cargo", "run", "--cargo"]
+    for (file, text) in [(script.as_str(), "fn main() {{ println!(\"cargo:rustc-env=OVERRIDE_VALUE={{}}\", side::value()); }}\n"), (source.as_str(), "pub fn value() -> &'static str {{ \"script\" }}\n")] {
+        write(file, text)
+    }
+    write(config.as_str(), replacement.as_str())
+    const first = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, first.ok && first.out == "override native\n", "Cargo supplies the replacement value ({first.err.as_str().trim()})")
+    for file in [script.as_str(), source.as_str()] {
+        const text = read(file)
+        remove_file(file).unwrap()
+        const made = ran(c, app.as_str(), "mkfifo", [file][..], vars[..])
+        write(config.as_str(), replacement.as_str())
+        var child = spawn_held(c, app.as_str(), c.tool.as_str(), args[..], vars[..], "{root}/out".as_str(), "{root}/err".as_str())
+        const exit = wait_bounded(mut child)
+        const err = read("{root}/err".as_str())
+        expect(mut failed, made.ok && exit is Some(e) && e.success() && read("{root}/out".as_str()) == "override native\n", "the override leaves {file} unused ({err.as_str().trim()})")
+        if exit is None { return }
+        const before = if metadata(launch.as_str()) is Ok(m) { m.ino } else { 0 }
+        for mode in ["active", "other"] {
+            if mode == "active" {
+                write(config.as_str(), "")
+            } else if file == script.as_str() {
+                write(config.as_str(), "[target.{host}.other]\nrustc-link-lib = []\n".as_str())
+            } else {
+                // The override cannot remove a normal use of the library.
+                write(config.as_str(), replacement.as_str())
+                write(manifest.as_str(), "{with_links}\n{side}{build}".as_str())
+            }
+            const refused = ran(c, app.as_str(), c.tool.as_str(), args[..], probe[..])
+            expect(mut failed, before != 0 && refused.status == "exit status 2" && refused.out.is_empty() && refused.err.as_str().contains("{file} is not a regular file".as_str()) && !fs.exists("{root}/attempted".as_str()).unwrap() && metadata(launch.as_str()) is Ok(m) && m.ino == before, "{mode} use of {file} stops compilation and publication ({refused.err.as_str().trim()})")
+        }
+        remove_file(file).unwrap()
+        write(file, text.as_str())
+    }
+    write(config.as_str(), "")
+    write(manifest.as_str(), "{with_links}{build}".as_str())
+    const restored = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, restored.ok && restored.out == "override script\n", "the restored script uses its dependency ({restored.err.as_str().trim()})")
+}
+
 fn inactive_target_dependency_source(mut failed: u64, c: Ctx, root: str, fixture: str) {
     if env.target_os().as_str() == "windows" { return }
     const app = "{root}/app"
@@ -5928,6 +5995,7 @@ fn unproven_units(mut failed: u64, c: Ctx, work: str, fixture: str) {
     inactive_records(mut failed, c, "{work}/inactive-records".as_str(), fixture)
     workspace_binary_roots(mut failed, c, "{work}/workspace-binary-roots".as_str(), fixture)
     unused_build_dependency(mut failed, c, "{work}/unused-build-dependency".as_str(), fixture)
+    overridden_script(mut failed, c, "{work}/overridden-script".as_str(), fixture)
     inactive_target_dependency_source(mut failed, c, "{work}/inactive-target-dependency".as_str(), fixture)
     gated_target_sources(mut failed, c, "{work}/gated-target-sources".as_str(), fixture)
     optional_source_pipe(mut failed, c, "{work}/optional-source-pipe".as_str(), fixture)

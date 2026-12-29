@@ -421,7 +421,12 @@ so a body edit leaves both files byte for byte the same.
    out this way still needs regular library and build-script sources if a
    selected target depends on it. Cargo can list a build dependency even if the
    package that declares it has no build script. In that case the driver
-   skips the build dependency unless another role needs it.
+   skips the build dependency unless another role needs it. The same
+   rule applies when a `[target.<triple>.<links>]` table in Cargo's
+   configuration replaces the script. The driver checks the host triple
+   for build dependencies and procedural macros, and the destination
+   triple for ordinary builds. If either build needs the script, the
+   driver still checks its source.
    For platform-specific or optional dependencies, the driver checks the
    edges in `cargo tree`. A library listed as a workspace member need not
    be a dependency of the requested binary. A feature

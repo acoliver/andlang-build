@@ -2475,7 +2475,7 @@ fn source_roots(packages: [Value], take selected: List[String], ca: CargoArgs) -
         const Some(targets) = ts.as_array() else { return Err("invalid Cargo targets for {id}") }
         for target in targets {
             const kind = target_class(target)?
-            if (ca.lib && kind == "lib") || (kind == "bin" && can_compile(target, ca, true, false)?) {
+            if (ca.lib && kind == "lib") || (kind == "bin" && can_compile(target, ca, true, false, false)?) {
                 roots.push(id.clone())
                 break
             }
@@ -2508,7 +2508,43 @@ fn tree_edges(tree: str) -> Result[List[String], String] {
     Ok(active)
 }
 
-fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests: bool, tree: str) -> Result[List[String], String] {
+/// The target triple and native library name of each configured build
+/// script replacement. Cargo takes these from exact triples, not cfg keys.
+pub fn script_overrides(program: str) -> List[(String, String)] {
+    var out = List[(String, String)].new()
+    for config in config_files(program) {
+        const Ok(text) = note_text(config.0.as_str()) else { continue }
+        const Ok(doc) = parse_cargo(text.as_str()) else { continue }
+        const Some(table) = doc.get("target") else { continue }
+        const Some(targets) = table.as_object() else { continue }
+        for target in targets {
+            const Some(entries) = target.value.as_object() else { continue }
+            for entry in entries {
+                if entry.value.as_object() is Some(_) { out.push((target.key.clone(), entry.key.clone())) }
+            }
+        }
+    }
+    out
+}
+
+fn replaced_script(info: Value, host: bool, overrides: [(String, bool)]) -> bool {
+    const Some(value) = info.get("links") else { return false }
+    const Some(name) = value.as_str() else { return false }
+    for entry in overrides {
+        if entry.0 == name && entry.1 == host { return true }
+    }
+    false
+}
+
+// A package can build for both platforms. Either use can need the script.
+fn need_package(mut queue: List[(String, bool)], id: str, host: bool) {
+    for item in queue {
+        if item.0 == id && item.1 == host { return }
+    }
+    queue.push((id.to_string(), host))
+}
+
+fn reachable_packages(meta: Value, packages: [Value], selected: [String], ca: CargoArgs, tree: str, overrides: [(String, bool)]) -> Result[(List[String], List[String]), String] {
     const active = tree_edges(tree)?
     if !tree.is_empty() {
         for id in selected {
@@ -2516,28 +2552,55 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
             if !active.contains(key) { return Err("`cargo tree` did not report {key}") }
         }
     }
+    var queue = List[(String, bool)].new()
+    for root in selected {
+        const index = package_index(packages, root.as_str())?
+        const Some(ts) = packages[index].get("targets") else { return Err("missing Cargo targets".to_string()) }
+        const Some(targets) = ts.as_array() else { return Err("invalid Cargo targets".to_string()) }
+        // A proc-macro harness builds for the host. A binary in the same
+        // package can also require the script for the destination.
+        var macro_lib = false
+        var other = false
+        for target in targets {
+            const kind = target_class(target)?
+            if kind == "lib" && for_host(target) { macro_lib = true }
+            if kind != "lib" && kind != "custom-build" && !ca.lib { other = true }
+        }
+        if macro_lib { need_package(mut queue, root.as_str(), true) }
+        if !macro_lib || other { need_package(mut queue, root.as_str(), false) }
+    }
     var needed = List[String].new()
-    for root in selected { add_exact(mut needed, root.as_str()) }
-    const Some(graph) = meta.get("resolve") else { return Ok(needed) }
+    var scripts = List[String].new()
+    const Some(graph) = meta.get("resolve") else {
+        for root in selected { needed.push(root.clone()); scripts.push(root.clone()) }
+        return Ok((needed, scripts))
+    }
     const Some(list) = graph.get("nodes") else { return Err("`cargo metadata` names no dependency graph".to_string()) }
     const Some(nodes) = list.as_array() else { return Err("invalid Cargo dependency graph".to_string()) }
-    const roots = needed.len()
+    const roots = queue.len()
     var i: usize = 0
-    while i < needed.len() {
-        const node = package_index(nodes, needed[i].as_str())?
-        const parent = package_index(packages, needed[i].as_str())?
-        const dev = tests && i < roots
-        i += 1
-        const Some(ds) = nodes[node].get("deps") else { continue }
-        const Some(edges) = ds.as_array() else { return Err("invalid Cargo dependencies".to_string()) }
-        // Cargo can list build dependencies even when this package has
-        // no script to use them. Other roles on the same edge still count.
+    while i < queue.len() {
+        const id = queue[i].0.clone()
+        var host = queue[i].1
+        const node = package_index(nodes, id.as_str())?
+        const parent = package_index(packages, id.as_str())?
+        const dev = ca.sub.as_str() == "test" && i < roots
+        add_exact(mut needed, id.as_str())
+        // Build dependencies and procedural macros use host overrides,
+        // as do their own dependencies. Keep normal and test roles too.
         const Some(ts) = packages[parent].get("targets") else { return Err("missing Cargo targets".to_string()) }
         const Some(targets) = ts.as_array() else { return Err("invalid Cargo targets".to_string()) }
         var build = false
         for target in targets {
-            if target_class(target)? == "custom-build" { build = true; break }
+            const kind = target_class(target)?
+            if kind == "custom-build" { build = true }
+            if i >= roots && kind == "lib" && for_host(target) { host = true }
         }
+        i += 1
+        build = build && !replaced_script(packages[parent], host, overrides)
+        if build { add_exact(mut scripts, id.as_str()) }
+        const Some(ds) = nodes[node].get("deps") else { continue }
+        const Some(edges) = ds.as_array() else { return Err("invalid Cargo dependencies".to_string()) }
         for edge in edges {
             const other = message_field(edge, "pkg")?
             const Some(ks) = edge.get("dep_kinds") else { return Err("missing dependency kinds of {other}") }
@@ -2554,30 +2617,31 @@ fn reachable_packages(meta: Value, packages: [Value], selected: [String], tests:
                         if !always_needed(packages[parent], edge, packages[dependency], dev, build)? { break }
                     }
                 }
-                add_exact(mut needed, other.as_str())
-                break
+                need_package(mut queue, other.as_str(), host || role == "build")
             }
         }
     }
-    Ok(needed)
+    Ok((needed, scripts))
 }
 
 /// Refuses a Rust source that is not a regular file, for which rustc would
 /// wait as Cargo does for a manifest. It looks at the targets of local
 /// packages that `ca` can compile, and at the `.rs` files beside them, which
 /// can be their modules. A module can itself be another target's root.
-/// rustc can also read a file that only the source names.
-pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, String)], tree: str) -> Result[(), String] {
+/// rustc can also read a file that only the source names. Each override
+/// names a `links` library and whether it applies to a host build.
+pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, String)], tree: str, overrides: [(String, bool)]) -> Result[(), String] {
     var seen = List[String].new()
     const Some(ps) = meta.get("packages") else { return Ok(()) }
     const Some(packages) = ps.as_array() else { return Ok(()) }
     const members = selected_packages(meta, packages, program, ca, ids)?
     const selected = source_roots(packages, take members, ca)?
-    const reachable = reachable_packages(meta, packages, selected[..], ca.sub.as_str() == "test", tree)?
+    const (reachable, scripts) = reachable_packages(meta, packages, selected[..], ca, tree, overrides)?
     for info in packages {
         const id = message_field(info, "id")?
         if !reachable.contains(id) { continue }
         const root_package = selected.contains(id)
+        const script = scripts.contains(id)
         if info.get("source") is Some(s) && s.as_str() is Some(_) { continue }
         const manifest = message_field(info, "manifest_path")?
         const Some(root) = path.parent(manifest.as_str()) else { continue }
@@ -2596,11 +2660,11 @@ pub fn regular_sources(meta: Value, ca: CargoArgs, program: str, ids: [(String, 
         }
         var others = List[String].new()
         for target in targets {
-            const selected_target = can_compile(target, ca, root_package, helpers)?
+            const selected_target = can_compile(target, ca, root_package, helpers, script)?
             if (!selected_target || provably_inactive(meta, id.as_str(), target)) && target.get("src_path") is Some(p) && p.as_str() is Some(s) { others.push(s.to_string()) }
         }
         for target in targets {
-            if !can_compile(target, ca, root_package, helpers)? { continue }
+            if !can_compile(target, ca, root_package, helpers, script)? { continue }
             if provably_inactive(meta, id.as_str(), target) { continue }
             const source = message_field(target, "src_path")?
             regular_source(source.as_str())?
@@ -2658,10 +2722,11 @@ fn test_harness(target: Value, kind: str, lib: bool) -> bool {
 }
 
 // Whether `ca` can compile this target of a local package.
-fn can_compile(target: Value, ca: CargoArgs, selected: bool, helpers: bool) -> Result[bool, String] {
+fn can_compile(target: Value, ca: CargoArgs, selected: bool, helpers: bool, script: bool) -> Result[bool, String] {
     const class = target_class(target)?
     const kind = class.as_str()
-    if kind == "lib" || kind == "custom-build" { return Ok(true) }
+    if kind == "custom-build" { return Ok(script) }
+    if kind == "lib" { return Ok(true) }
     if !selected { return Ok(false) }
     if ca.sub.as_str() != "test" {
         const name = message_field(target, "name")?
