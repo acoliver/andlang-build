@@ -12,6 +12,7 @@ import build.graph.{declared_providers}
 import toml.{parse as parse_toml}
 import build.metrics.{Node}
 import build.metrics.{read_dump}
+import build.doctests.{doc_tests_in}
 import build.lint.{version_of, config, findings_of, fails}
 import build.package.{normalize_manifest_with, normalize_manifest, safe_path, header, read_archive, archive, plan, plan_with_expected, sha256_hex}
 import std.env
@@ -3633,6 +3634,18 @@ fn a_parse_with_only_warnings_is_read() {
     assert_eq(read_dump("error W0201 3 8\nfile\n").unwrap().len(), 1)
     assert(read_dump("error E0100 3 8\nfile\n") is Err(_))
     assert(read_dump("error") is Err(_))
+}
+
+@test
+fn a_parse_warning_does_not_hide_doc_tests_or_a_later_error() {
+    const source = "/// ```\n/// assert(true)\n/// ```\n"
+    const warning = "file\nerror W0201 3 8\n"
+    const tests = doc_tests_in(source, warning, "src/lib.and").unwrap()
+    assert_eq(tests.len(), 1)
+    assert_eq(tests[0].name.as_str(), "src/lib.and:1")
+    const broken = "{warning}error E0100 9 10\n"
+    const Err(message) = doc_tests_in(source, broken.as_str(), "src/lib.and") else { panic("expected a parse error") }
+    assert(message.as_str().contains("error E0100 9 10"))
 }
 
 @test
