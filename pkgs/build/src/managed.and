@@ -533,6 +533,13 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
     Ok(out)
 }
 
+struct ProgramTarget {
+    package: String
+    kind: u8
+    example: bool
+    host: bool
+}
+
 /// The programs in a report on the build that `ca` asks for. It is an error
 /// if one is not where Cargo puts that target in the profile asked for.
 pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: Asked) -> Result[List[Built], String] {
@@ -545,27 +552,26 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
     const roots = [lexical_path(target.as_str()), lexical_path(build.as_str())]
     const profile = if ca.release { "release" } else { "debug" }
     const tests = ca.sub.as_str() == "test"
-    const built = executables(report, tests)?
-    var examples = List[bool].new()
-    var hosts = List[bool].new()
+    var built = executables(report, tests)?
+    var targets = List[ProgramTarget].new()
     // A harness runs in the directory of its manifest.
     for message in report.messages {
         if message.reason.as_str() == "compiler-artifact" && message.body.get("executable") is Some(e) && e.as_str() is Some(_) {
             const Some(what) = message.body.get("target") else { return Err("missing Cargo target".to_string()) }
             const class = target_class(what)?
-            examples.push(class.as_str() == "example")
-            hosts.push(for_host(what))
             const package = package_name(meta, message.body)?
             const origin = origin_of(meta, message.body)?
             check_manifest(message.body, package.as_str(), origin.0.as_str())?
+            targets.push(ProgramTarget { package, kind: test_kind(class.as_str(), what), example: class.as_str() == "example", host: for_host(what) })
         }
     }
     var harnesses = List[String].new()
+    var out = List[Built].new()
+    var ordered = List[(String, u8, Built)].new()
     var at: usize = 0
-    for b in built[..] {
-        const example = examples[at]
-        const host = hosts[at]
-        at += 1
+    for b in take built {
+        const example = targets[at].example
+        const host = targets[at].host
         const file = lexical_path(b.path.as_str())
         const harness = b.launch == tests
         if harness {
@@ -584,8 +590,41 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
         if !placed {
             return Err("Cargo reported {file} for `{b.name}`, which is not where the {profile} profile puts it")
         }
+        // Match each program to its message before sorting. A harness may
+        // start a binary via CARGO_BIN_EXE, so keep its stamp too.
+        if tests && b.launch {
+            ordered.push((targets[at].package.clone(), targets[at].kind, b))
+        } else {
+            out.push(take b)
+        }
+        at += 1
     }
-    Ok(built)
+    if !tests { return Ok(out) }
+    ordered.sort_by((a, b) => {
+        if a.0 != b.0 { a.0.cmp(b.0) }
+        else if a.1 != b.1 { a.1.cmp(b.1) }
+        else if a.2.name != b.2.name { a.2.name.cmp(b.2.name) }
+        else { a.2.path.cmp(b.2.path) }
+    })
+    for item in take ordered {
+        out.push(take item.2)
+    }
+    Ok(out)
+}
+
+// Cargo calls both kinds of example "example" in its messages, but runs
+// library examples before binaries, regardless of their names.
+fn test_kind(class: str, target: Value) -> u8 {
+    if class == "lib" { return 0 }
+    if class == "bin" { return 1 }
+    if class == "test" { return 2 }
+    if class == "bench" { return 3 }
+    if target.get("crate_types") is Some(ts) && ts.as_array() is Some(types) {
+        for t in types {
+            if t.as_str() != Some("bin") { return 4 }
+        }
+    }
+    5
 }
 
 // Whether `rest`, a path in Cargo's target or build directory, is where
@@ -6635,8 +6674,8 @@ pub fn combined_digest_seen(inputs: str, names: [String], seen: [(String, String
         return String.new()
     }
     var lines = List[String].new()
-    // Older records missed workspaces inherited by path dependencies.
-    lines.push("tracked-v8".to_string())
+    // Ask Cargo once before reusing a list saved in compilation order.
+    lines.push("tracked-v9".to_string())
     for name in names {
         const key = env_name(name.as_str())
         var value: String? = None

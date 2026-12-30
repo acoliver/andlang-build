@@ -1541,6 +1541,39 @@ fn managed_bin_exe(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, again.ok && again.out.as_str().contains("1 passed") && again.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "the new harness result is tool-free on repeat ({again.out.as_str().trim()})")
 }
 
+fn managed_test_order(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("30b. Managed cargo test follows Cargo target order after a build and on reuse")
+    const root = "{work}/managed-test-order"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    if fs.create_dir_all("{app}/tests".as_str()) is Err(e) {
+        expect(mut failed, false, "create managed test-order fixture: {e}")
+        return
+    }
+    write("{app}/src/lib.rs".as_str(), "#[test] fn library_unit() {{ println!(\"order:lib\"); }}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{}}\n#[cfg(test)] mod tests {{ #[test] fn binary_unit() {{ println!(\"order:bin\"); }} }}\n")
+    write("{app}/tests/zzz.rs".as_str(), "#[test] fn zzz() {{ println!(\"order:zzz\"); }}\n")
+    write("{app}/tests/aaa.rs".as_str(), "#[test] fn aaa() {{ println!(\"order:aaa\"); }}\n")
+    const manifest = "{app}/Cargo.toml"
+    write(manifest.as_str(), "{read(manifest.as_str())}\n[[bench]]\nname=\"speed\"\ntest=true\n[[example]]\nname=\"demo\"\ntest=true\n[[example]]\nname=\"util\"\ncrate-type=[\"lib\"]\ntest=true\n".as_str())
+    fs.create_dir_all("{app}/benches".as_str()).unwrap()
+    fs.create_dir_all("{app}/examples".as_str()).unwrap()
+    write("{app}/benches/speed.rs".as_str(), "#[test] fn speed() {{ println!(\"order:speed\"); }}\n")
+    write("{app}/examples/demo.rs".as_str(), "fn main() {{}}\n#[test] fn demo() {{ println!(\"order:demo\"); }}\n")
+    write("{app}/examples/util.rs".as_str(), "#[test] fn util() {{ println!(\"order:util\"); }}\n")
+    const args = ["cargo", "test", "--", "--nocapture"]
+    for warm in [false, true] {
+        const result = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+        const out = result.out.as_str()
+        var seen = List[String].new()
+        for line in out.lines() {
+            if line.find("order:") is Some(i) { seen.push(line[i..line.len()].to_string()) }
+        }
+        const ordered = seen.join(",") == "order:lib,order:bin,order:aaa,order:zzz,order:speed,order:util,order:demo"
+        expect(mut failed, result.ok && ordered && result.err.as_str().contains("cargo      skipped") == warm, "harnesses run in Cargo order (reuse: {warm}; {out.trim()}; {result.err.as_str().trim()})")
+    }
+}
+
 fn managed_assets_rerun(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("31. A managed build script's rerun-if-changed=assets reaches inside the consumer")
     const root = "{work}/managed-assets"
@@ -11411,6 +11444,7 @@ fn main() {
     managed_registry_memchr(mut failed, c, work.as_str(), args[2].as_str())
     shared_geom_signature(mut failed, c, work.as_str(), args[2].as_str())
     managed_bin_exe(mut failed, c, work.as_str(), args[2].as_str())
+    managed_test_order(mut failed, c, work.as_str(), args[2].as_str())
     managed_assets_rerun(mut failed, c, work.as_str(), args[2].as_str())
     stale_static_interface(mut failed, c, work.as_str(), args[2].as_str())
     nested_managed_driver(mut failed, c, work.as_str(), args[2].as_str())

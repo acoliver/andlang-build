@@ -2134,12 +2134,10 @@ fn an_explicit_non_ancestor_workspace_changes_the_prebuild_digest() {
 }
 
 @test
-fn tracked_digest_version_is_v8() {
-    // The recorded digest folds explicit rerun-if-changed watches
-    // checked against pre-build evidence and rustup's settings.toml,
-    // so a v7 record must never compare equal to a v8 one.
+fn tracked_digest_version_is_v9() {
+    // A v8 list can be in compilation order. It must not be reused.
     var bytes = List[u8].new()
-    for b in "inputs\ntracked-v8".bytes() {
+    for b in "inputs\ntracked-v9".bytes() {
         bytes.push(b)
     }
     const got = combined_digest_seen("inputs", [][..], [][..])
@@ -5110,6 +5108,28 @@ fn a_kept_library_replaced_after_its_build_is_refused() {
     fs.write_file(library.as_str(), "library").unwrap()
     assert(foreign_unit(kept.as_str(), meta.as_str()).unwrap().edited is None)
     remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn harnesses_follow_package_kind_and_name_not_cargo_message_order() {
+    // Package IDs and directories sort in the opposite order to the names.
+    const meta = "{{\"target_directory\":\"/t\",\"packages\":[{{\"id\":\"z\",\"name\":\"first\",\"manifest_path\":\"/z/Cargo.toml\"}},{{\"id\":\"a\",\"name\":\"last\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
+    var said = String.new()
+    for (id, kind, name) in [("a", "lib", "other"), ("z", "test", "zzz"), ("z", "bin", "main"), ("z", "example", "demo"), ("z", "example", "util"), ("z", "bench", "speed"), ("z", "lib", "unit"), ("z", "test", "aaa"), ("z", "test", "aa")] {
+        const dir = if kind == "example" { "examples" } else { "deps" }
+        const crate_type = if name == "util" || kind == "lib" { "lib" } else { "bin" }
+        said.push_str("{{\"reason\":\"compiler-artifact\",\"package_id\":\"{id}\",\"manifest_path\":\"/{id}/Cargo.toml\",\"target\":{{\"name\":\"{name}\",\"kind\":[\"{kind}\"],\"crate_types\":[\"{crate_type}\"]}},\"profile\":{{\"test\":true}},\"executable\":\"/t/debug/{dir}/{name}\"}}\n")
+    }
+    said.push_str("{{\"reason\":\"build-finished\",\"success\":true}}\n")
+    const test = parse_cargo_args(strings(["test"][..])[..]).unwrap()
+    const programs = reported_programs(parse_report(said.as_str()), meta, test, asked_for([][..], [][..])).unwrap()
+    const expected = ["unit", "main", "aa", "aaa", "zzz", "speed", "util", "demo", "other"]
+    assert_eq(programs.len(), expected.len())
+    for k in 0..expected.len() {
+        assert_eq(programs[k].name.as_str(), expected[k])
+        assert(programs[k].launch)
+        assert_eq(programs[k].dir.as_str(), if expected[k] == "other" { "/a" } else { "/z" })
+    }
 }
 
 @test
