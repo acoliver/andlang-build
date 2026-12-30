@@ -6119,9 +6119,9 @@ fn script_inputs(meta: Value, v: Value, driver: str, inventory: [String], skip: 
                     }
                 }
             }
-            check_older(inside[..], since, began.as_str(), mut r, mut fresh)
+            check_older(inside[..], inventory, since, began.as_str(), mut r, mut fresh)
             // A file removed from one leaves nothing else to compare.
-            check_older(dirs[..], since, began.as_str(), mut r, mut fresh)
+            check_older(dirs[..], inventory, since, began.as_str(), mut r, mut fresh)
             check_inventory(inside[..], dirs[..], since, began.as_str(), file.as_str(), false, mut fresh)
         }
     }
@@ -6474,9 +6474,17 @@ fn watched_tree(dir: str, excluded: [String], mut above: List[String], mut files
 
 // Checks the `files` in a directory that a build script watches. Cargo runs
 // the script again for a newer time by itself, and the script may write there.
-fn check_older(files: [String], since: i64, unit: str, mut r: Reading, mut fresh: Freshness) {
+fn check_older(files: [String], inventory: [String], since: i64, unit: str, mut r: Reading, mut fresh: Freshness) {
     for file in files {
         if metadata(file.as_str()) is Ok(m) && m.modified_ns <= since {
+            // Cargo keeps a script on a tie. Outside the pre-build inventory,
+            // a write in the same tick as its start can leave the new bytes
+            // in the record for a script that read the old ones. Neither make
+            // such a record nor trust one made by an earlier driver.
+            if !m.is_dir() && m.changed_ns == since && !contains(inventory, input_path(file.as_str()).unwrap_or(file.clone()).as_str()) {
+                if since < fresh.began { fresh.unsure.push(file.clone()) }
+                continue
+            }
             if check_watched(file.as_str(), since, unit, mut fresh) is Err(e) {
                 r.cannot(take e)
             }
