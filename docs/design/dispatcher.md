@@ -19,6 +19,10 @@ if `PREFIX` holds any other file, at any depth, before the builds or after
 them. An `andlang-NAME` extension is such a file. `files` lists what the
 installation owns, and `lint/files` what `scripts/install-lint.sh` added.
 An installation from before these lists may hold what the new one installs.
+When replacing a directory, the installer copies its checked `lint` tree
+into the new installation, leaving the old one intact for rollback. For
+lint installed before the lists, it writes `lint/files` so the next install
+can still recognize those files.
 `.DS_Store` files are not counted. A tree that cannot be listed, or holds a
 file name with a newline, is refused too. Only listed files are deleted from
 the earlier tree: if a program adds one after the last check, the rest of
