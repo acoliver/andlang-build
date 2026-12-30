@@ -5,7 +5,10 @@
 
 import std.env
 import std.fs
-import sys.fs.{File, metadata, symlink_metadata, read_bytes, write_bytes, write_atomic_str, rename_file, remove_file, set_permissions}
+import std.process
+import sys.os.{Error}
+import sys.time.{wall_ns}
+import sys.fs.{File, metadata, symlink_metadata, read_bytes, hard_link, rename_file, remove_file, set_permissions}
 import sys.dirs.{absolute, current_dir}
 import sha256.{digest, hex}
 import json.{Value, parse}
@@ -76,7 +79,7 @@ pub fn read_record(root: str) -> Result[List[Entry], String] {
     const text = match fs.read_to_string(path.as_str()) {
         Ok(t) => t,
         Err(_) => {
-            if metadata(path.as_str()).is_err() {
+            if symlink_metadata(path.as_str()) is Err(e) && e.is_not_found() {
                 return Ok(entries)
             }
             return Err("cannot read {path}")
@@ -144,10 +147,106 @@ pub fn record_json(entries: [Entry]) -> String {
     "{v.to_json()}\n"
 }
 
-fn write_record(root: str, entries: [Entry]) -> Result[(), String] {
-    const path = "{root}/{RECORD}"
-    match write_atomic_str(path.as_str(), "{path}.tmp".as_str(), record_json(entries).as_str()) {
-        Ok(()) => Ok(()),
+// Only clean up a file we created. A previous attempt may have left
+// its temporary file behind, even under the old fixed name.
+fn finish_stage(path: str, take f: File, take written: Result[(), Error]) -> Result[(), String] {
+    var file = f
+    const synced = match take written {
+        Ok(()) => file.sync_all(),
+        Err(e) => Err(e),
+    }
+    const closed = file.close()
+    if synced is Err(e) {
+        const _ = remove_file(path)
+        return Err("{e}")
+    }
+    if closed is Err(e) {
+        const _ = remove_file(path)
+        return Err("{e}")
+    }
+    Ok(())
+}
+
+// Keep the old file at dest until the atomic replacement. On macOS
+// link follows a symbolic link, so move the link itself to a reserved
+// name instead. Return whether dest has already been moved aside.
+fn save_program(dest: str, backup: str) -> Result[bool, String] {
+    const info = match symlink_metadata(dest) {
+        Ok(m) => m,
+        Err(e) => return Err("{e}"),
+    }
+    if !info.is_symlink() {
+        if hard_link(dest, backup) is Err(e) { return Err("{e}") }
+        return Ok(false)
+    }
+    const reserved = match File.create_new(backup) {
+        Ok(f) => f,
+        Err(e) => return Err("{e}"),
+    }
+    if reserved.close() is Err(e) {
+        const _ = remove_file(backup)
+        return Err("{e}")
+    }
+    if rename_file(dest, backup) is Err(e) {
+        const _ = remove_file(backup)
+        return Err("{e}")
+    }
+    Ok(true)
+}
+
+fn restore_program(dest: str, backup: str, err: Error) -> Result[(), String] {
+    if rename_file(backup, dest) is Err(restore) {
+        return Err("{err}; cannot restore {dest}: {restore}; old program kept at {backup}")
+    }
+    Err("{err}")
+}
+
+// The root lock covers both renames and any rollback.
+fn publish(root: str, dest: str, program: str?, present: bool, staged: str) -> Result[(), String] {
+    const backup = "{root}/bin/.andlang-old-{process.id()}-{wall_ns()}"
+    const moved = present && save_program(dest, backup.as_str())?
+    const changed = match program {
+        Some(path) => rename_file(path, dest),
+        None if present && !moved => remove_file(dest),
+        None => Ok(()),
+    }
+    if changed is Err(e) {
+        if moved { return restore_program(dest, backup.as_str(), e) }
+        if present { const _ = remove_file(backup.as_str()) }
+        return Err("{e}")
+    }
+    if rename_file(staged, "{root}/{RECORD}".as_str()) is Err(e) {
+        if present {
+            return restore_program(dest, backup.as_str(), e)
+        }
+        if program is Some(_) {
+            if remove_file(dest) is Err(undo) { return Err("{e}; cannot remove unrecorded {dest}: {undo}") }
+        }
+        return Err("{e}")
+    }
+    if present && remove_file(backup.as_str()) is Err(e) {
+        eprintln("warning: old program left at {backup}: {e}")
+    }
+    Ok(())
+}
+
+fn commit_record(root: str, entries: [Entry], dest: str, program: str?, present: bool) -> Result[(), String] {
+    const staged = "{root}/{RECORD}.{process.id()}-{wall_ns()}.tmp"
+    var file = match File.create_new(staged.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err("{e}"),
+    }
+    const written = file.write_str(record_json(entries).as_str())
+    finish_stage(staged.as_str(), take file, take written)?
+    const result = publish(root, dest, program, present, staged.as_str())
+    if result is Err(_) { const _ = remove_file(staged.as_str()) }
+    result
+}
+
+fn program_present(dest: str) -> Result[bool, String] {
+    match symlink_metadata(dest) {
+        Ok(_) => Ok(true),
+        Err(e) if e.is_not_found() => Ok(false),
         Err(e) => Err("{e}"),
     }
 }
@@ -173,7 +272,7 @@ fn find(entries: [Entry], name: str) -> usize? {
 /// Why `ROOT/bin/NAME` may not be replaced by the program from `source`,
 /// if it may not.
 pub fn collision(entries: [Entry], name: str, source: str, dest: str) -> Result[String?, String] {
-    const exists = symlink_metadata(dest).is_ok()
+    const exists = program_present(dest)?
     match find(entries, name) {
         None => {
             if exists {
@@ -212,22 +311,6 @@ pub fn install_program(root: str, name: str, source: str, exe: str, profile: str
         Err(e) => return Err("{e}"),
     }
     const sum = hex(digest(bytes[..])[..])
-    // A new file renamed into place: a running copy of the old program
-    // keeps its own, and macOS never sees a signed binary rewritten.
-    const temp = "{root}/bin/.{name}.installing"
-    const _ = remove_file(temp.as_str())
-    match write_bytes(temp.as_str(), bytes[..]) {
-        Ok(()) => {},
-        Err(e) => return Err("{e}"),
-    }
-    match set_permissions(temp.as_str(), 0o755) {
-        Ok(()) => {},
-        Err(e) => return Err("{e}"),
-    }
-    match rename_file(temp.as_str(), dest.as_str()) {
-        Ok(()) => {},
-        Err(e) => return Err("{e}"),
-    }
     const entry = Entry { name: name.to_string(), source: source.to_string(), digest: sum, profile: profile.to_string() }
     match find(entries[..], name) {
         Some(k) => {
@@ -237,12 +320,25 @@ pub fn install_program(root: str, name: str, source: str, exe: str, profile: str
             entries.push(take entry)
         },
     }
-    write_record(root, entries[..])?
+    const present = program_present(dest.as_str())?
+    const temp = "{root}/bin/.andlang-new-{process.id()}-{wall_ns()}"
+    var file = match File.create_new(temp.as_str()) {
+        Ok(f) => f,
+        Err(e) => return Err("{e}"),
+    }
+    const written = file.write(bytes[..])
+    finish_stage(temp.as_str(), take file, take written)?
+    if set_permissions(temp.as_str(), 0o755) is Err(e) {
+        const _ = remove_file(temp.as_str())
+        return Err("{e}")
+    }
+    if commit_record(root, entries[..], dest.as_str(), Some(temp.as_str()), present) is Err(e) {
+        const _ = remove_file(temp.as_str())
+        return Err(e)
+    }
     Ok(dest)
 }
 
-/// Removes `ROOT/bin/name` if andlang installed it and it is unchanged,
-/// and its entry. The caller holds the root's lock.
 /// Whether anything was ever installed into `root`.
 pub fn has_installed(root: str) -> bool {
     metadata("{root}/{RECORD}".as_str()).is_ok()
@@ -258,6 +354,8 @@ pub fn not_installed(root: str, name: str) -> String {
     "`{name}` is not installed in {root}"
 }
 
+/// Removes an unchanged installed program and its entry. The caller
+/// holds the root's lock.
 pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
     var entries = read_record(root)?
     const k = match find(entries[..], name) {
@@ -266,19 +364,16 @@ pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
     }
     const dest = "{root}/bin/{name}"
     var said = "removed {dest}"
-    if symlink_metadata(dest.as_str()).is_ok() {
+    const present = program_present(dest.as_str())?
+    if present {
         if file_digest(dest.as_str())? != entries[k].digest {
             return Err("{dest} was changed after andlang installed it; nothing removed. Remove it yourself if you mean to")
-        }
-        match remove_file(dest.as_str()) {
-            Ok(()) => {},
-            Err(e) => return Err("{e}"),
         }
     } else {
         said = "{dest} was already gone; forgot it"
     }
     const _ = entries.remove(k)
-    write_record(root, entries[..])?
+    commit_record(root, entries[..], dest.as_str(), None, present)?
     Ok(said)
 }
 

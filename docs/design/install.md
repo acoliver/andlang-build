@@ -29,14 +29,26 @@ For each selected program, as `build` selects them (libraries are skipped
 with a note, and a selection with no program is an error):
 
 1. Build it, release unless `--debug`, through the store as usual.
-2. Copy the program into `ROOT/bin` under a temporary name, then rename it
-   to `NAME`. A copy, not a link into the store or the worktree, so
-   `clean`, collection and editing the source leave it working.
-3. Record it in `ROOT/.andlang-installs.json`.
+2. Write the program under a fresh name in `ROOT/bin` and the updated
+   record under a fresh name in `ROOT`. Sync and close both files. The
+   program is a copy, so `clean`, collection and edits to the source
+   leave it working.
+3. If replacing a program, keep a hard link to the old one in `ROOT/bin`.
+   For a symbolic link, move the link itself aside instead. Rename the
+   new program to `NAME`, then rename the new record to
+   `ROOT/.andlang-installs.json`. If the second rename fails, restore the
+   old program or remove the new one if there was none before.
 
-Everything from reading the record to writing it holds an exclusive lock
-on `ROOT/.andlang-installs.lock`, so two installs into one root do not lose
-each other's entries.
+`uninstall` stages the record and keeps the same backup before removing
+an installed program. If `bin` cannot make the backup, replacement and
+removal fail before changing the program. Neither command uses or removes
+an old `.andlang-installs.json.tmp`.
+
+Writers hold an exclusive lock on `ROOT/.andlang-installs.lock` from
+reading the record through publication or rollback, one program at a time.
+The two names cannot change atomically. A process killed between updates
+can leave them out of sync. If restoring the old program also fails, the
+diagnostic gives the path to the backup.
 
 ## Ownership and collisions
 
