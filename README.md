@@ -61,7 +61,8 @@ temporary. To keep a development installation, use `scripts/install.sh PREFIX`.
 Each install replaces `PREFIX` whole, so give it a directory of its own. An
 install is refused if `PREFIX` holds anything the toolchain does not put
 there, including an `andlang-NAME` extension; move such files out first.
-`scripts/install-lint.sh` has to be run again after an install.
+Reinstalling keeps the installed lint parser and rules. Run
+`scripts/install-lint.sh PREFIX` to add or update them.
 
 ## Layout
 
