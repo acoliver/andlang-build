@@ -913,7 +913,9 @@ Sections 58 to 69 each fail on the version before the fix they cover:
 - 64: a library with `@link("sqlite3")` links and passes verification.
 - 65: a feature removed from the generated `Cargo.toml` is refused.
 - 66: a module that imports `self.lib` builds in the crate.
-- 67: the C names `self` and `andlang_c_self` get different Rust names.
+- 67: both static and managed calls distinguish `self` from `andlang_c_self`
+  and `_` from `andlang_c__`, even with parameters named after the façade's
+  constants.
 - 68: a crate that fails verification does not replace the last good one.
 - 69: verification refuses a crate that cannot link even when the caller
   has `ANDLANG_MANAGED` or `DOCS_RS` set.
@@ -976,8 +978,8 @@ before its fix:
 - 109: a function that takes a `char` inside a struct, a slice or a
   callback's result is `unsafe`, since Rust passes it as a `u32`.
 - 110: a changed static library named with `-l` in `CC` changes the program.
-- 111: files named `LICENSE[x]` and `example[1].and` are packaged, and a
-  `build.rs` in another directory is not.
+- 111: files named `LICENSE[x]` and `example[1].and` are packaged, while
+  `example1.and` and a `build.rs` added elsewhere in the crate are not.
 - 112: a package with a hyphen in its name passes verification.
 - 113: a Rust dependency whose library is not named after its package links.
 - 114: a crate that cannot be deleted does not stop the next two packagings.

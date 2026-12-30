@@ -2663,18 +2663,18 @@ fn helper_imports_root(mut failed: u64, c: Ctx, work: str, fixture: str) {
 }
 
 fn colliding_c_names(mut failed: u64, c: Ctx, work: str, fixture: str) {
-    println("67. The exports `self` and `andlang_c_self` get different Rust names")
+    println("67. Colliding C names and façade names get different Rust names")
     const root = "{work}/names"
     const vars = export_env(c, root.as_str())
-    const dir = export_library(root.as_str(), "names", "/// One.\n@export(\"self\")\npub extern \"C\" fn first() -> i32 {{\n    1\n}}\n\n/// Two.\n@export(\"andlang_c_self\")\npub extern \"C\" fn second() -> i32 {{\n    2\n}}\n")
+    const dir = export_library(root.as_str(), "names", "/// One.\n@export(\"self\")\npub extern \"C\" fn first() -> i32 {{\n    1\n}}\n\n/// Two.\n@export(\"andlang_c_self\")\npub extern \"C\" fn second() -> i32 {{\n    2\n}}\n\n/// The difference.\n@export(\"_\")\npub extern \"C\" fn third(ANDLANG_INTERFACE: i32, ANDLANG_INTERFACE_: i32) -> i32 {{\n    ANDLANG_INTERFACE - ANDLANG_INTERFACE_\n}}\n\n/// Twice the first argument less the second.\n@export(\"andlang_c__\")\npub extern \"C\" fn fourth(ANDLANG_LIBRARY_DIGEST: i32, ANDLANG_LIBRARY_DIGEST_: i32) -> i32 {{\n    2 * ANDLANG_LIBRARY_DIGEST - ANDLANG_LIBRARY_DIGEST_\n}}\n")
     write("{dir}/LICENSE".as_str(), "Terms.\n")
     const made = ran(c, dir.as_str(), c.tool.as_str(), ["package", "--for", "cargo"][..], vars[..])
     expect(mut failed, made.ok && made.err.as_str().contains("verified   names:"), "the crate is verified ({made.err.as_str().trim()})")
-    const app = export_consumer(root.as_str(), "names", "{{}} {{}}", "names::first(), names::second()")
+    const app = export_consumer(root.as_str(), "names", "{{}} {{}} {{}} {{}}", "names::first(), names::second(), names::third(9, 4), names::fourth(9, 4)")
     const linked = ran(c, app.as_str(), "cargo", ["run", "-q"][..], vars[..])
     const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-q", "--offline", "-p", "names"][..], vars[..])
     const managed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, linked.ok && linked.out == "1 2\n" && cleaned.ok && managed.ok && managed.out == "1 2\n", "each name calls its own function, static and managed ({linked.out.as_str().trim()}; {managed.out.as_str().trim()}; {linked.err.as_str().trim()}; {managed.err.as_str().trim()})")
+    expect(mut failed, linked.ok && linked.out == "1 2 5 14\n" && cleaned.ok && managed.ok && managed.out == "1 2 5 14\n", "each name calls its own function, static and managed ({linked.out.as_str().trim()}; {managed.out.as_str().trim()}; {linked.err.as_str().trim()}; {managed.err.as_str().trim()})")
 }
 
 fn failed_verification_keeps_crate(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -4114,8 +4114,9 @@ fn include_is_literal(mut failed: u64, c: Ctx, work: str, fixture: str) {
     }
     fs.create_dir_all("{out}/other".as_str()).unwrap()
     write("{out}/other/build.rs".as_str(), "fn main() {{}}\n")
+    write("{out}/andlang/src/example1.and".as_str(), "// Not in the generated manifest.\n")
     const listed = ran(c, out.as_str(), "cargo", ["package", "--list", "--offline", "--allow-dirty"][..], vars[..])
-    expect(mut failed, listed.ok && listed.out.as_str().contains("LICENSE[x]") && !listed.out.as_str().contains("other/build.rs"), "a file of the same name in another directory is not ({listed.out.as_str().trim()}; {listed.err.as_str().trim()})")
+    expect(mut failed, listed.ok && listed.out.as_str().contains("LICENSE[x]") && listed.out.as_str().contains("andlang/src/example[1].and") && !listed.out.as_str().contains("andlang/src/example1.and") && !listed.out.as_str().contains("other/build.rs"), "Cargo lists the literal file but not example1.and or other/build.rs ({listed.out.as_str().trim()}; {listed.err.as_str().trim()})")
 }
 
 fn hyphenated_name(mut failed: u64, c: Ctx, work: str, fixture: str) {
