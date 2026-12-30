@@ -1,5 +1,6 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
+import build.install.{lock_root, install_program, uninstall_program, read_record}
 import build.managed.{rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
@@ -239,6 +240,113 @@ fn globs_match_segments_and_any_depth() {
     assert(glob("v?.txt", "v1.txt"))
     assert(!glob("v?.txt", "v10.txt"))
     assert(glob("**", "anything/at/all"))
+}
+
+@test
+fn a_stale_install_record_temp_is_ignored_and_preserved() {
+    const d = scratch_dir("install-stale-record-temp")
+    const old = "{d}/old"
+    const new = "{d}/new"
+    fs.write_file(old.as_str(), "old program").unwrap()
+    fs.write_file(new.as_str(), "new program").unwrap()
+    const held = lock_root(d.as_str()).unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).unwrap()
+    const stale = "{d}/.andlang-installs.json.tmp"
+    fs.write_file(stale.as_str(), "interrupted record").unwrap()
+    const other = "{d}/bin/.hello.installing"
+    fs.write_file(other.as_str(), "unrelated").unwrap()
+
+    install_program(d.as_str(), "hello", "pkg", new.as_str(), "debug", false).unwrap()
+    assert_eq(fs.read_to_string(stale.as_str()).unwrap(), "interrupted record")
+    assert_eq(fs.read_to_string(other.as_str()).unwrap(), "unrelated")
+    assert_eq(fs.read_to_string("{d}/bin/hello".as_str()).unwrap(), "new program")
+    uninstall_program(d.as_str(), "hello").unwrap()
+    assert_eq(fs.read_to_string(stale.as_str()).unwrap(), "interrupted record")
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn failed_record_updates_preserve_programs_and_sibling_entries() {
+    if env.target_os().as_str() == "windows" || effective_uid() == 0 { return }
+    const d = scratch_dir("install-record-failures")
+    const original = "{d}/original"
+    const replacement = "{d}/replacement"
+    const sibling = "{d}/sibling"
+    fs.write_file(original.as_str(), "original program").unwrap()
+    fs.write_file(replacement.as_str(), "replacement program").unwrap()
+    fs.write_file(sibling.as_str(), "sibling program").unwrap()
+    const held = lock_root(d.as_str()).unwrap()
+    install_program(d.as_str(), "hello", "pkg", original.as_str(), "debug", false).unwrap()
+    install_program(d.as_str(), "other", "other-pkg", sibling.as_str(), "debug", false).unwrap()
+    const record_path = "{d}/.andlang-installs.json"
+    const original_record = fs.read_to_string(record_path.as_str()).unwrap()
+    const hello = "{d}/bin/hello"
+
+    set_permissions(d.as_str(), 0o555).unwrap()
+    const failed_install = install_program(d.as_str(), "hello", "pkg", replacement.as_str(), "debug", false)
+    set_permissions(d.as_str(), 0o755).unwrap()
+    assert(failed_install.is_err())
+    assert_eq(fs.read_to_string(hello.as_str()).unwrap(), "original program")
+    assert_eq(fs.read_to_string(record_path.as_str()).unwrap(), original_record)
+
+    install_program(d.as_str(), "hello", "pkg", replacement.as_str(), "debug", false).unwrap()
+    const replacement_record = fs.read_to_string(record_path.as_str()).unwrap()
+    set_permissions(d.as_str(), 0o555).unwrap()
+    const failed_uninstall = uninstall_program(d.as_str(), "hello")
+    set_permissions(d.as_str(), 0o755).unwrap()
+    assert(failed_uninstall.is_err())
+    assert_eq(fs.read_to_string(hello.as_str()).unwrap(), "replacement program")
+    assert_eq(fs.read_to_string(record_path.as_str()).unwrap(), replacement_record)
+
+    uninstall_program(d.as_str(), "hello").unwrap()
+    assert(!fs.exists(hello.as_str()).unwrap())
+    const entries = read_record(d.as_str()).unwrap()
+    assert_eq(entries.len(), 1)
+    assert_eq(entries[0].name.as_str(), "other")
+    assert_eq(fs.read_to_string("{d}/bin/other".as_str()).unwrap(), "sibling program")
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_failed_record_rename_rolls_back_the_program_change() {
+    // Only the final rename fails: the root and bin are both writable.
+    if env.target_os().as_str() != "macos" { return }
+    const d = scratch_dir("install-record-rename")
+    const exe = "{d}/source"
+    const bin = "{d}/bin"
+    const hello = "{bin}/hello"
+    const record = "{d}/.andlang-installs.json"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(exe.as_str(), "old").unwrap()
+    for name in ["hello", "other"] {
+        install_program(d.as_str(), name, "pkg", exe.as_str(), "debug", false).unwrap()
+    }
+    const before = fs.read_to_string(record.as_str()).unwrap()
+    fs.write_file(exe.as_str(), "new").unwrap()
+    const link = "{bin}/alias"
+    symlink_to("hello", link.as_str()).unwrap()
+    assert(Command.new("/usr/bin/chflags").arg("uchg").arg(record.as_str()).status().unwrap().success())
+    const replace = install_program(d.as_str(), "hello", "pkg", exe.as_str(), "debug", false)
+    const create = install_program(d.as_str(), "third", "pkg", exe.as_str(), "debug", false)
+    const remove = uninstall_program(d.as_str(), "other")
+    const force = install_program(d.as_str(), "alias", "pkg", exe.as_str(), "debug", true)
+    assert(Command.new("/usr/bin/chflags").arg("nouchg").arg(record.as_str()).status().unwrap().success())
+    const denied = " to {record}:"
+    assert(replace is Err(e) && e.as_str().contains(denied.as_str()))
+    assert(create is Err(e) && e.as_str().contains(denied.as_str()))
+    assert(remove is Err(e) && e.as_str().contains(denied.as_str()))
+    assert(force is Err(e) && e.as_str().contains(denied.as_str()))
+    assert_eq(fs.read_to_string(record.as_str()).unwrap(), before)
+    assert_eq(fs.read_to_string(hello.as_str()).unwrap(), "old")
+    assert_eq(fs.read_to_string("{bin}/other".as_str()).unwrap(), "old")
+    assert(!fs.exists("{bin}/third".as_str()).unwrap())
+    assert(symlink_metadata(link.as_str()).unwrap().is_symlink())
+    assert_eq(fs.read_dir(bin.as_str()).unwrap().len(), 3)
+    assert_eq(fs.read_dir(d.as_str()).unwrap().len(), 4)
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 fn scratch_dir(name: str) -> String {
