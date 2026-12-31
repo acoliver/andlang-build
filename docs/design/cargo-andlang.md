@@ -27,13 +27,14 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-8`, the driver ignores
-older state files and asks Cargo to build. Cargo may keep a local package
-built by plain Cargo or by an older driver that left no record of its
-inputs. If the driver refuses to start the program for that reason, run the
-`cargo clean` command it prints from the same directory, then repeat the
-managed command. For a release build, keep `--release` in the clean
-command. `--cargo` alone lets Cargo keep the same package.
+On the first run after upgrading to `andlang-state-10`, the driver ignores
+older state files, which lack the package environment, and asks Cargo to
+build. Cargo may keep a local package built by plain Cargo or by an older
+driver that left no record of its inputs. If the driver refuses to start
+the program for that reason, run the `cargo clean` command it prints from
+the same directory, then repeat the managed command. For a release build,
+keep `--release` in the clean command. `--cargo` alone lets Cargo keep
+the same package.
 
 There is no `andlang cargo build`. A managed program needs the launch
 manifest the driver gives it, so one built and then started by hand would
@@ -861,6 +862,21 @@ so a body edit leaves both files byte for byte the same.
    `current.launch` names the published files in `providers/`. The driver
    removes the links after the last executable exits or on error.
 
+   Each program or test harness gets `CARGO_MANIFEST_DIR`,
+   `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
+   The driver takes them from Cargo metadata and saves them with the
+   executable so a repeat can skip Cargo. They replace values from the
+   calling process and Cargo's `[env]` table. If the package has no
+   description, for example, `CARGO_PKG_DESCRIPTION` is empty even when
+   the caller has one. If the metadata after the build gives different
+   values, the driver refuses to publish or launch.
+
+   The caller's `CARGO*` variables still count as build inputs. For
+   example, if a build script prints
+   `cargo:rerun-if-env-changed=CARGO_PKG_DESCRIPTION`,
+   changing the caller's description makes Cargo run the script again.
+   The launched program still gets its own package's description.
+
    Plain Cargo does not take the driver's locks. The driver therefore checks
    that every executable of the build is still the file the build left, by
    its inode, size, modification time and change time. It does so before
@@ -1081,6 +1097,9 @@ check these:
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
   be parsed. The last launch manifest stays as it was.
+- 87a: a program and two workspace harnesses read their package values
+  at run time, even when the caller supplied other values. The second
+  managed launch uses no Rust tools.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1492,10 +1511,9 @@ Cargo run again. That is the intended behavior.
   fail to start. For example, on macOS a procedural macro harness can fail
   to find `libstd`. Run `cargo test --lib` directly in that case.
 - `run` does not read `default-run`. With several binaries it asks for
-  `--bin`. A program gets `CARGO_MANIFEST_DIR`, but not the `CARGO_PKG_*`
-  variables or those that its build script sets with `rustc-env`, which
-  plain `cargo run` passes on. `env!` sees them, `std::env::var` does not
-  (issue #175).
+  `--bin`. The driver does not pass on the variables a build script sets
+  with `rustc-env`. `env!` sees them, but `std::env::var` need not see
+  them as it does under `cargo run` (issue #175).
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in

@@ -1669,7 +1669,7 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
     var tracked = List[String].new()
@@ -2409,10 +2409,14 @@ fn a_linked_library_is_found_with_modifiers() {
     }
 }
 
+fn example_manifest() -> List[String] {
+    strings(["/w", "/w/Cargo.toml", "Doe:One", "line one\nexe two\\three\r", "", "MIT", "", "app", "", "", "", "1.0.0", "1", "0", "0", ""][..])
+}
+
 @test
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
@@ -2458,12 +2462,13 @@ fn a_state_with_a_record_twice_is_empty() {
 @test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built.push(Built { manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
     var outs = List[Output].new()
     outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, watched: List.new() })
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
+    assert(back.built[0].manifest == example_manifest())
     // Another program's file, as a copied checkout carries.
     assert(read_state(text.as_str(), "/copy", "run-debug ").built.is_empty())
     // Cut anywhere, the file is not a state.
@@ -3820,7 +3825,7 @@ fn unit_report(root: str, build: str, kept: bool) -> (String, String) {
 }
 
 fn hashed_unit_report(root: str, build: str, hash: str, kept: bool) -> (String, String) {
-    const meta = "{{\"workspace_root\":\"{root}\",\"workspace_members\":[\"app\"],\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
+    const meta = "{{\"workspace_root\":\"{root}\",\"workspace_members\":[\"app\"],\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"version\":\"1.0.0\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
     const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{build}/debug/deps/libapp-{hash}.rlib\"],\"executable\":null,\"fresh\":{kept}}}\n"
     (said, meta)
 }
@@ -4036,7 +4041,7 @@ fn an_ownership_note_that_is_a_pipe_is_refused() {
 }
 
 fn program_at(file: str) -> Built {
-    Built { launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
+    Built { manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
 }
 
 /// Writes a program that notes its start in `begun`, waits until `go` is
@@ -5221,7 +5226,7 @@ fn a_kept_library_replaced_after_its_build_is_refused() {
 @test
 fn harnesses_follow_package_kind_and_name_not_cargo_message_order() {
     // Package IDs and directories sort in the opposite order to the names.
-    const meta = "{{\"target_directory\":\"/t\",\"packages\":[{{\"id\":\"z\",\"name\":\"first\",\"manifest_path\":\"/z/Cargo.toml\"}},{{\"id\":\"a\",\"name\":\"last\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
+    const meta = "{{\"target_directory\":\"/t\",\"packages\":[{{\"id\":\"z\",\"name\":\"first\",\"version\":\"1.2.3-pre.1+meta\",\"authors\":[\"One\",\"Two\"],\"manifest_path\":\"/z/Cargo.toml\"}},{{\"id\":\"a\",\"name\":\"last\",\"version\":\"2.3.4\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
     var said = String.new()
     for (id, kind, name) in [("a", "lib", "other"), ("z", "test", "zzz"), ("z", "bin", "main"), ("z", "example", "demo"), ("z", "example", "util"), ("z", "bench", "speed"), ("z", "lib", "unit"), ("z", "test", "aaa"), ("z", "test", "aa")] {
         const dir = if kind == "example" { "examples" } else { "deps" }
@@ -5236,6 +5241,11 @@ fn harnesses_follow_package_kind_and_name_not_cargo_message_order() {
     for k in 0..expected.len() {
         assert_eq(programs[k].name.as_str(), expected[k])
         assert(programs[k].launch)
+        const values = programs[k].manifest[..]
+        const last = expected[k] == "other"
+        assert_eq(values[7].as_str(), if last { "last" } else { "first" })
+        assert_eq(values[2].as_str(), if last { "" } else { "One:Two" })
+        assert_eq(values[15].as_str(), if last { "" } else { "pre.1" })
         assert_eq(programs[k].dir.as_str(), if expected[k] == "other" { "/a" } else { "/z" })
     }
 }

@@ -235,9 +235,10 @@ pub struct Built {
     pub name: String
     pub path: String
     /// The package directory from the artifact's manifest, the working
-    /// directory of a test harness. Empty for runs, which use the
-    /// invoking directory.
+    /// directory of a test harness. Runs use the invoking directory.
     pub dir: String
+    /// Cargo's package values in MANIFEST_VARS order, for launches only.
+    pub manifest: List[String]
     /// Modification time, size and inode, as `stamp` gives them, so a
     /// program another build replaced (plain `cargo run` builds it
     /// statically) is not launched as the managed one.
@@ -525,7 +526,7 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
             }
         }
         const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
-        out.push(Built { name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+        out.push(Built { manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
@@ -554,14 +555,24 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
     const tests = ca.sub.as_str() == "test"
     var built = executables(report, tests)?
     var targets = List[ProgramTarget].new()
-    // A harness runs in the directory of its manifest.
+    const Some(packages) = meta.get("packages") else { return Err("missing Cargo packages".to_string()) }
+    const Some(items) = packages.as_array() else { return Err("invalid Cargo packages".to_string()) }
+    // Match the package by ID while the executables are still in report order.
     for message in report.messages {
         if message.reason.as_str() == "compiler-artifact" && message.body.get("executable") is Some(e) && e.as_str() is Some(_) {
             const Some(what) = message.body.get("target") else { return Err("missing Cargo target".to_string()) }
             const class = target_class(what)?
-            const package = package_name(meta, message.body)?
-            const origin = origin_of(meta, message.body)?
-            check_manifest(message.body, package.as_str(), origin.0.as_str())?
+            const id = message_field(message.body, "package_id")?
+            const info = package_index(items, id.as_str())?
+            const package = message_field(items[info], "name")?
+            const manifest = message_field(items[info], "manifest_path")?
+            const Some(root) = path.parent(manifest.as_str()) else { return Err("missing package directory for {id}") }
+            if root.is_empty() { return Err("missing package directory for {id}") }
+            check_manifest(message.body, package.as_str(), root)?
+            const index = targets.len()
+            if built[index].launch {
+                built[index].manifest = manifest_values(items[info], root)?
+            }
             targets.push(ProgramTarget { package, kind: test_kind(class.as_str(), what), example: class.as_str() == "example", host: for_host(what) })
         }
     }
@@ -761,7 +772,48 @@ fn target_dir_name(target: str) -> String {
 }
 
 // What Cargo sets for rustc from the manifest, over any value it was given.
-const MANIFEST_VARS: [str; 16] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE", "CARGO_PKG_NAME", "CARGO_PKG_README", "CARGO_PKG_REPOSITORY", "CARGO_PKG_RUST_VERSION", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"]
+pub const MANIFEST_VARS: [str; 16] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE", "CARGO_PKG_NAME", "CARGO_PKG_README", "CARGO_PKG_REPOSITORY", "CARGO_PKG_RUST_VERSION", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"]
+
+// Cargo metadata already resolves workspace inheritance and relative readme
+// and license paths. Keep the strings as Cargo gave them, including slashes.
+fn manifest_values(info: Value, root: str) -> Result[List[String], String] {
+    const version = message_field(info, "version")?
+    const full = version.as_str()
+    const end = full.find("+").unwrap_or(full.len())
+    const dash = full[0..end].find("-").unwrap_or(end)
+    var numbers = List[String].new()
+    for part in full[0..dash].split(".") { numbers.push(part.to_string()) }
+    if numbers.len() != 3 { return Err("invalid Cargo package version {version}") }
+    const pre = if dash < end { full[dash + 1..end] } else { "" }
+    var authors = List[String].new()
+    if info.get("authors") is Some(list) {
+        const Some(names) = list.as_array() else { return Err("invalid Cargo authors".to_string()) }
+        for name in names {
+            const Some(text) = name.as_str() else { return Err("invalid Cargo author".to_string()) }
+            authors.push(text.to_string())
+        }
+    }
+    // `root` uses forward slashes for comparisons. Slice the original path
+    // at the same byte offset to keep native separators in the environment.
+    const Some(path_value) = info.get("manifest_path") else { return Err("missing Cargo manifest".to_string()) }
+    const Some(file) = path_value.as_str() else { return Err("invalid Cargo manifest".to_string()) }
+    var values = List[String].new()
+    values.push(file[0..root.len()].to_string())
+    values.push(file.to_string())
+    values.push(authors.join(":"))
+    for field in ["description", "homepage", "license", "license_file", "name", "readme", "repository", "rust_version"] {
+        if info.get(field) is Some(v) && !v.is_null() {
+            const Some(text) = v.as_str() else { return Err("invalid Cargo field {field}") }
+            values.push(text.to_string())
+        } else {
+            values.push(String.new())
+        }
+    }
+    values.push(version.clone())
+    for part in take numbers { values.push(take part) }
+    values.push(pre.to_string())
+    Ok(values)
+}
 
 // Variables that Cargo or rustup sets itself, so the driver does not know the
 // value that Cargo compares. For a build script Cargo compares those of the
@@ -6717,7 +6769,7 @@ pub struct State {
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
+        out.push(Built { manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
     }
     out
 }
@@ -6731,7 +6783,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-8"
+const STATE_FORMAT: str = "andlang-state-10"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -6794,6 +6846,9 @@ pub fn state_text(s: State) -> String {
         record(mut out, "{kind} {b.name} {b.stamp} {b.path}".as_str())
         if !b.dir.is_empty() {
             record(mut out, "dir {b.dir}".as_str())
+        }
+        for i in 0..b.manifest.len() {
+            record(mut out, "manifest {MANIFEST_VARS[i]} {b.manifest[i]}".as_str())
         }
         if b.doctests {
             record(mut out, "doctests")
@@ -6865,6 +6920,14 @@ fn parse_state(body: str) -> State? {
             }
             const last = s.built.len() - 1
             s.built[last].dir = line[4..line.len()].to_string()
+        } else if line.starts_with("manifest ") {
+            if s.built.is_empty() { return None }
+            const last = s.built.len() - 1
+            const i = s.built[last].manifest.len()
+            if !s.built[last].launch || i >= MANIFEST_VARS.len() { return None }
+            const prefix = "manifest {MANIFEST_VARS[i]} "
+            if !line.starts_with(prefix.as_str()) { return None }
+            s.built[last].manifest.push(line[prefix.len()..line.len()].to_string())
         } else if line == "doctests" {
             if s.built.is_empty() {
                 return None
@@ -6878,7 +6941,7 @@ fn parse_state(body: str) -> State? {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        Some(at2) => s.built.push(Built { manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
                         None => return None,
                     }
                 },
@@ -6899,6 +6962,9 @@ fn parse_state(body: str) -> State? {
         } else {
             return None
         }
+    }
+    for b in s.built {
+        if b.launch && b.manifest.len() != MANIFEST_VARS.len() { return None }
     }
     Some(s)
 }
