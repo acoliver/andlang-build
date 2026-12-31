@@ -27,8 +27,8 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-10`, the driver ignores
-older state files, which lack the package environment, and asks Cargo to
+On the first run after upgrading to `andlang-state-11`, the driver ignores
+older state files, which lack the build script values, and asks Cargo to
 build. Cargo may keep a local package built by plain Cargo or by an older
 driver that left no record of its inputs. If the driver refuses to start
 the program for that reason, run the `cargo clean` command it prints from
@@ -877,6 +877,13 @@ so a body edit leaves both files byte for byte the same.
    changing the caller's description makes Cargo run the script again.
    The launched program still gets its own package's description.
 
+   A program or harness gets the `rustc-env` values its own build script
+   printed. The driver matches the package ID and the script run recorded
+   in the executable's dependencies. It saves the values with that
+   executable, so a repeat can skip Cargo. The last setting of a name wins,
+   even over a forced `[env]` entry. A script cannot replace the package
+   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way.
+
    Plain Cargo does not take the driver's locks. The driver therefore checks
    that every executable of the build is still the file the build left, by
    its inode, size, modification time and change time. It does so before
@@ -1100,6 +1107,9 @@ check these:
 - 87a: a program and two workspace harnesses read their package values
   at run time, even when the caller supplied other values. The second
   managed launch uses no Rust tools.
+- 87b: a program and two workspace harnesses read their build scripts'
+  values at runtime under plain and managed Cargo. The repeat starts no
+  Rust tools, and a variable set by one script stays local to its package.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1511,9 +1521,7 @@ Cargo run again. That is the intended behavior.
   fail to start. For example, on macOS a procedural macro harness can fail
   to find `libstd`. Run `cargo test --lib` directly in that case.
 - `run` does not read `default-run`. With several binaries it asks for
-  `--bin`. The driver does not pass on the variables a build script sets
-  with `rustc-env`. `env!` sees them, but `std::env::var` need not see
-  them as it does under `cargo run` (issue #175).
+  `--bin` (issue #175).
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in

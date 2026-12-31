@@ -4531,6 +4531,46 @@ fn managed_package_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
     }
 }
 
+fn runtime_script_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87b. Each program gets the values its build script printed")
+    const root = "{work}/script-env"
+    var vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const side = "{app}/side"
+    fs.create_dir_all("{side}/src".as_str()).unwrap()
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[env]\nREG_LABEL = {{ value = \"config\", force = true }}\n")
+    write("{side}/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    for key in ["REG_LABEL", "REG_EMPTY", "REG_ONLY"] {
+        vars = set_var(vars[..], key, "caller")
+    }
+    for (dir, label) in [(app.as_str(), "main"), (side.as_str(), "side")] {
+        const only = if label == "main" { "println!(\"cargo:rustc-env=REG_ONLY=mine\");" } else { "" }
+        write("{dir}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rustc-env=REG_LABEL=first\");\n    println!(\"cargo:rustc-env=REG_LABEL={label} script=last\");\n    println!(\"cargo:rustc-env=REG_EMPTY=\");\n    {only}\n}}\n")
+        // Read REG_ONLY only at runtime. The other harness must not inherit it.
+        write("{dir}/src/main.rs".as_str(), "fn main() {{\n    let v = |k| std::env::var(k).unwrap();\n    println!(\"{{}}|{{}}|{{}}|{{}}\", env!(\"REG_LABEL\"), v(\"REG_LABEL\"), v(\"REG_EMPTY\"), v(\"REG_ONLY\"));\n}}\n#[test] fn script_values() {{ main(); }}\n")
+    }
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    const main_line = "main script=last|main script=last||mine\n"
+    const side_line = "side script=last|side script=last||caller\n"
+    for mode in ["run", "test"] {
+        if mode == "test" {
+            edit("{app}/Cargo.toml".as_str(), "[package]", "[workspace]\nmembers = [\"side\"]\ndefault-members = [\".\", \"side\"]\n[package]")
+        }
+        const args = ["cargo", mode, "--", "--nocapture"]
+        const n: usize = if mode == "test" { 4 } else { 2 }
+        for turn in ["first", "second"] {
+            clear_log(c)
+            const r = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+            const tools = if turn == "second" { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() } else { r.err.as_str().contains("cargo      ran") }
+            expect(mut failed, r.ok && tools && r.out.as_str().contains(main_line) && (mode == "run" || r.out.as_str().contains(side_line)), "{mode}: the {turn} managed launch gets its script's values ({r.out.as_str().trim()}; {r.err.as_str().trim()})")
+            // The first managed run made the geom crate for plain Cargo.
+            const plain = ran(c, app.as_str(), "cargo", args[1..n], plain_vars[..])
+            expect(mut failed, plain.ok && plain.out.as_str().contains(main_line) && (mode == "run" || plain.out.as_str().contains(side_line)), "{mode}: the {turn} plain launch gets its script's values ({plain.out.as_str().trim()}; {plain.err.as_str().trim()})")
+        }
+    }
+}
+
 fn built_without_the_driver(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("149. What plain Cargo built in a shared directory is not taken for this checkout's")
     const root = "{work}/plain-shared"
@@ -11586,6 +11626,7 @@ fn main() {
     doctests_are_named(mut failed, c, work.as_str(), args[2].as_str())
     runtime_cargo_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_package_env(mut failed, c, work.as_str(), args[2].as_str())
+    runtime_script_env(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
