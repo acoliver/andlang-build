@@ -7778,6 +7778,7 @@ fn request_and_late_files(mut failed: u64, c: Ctx, work: str, fixture: str) {
     watched_outside_the_package(mut failed, c, "{work}/outside".as_str(), fixture)
     backdated_out_dir_watch(mut failed, c, "{work}/backdated-out".as_str(), fixture)
     watched_changes_in_the_build(mut failed, c, "{work}/changed-watch".as_str(), fixture)
+    watched_rewrite_at_start(mut failed, c, "{work}/tied-watch".as_str(), fixture)
     implicit_watch_behind_a_link(mut failed, c, "{work}/implicit-link".as_str(), fixture)
     vendored_script_watches_outside(mut failed, c, "{work}/vendored-watch".as_str(), fixture)
     directories_that_alternate(mut failed, c, "{work}/alternate".as_str(), fixture)
@@ -8082,13 +8083,41 @@ fn backdated_out_dir_watch(mut failed: u64, c: Ctx, root: str, fixture: str) {
     expect(mut failed, rebuilt.ok && rebuilt.out == "NEW 6\n", "after a touch the script reads the new value ({rebuilt.err.as_str().trim()})")
 }
 
+// Give the script's start marker and saved output the change time of the
+// file it rewrote, as when all three share a filesystem clock tick. Cargo
+// keeps this result. Neither a retry nor --cargo may launch it.
+fn watched_rewrite_at_start(mut failed: u64, c: Ctx, root: str, fixture: str) {
+    const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    fs.create_dir_all("{root}/data".as_str()).unwrap()
+    write("{root}/data/value".as_str(), "old")
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
+    write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=../data\");\n    let file = \"../data/value\";\n    let s = std::fs::read_to_string(file).unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{ std::fs::write(file, \"new\").unwrap(); }}\n}}\n")
+    // touch -r need not preserve nanoseconds or copy the change time.
+    write("{root}/tie.rs".as_str(), "use std::os::unix::fs::MetadataExt;\nfn main() {{\n    let m = std::fs::metadata(\"../data/value\").unwrap();\n    let t = std::time::UNIX_EPOCH + std::time::Duration::new(m.ctime() as u64, m.ctime_nsec() as u32);\n    for path in std::env::args().skip(1) {{\n        std::fs::File::open(path).unwrap().set_modified(t).unwrap();\n    }}\n}}\n")
+    const wrapper = cargo_then(root, "set -e; set -- $(find target/debug/build -type f '(' -path '*/reg1*/output' -o -path '*/reg1*/run/stdout' ')'); test $# = 1; dir=$(dirname \"$1\"); rustc ../tie.rs -o ../tie; ../tie \"$1\" \"$dir/invoked.timestamp\"; touch \"$dir/root-output\"; cat ../messages")
+    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], set_var(vars[..], "CARGO", wrapper.as_str())[..])
+    expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("data/value changed while a build script"), "a rewrite at the start timestamp stops the first launch ({first.err.as_str().trim()})")
+    for force in [false, true] {
+        const args = ["cargo", "run", "--cargo"]
+        const n: usize = if force { 3 } else { 2 }
+        const kept = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+        expect(mut failed, kept.status == "exit status 2" && kept.out.is_empty() && kept.err.as_str().contains("data/value") && kept.err.as_str().contains("`touch`") && !fs.exists("{app}/target/andl/managed/current.launch".as_str()).unwrap() && !fs.exists("{app}/target/andl/managed/state-run-debug.txt".as_str()).unwrap(), "a script kept after the rewrite starts nothing (forced: {force}; {kept.out.as_str().trim()}; {kept.err.as_str().trim()})")
+    }
+    touch("{root}/data/value".as_str()).unwrap()
+    const rebuilt = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, rebuilt.ok && rebuilt.out == "new 6\n", "touching the rewritten file lets the script read the new value ({rebuilt.err.as_str().trim()})")
+}
+
 // The run in which the change happens must not start the program: Cargo has
 // compiled what the script read before it.
 fn watched_changes_in_the_build(mut failed: u64, c: Ctx, root: str, fixture: str) {
     const vars = without_var(geom_app(c, root, fixture)[..], "CARGO_TARGET_DIR")
     const app = "{root}/app"
     write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
-    const (rewrite, remove) = ("std::fs::write(file, \"new\")", "std::fs::remove_file(file)")
+    // This case expects Cargo to rerun the script without a touch on retry.
+    const rewrite = "std::fs::write(file, \"new\").unwrap(); std::fs::File::open(file).unwrap().set_modified(std::time::SystemTime::now())"
+    const remove = "std::fs::remove_file(file)"
     for (case, watch, change, after) in [("rewritten", "../rewritten", rewrite, "new"), ("removed", "../removed", remove, "absent"), ("alone", "../alone/value", remove, "absent")] {
         fs.create_dir_all("{root}/{case}".as_str()).unwrap()
         write("{root}/{case}/value".as_str(), "old")

@@ -623,8 +623,11 @@ so a body edit leaves both files byte for byte the same.
 
    This covers the files the driver hashes before the build. A watched
    file outside the local packages has no digest from before the build. If
-   its change time is later than the start of the script, the driver refuses
-   to launch, also when the script wrote the same contents again. A script
+   its change time is at or after the start of the script, the driver refuses
+   to launch, also when the script wrote the same contents again. For a file
+   in a watched directory, Cargo can keep the script when the times tie.
+   The driver cannot tell which bytes the script read, even if an earlier
+   driver recorded the new ones. Touch the file and run again. A script
    can watch a file it writes in its own `OUT_DIR` if the modification time
    is newer than the start of the script. Cargo will run the script again.
    With an older or equal time, Cargo could keep a result from before the
