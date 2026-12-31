@@ -351,7 +351,10 @@ fn main() {
     // Tests through the store: the same report and status as the
     // compiler's own `test` on the package, with and without a filter.
     const tpkg = "{s}/tpkg"
-    for filter in [[][..], ["--", "digit"][..], ["--", "nosuchtest"][..]] {
+    const all: [str; 0] = []
+    const digit = ["--", "digit"]
+    const nosuchtest = ["--", "nosuchtest"]
+    for filter in [all[..], digit[..], nosuchtest[..]] {
         var direct_args = strs(["test", "--error-format=short", tpkg.as_str()][..])
         var store_args = strs(["test"][..])
         for f in filter {
