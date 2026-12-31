@@ -1,6 +1,6 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
-import build.install.{lock_root, install_program, uninstall_program, read_record}
+import build.install.{lock_root, install_program, uninstall_program, read_record, record_json, pending_json, publish_install, Entry}
 import build.managed.{rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
@@ -311,7 +311,7 @@ fn failed_record_updates_preserve_programs_and_sibling_entries() {
 
 @test
 fn a_failed_record_rename_rolls_back_the_program_change() {
-    // Only the final rename fails: the root and bin are both writable.
+    // The first record rename fails. For uninstall this follows removal.
     if env.target_os().as_str() != "macos" { return }
     const d = scratch_dir("install-record-rename")
     const exe = "{d}/source"
@@ -345,6 +345,157 @@ fn a_failed_record_rename_rolls_back_the_program_change() {
     assert(symlink_metadata(link.as_str()).unwrap().is_symlink())
     assert_eq(fs.read_dir(bin.as_str()).unwrap().len(), 3)
     assert_eq(fs.read_dir(d.as_str()).unwrap().len(), 4)
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_failed_final_record_rename_restores_the_program_and_record() {
+    const d = scratch_dir("install-final-rename")
+    const held = lock_root(d.as_str()).unwrap()
+    const old = "{d}/old"
+    const record = "{d}/.andlang-installs.json"
+    const staged = "{d}/bin/.andlang-new"
+    const missing = "{d}/missing-record"
+    fs.write_file(old.as_str(), "original").unwrap()
+    for name in ["first", "hello", "alias"] {
+        if name == "alias" && env.target_os().as_str() == "windows" { continue }
+        const dest = "{d}/bin/{name}"
+        if name == "hello" {
+            for pkg_name in ["hello", "other"] {
+                install_program(d.as_str(), pkg_name, "pkg", old.as_str(), "debug", false).unwrap()
+            }
+        }
+        if name == "alias" { symlink_to("hello", dest.as_str()).unwrap() }
+        const entries = read_record(d.as_str()).unwrap()
+        const before = record_json(entries[..])
+        fs.write_file(staged.as_str(), "new").unwrap()
+        const pending = pending_json(entries[..], Entry {
+            name: name.to_string(), source: "pkg".to_string(),
+            digest: text_digest("new"), profile: "release".to_string(),
+        }, staged.as_str()).unwrap()
+        const result = publish_install(d.as_str(), dest.as_str(), staged.as_str(), missing.as_str(), pending.as_str())
+        assert(result is Err(e) && e.as_str().contains(missing.as_str()))
+        assert(!fs.exists(staged.as_str()).unwrap())
+        if name == "first" {
+            assert(!fs.exists(dest.as_str()).unwrap())
+            assert(!fs.exists(record.as_str()).unwrap())
+        } else {
+            assert_eq(fs.read_to_string(record.as_str()).unwrap(), before)
+            assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "original")
+            assert_eq(fs.read_to_string("{d}/bin/other".as_str()).unwrap(), "original")
+            if name == "alias" { assert(symlink_metadata(dest.as_str()).unwrap().is_symlink()) }
+        }
+    }
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn interrupted_install_record_selects_the_program_that_was_published() {
+    const d = scratch_dir("install-pending-record")
+    const old = "{d}/old"
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(old.as_str(), "old program").unwrap()
+    fs.write_file(staged.as_str(), "new program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).unwrap()
+    install_program(d.as_str(), "sibling", "sibling-pkg", old.as_str(), "debug", false).unwrap()
+    const previous = read_record(d.as_str()).unwrap()
+    const pending = pending_json(previous[..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("new program"), profile: "release".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+
+    const before = read_record(d.as_str()).unwrap()
+    assert_eq(before.len(), 2)
+    assert_eq(before[0].name.as_str(), "hello")
+    assert_eq(before[0].digest.as_str(), text_digest("old program"))
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    const after = read_record(d.as_str()).unwrap()
+    assert_eq(after.len(), 2)
+    assert_eq(after[0].digest.as_str(), text_digest("new program"))
+    assert_eq(after[0].profile.as_str(), "release")
+    fs.write_file(old.as_str(), "third program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "release", false).unwrap()
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "third program")
+    uninstall_program(d.as_str(), "hello").unwrap()
+    const remaining = read_record(d.as_str()).unwrap()
+    assert_eq(remaining.len(), 1)
+    assert_eq(remaining[0].name.as_str(), "sibling")
+    assert_eq(fs.read_to_string("{d}/bin/sibling".as_str()).unwrap(), "old program")
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn interrupted_first_install_can_be_uninstalled_and_retried() {
+    const d = scratch_dir("install-pending-first")
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const next = "{d}/next"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(staged.as_str(), "first program").unwrap()
+    const pending = pending_json([][..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("first program"), profile: "debug".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+    assert_eq(read_record(d.as_str()).unwrap().len(), 0)
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    assert_eq(read_record(d.as_str()).unwrap().len(), 1)
+    uninstall_program(d.as_str(), "hello").unwrap()
+    assert(!fs.exists(dest.as_str()).unwrap())
+    fs.write_file(next.as_str(), "second program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", next.as_str(), "release", false).unwrap()
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "second program")
+    assert_eq(read_record(d.as_str()).unwrap().len(), 1)
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn an_interrupted_install_refuses_edited_or_symlinked_destinations() {
+    const d = scratch_dir("install-pending-tamper")
+    const old = "{d}/old"
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(old.as_str(), "old program").unwrap()
+    fs.write_file(staged.as_str(), "new program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).unwrap()
+    const previous = read_record(d.as_str()).unwrap()
+    const pending = pending_json(previous[..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("new program"), profile: "release".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    fs.write_file(dest.as_str(), "edited program").unwrap()
+    const recovered = read_record(d.as_str()).unwrap()
+    assert_eq(recovered.len(), 1)
+    assert_eq(recovered[0].digest.as_str(), text_digest("new program"))
+    assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+    assert(uninstall_program(d.as_str(), "hello").is_err())
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "edited program")
+    fs.write_file(dest.as_str(), "old program").unwrap()
+    assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+    assert(uninstall_program(d.as_str(), "hello").is_err())
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "old program")
+    if env.target_os().as_str() != "windows" {
+        remove_file(dest.as_str()).unwrap()
+        fs.write_file(old.as_str(), "new program").unwrap()
+        symlink_to(old.as_str(), dest.as_str()).unwrap()
+        assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+        assert(uninstall_program(d.as_str(), "hello").is_err())
+        assert(symlink_metadata(dest.as_str()).unwrap().is_symlink())
+        assert_eq(fs.read_to_string(old.as_str()).unwrap(), "new program")
+    }
     const _ = held
     remove_dir_all(d.as_str()).unwrap()
 }
@@ -718,7 +869,8 @@ fn missing_artifact(lines: str, metadata: str, program: str, ca: CargoArgs) -> R
 fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str) -> Result[String?, String] {
     var contradicted = List[String].new()
     var mismatch: String? = None
-    unreported_in(report, metadata, asked, clean, mut contradicted, mut mismatch)
+    var built = List[Built].new()
+    unreported_in(report, metadata, asked, clean, mut built, mut contradicted, mut mismatch)
 }
 
 fn reported_units(messages: str, metadata: str, began: i64, finished: i64) -> Result[Owners, String] {
@@ -1670,7 +1822,7 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string() })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string() })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
     var tracked = List[String].new()
@@ -2410,10 +2562,14 @@ fn a_linked_library_is_found_with_modifiers() {
     }
 }
 
+fn example_manifest() -> List[String] {
+    strings(["/w", "/w/Cargo.toml", "Doe:One", "line one\nexe two\\three\r", "", "MIT", "", "app", "", "", "", "1.0.0", "1", "0", "0", ""][..])
+}
+
 @test
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, doctests: List.new(), outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
@@ -2459,7 +2615,10 @@ fn a_state_with_a_record_twice_is_empty() {
 @test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
+    built[0].library_dirs.push("/lib/one=two\nlib".to_string())
+    built[0].script_env.push(("LABEL".to_string(), "escaped=\\\r\noutput x".to_string()))
+    built[0].script_env.push(("LABEL".to_string(), String.new()))
     var doctests = List[(String, String)].new()
     doctests.push(("other-lib".to_string(), "/w/other lib".to_string()))
     var outs = List[Output].new()
@@ -2468,6 +2627,33 @@ fn a_cut_or_damaged_state_is_empty() {
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
     assert(back.doctests.len() == 1 && back.doctests[0].0.as_str() == "other-lib" && back.doctests[0].1.as_str() == "/w/other lib")
+    assert(back.built[0].manifest == example_manifest())
+    assert(back.built[0].library_dirs[0] == "/lib/one=two\nlib")
+    assert_eq(back.built[0].script_env.len(), 2)
+    assert_eq(back.built[0].script_env[0].1.as_str(), "escaped=\\\r\noutput x")
+    assert(back.built[0].script_env[1].0 == "LABEL" && back.built[0].script_env[1].1.is_empty())
+    // Even with a matching checksum, a partial or malformed environment
+    // must not launch a program with the caller's values instead.
+    const start = text.find("\n").unwrap() + 1
+    const from = text.find("rustc-env ").unwrap()
+    const dirs = text.find("library /").unwrap()
+    const payload = "{text[start..dirs]}library /one;/two\nlibraries 1\n{text[from..text.len()]}"
+    const header = text[0..text.find(" ").unwrap()]
+    const signed_path = "{header} {text_digest(payload.as_str())}\n{payload}"
+    assert_eq(read_state(signed_path.as_str(), "/w", "run-debug ").inputs.is_empty(), env.target_os().as_str() == "linux")
+    for broken in ["", "libraries 1\n", "library /one:/two\nlibraries 1\n", "library relative\nlibraries 1\n"] {
+        const body = "{text[start..dirs]}{broken}{text[from..text.len()]}"
+        const version = text[0..text.find(" ").unwrap()]
+        const signed = "{version} {text_digest(body.as_str())}\n{body}"
+        assert(read_state(signed.as_str(), "/w", "run-debug ").inputs.is_empty())
+    }
+    const to = text.find("dir /w").unwrap()
+    for broken in ["", "script-end 1\n", "rustc-env NAME\nscript-end 1\n", "rustc-env =bad\nscript-end 1\n", "rustc-env A=ok\nscript-end 0\n"] {
+        const body = "{text[start..from]}{broken}{text[to..text.len()]}"
+        const version = text[0..text.find(" ").unwrap()]
+        const signed = "{version} {text_digest(body.as_str())}\n{body}"
+        assert(read_state(signed.as_str(), "/w", "run-debug ").inputs.is_empty())
+    }
     // Another program's file, as a copied checkout carries.
     assert(read_state(text.as_str(), "/copy", "run-debug ").built.is_empty())
     // Cut anywhere, the file is not a state.
@@ -3824,7 +4010,7 @@ fn unit_report(root: str, build: str, kept: bool) -> (String, String) {
 }
 
 fn hashed_unit_report(root: str, build: str, hash: str, kept: bool) -> (String, String) {
-    const meta = "{{\"workspace_root\":\"{root}\",\"workspace_members\":[\"app\"],\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
+    const meta = "{{\"workspace_root\":\"{root}\",\"workspace_members\":[\"app\"],\"target_directory\":\"{build}\",\"packages\":[{{\"id\":\"app\",\"name\":\"app\",\"version\":\"1.0.0\",\"source\":null,\"manifest_path\":\"{root}/Cargo.toml\"}}]}}"
     const said = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"app\",\"target\":{{\"name\":\"app\",\"kind\":[\"lib\"]}},\"filenames\":[\"{build}/debug/deps/libapp-{hash}.rlib\"],\"executable\":null,\"fresh\":{kept}}}\n"
     (said, meta)
 }
@@ -4040,7 +4226,7 @@ fn an_ownership_note_that_is_a_pipe_is_refused() {
 }
 
 fn program_at(file: str) -> Built {
-    Built { launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file) }
+    Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file) }
 }
 
 /// Writes a program that notes its start in `begun`, waits until `go` is
@@ -5225,7 +5411,7 @@ fn a_kept_library_replaced_after_its_build_is_refused() {
 @test
 fn harnesses_follow_package_kind_and_name_not_cargo_message_order() {
     // Package IDs and directories sort in the opposite order to the names.
-    const meta = "{{\"target_directory\":\"/t\",\"packages\":[{{\"id\":\"z\",\"name\":\"first\",\"manifest_path\":\"/z/Cargo.toml\"}},{{\"id\":\"a\",\"name\":\"last\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
+    const meta = "{{\"target_directory\":\"/t\",\"packages\":[{{\"id\":\"z\",\"name\":\"first\",\"version\":\"1.2.3-pre.1+meta\",\"authors\":[\"One\",\"Two\"],\"manifest_path\":\"/z/Cargo.toml\"}},{{\"id\":\"a\",\"name\":\"last\",\"version\":\"2.3.4\",\"manifest_path\":\"/a/Cargo.toml\"}}]}}"
     var said = String.new()
     for (id, kind, name) in [("a", "lib", "other"), ("z", "test", "zzz"), ("z", "bin", "main"), ("z", "example", "demo"), ("z", "example", "util"), ("z", "bench", "speed"), ("z", "lib", "unit"), ("z", "test", "aaa"), ("z", "test", "aa")] {
         const dir = if kind == "example" { "examples" } else { "deps" }
@@ -5240,6 +5426,11 @@ fn harnesses_follow_package_kind_and_name_not_cargo_message_order() {
     for k in 0..expected.len() {
         assert_eq(programs[k].name.as_str(), expected[k])
         assert(programs[k].launch)
+        const values = programs[k].manifest[..]
+        const last = expected[k] == "other"
+        assert_eq(values[7].as_str(), if last { "last" } else { "first" })
+        assert_eq(values[2].as_str(), if last { "" } else { "One:Two" })
+        assert_eq(values[15].as_str(), if last { "" } else { "pre.1" })
         assert_eq(programs[k].dir.as_str(), if expected[k] == "other" { "/a" } else { "/z" })
     }
 }
@@ -5695,7 +5886,7 @@ fn a_script_output_that_cargo_did_not_record_is_refused() {
     fs.create_dir_all("{unit}/out".as_str()).unwrap()
     fs.create_dir_all(fingerprint.as_str()).unwrap()
     const (_, meta) = unit_report(root.as_str(), "{root}/target".as_str(), true)
-    const said = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"out_dir\":\"{json_path(unit.as_str())}/out\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const said = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"env\":[],\"out_dir\":\"{json_path(unit.as_str())}/out\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
     const run = "{fingerprint}/run-build-script-build-script-build"
     fs.write_file(run.as_str(), "0123456789abcdef").unwrap()
     fs.write_file("{run}.json".as_str(), "{{\"deps\":[],\"local\":[{{\"RerunIfChanged\":{{\"output\":\"x\",\"paths\":[\"data.txt\"]}}}},{{\"RerunIfEnvChanged\":{{\"var\":\"MODE\",\"val\":\"new\"}}}}]}}").unwrap()
@@ -5721,6 +5912,22 @@ fn a_script_output_that_cargo_did_not_record_is_refused() {
             assert(got is Err(e) && e.as_str().contains(reason))
         }
     }
+    // A malformed script environment must not hide another contradiction.
+    fs.write_file("{unit}/output".as_str(), "{mode}{data}").unwrap()
+    const other = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"unknown\"}}\n"
+    const asked = asked_for([][..], [("MODE", "new")][..])
+    for field in ["", ",\"env\":[[\"LABEL\"]]", ",\"env\":[[\"\",\"bad\"]]"] {
+        const script = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"out_dir\":\"{json_path(unit.as_str())}/out\"{field}}}\n"
+        var built = List[Built].new()
+        var contradicted = List[String].new()
+        var mismatch: String? = None
+        const result = unreported_in(parse_report("{script}{other}".as_str()), meta.as_str(), asked, "cargo clean", mut built, mut contradicted, mut mismatch)
+        assert(result is Err(m) && m.as_str().contains("Cargo field env"))
+        assert(contradicted.contains("app".to_string()) && contradicted.contains("unknown".to_string()))
+    }
+    fs.write_file(run.as_str(), "damaged").unwrap()
+    const damaged = unreported_unit(parse_report(said.as_str()), meta.as_str(), asked, "cargo clean")
+    assert(damaged is Err(m) && m.as_str().contains("damaged"))
     remove_dir_all(d.as_str()).unwrap()
 }
 
