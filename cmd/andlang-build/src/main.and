@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
+import build.managed.{MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6223,6 +6223,23 @@ fn cargo_command(args: [String]) -> i32 {
             eprintln("andlang-build: Cargo workspace or target changed during the build; nothing was published or launched")
             return 2
         }
+        // The manifest may have changed after metadata discovery but before
+        // the input snapshot. Never save the old values under the new digest.
+        if new_meta != build_meta {
+            const now = match reported_programs(said, new_meta.as_str(), ca, asked) {
+                Ok(list) => list,
+                Err(m) => {
+                    eprintln("andlang-build: {m}; nothing was published or launched")
+                    return 2
+                },
+            }
+            for i in 0..built.len() {
+                if now[i].path != built[i].path || now[i].manifest != built[i].manifest {
+                    eprintln("andlang-build: Cargo package values changed during the build; nothing was published or launched")
+                    return 2
+                }
+            }
+        }
         var tracked = List[String].new()
         var recorded = String.new()
         var recorded_outputs = List[Output].new()
@@ -6372,7 +6389,7 @@ fn launch_list(built: [Built], tests: bool) -> Result[List[Built], String] {
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
-            chosen.push(Built { name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
+            chosen.push(Built { manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
         }
     }
     if chosen.is_empty() {
@@ -6637,8 +6654,8 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         for kv in settings {
             cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
         }
-        if !b.dir.is_empty() {
-            cmd = cmd.env("CARGO_MANIFEST_DIR", b.dir.as_str())
+        for i in 0..MANIFEST_VARS.len() {
+            cmd = cmd.env(MANIFEST_VARS[i], b.manifest[i].as_str())
         }
         cmd = cmd.env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
         const started = start_checked(cmd, built)
