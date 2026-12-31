@@ -720,16 +720,17 @@ so a body edit leaves both files byte for byte the same.
    locks the target directory before checking executable stamps. If Cargo's
    build directory is a different one, the driver locks it too, since test
    harnesses run from there. All drivers lock the two in the order of their
-   resolved paths. A warm run uses the saved directories. `run` releases
-   these locks and the program's once the program starts. `test` holds them
-   until the harnesses exit. The harnesses inherit them, so if the driver
-   is killed, the next one waits until they are done. A process that a
+   resolved paths. A warm run uses the saved directories. A direct `run`
+   releases these locks and the program's once the program starts. A
+   runner or test harness can open a program by path later. It inherits
+   the locks and the driver holds them until it exits. If the driver is
+   killed, the next one waits until the runner or harness is done. A process that a
    harness leaves running inherits them too, so after a killed driver the
    next one also waits for that process. Cargo inherits all the locks, also
    when the driver is started with a standard descriptor closed (section
    81). If a signal ends Cargo, the driver fails without unlocking, and the
    next one waits for any build script or compiler Cargo left running. A
-   program started by `run` gets none of the lock files. On Windows a lock
+   program started directly by `run` gets none of the lock files. On Windows a lock
    ends with the driver that took it, so this holds only while the driver
    runs. A harness may start a binary by its `CARGO_BIN_EXE_*` path at any
    point, so the driver checks that binary's stamp too, even though it
@@ -881,7 +882,30 @@ so a body edit leaves both files byte for byte the same.
    The first failure then stops the same run of tests on a build and on a
    repeat. Each executable gets its own manifest naming the private links.
    `current.launch` names the published files in `providers/`. The driver
-   removes the links after the last executable exits or on error.
+   normally removes the links after the last executable exits or on error.
+
+   For both `run` and `test`, the driver looks up `target.<triple>.runner`
+   for the build target. An explicit `host-tuple` means Cargo's host.
+   Otherwise, when no target was specified, the generated crate reports
+   Cargo's `TARGET` as `ANDLANG_MANAGED_TARGET` in its build-script result.
+   If the selection builds no managed crate and a runner is configured,
+   specify `CARGO_BUILD_TARGET`. The driver will not guess the target.
+   The variable `CARGO_TARGET_<TRIPLE>_RUNNER` (uppercase, with hyphens changed
+   to underscores) takes precedence over the nearest file with that setting.
+   The nearest runner replaces the whole command, even for arrays.
+   The driver splits strings at spaces, tabs, CR and LF. Each array
+   element stays one argument. It passes the executable path after those arguments,
+   followed by the arguments after `--`. No shell interprets them.
+
+   A bare runner name uses `PATH`. A relative path starts above `.cargo`
+   for a config file and in the invocation directory for the environment.
+   The saved state records the target, not the command. A repeat reads the
+   setting again without starting Cargo. If an older state lacks a target
+   and a runner is configured, Cargo runs once to supply it. A missing
+   runner fails the launch.
+   The driver does not evaluate `cfg(...)` runners. If it sees one without
+   an exact match, it stops even if the condition might not apply. Use an
+   exact target setting or run Cargo directly.
 
    On macOS and Linux, if `SIGABRT` ends the program, `run` releases
    its resources and ends by the same signal. If `SIGABRT` ends a test
@@ -940,9 +964,14 @@ so a body edit leaves both files byte for byte the same.
    private copy would close that gap, but a program can look up its own path
    and find other files from there, so the driver starts the file Cargo
    made. A build that runs at the same time as the driver therefore needs a
-   target and a build directory of its own. After a test harness ends the
-   driver checks again, because a harness can start the other programs by
-   path, and a result from replaced files does not count.
+   target and a build directory of its own. After a test harness or runner
+   exits, the driver checks again. A result from replaced files does not
+   count. A runner must wait for the program it starts. If a signal kills
+   the runner or the driver cannot verify its start or wait for it, a
+   surviving child may still need the manifest and private links.
+   The driver leaves them in `runs/`. On Unix it closes its lock files
+   without unlocking the child's copies. Windows locks end with the
+   driver, so a surviving child has no such protection there.
 
 ## Several libraries
 
@@ -1088,6 +1117,9 @@ Sections 26 through 29 check a declared input inside an excluded library,
 a change to `[env]` in Cargo's home, a registry dependency during a private
 provider edit, and two consumers sharing a crate across a signature change.
 
+Section 30c counts one runner call for a program and two for a pair of
+harnesses, checks the arguments on a build and a repeat, then removes the
+runner and checks that the driver does not launch the program directly.
 Sections 30 and 31 replace a harness's auxiliary binary with a static
 build and watch a directory containing an excluded native tree. Sections
 33 through 36 check lock contention from a harness and a build script,
