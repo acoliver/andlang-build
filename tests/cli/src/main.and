@@ -2431,6 +2431,10 @@ fn main() {
     const d3 = run(c, c.andlang.as_str(), strs(["test", "--doc", "--", "lib.and:10"][..])[..], dl.as_str(), null, denv[..])
     const d4 = run(c, c.andlang.as_str(), strs(["test", "--", "lib.and:99"][..])[..], dl.as_str(), null, denv[..])
     expect(mut failed, d3.status == "exit status 0" && d3.out.as_str().contains("running 1 doc test\n") && d3.out.as_str().contains("5 filtered out") && d4.status == "exit status 1" && d4.err.as_str().contains("error: no test matches `lib.and:99`"), "a filter selects doc tests by file and line, and one that selects nothing fails")
+    // The parser reports W0201 for the unparenthesized bit test.
+    write(dlib.as_str(), "{good_lib}\nfn odd(n: i32) -> bool {{ n & 1 == 1 }}\n".as_str())
+    const warned = run(c, c.andlang.as_str(), strs(["test", "--doc"][..])[..], dl.as_str(), null, denv[..])
+    expect(mut failed, warned.status == "exit status 0" && warned.out == d2.out, "a parse warning leaves the same doc tests to run ({warned.err.as_str().trim()})")
     // Each kind of failure, at its place in the source file.
     var broken = swap(good_lib.as_str(), "/// assert_eq(twice(setup), 4)", "/// println(\"before\")\n/// assert_eq(twice(setup), 5)")
     broken = swap(broken.as_str(), "//! assert_eq(twice(3), 6)", "//! const n: i32 = true")
