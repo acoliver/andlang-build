@@ -1519,6 +1519,25 @@ fn selected_packages(meta: Value, items: [Value], program: str, ca: CargoArgs, i
     Ok(named)
 }
 
+/// Resolve an implicit run before checking sources. Cargo builds every
+/// enabled binary unless we pass the selected package's default as `--bin`.
+pub fn select_default_run(meta: Value, program: str, mut ca: CargoArgs, ids: [(String, String)]) -> Result[(), String] {
+    if ca.sub.as_str() != "run" || ca.bin is Some(_) { return Ok(()) }
+    const Some(ps) = meta.get("packages") else { return Err("`cargo metadata` names no packages".to_string()) }
+    const Some(items) = ps.as_array() else { return Err("`cargo metadata` names no packages".to_string()) }
+    const selected = selected_packages(meta, items, program, ca, ids)?
+    if selected.is_empty() { return Ok(()) }
+    // A package name and a pattern can select the same member.
+    for id in selected {
+        if id != selected[0] { return Ok(()) }
+    }
+    const at = package_index(items, selected[0].as_str())?
+    if items[at].get("default_run") is Some(name) && !name.is_null() {
+        ca.bin = Some(message_field(items[at], "default_run")?)
+    }
+    Ok(())
+}
+
 /// A target that `ca` asks Cargo to build in `program` and that its report
 /// `lines` does not have, or the library that such a target links, or the
 /// result of a build script it has. Without the library's artifact or the

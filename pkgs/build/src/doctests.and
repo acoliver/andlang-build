@@ -41,7 +41,8 @@ fn literal_ranges(dump: str) -> Result[List[(usize, usize)], String] {
     var out = List[(usize, usize)].new()
     for line in dump.lines() {
         const t = line.trim()
-        if t.starts_with("error ") {
+        // As in read_dump, the parser prints warnings as `error W...`.
+        if t.starts_with("error ") && !t.starts_with("error W") {
             return Err("it does not parse ({t}); `andlang check` says why")
         }
         if !(t.starts_with("str ") || t.starts_with("char ")) {
