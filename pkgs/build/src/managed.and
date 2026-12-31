@@ -229,15 +229,22 @@ pub fn interface_id(interface_text: str) -> String {
 /// One executable Cargo built: its target's name, path, and the stamp
 /// of the file then.
 pub struct Built {
+    /// Target triple during the build. Only the resolved directories are saved.
+    pub library_target: String
+    /// Cargo's part of the loader path. The caller supplies the rest at launch.
+    pub library_dirs: List[String]
+    /// The rustc-env directives from the script run this executable used.
+    pub script_env: List[(String, String)]
     /// A test may start a binary through CARGO_BIN_EXE even though the
     /// driver only starts harnesses. Both must keep their build stamps.
     pub launch: bool
     pub name: String
     pub path: String
     /// The package directory from the artifact's manifest, the working
-    /// directory of a test harness. Empty for runs, which use the
-    /// invoking directory.
+    /// directory of a test harness. Runs use the invoking directory.
     pub dir: String
+    /// Cargo's package values in MANIFEST_VARS order, for launches only.
+    pub manifest: List[String]
     /// Modification time, size and inode, as `stamp` gives them, so a
     /// program another build replaced (plain `cargo run` builds it
     /// statically) is not launched as the managed one.
@@ -525,7 +532,7 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
             }
         }
         const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
-        out.push(Built { name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+        out.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
@@ -554,14 +561,24 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
     const tests = ca.sub.as_str() == "test"
     var built = executables(report, tests)?
     var targets = List[ProgramTarget].new()
-    // A harness runs in the directory of its manifest.
+    const Some(packages) = meta.get("packages") else { return Err("missing Cargo packages".to_string()) }
+    const Some(items) = packages.as_array() else { return Err("invalid Cargo packages".to_string()) }
+    // Match the package by ID while the executables are still in report order.
     for message in report.messages {
         if message.reason.as_str() == "compiler-artifact" && message.body.get("executable") is Some(e) && e.as_str() is Some(_) {
             const Some(what) = message.body.get("target") else { return Err("missing Cargo target".to_string()) }
             const class = target_class(what)?
-            const package = package_name(meta, message.body)?
-            const origin = origin_of(meta, message.body)?
-            check_manifest(message.body, package.as_str(), origin.0.as_str())?
+            const id = message_field(message.body, "package_id")?
+            const info = package_index(items, id.as_str())?
+            const package = message_field(items[info], "name")?
+            const manifest = message_field(items[info], "manifest_path")?
+            const Some(root) = path.parent(manifest.as_str()) else { return Err("missing package directory for {id}") }
+            if root.is_empty() { return Err("missing package directory for {id}") }
+            check_manifest(message.body, package.as_str(), root)?
+            const index = targets.len()
+            if built[index].launch {
+                built[index].manifest = manifest_values(items[info], root)?
+            }
             targets.push(ProgramTarget { package, kind: test_kind(class.as_str(), what), example: class.as_str() == "example", host: for_host(what) })
         }
     }
@@ -569,7 +586,8 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
     var out = List[Built].new()
     var ordered = List[(String, u8, Built)].new()
     var at: usize = 0
-    for b in take built {
+    for item in take built {
+        var b = take item
         const example = targets[at].example
         const host = targets[at].host
         const file = lexical_path(b.path.as_str())
@@ -584,7 +602,16 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
             // Cargo links a program into the target directory, and leaves a
             // harness in its unit.
             if (harness || k == 0) && under_dir(file.as_str(), root) && file.len() > root.len() {
-                placed = placed || in_profile(file[root.len() + 1..file.len()], profile, b.name.as_str(), harness, example, host, asked)
+                const rest = file[root.len() + 1..file.len()]
+                if in_profile(rest, profile, b.name.as_str(), harness, example, host, asked) {
+                    if b.launch && env.target_os().as_str() != "windows" {
+                        const prefix = if rest.starts_with("{profile}/".as_str()) { String.new() } else { rest[0..rest.find("/").unwrap() + 1].to_string() }
+                        b.library_target = if prefix.is_empty() { String.new() } else { prefix[0..prefix.len() - 1].to_string() }
+                        b.library_dirs = profile_libraries(report, "{roots[0]}/{prefix}{profile}".as_str())?
+                    }
+                    placed = true
+                    break
+                }
             }
         }
         if !placed {
@@ -610,6 +637,46 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
         out.push(take item.2)
     }
     Ok(out)
+}
+
+// Cargo only promotes link searches inside the target profile to runtime
+// searches. In particular a system -L directory must not shadow a library
+// from the caller. A search kind precedes the path, which can contain '='.
+fn profile_libraries(report: Report, profile: str) -> Result[List[String], String] {
+    var dirs = List[String].new()
+    for m in report.messages {
+        if m.reason.as_str() != "build-script-executed" { continue }
+        const Some(paths) = m.body.get("linked_paths") else { return Err("missing Cargo field linked_paths".to_string()) }
+        const Some(items) = paths.as_array() else { return Err("invalid Cargo field linked_paths".to_string()) }
+        for item in items {
+            const Some(value) = item.as_str() else { return Err("invalid Cargo link search path".to_string()) }
+            var dir = value.to_string()
+            for kind in ["native=", "dependency=", "crate=", "framework=", "all="] {
+                if value.starts_with(kind) { dir = value[kind.len()..value.len()].to_string() }
+            }
+            const clean = lexical_path(dir.as_str())
+            if !under_dir(clean.as_str(), profile) { continue }
+            // Keep the spelling Cargo passed to the linker. Folding `..`
+            // can change its meaning when the preceding component is a link.
+            if clean.as_str().contains("/../") || clean.as_str().ends_with("/..") {
+                const Ok(actual) = canonical(clean.as_str()) else { continue }
+                const Ok(root) = canonical(profile) else { continue }
+                if !under_dir(actual.as_str(), root.as_str()) { continue }
+            }
+            add_exact(mut dirs, clean.as_str())
+        }
+    }
+    add_exact(mut dirs, profile)
+    Ok(dirs)
+}
+
+/// The loader reads a list even when libstd is the only dynamic dependency.
+/// Never split one reported directory into two searches.
+pub fn valid_library_dir(dir: str) -> bool {
+    if !dir.starts_with("/") || dir.contains(":") { return false }
+    if env.target_os().as_str() == "linux" && dir.contains(";") { return false }
+    for b in dir.bytes() { if b == 0 { return false } }
+    true
 }
 
 // Cargo calls both kinds of example "example" in its messages, but runs
@@ -714,6 +781,26 @@ pub fn asked_now(program: str, take targets: List[String]?, set: [(String, Strin
     Asked { targets: take targets, set: all, complete: left_out.is_empty() }
 }
 
+/// Cargo resolves a relative build.rustc path from the directory above
+/// the configuration directory. A bare command still goes through PATH.
+pub fn cargo_compiler(program: str) -> Result[String, String] {
+    for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+        if env.get(key) is Some(value) { return Ok(value.clone()) }
+    }
+    for config in config_files(program) {
+        const file = config.0.as_str()
+        const text = note_text(file)?
+        const Ok(doc) = parse_cargo(text.as_str()) else { return Err("cannot read Cargo configuration {file}") }
+        if doc.get("build") is Some(build) && build.get("rustc") is Some(entry) && entry.as_str() is Some(cmd) {
+            if !is_absolute(cmd) && cmd.contains("/") && path.parent(file) is Some(dir) && path.parent(dir) is Some(root) {
+                return Ok("{root}/{cmd}")
+            }
+            return Ok(cmd.to_string())
+        }
+    }
+    Ok("rustc".to_string())
+}
+
 /// The targets Cargo builds for in `program`: from `CARGO_BUILD_TARGET`, else
 /// from the nearest `build.target`. Cargo joins lists, also with the variable.
 /// None if a file is unreadable or includes another, which could name one.
@@ -761,7 +848,48 @@ fn target_dir_name(target: str) -> String {
 }
 
 // What Cargo sets for rustc from the manifest, over any value it was given.
-const MANIFEST_VARS: [str; 16] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE", "CARGO_PKG_NAME", "CARGO_PKG_README", "CARGO_PKG_REPOSITORY", "CARGO_PKG_RUST_VERSION", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"]
+pub const MANIFEST_VARS: [str; 16] = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH", "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE", "CARGO_PKG_NAME", "CARGO_PKG_README", "CARGO_PKG_REPOSITORY", "CARGO_PKG_RUST_VERSION", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE"]
+
+// Cargo metadata already resolves workspace inheritance and relative readme
+// and license paths. Keep the strings as Cargo gave them, including slashes.
+fn manifest_values(info: Value, root: str) -> Result[List[String], String] {
+    const version = message_field(info, "version")?
+    const full = version.as_str()
+    const end = full.find("+").unwrap_or(full.len())
+    const dash = full[0..end].find("-").unwrap_or(end)
+    var numbers = List[String].new()
+    for part in full[0..dash].split(".") { numbers.push(part.to_string()) }
+    if numbers.len() != 3 { return Err("invalid Cargo package version {version}") }
+    const pre = if dash < end { full[dash + 1..end] } else { "" }
+    var authors = List[String].new()
+    if info.get("authors") is Some(list) {
+        const Some(names) = list.as_array() else { return Err("invalid Cargo authors".to_string()) }
+        for name in names {
+            const Some(text) = name.as_str() else { return Err("invalid Cargo author".to_string()) }
+            authors.push(text.to_string())
+        }
+    }
+    // `root` uses forward slashes for comparisons. Slice the original path
+    // at the same byte offset to keep native separators in the environment.
+    const Some(path_value) = info.get("manifest_path") else { return Err("missing Cargo manifest".to_string()) }
+    const Some(file) = path_value.as_str() else { return Err("invalid Cargo manifest".to_string()) }
+    var values = List[String].new()
+    values.push(file[0..root.len()].to_string())
+    values.push(file.to_string())
+    values.push(authors.join(":"))
+    for field in ["description", "homepage", "license", "license_file", "name", "readme", "repository", "rust_version"] {
+        if info.get(field) is Some(v) && !v.is_null() {
+            const Some(text) = v.as_str() else { return Err("invalid Cargo field {field}") }
+            values.push(text.to_string())
+        } else {
+            values.push(String.new())
+        }
+    }
+    values.push(version.clone())
+    for part in take numbers { values.push(take part) }
+    values.push(pre.to_string())
+    Ok(values)
+}
 
 // Variables that Cargo or rustup sets itself, so the driver does not know the
 // value that Cargo compares. For a build script Cargo compares those of the
@@ -1839,8 +1967,9 @@ fn compiler_unit(v: Value, package: str, target_dir: str, build_dir: str) -> Res
 /// unit's fingerprint gives the number of each unit it was built with, also
 /// of those that only some features or platforms need. It is an error if a
 /// unit was built for another target or with other variables than `asked`.
-/// `clean` is the command that removes a unit whose fingerprint is damaged.
-pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, mut contradicted: List[String], mut mismatch: String?) -> Result[String?, String] {
+/// `clean` removes a unit whose fingerprint is damaged. While checking
+/// each executable's dependencies, save its build script values in `built`.
+pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, mut built: List[Built], mut contradicted: List[String], mut mismatch: String?) -> Result[String?, String] {
     if report.fault is Some(m) { return Err(m.clone()) }
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -1848,15 +1977,22 @@ pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, 
     }
     const target_dir = message_field(meta, "target_directory")?
     const build_dir = reported_build_dir(meta)?
-    const given = script_variables(report)
+    var given = List[ScriptValue].new()
     var first: String? = None
     var numbers = List[String].new()
     var uses = List[FingerprintUse].new()
-    for message in report.messages {
-        if check_unit(meta, message, target_dir.as_str(), build_dir.as_str(), asked, clean, given[..], mut numbers, mut uses, mut mismatch) is Err(m) {
-            const id = message_field(message.body, "package_id")?
-            add_exact(mut contradicted, id.as_str())
-            if first is None { first = Some(m) }
+    // Read each script's values with its checked fingerprint, before any
+    // consumer, even if Cargo reported the consumer first. An error must
+    // not stop the ownership checks for the remaining packages.
+    for scripts in [true, false] {
+        for message in report.messages {
+            if (message.reason.as_str() == "build-script-executed") != scripts { continue }
+            if check_unit(meta, message, target_dir.as_str(), build_dir.as_str(), asked, clean, mut given, mut built, mut numbers, mut uses, mut mismatch) is Err(m) {
+                if message.body.get("package_id") is Some(v) && v.as_str() is Some(id) {
+                    add_exact(mut contradicted, id)
+                }
+                if first is None { first = Some(m) }
+            }
         }
     }
     // A missing dependency may already have a valid note. Restoring it
@@ -1878,41 +2014,53 @@ struct ScriptValue {
     value: String
 }
 
+fn valid_script_pair(name: str, value: str) -> bool {
+    if name.is_empty() || name.contains("=") { return false }
+    for b in name.bytes() { if b == 0 { return false } }
+    for b in value.bytes() { if b == 0 { return false } }
+    true
+}
+
 // A package can have more than one build script execution. Its consumer
 // names the run fingerprint, not the fingerprint of the script compiler.
-fn script_variables(report: Report) -> List[ScriptValue] {
-    var out = List[ScriptValue].new()
-    for message in report.messages {
-        if message.reason.as_str() != "build-script-executed" { continue }
-        const Some(set) = message.body.get("env") else { continue }
-        const Some(pairs) = set.as_array() else { continue }
-        if pairs.is_empty() { continue }
-        // check_unit diagnoses missing and damaged run fingerprints.
-        const Ok(id) = message_field(message.body, "package_id") else { continue }
-        const Ok(dir) = message_field(message.body, "out_dir") else { continue }
-        const Ok(file) = script_run_fingerprint(forward_slashes(dir.as_str()).as_str()) else { continue }
-        const Ok(run) = saved_number(file.as_str()) else { continue }
-        for pair in pairs {
-            if pair.as_array() is Some(both) && both.len() == 2 && both[0].as_str() is Some(name) && both[1].as_str() is Some(value) {
-                out.push(ScriptValue { id: id.clone(), run: run.clone(), name: name.to_string(), value: value.to_string() })
+fn script_variables(message: Message, id: str, run: str, mut given: List[ScriptValue]) -> Result[(), String] {
+    const Some(set) = message.body.get("env") else { return Err("missing Cargo field env".to_string()) }
+    const Some(pairs) = set.as_array() else { return Err("malformed Cargo field env".to_string()) }
+    for pair in pairs {
+        if pair.as_array() is Some(both) && both.len() == 2 && both[0].as_str() is Some(name) && both[1].as_str() is Some(value) && valid_script_pair(name, value) {
+            given.push(ScriptValue { id: id.to_string(), run: run.to_string(), name: name.to_string(), value: value.to_string() })
+        } else {
+            return Err("malformed Cargo field env".to_string())
+        }
+    }
+    Ok(())
+}
+
+// A host tool and a target can use different runs of the same package's
+// script. Keep directive order: the last setting of a name wins.
+fn script_environment(given: [ScriptValue], deps: [(String, String)], id: str) -> List[(String, String)] {
+    var values = List[(String, String)].new()
+    for entry in given {
+        if entry.id != id { continue }
+        for dep in deps {
+            if entry.run == dep.1 {
+                values.push((entry.name.clone(), entry.value.clone()))
+                break
             }
         }
     }
-    out
+    values
 }
 
-fn script_value(given: [ScriptValue], deps: [(String, String)], id: str, name: str) -> String? {
+fn script_value(values: [(String, String)], name: str) -> String? {
     var value: String? = None
-    for entry in given {
-        if entry.id != id || !env_name_equal(entry.name.as_str(), name) { continue }
-        for dep in deps {
-            if entry.run == dep.1 { value = Some(entry.value.clone()) }
-        }
+    for kv in values {
+        if env_name_equal(kv.0.as_str(), name) { value = Some(kv.1.clone()) }
     }
     value
 }
 
-fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, asked: Asked, clean: str, given: [ScriptValue], mut numbers: List[String], mut uses: List[FingerprintUse], mut mismatch: String?) -> Result[(), String] {
+fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, asked: Asked, clean: str, mut given: List[ScriptValue], mut built: List[Built], mut numbers: List[String], mut uses: List[FingerprintUse], mut mismatch: String?) -> Result[(), String] {
     const script = message.reason.as_str() == "build-script-executed"
     if !script && message.reason.as_str() != "compiler-artifact" { return Ok(()) }
     const package = package_name(meta, message.body)?
@@ -1927,6 +2075,24 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             return Err("no dep-info for {package}")
         }
         file = "{unit.fingerprint}/{unit.role.completion()}"
+        // The reported library may be a promotion. Its dep-info is in
+        // deps (old layout) or that unit's own out directory (new layout).
+        if env.target_os().as_str() != "windows" && path.parent(unit.dep.as_str()) is Some(dir) {
+            var dynamic = false
+            if message.body.get("target") is Some(t) && t.get("crate_types") is Some(k) && k.as_array() is Some(types) {
+                for kind in types { if kind.as_str() == Some("dylib") { dynamic = true } }
+            }
+            if dynamic || dir.ends_with("/deps") {
+                for i in 0..built.len() {
+                    if !built[i].launch { continue }
+                    const triple = built[i].library_target.as_str()
+                    const root = if triple.is_empty() { build_dir.to_string() } else { "{build_dir}/{triple}" }
+                    if under_dir(dir, "{root}/debug".as_str()) || under_dir(dir, "{root}/release".as_str()) {
+                        add_exact(mut built[i].library_dirs, dir)
+                    }
+                }
+            }
+        }
         configured_results(unit.fingerprint.as_str(), package.as_str(), mut numbers)?
     }
     const (number, text) = match whole_fingerprint(file.as_str(), script) {
@@ -1939,13 +2105,14 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             return Err("the fingerprint {file}.json of {package} is damaged ({m}); run `{clean} -p {spec}` and try again")
         },
     }
-    numbers.push(take number)
+    numbers.push(number.clone())
     const deps = fingerprint_deps(text.as_str())?
     if script {
         const out = message_field(message.body, "out_dir")?
         const origin = origin_of(meta, message.body)?
         check_directives(text.as_str(), out.as_str(), origin.0.as_str(), package.as_str(), build_dir)?
         check_values(script_values(text.as_str())?[..], package.as_str(), false, asked, mut mismatch)?
+        script_variables(message, id.as_str(), number.as_str(), mut given)?
     } else {
         check_features(message.body, package.as_str(), text.as_str())?
         check_requested(meta, message.body, package.as_str())?
@@ -1956,10 +2123,11 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
         const _ = artifact_fresh(message.body)?
         const role = unit_role(message.body)?
         const custom = role.class.as_str() == "custom-build"
+        const printed = script_environment(given[..], deps[..], id.as_str())
         var values = List[(String, String?)].new()
         for v in copied_values(file.as_str())? {
             // A script cannot set an input to its own compilation.
-            if !custom && script_value(given, deps[..], id.as_str(), v.0.as_str()) is Some(value) {
+            if !custom && script_value(printed[..], v.0.as_str()) is Some(value) {
                 if v.1 != Some(value.clone()) {
                     const spec = package_spec(meta, message.body)?
                     return Err("the unit of {package} disagrees with its build script about {v.0}; run `{clean} -p {spec}` and try again")
@@ -1969,6 +2137,14 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             }
         }
         check_values(values[..], package.as_str(), true, asked, mut mismatch)?
+        if message.body.get("executable") is Some(e) && e.as_str() is Some(exe) {
+            // The harness list has already been sorted into launch order.
+            for i in 0..built.len() {
+                if built[i].launch && built[i].path == exe {
+                    built[i].script_env = printed.clone()
+                }
+            }
+        }
     }
     for dep in deps {
         uses.push(FingerprintUse { consumer: id.clone(), package: package.clone(), dependency: dep.0.clone(), number: dep.1.clone() })
@@ -6736,7 +6912,7 @@ pub struct State {
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
+        out.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
     }
     out
 }
@@ -6750,7 +6926,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-8"
+const STATE_FORMAT: str = "andlang-state-12"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -6811,8 +6987,19 @@ pub fn state_text(s: State) -> String {
     for b in s.built {
         const kind = if b.launch { "exe" } else { "aux" }
         record(mut out, "{kind} {b.name} {b.stamp} {b.path}".as_str())
+        if b.launch {
+            for dir in b.library_dirs { record(mut out, "library {dir}".as_str()) }
+            record(mut out, "libraries {b.library_dirs.len()}".as_str())
+            for kv in b.script_env {
+                record(mut out, "rustc-env {kv.0}={kv.1}".as_str())
+            }
+            record(mut out, "script-end {b.script_env.len()}".as_str())
+        }
         if !b.dir.is_empty() {
             record(mut out, "dir {b.dir}".as_str())
+        }
+        for i in 0..b.manifest.len() {
+            record(mut out, "manifest {MANIFEST_VARS[i]} {b.manifest[i]}".as_str())
         }
         if b.doctests {
             record(mut out, "doctests")
@@ -6851,9 +7038,38 @@ pub fn read_state(text: str, program: str, selection: str) -> State {
 fn parse_state(body: str) -> State? {
     var s = empty_state()
     var once = List[String].new()
+    var in_libraries = false
+    var in_script = false
     for written in body.lines() {
         const Some(text) = recorded(written) else { return None }
         const line = text.as_str()
+        if in_libraries {
+            const last = s.built.len() - 1
+            if line.starts_with("library ") {
+                const dir = line[8..line.len()]
+                if !valid_library_dir(dir) { return None }
+                s.built[last].library_dirs.push(dir.to_string())
+            } else {
+                if line != "libraries {s.built[last].library_dirs.len()}" { return None }
+                in_libraries = false
+                in_script = true
+            }
+            continue
+        }
+        if in_script {
+            const last = s.built.len() - 1
+            if line.starts_with("rustc-env ") {
+                const rest = line[10..line.len()]
+                const Some(at) = rest.find("=") else { return None }
+                const (name, value) = (rest[0..at], rest[at + 1..rest.len()])
+                if !valid_script_pair(name, value) { return None }
+                s.built[last].script_env.push((name.to_string(), value.to_string()))
+            } else {
+                if line != "script-end {s.built[last].script_env.len()}" { return None }
+                in_script = false
+            }
+            continue
+        }
         for kind in ["program ", "selection ", "inputs ", "target ", "build ", "workspace "] {
             if line.starts_with(kind) {
                 if once.contains(kind.to_string()) {
@@ -6884,6 +7100,14 @@ fn parse_state(body: str) -> State? {
             }
             const last = s.built.len() - 1
             s.built[last].dir = line[4..line.len()].to_string()
+        } else if line.starts_with("manifest ") {
+            if s.built.is_empty() { return None }
+            const last = s.built.len() - 1
+            const i = s.built[last].manifest.len()
+            if !s.built[last].launch || i >= MANIFEST_VARS.len() { return None }
+            const prefix = "manifest {MANIFEST_VARS[i]} "
+            if !line.starts_with(prefix.as_str()) { return None }
+            s.built[last].manifest.push(line[prefix.len()..line.len()].to_string())
         } else if line == "doctests" {
             if s.built.is_empty() {
                 return None
@@ -6891,13 +7115,14 @@ fn parse_state(body: str) -> State? {
             const last = s.built.len() - 1
             s.built[last].doctests = true
         } else if line.starts_with("exe ") || line.starts_with("aux ") {
+            in_libraries = line.starts_with("exe ")
             const rest = line[4..line.len()]
             match rest.find(" ") {
                 Some(at) => {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        Some(at2) => s.built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
                         None => return None,
                     }
                 },
@@ -6918,6 +7143,10 @@ fn parse_state(body: str) -> State? {
         } else {
             return None
         }
+    }
+    if in_libraries || in_script { return None }
+    for b in s.built {
+        if b.launch && b.manifest.len() != MANIFEST_VARS.len() { return None }
     }
     Some(s)
 }
