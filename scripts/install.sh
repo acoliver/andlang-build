@@ -122,6 +122,26 @@ build "$root/cmd/andlang" "$stage/bin/andlang"
 build "$root/cmd/cargo-andlang" "$stage/bin/cargo-andlang"
 printf '%s\n' "$toolchain" > "$stage/lib/andlang/files"
 
+# Copy rather than move: undo needs the whole previous installation.
+# Do not take ownership of anything added since only_toolchain checked it.
+keep_lint() {
+    dest="$stage/lib/andlang/lint"
+    cp -RpP "$old/lib/andlang/lint" "$dest"
+    checked=$(printf '%s\n' "$present" | sed -n 's|^\([df]\) \./lib/andlang/lint/|\1 ./|p')
+    [ ! -L "$dest" ] || exit 1
+    copied=$(list_tree "$dest")
+    added=$(not_listed "$checked" "$copied")
+    missing=$(not_listed "$copied" "$checked")
+    if [ -n "$added$missing" ]; then
+        echo "install: the lint files changed during the install" >&2
+        exit 1
+    fi
+    # Once the toolchain has a list, lint needs its own on the next install.
+    if [ ! -f "$old/lib/andlang/files" ] && [ ! -f "$dest/files" ]; then
+        printf '%s\n' 'f ./files' "$checked" > "$dest/files"
+    fi
+}
+
 # From here a signal waits: the moves are finished or undone.
 trap '' HUP INT TERM
 not_moved_aside || exit 1
@@ -131,6 +151,9 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
     only_toolchain "$old" || exit 1
     if [ ! -L "$old" ]; then
         chmod "$(stat -c %a "$old" 2> /dev/null || stat -f %Lp "$old")" "$stage"
+        if [ -d "$old/lib/andlang/lint" ]; then
+            keep_lint
+        fi
     fi
 fi
 mv "$stage" "$prefix"

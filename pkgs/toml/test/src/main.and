@@ -1,5 +1,5 @@
 import std.fs
-import toml.{parse, add_key, remove_key, quote}
+import toml.{parse, parse_cargo, add_key, remove_key, quote}
 
 fn main() {}
 
@@ -74,6 +74,45 @@ fn unsupported_constructs_are_named() {
     assert_eq(j("h = 0x1f"), "error: line 1, column 5: floats, dates and non-decimal integers are not supported")
     assert_eq(j("s = \"\"\"x\"\"\""), "error: line 1, column 5: multi-line strings are not supported")
     assert_eq(j("[[bin]]\nname = \"x\""), "error: line 1, column 1: arrays of tables (`[[...]]`) are not supported")
+}
+
+/// The same for a file of Cargo's.
+fn c(text: str) -> String {
+    match parse_cargo(text) {
+        Ok(v) => v.to_json(),
+        Err(e) => "error: {e}",
+    }
+}
+
+@test
+fn cargo_files_may_have_arrays_of_tables() {
+    assert_eq(c("[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n[x]\ny = 1"), "{{\"bin\":[{{\"name\":\"a\"}},{{\"name\":\"b\"}}],\"x\":{{\"y\":1}}}}")
+    assert_eq(c("[[ a . b ]] # one\n[a.b.c]\nd = 1\n[[a.b]]\n[a.b.c]\nd = 2\n[[a.b.e]]\nf = 3"), "{{\"a\":{{\"b\":[{{\"c\":{{\"d\":1}}}},{{\"c\":{{\"d\":2}},\"e\":[{{\"f\":3}}]}}]}}}}")
+    assert_eq(c("a = 1\n[[a]]"), "error: line 2, column 1: `a` is already defined, and not as an array of tables")
+    assert_eq(c("[[a]\n"), "error: line 1, column 5: expected `]]` to close the table header")
+}
+
+@test
+fn cargo_files_may_have_every_value() {
+    assert_eq(c("a = 1.5\nb = -inf\nc = 0x1F\nd = 1979-05-27 07:32:00Z\ne = [1979-05-27, 2]\nf = -7"), "{{\"a\":\"1.5\",\"b\":\"-inf\",\"c\":\"0x1F\",\"d\":\"1979-05-27 07:32:00Z\",\"e\":[\"1979-05-27\",2],\"f\":-7}}")
+    assert_eq(c("a = \"\"\"\none \\\n   two\n\\\"three\"\"\"\"\nb = 1"), "{{\"a\":\"one two\\n\\\"three\\\"\",\"b\":1}}")
+    assert_eq(c("a = '''x\\\n[[y]]'''"), "{{\"a\":\"x\\\\\\n[[y]]\"}}")
+    assert_eq(c("a = {{\n  b = 1, # one\n  c = \"\\x41\",\n}}\nd = {{}}"), "{{\"a\":{{\"b\":1,\"c\":\"A\"}},\"d\":{{}}}}")
+    assert_eq(c("a = \"\"\"x"), "error: line 1, column 9: unterminated string")
+    assert_eq(c("a = 1\na = 2"), "error: line 2, column 1: key `a` is defined twice")
+    assert_eq(c("a = nope"), "error: line 1, column 5: expected a value")
+}
+
+@test
+fn cargo_multiline_strings_keep_embedded_crlf() {
+    assert_eq(c("a = \"\"\"\r\na\r\nb\"\"\""), "{{\"a\":\"a\\r\\nb\"}}")
+    assert_eq(c("a = '''\r\na\r\nb'''"), "{{\"a\":\"a\\r\\nb\"}}")
+}
+
+@test
+fn multiline_strings_keep_raw_unicode_before_the_closer() {
+    assert_eq(c("a = \"\"\"café 🍵\"\"\""), "{{\"a\":\"café 🍵\"}}")
+    assert_eq(c("a = '''café 🍵'''"), "{{\"a\":\"café 🍵\"}}")
 }
 
 @test

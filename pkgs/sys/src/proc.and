@@ -122,6 +122,15 @@ pub fn environment() -> Result[List[String], Error] {
     Ok(out)
 }
 
+extern "C" {
+    fn abort()
+}
+
+/// End this process with SIGABRT. Call only after releasing resources.
+pub fn abort_process() {
+    unsafe { abort() }
+}
+
 /// How a process ended and what it used.
 pub copy struct Exit {
     /// The exit status, if it exited.
@@ -137,6 +146,9 @@ pub copy struct Exit {
 
 impl Exit {
     pub fn success(self) -> bool { self.code is Some(0) }
+
+    /// SIGABRT is 6 on macOS and Linux. Windows reports only exit codes.
+    pub fn aborted(self) -> bool { self.signal == Some(6) }
 }
 
 impl Display for Exit {

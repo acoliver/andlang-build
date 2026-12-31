@@ -18,9 +18,9 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file, rename_file, set_permissions}
-import sys.proc.{Command}
-import sys.time.{sleep_ns, Instant}
+import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file, rename_file, set_permissions}
+import sys.proc.{Command, Exit, is_alive}
+import sys.time.{sleep_ns, wall_ns, Instant}
 import json.{Value, parse}
 
 struct Ctx {
@@ -370,24 +370,49 @@ fn copy_tree(from: str, to: str) {
     }
 }
 
-fn tool(c: Ctx, args: [str], store: str) -> String {
+fn run_tool(c: Ctx, args: [str], store: str) -> (Exit, String) {
     const out = "{c.work}/tool.stdout"
     var cmd = Command.new(c.tool.as_str()).env("ANDLANG_CACHE_DIR", store)
     for a in args {
         cmd = cmd.arg(a)
     }
-    const _ = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
-    read(out.as_str())
+    const exit = cmd.stdin_from("/dev/null").stdout_to(out.as_str()).stderr_to(out.as_str()).status().unwrap()
+    (exit, read(out.as_str()))
+}
+
+fn tool(c: Ctx, args: [str], store: str) -> String {
+    run_tool(c, args, store).1
 }
 
 fn blob_path(store: str, id: str) -> String {
     "{store}/v1/blobs/{id[0..2]}/{id}"
 }
 
-fn entries(dir: str) -> usize {
-    match read_dir(dir) {
-        Ok(n) => n.len(),
-        Err(_) => 0,
+fn check_staging(mut failed: u64, c: Ctx, store: str, waited: [i32]) {
+    const before = wall_ns()
+    const (exit, output) = run_tool(c, ["cache", "gc", "--grace-seconds", "0"][..], store)
+    const after = wall_ns()
+    const dir = "{store}/v1/tmp"
+    const listing = read_dir(dir.as_str())
+    const ok = exit.success() && listing is Ok(names) && names.is_empty()
+    expect(mut failed, ok, "collection removed what the kills left in staging: {output.as_str().trim()}")
+    if ok { return }
+    println("    gc: {exit}, wall clock before {before}, after {after} ns")
+    match listing {
+        Err(e) => println("    cannot list staging: {e}"),
+        Ok(names) => for name in names {
+            match symlink_metadata("{dir}/{name}".as_str()) {
+                Ok(m) => println("    {name}: modified {m.modified_ns} ns"),
+                Err(e) => println("    {name}: {e}"),
+            }
+            // A PID can be reused after wait. This samples it after GC.
+            for pid in waited {
+                if name.as_str().starts_with("{pid}-".as_str()) {
+                    println("      waited for PID {pid}, alive after gc: {is_alive(pid)}")
+                    break
+                }
+            }
+        },
     }
 }
 
@@ -417,6 +442,7 @@ fn main() {
     const cold_ns = clock.elapsed_ns()
     expect(mut failed, cold.ok() && cold.output == "answer 42 84", "a cold build: {cold.output} in {cold_ns / 1_000_000} ms")
     const KILLS: u64 = 12
+    var waited = List[i32].new()
     var secret: i64 = 100
     var rebuilt_ok = 0
     var matched = 0
@@ -431,6 +457,7 @@ fn main() {
         // The last ones may come after the build has ended; nothing to kill.
         const _ = child.kill(9)
         const _ = child.wait().unwrap()
+        waited.push(child.id())
         const after = build(c, app.as_str(), store.as_str(), none)
         const want = "answer {secret + 1} {2 * (secret + 1)}"
         if after.ok() && after.output == want {
@@ -459,8 +486,7 @@ fn main() {
     expect(mut failed, hits_after == KILLS, "and the build after that was all hits ({hits_after})")
     const v1 = tool(c, ["cache", "verify"][..], store.as_str())
     expect(mut failed, v1.as_str().contains("0 did not match"), "every blob in the store matches its digest: {v1.as_str().trim()}")
-    const g1 = tool(c, ["cache", "gc", "--grace-seconds", "0"][..], store.as_str())
-    expect(mut failed, entries("{store}/v1/tmp".as_str()) == 0, "collection removed what the kills left in staging: {g1.as_str().trim()}")
+    check_staging(mut failed, c, store.as_str(), waited[..])
 
     println("2. The linker killed while it writes the program")
     // A linker that writes half a program and is then killed: what it

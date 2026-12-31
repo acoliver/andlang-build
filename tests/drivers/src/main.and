@@ -168,20 +168,45 @@ fn cmake_lists() -> String {
         "set(andlang_release $<IF:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,true,false>)",
         "file(GENERATE OUTPUT ${{andlang_dir}}/app.request.json CONTENT",
         "  \"{{\\\"version\\\": 1, \\\"programs\\\": [{{\\\"package\\\": \\\"${{CMAKE_CURRENT_SOURCE_DIR}}/app\\\", \\\"name\\\": \\\"app\\\", \\\"out_dir\\\": \\\"bin\\\", \\\"profile\\\": {{\\\"release\\\": ${{andlang_release}}, \\\"test\\\": false}}}}]}}\\n\")",
-        "add_custom_target(andlang_toolchain",
-        "  BYPRODUCTS ${{andlang_stamp}}",
-        "  COMMAND ${{andlang_env}} andlang action --describe --output ${{andlang_stamp}}",
-        "  VERBATIM)",
-        "add_custom_command(",
-        "  OUTPUT ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app",
-        "  DEPENDS ${{andlang_dir}}/app.request.json ${{andlang_stamp}}",
-        "  DEPFILE ${{andlang_dir}}/app.response.json.d",
-        "  JOB_SERVER_AWARE TRUE",
-        "  COMMAND ${{andlang_env}} andlang action --expect ${{andlang_stamp}}",
-        "    ${{andlang_dir}}/app.request.json ${{andlang_dir}}/app.response.json",
-        "  VERBATIM)",
-        "add_custom_target(app ALL DEPENDS ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app)",
-        "add_dependencies(app andlang_toolchain)",
+        "set(andlang_make_version \"\")",
+        "if(CMAKE_VERSION VERSION_LESS 4 AND CMAKE_GENERATOR STREQUAL \"Unix Makefiles\")",
+        "  execute_process(COMMAND \"${{CMAKE_MAKE_PROGRAM}}\" --version",
+        "    OUTPUT_VARIABLE andlang_make_version ERROR_QUIET)",
+        "endif()",
+        "if(andlang_make_version MATCHES \"^GNU Make\")",
+        "  # Let Make read the current depfile. CMake 3 keeps deleted prerequisites.",
+        "  file(GENERATE OUTPUT ${{andlang_dir}}/app.make CONTENT [=[",
+        "app.response.json: app.request.json toolchain.stamp app.make ; +andlang action --expect toolchain.stamp $< $@",
+        "# Restore either missing output even when the response is up to date.",
+        "ifneq ($(words $(wildcard bin/app app.response.json.d)),2)",
+        ".PHONY: app.response.json",
+        "endif",
+        "-include app.response.json.d",
+        "]=])",
+        "  add_custom_target(app ALL",
+        "    BYPRODUCTS ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app",
+        "      ${{andlang_dir}}/app.response.json.d ${{andlang_dir}}/toolchain.stamp",
+        "    WORKING_DIRECTORY ${{andlang_dir}}",
+        "    JOB_SERVER_AWARE TRUE",
+        "    COMMAND ${{andlang_env}} andlang action --describe --output toolchain.stamp",
+        "    COMMAND ${{andlang_env}} ${{CMAKE_MAKE_PROGRAM}} -f app.make",
+        "    VERBATIM)",
+        "else()",
+        "  add_custom_target(andlang_toolchain",
+        "    BYPRODUCTS ${{andlang_stamp}}",
+        "    COMMAND ${{andlang_env}} andlang action --describe --output ${{andlang_stamp}}",
+        "    VERBATIM)",
+        "  add_custom_command(",
+        "    OUTPUT ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app",
+        "    DEPENDS ${{andlang_dir}}/app.request.json ${{andlang_stamp}}",
+        "    DEPFILE ${{andlang_dir}}/app.response.json.d",
+        "    JOB_SERVER_AWARE TRUE",
+        "    COMMAND ${{andlang_env}} andlang action --expect ${{andlang_stamp}}",
+        "      ${{andlang_dir}}/app.request.json ${{andlang_dir}}/app.response.json",
+        "    VERBATIM)",
+        "  add_custom_target(app ALL DEPENDS ${{andlang_dir}}/app.response.json ${{andlang_dir}}/bin/app)",
+        "  add_dependencies(app andlang_toolchain)",
+        "endif()",
         "add_custom_command(",
         "  OUTPUT ${{CMAKE_CURRENT_BINARY_DIR}}/copy/app",
         "  DEPENDS ${{andlang_dir}}/bin/app",
@@ -196,7 +221,6 @@ fn cmake_lists() -> String {
     }
     out
 }
-
 
 /// Sets up `kind` in WORK/kind; `None` when its tools are missing.
 fn setup(c: Ctx, mut failed: u64, kind: str) -> Driver? {
@@ -269,6 +293,20 @@ fn file_meta(p: str) -> Metadata? {
     }
 }
 
+fn show_outputs(c: Ctx, d: Driver, placed: str, duplicate: str, log: str) {
+    println("    the copy says `{duplicate}`, the program `{placed}`; the build printed:\n{log}")
+    for file in [d.program.as_str(), d.duplicate.as_str(), d.response.as_str()] {
+        match metadata(file) {
+            Ok(m) => println("    {file}: {m.modified_ns}"),
+            Err(e) => println("    {file}: {e}"),
+        }
+    }
+    if d.kind.as_str() == "cmake-make" {
+        const listing = sh(c, d.build.as_str(), "grep -n 'bin/app' CMakeFiles/copy.dir/build.make CMakeFiles/app.dir/build.make", [][..])
+        println("{listing.1}")
+    }
+}
+
 fn settle() {
     // Make compares whole seconds, and a response is dated two seconds
     // back: after this long, a build with nothing changed runs nothing.
@@ -302,18 +340,22 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     const b2 = build(c, d, none)
     expect(mut failed, b2.0 == 0 && requests(c) == settled, "{k}: a build with nothing changed runs no request")
 
+    // Only the CMake 3 GNU Make recipe reads the depfile in a submake.
+    const submake = k == "cmake-make" && metadata("{d.build}/andlang/Debug/app.make".as_str()).is_ok()
+    if submake {
+        const depfile = "{d.response}.d"
+        remove_file(depfile.as_str()).unwrap()
+        const restored = build(c, d, none)
+        expect(mut failed, restored.0 == 0 && requests(c) == settled + 1 && metadata(depfile.as_str()).is_ok(), "{k}: the submake restores a missing depfile")
+    }
+
     write(lib.as_str(), lib_text(2, "").as_str())
     const b3 = build(c, d, none)
     const said3 = copy_says(c, d)
     expect(mut failed, b3.0 == 0 && said3.as_str() == "answer 2", "{k}: after an edit the copy shows it")
     if said3.as_str() != "answer 2" {
         const prog3 = sh(c, d.build.as_str(), d.program.as_str(), [][..])
-        const pm = file_meta(d.program.as_str()).unwrap()
-        const cm = file_meta(d.duplicate.as_str()).unwrap()
-        const rm = file_meta(d.response.as_str()).unwrap()
-        println("    the copy says `{said3}`, the program `{prog3.1.as_str().trim()}`; times: program {pm.modified_ns}, copy {cm.modified_ns}, response {rm.modified_ns}; the build printed:\n{b3.1}")
-        const listing = sh(c, d.build.as_str(), "grep -n 'bin/app' CMakeFiles/copy.dir/build.make CMakeFiles/app.dir/build.make", [][..])
-        println("{listing.1}")
+        show_outputs(c, d, prog3.1.as_str().trim(), said3.as_str(), b3.1.as_str())
     }
 
     if k == "ninja" || k == "cmake-ninja" {
@@ -343,9 +385,21 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
 
     write(lib.as_str(), "pub fn answer() -> i32 {{\n    nope\n}}\n")
     const b9 = build(c, d, none)
+    const failure = "{d.response}.failed"
+    const rejected = b9.0 != 0 && b9.1.as_str().contains("nope") && metadata(d.response.as_str()).is_err() && metadata(failure.as_str()).is_ok()
+    expect(mut failed, rejected, "{k}: a failed request reports `nope` and leaves only the failure response")
+    if !rejected { println("{b9.1}") }
+
     write(lib.as_str(), lib_text(3, "").as_str())
     const b10 = build(c, d, none)
-    expect(mut failed, b9.0 != 0 && b9.1.as_str().contains("nope") && b10.0 == 0 && copy_says(c, d).as_str() == "answer 3", "{k}: a failed request, then the fix: the copy shows the fix")
+    const program = sh(c, d.build.as_str(), d.program.as_str(), none)
+    const repaired = b10.0 == 0 && metadata(d.response.as_str()).is_ok() && metadata(failure.as_str()).is_err() && program.0 == 0 && program.1.as_str().trim() == "answer 3"
+    const said10 = copy_says(c, d)
+    expect(mut failed, repaired, "{k}: after repair the request succeeds and the program shows the fix")
+    expect(mut failed, said10.as_str() == "answer 3", "{k}: after repair the copy shows the fix")
+    if !repaired || said10.as_str() != "answer 3" {
+        show_outputs(c, d, program.1.as_str().trim(), said10.as_str(), b10.1.as_str())
+    }
 
     remove_file(d.program.as_str()).unwrap()
     const b11 = build(c, d, none)
@@ -425,9 +479,8 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     }
     const _ = remove_file(c.marker.as_str())
 
-    // Last: CMake 3 keeps a name among its Makefile's dependencies after
-    // the depfile drops it. If no such file exists, as with a deleted source
-    // or the name that is never made, every later build runs the request.
+    // Adding and removing a source each runs the request; once settled,
+    // another unchanged build should not.
     quiet(c, mut failed, d, none)
     const before_add = requests(c)
     write("{d.top}/app/lib/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    3\n}}\n")
@@ -438,6 +491,16 @@ fn run_driver(c: Ctx, mut failed: u64, d: Driver) {
     remove_file("{d.top}/app/lib/src/extra.and".as_str()).unwrap()
     const b6 = build(c, d, none)
     expect(mut failed, b6.0 == 0 && requests(c) != before_remove, "{k}: removing a source runs the request")
+    quiet(c, mut failed, d, none)
+    const after_remove = requests(c)
+    const unchanged = build(c, d, none)
+    expect(mut failed, unchanged.0 == 0 && copy_says(c, d).as_str() == "answer 5", "{k}: after removal the copy still says answer 5")
+    // A missing app.make on GNU Make is a regression, not a reason to skip.
+    if k == "cmake-make" && !submake && version(c, "cmake --version").as_str().starts_with("cmake version 3.") && !version(c, "make --version").as_str().starts_with("GNU Make") {
+        println("  skip  {k}: CMake 3 without GNU Make keeps the deleted prerequisite")
+    } else {
+        expect(mut failed, requests(c) == after_remove, "{k}: after removal an unchanged build runs no request")
+    }
 
     // A generator that reads a variable: no depfile can name it, so every
     // build runs the request, all hits, and the copy is not made again.

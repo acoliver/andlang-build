@@ -459,9 +459,8 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   `make -n`. The program's rule depends on `always`, so make looks at the
   program again after the request, rebuilds what depends on it when it
   changed, and restores a deleted program.
-- **CMake**, tested with 4.2.3 and its Ninja and Makefile generators
-  (3.21 or later for generator expressions in `DEPFILE`, 3.28 for
-  `JOB_SERVER_AWARE`):
+- **CMake**, tested with 3.31.10 and 4.2.3, Ninja and Unix Makefiles
+  (GNU Make 3.81). `JOB_SERVER_AWARE` requires CMake 3.28 or later.
   ```cmake
   set(andlang_dir ${CMAKE_CURRENT_BINARY_DIR}/andlang/$<CONFIG>)
   set(andlang_stamp ${CMAKE_CURRENT_BINARY_DIR}/toolchain.stamp)
@@ -469,23 +468,56 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   set(andlang_release $<IF:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,true,false>)
   file(GENERATE OUTPUT ${andlang_dir}/app.request.json CONTENT
     "{\"version\": 1, \"programs\": [{\"package\": \"${CMAKE_CURRENT_SOURCE_DIR}/app\", \"name\": \"app\", \"out_dir\": \"bin\", \"profile\": {\"release\": ${andlang_release}, \"test\": false}}]}\n")
-  add_custom_target(andlang_toolchain
-    BYPRODUCTS ${andlang_stamp}
-    COMMAND ${andlang_env} andlang action --describe --output ${andlang_stamp}
-    VERBATIM)
-  add_custom_command(
-    OUTPUT ${andlang_dir}/app.response.json ${andlang_dir}/bin/app
-    DEPENDS ${andlang_dir}/app.request.json ${andlang_stamp}
-    DEPFILE ${andlang_dir}/app.response.json.d
-    JOB_SERVER_AWARE TRUE
-    COMMAND ${andlang_env} andlang action --expect ${andlang_stamp}
-      ${andlang_dir}/app.request.json ${andlang_dir}/app.response.json
-    VERBATIM)
-  add_custom_target(app ALL DEPENDS ${andlang_dir}/app.response.json ${andlang_dir}/bin/app)
-  add_dependencies(app andlang_toolchain)
+  set(andlang_make_version "")
+  if(CMAKE_VERSION VERSION_LESS 4 AND CMAKE_GENERATOR STREQUAL "Unix Makefiles")
+    execute_process(COMMAND "${CMAKE_MAKE_PROGRAM}" --version
+      OUTPUT_VARIABLE andlang_make_version ERROR_QUIET)
+  endif()
+  if(andlang_make_version MATCHES "^GNU Make")
+    # Let Make read the current depfile. CMake 3 keeps deleted prerequisites.
+    file(GENERATE OUTPUT ${andlang_dir}/app.make CONTENT [=[
+  app.response.json: app.request.json toolchain.stamp app.make ; +andlang action --expect toolchain.stamp $< $@
+  # Restore either missing output even when the response is up to date.
+  ifneq ($(words $(wildcard bin/app app.response.json.d)),2)
+  .PHONY: app.response.json
+  endif
+  -include app.response.json.d
+  ]=])
+    add_custom_target(app ALL
+      BYPRODUCTS ${andlang_dir}/app.response.json ${andlang_dir}/bin/app
+        ${andlang_dir}/app.response.json.d ${andlang_dir}/toolchain.stamp
+      WORKING_DIRECTORY ${andlang_dir}
+      JOB_SERVER_AWARE TRUE
+      COMMAND ${andlang_env} andlang action --describe --output toolchain.stamp
+      COMMAND ${andlang_env} ${CMAKE_MAKE_PROGRAM} -f app.make
+      VERBATIM)
+  else()
+    add_custom_target(andlang_toolchain
+      BYPRODUCTS ${andlang_stamp}
+      COMMAND ${andlang_env} andlang action --describe --output ${andlang_stamp}
+      VERBATIM)
+    add_custom_command(
+      OUTPUT ${andlang_dir}/app.response.json ${andlang_dir}/bin/app
+      DEPENDS ${andlang_dir}/app.request.json ${andlang_stamp}
+      DEPFILE ${andlang_dir}/app.response.json.d
+      JOB_SERVER_AWARE TRUE
+      COMMAND ${andlang_env} andlang action --expect ${andlang_stamp}
+        ${andlang_dir}/app.request.json ${andlang_dir}/app.response.json
+      VERBATIM)
+    add_custom_target(app ALL DEPENDS ${andlang_dir}/app.response.json ${andlang_dir}/bin/app)
+    add_dependencies(app andlang_toolchain)
+  endif()
   ```
-  The program is an `OUTPUT`, not a `BYPRODUCT`, so the Makefile
-  generators have a rule that restores it. A target in another directory
+  With Unix Makefiles, CMake 3 keeps prerequisites that the depfile has
+  dropped. Deleting a source then runs the request on every later build.
+  For GNU Make the `app` target above runs a submake in the configuration
+  directory instead. It reads the current depfile on each invocation and
+  runs the request if the program or depfile is missing. `JOB_SERVER_AWARE` passes
+  the jobserver to the submake, and `+` passes it to the request.
+
+  Ninja and CMake 4 use `DEPFILE` directly. The program is an `OUTPUT`
+  there so the Makefile generator has a rule that restores it. CMake 3
+  with other makes still has the extra requests. A target in another directory
   that uses the program names it by its absolute path and adds
   `add_dependencies(that app)`. The command runs `env`, not `cmake -E
   env`, which on macOS closes make's jobserver pipe. `SDKROOT` and
@@ -494,13 +526,6 @@ macOS, because it has no dSYM; `andlang build --dsym` makes one.
   written by `file(GENERATE)`, which evaluates `andlang_release` for each
   configuration; a source directory whose path holds `"` or `\` would
   need escaping, which this does not do.
-  With the Makefile generator, CMake 3 keeps a name among the command's
-  dependencies after the depfile drops it. If no such file exists, every
-  later build runs the request again, all hits. This happens after a source
-  is deleted, and after a request that had to run on every build no longer
-  does. A new build directory ends it. A CMake project without Andlang does
-  the same for a deleted source with 3.28.4, 3.31.6 and 3.31.10, and does
-  not with 4.0.0 or later.
 
 ## Behaviour shared with builds
 
@@ -613,10 +638,14 @@ that make's jobserver reaches the request (it runs more than one compile
 under `make -j4`); and, under Ninja, and under make once 2 seconds have
 passed, that a build with nothing changed runs no request. The program
 uses a generated package: a change to its declared input reaches the
-copy, an edit to an undeclared file in its directory runs no request
-(skipped for CMake 3 with Make), and with `[inputs] env` every build runs
-the request. A generator found on `PATH` is replaced by one installed in a
-directory searched earlier, then by a change of `PATH`; the copy follows
+copy, an edit to an undeclared file in its directory runs no request,
+and with `[inputs] env` every build runs the request. After removing a
+source and letting the response time settle, another unchanged build
+must leave the copy correct and run no request. CMake 3 with a non-GNU
+make checks only the copy in this case. With GNU Make the CMake 3 test
+also removes just the depfile and checks that the next build restores it.
+A generator found on `PATH` is replaced by one installed in a directory
+searched earlier, then by a change of `PATH`; the copy follows
 both, and a build with nothing changed runs no request. A library added to
 an empty directory that the link searches first is linked by the next build.
 The tool versions are
