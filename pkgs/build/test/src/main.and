@@ -1,6 +1,6 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
-import build.install.{lock_root, install_program, uninstall_program, read_record}
+import build.install.{lock_root, install_program, uninstall_program, read_record, record_json, pending_json, publish_install, Entry}
 import build.managed.{rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
@@ -311,7 +311,7 @@ fn failed_record_updates_preserve_programs_and_sibling_entries() {
 
 @test
 fn a_failed_record_rename_rolls_back_the_program_change() {
-    // Only the final rename fails: the root and bin are both writable.
+    // The first record rename fails. For uninstall this follows removal.
     if env.target_os().as_str() != "macos" { return }
     const d = scratch_dir("install-record-rename")
     const exe = "{d}/source"
@@ -345,6 +345,157 @@ fn a_failed_record_rename_rolls_back_the_program_change() {
     assert(symlink_metadata(link.as_str()).unwrap().is_symlink())
     assert_eq(fs.read_dir(bin.as_str()).unwrap().len(), 3)
     assert_eq(fs.read_dir(d.as_str()).unwrap().len(), 4)
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn a_failed_final_record_rename_restores_the_program_and_record() {
+    const d = scratch_dir("install-final-rename")
+    const held = lock_root(d.as_str()).unwrap()
+    const old = "{d}/old"
+    const record = "{d}/.andlang-installs.json"
+    const staged = "{d}/bin/.andlang-new"
+    const missing = "{d}/missing-record"
+    fs.write_file(old.as_str(), "original").unwrap()
+    for name in ["first", "hello", "alias"] {
+        if name == "alias" && env.target_os().as_str() == "windows" { continue }
+        const dest = "{d}/bin/{name}"
+        if name == "hello" {
+            for pkg_name in ["hello", "other"] {
+                install_program(d.as_str(), pkg_name, "pkg", old.as_str(), "debug", false).unwrap()
+            }
+        }
+        if name == "alias" { symlink_to("hello", dest.as_str()).unwrap() }
+        const entries = read_record(d.as_str()).unwrap()
+        const before = record_json(entries[..])
+        fs.write_file(staged.as_str(), "new").unwrap()
+        const pending = pending_json(entries[..], Entry {
+            name: name.to_string(), source: "pkg".to_string(),
+            digest: text_digest("new"), profile: "release".to_string(),
+        }, staged.as_str()).unwrap()
+        const result = publish_install(d.as_str(), dest.as_str(), staged.as_str(), missing.as_str(), pending.as_str())
+        assert(result is Err(e) && e.as_str().contains(missing.as_str()))
+        assert(!fs.exists(staged.as_str()).unwrap())
+        if name == "first" {
+            assert(!fs.exists(dest.as_str()).unwrap())
+            assert(!fs.exists(record.as_str()).unwrap())
+        } else {
+            assert_eq(fs.read_to_string(record.as_str()).unwrap(), before)
+            assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "original")
+            assert_eq(fs.read_to_string("{d}/bin/other".as_str()).unwrap(), "original")
+            if name == "alias" { assert(symlink_metadata(dest.as_str()).unwrap().is_symlink()) }
+        }
+    }
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn interrupted_install_record_selects_the_program_that_was_published() {
+    const d = scratch_dir("install-pending-record")
+    const old = "{d}/old"
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(old.as_str(), "old program").unwrap()
+    fs.write_file(staged.as_str(), "new program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).unwrap()
+    install_program(d.as_str(), "sibling", "sibling-pkg", old.as_str(), "debug", false).unwrap()
+    const previous = read_record(d.as_str()).unwrap()
+    const pending = pending_json(previous[..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("new program"), profile: "release".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+
+    const before = read_record(d.as_str()).unwrap()
+    assert_eq(before.len(), 2)
+    assert_eq(before[0].name.as_str(), "hello")
+    assert_eq(before[0].digest.as_str(), text_digest("old program"))
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    const after = read_record(d.as_str()).unwrap()
+    assert_eq(after.len(), 2)
+    assert_eq(after[0].digest.as_str(), text_digest("new program"))
+    assert_eq(after[0].profile.as_str(), "release")
+    fs.write_file(old.as_str(), "third program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "release", false).unwrap()
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "third program")
+    uninstall_program(d.as_str(), "hello").unwrap()
+    const remaining = read_record(d.as_str()).unwrap()
+    assert_eq(remaining.len(), 1)
+    assert_eq(remaining[0].name.as_str(), "sibling")
+    assert_eq(fs.read_to_string("{d}/bin/sibling".as_str()).unwrap(), "old program")
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn interrupted_first_install_can_be_uninstalled_and_retried() {
+    const d = scratch_dir("install-pending-first")
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const next = "{d}/next"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(staged.as_str(), "first program").unwrap()
+    const pending = pending_json([][..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("first program"), profile: "debug".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+    assert_eq(read_record(d.as_str()).unwrap().len(), 0)
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    assert_eq(read_record(d.as_str()).unwrap().len(), 1)
+    uninstall_program(d.as_str(), "hello").unwrap()
+    assert(!fs.exists(dest.as_str()).unwrap())
+    fs.write_file(next.as_str(), "second program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", next.as_str(), "release", false).unwrap()
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "second program")
+    assert_eq(read_record(d.as_str()).unwrap().len(), 1)
+    const _ = held
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn an_interrupted_install_refuses_edited_or_symlinked_destinations() {
+    const d = scratch_dir("install-pending-tamper")
+    const old = "{d}/old"
+    const staged = "{d}/bin/.andlang-new"
+    const dest = "{d}/bin/hello"
+    const record = "{d}/.andlang-installs.json"
+    const held = lock_root(d.as_str()).unwrap()
+    fs.write_file(old.as_str(), "old program").unwrap()
+    fs.write_file(staged.as_str(), "new program").unwrap()
+    install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).unwrap()
+    const previous = read_record(d.as_str()).unwrap()
+    const pending = pending_json(previous[..], Entry {
+        name: "hello".to_string(), source: "pkg".to_string(),
+        digest: text_digest("new program"), profile: "release".to_string(),
+    }, staged.as_str()).unwrap()
+    fs.write_file(record.as_str(), pending.as_str()).unwrap()
+    rename_file(staged.as_str(), dest.as_str()).unwrap()
+    fs.write_file(dest.as_str(), "edited program").unwrap()
+    const recovered = read_record(d.as_str()).unwrap()
+    assert_eq(recovered.len(), 1)
+    assert_eq(recovered[0].digest.as_str(), text_digest("new program"))
+    assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+    assert(uninstall_program(d.as_str(), "hello").is_err())
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "edited program")
+    fs.write_file(dest.as_str(), "old program").unwrap()
+    assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+    assert(uninstall_program(d.as_str(), "hello").is_err())
+    assert_eq(fs.read_to_string(dest.as_str()).unwrap(), "old program")
+    if env.target_os().as_str() != "windows" {
+        remove_file(dest.as_str()).unwrap()
+        fs.write_file(old.as_str(), "new program").unwrap()
+        symlink_to(old.as_str(), dest.as_str()).unwrap()
+        assert(install_program(d.as_str(), "hello", "pkg", old.as_str(), "debug", false).is_err())
+        assert(uninstall_program(d.as_str(), "hello").is_err())
+        assert(symlink_metadata(dest.as_str()).unwrap().is_symlink())
+        assert_eq(fs.read_to_string(old.as_str()).unwrap(), "new program")
+    }
     const _ = held
     remove_dir_all(d.as_str()).unwrap()
 }

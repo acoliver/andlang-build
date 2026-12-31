@@ -5,6 +5,7 @@
 
 import std.env
 import std.fs
+import std.path
 import std.process
 import sys.os.{Error}
 import sys.time.{wall_ns}
@@ -16,6 +17,7 @@ import json.{Value, parse}
 const RECORD: str = ".andlang-installs.json"
 const LOCK: str = ".andlang-installs.lock"
 const RECORD_VERSION: i64 = 1
+const INSTALLING: i64 = 2
 
 /// One installed program.
 pub struct Entry {
@@ -74,13 +76,18 @@ pub fn lock_root(root: str) -> Result[RootLock, String] {
 
 /// The record in `root`; empty if there is none yet.
 pub fn read_record(root: str) -> Result[List[Entry], String] {
+    const (entries, _) = load_record(root)?
+    Ok(entries)
+}
+
+fn load_record(root: str) -> Result[(List[Entry], bool), String] {
     const path = "{root}/{RECORD}"
     var entries = List[Entry].new()
     const text = match fs.read_to_string(path.as_str()) {
         Ok(t) => t,
         Err(_) => {
             if symlink_metadata(path.as_str()) is Err(e) && e.is_not_found() {
-                return Ok(entries)
+                return Ok((entries, false))
             }
             return Err("cannot read {path}")
         },
@@ -90,7 +97,9 @@ pub fn read_record(root: str) -> Result[List[Entry], String] {
         Ok(v) => v,
         Err(e) => return Err("{bad}: {e}"),
     }
-    if v.get("version") is Some(ver) && ver.as_i64() == Some(RECORD_VERSION) {} else {
+    const Some(ver) = v.get("version") else { return Err(bad) }
+    const pending = ver.as_i64() == Some(INSTALLING)
+    if !pending && ver.as_i64() != Some(RECORD_VERSION) {
         return Err("{bad}: version {RECORD_VERSION} expected")
     }
     const pv = match v.get("programs") {
@@ -102,23 +111,58 @@ pub fn read_record(root: str) -> Result[List[Entry], String] {
         None => return Err(bad),
     }
     for m in programs {
-        var fields = List[String].new()
-        for key in ["source", "digest", "profile"] {
-            match m.value.get(key) {
-                Some(f) => match f.as_str() {
-                    Some(s) => fields.push(s.to_string()),
-                    None => return Err("{bad}: `{m.key}.{key}` is not a string"),
-                },
-                None => return Err("{bad}: `{m.key}` has no `{key}`"),
-            }
-        }
-        entries.push(Entry { name: m.key.clone(), source: fields[0].clone(), digest: fields[1].clone(), profile: fields[2].clone() })
+        entries.push(read_entry(m.key.as_str(), m.value, bad.as_str())?)
     }
-    Ok(entries)
+    if pending {
+        const Some(next) = v.get("installing") else { return Err(bad) }
+        const name = field(next, "name", bad.as_str())?
+        if !leaf(name.as_str()) { return Err(bad) }
+        const staged = field(next, "staged", bad.as_str())?
+        const previous = field(next, "previous", bad.as_str())?
+        if staged.is_empty() || staged == previous { return Err(bad) }
+        const entry = read_entry(name.as_str(), next, bad.as_str())?
+        const current = identity("{root}/bin/{name}".as_str())?
+        // Select by file identity, not by contents. In particular, an edit
+        // back to the old bytes must still be checked against the new digest.
+        if current == staged {
+            put(mut entries, take entry)
+        } else if (current.is_empty() || current != previous) && find(entries[..], name.as_str()) is Some(k) {
+            // A third file (including a symlink) is not ours.
+            const _ = entries.remove(k)
+        }
+    }
+    Ok((entries, pending))
 }
 
-/// The record as JSON, entries by name.
-pub fn record_json(entries: [Entry]) -> String {
+fn field(v: Value, key: str, bad: str) -> Result[String, String] {
+    if v.get(key) is Some(f) && f.as_str() is Some(s) { return Ok(s.to_string()) }
+    Err("{bad}: `{key}` is missing or not a string")
+}
+
+fn read_entry(name: str, v: Value, bad: str) -> Result[Entry, String] {
+    Ok(Entry { name: name.to_string(), source: field(v, "source", bad)?, digest: field(v, "digest", bad)?, profile: field(v, "profile", bad)? })
+}
+
+fn put(mut entries: List[Entry], take entry: Entry) {
+    match find(entries[..], entry.name.as_str()) {
+        Some(k) => { entries[k] = take entry },
+        None => {
+            var k: usize = 0
+            while k < entries.len() && entries[k].name.as_str() < entry.name.as_str() { k += 1 }
+            entries.insert(k, take entry)
+        },
+    }
+}
+
+fn entry_value(e: Entry) -> Value {
+    var ev = Value.object()
+    ev.set("source", Value.str(e.source.as_str()))
+    ev.set("digest", Value.str(e.digest.as_str()))
+    ev.set("profile", Value.str(e.profile.as_str()))
+    ev
+}
+
+fn record_value(entries: [Entry], version: i64) -> Value {
     var order = List[usize].new()
     var k: usize = 0
     while k < entries.len() {
@@ -135,16 +179,50 @@ pub fn record_json(entries: [Entry]) -> String {
     var programs = Value.object()
     for i in order {
         ref e = entries[i]
-        var ev = Value.object()
-        ev.set("source", Value.str(e.source.as_str()))
-        ev.set("digest", Value.str(e.digest.as_str()))
-        ev.set("profile", Value.str(e.profile.as_str()))
-        programs.set(e.name.as_str(), take ev)
+        programs.set(e.name.as_str(), entry_value(e))
     }
     var v = Value.object()
-    v.set("version", Value.Int(RECORD_VERSION))
+    v.set("version", Value.Int(version))
     v.set("programs", take programs)
-    "{v.to_json()}\n"
+    v
+}
+
+/// The record as JSON, entries by name.
+pub fn record_json(entries: [Entry]) -> String {
+    "{record_value(entries, RECORD_VERSION).to_json()}\n"
+}
+
+fn leaf(name: str) -> bool {
+    for b in name.bytes() { if b == 0 { return false } }
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && !name.contains("\\")
+}
+
+// Renaming a regular file in bin preserves its device and file number.
+fn identity(path: str) -> Result[String, String] {
+    match symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok("{m.dev}:{m.ino}"),
+        Ok(_) => Ok(String.new()),
+        Err(e) if e.is_not_found() => Ok(String.new()),
+        Err(e) => Err("{e}"),
+    }
+}
+
+/// Before renaming the executable, publish both possibilities in one
+/// record. Older drivers refuse this version rather than guess ownership.
+pub fn pending_json(entries: [Entry], entry: Entry, staged: str) -> Result[String, String] {
+    const Some(bin) = path.parent(staged) else { return Err("missing bin directory".to_string()) }
+    if !leaf(entry.name.as_str()) { return Err("invalid program name: {entry.name}") }
+    const next = identity(staged)?
+    if next.is_empty() { return Err("{staged} is not a regular file") }
+    const previous = identity("{bin}/{entry.name}".as_str())?
+    if previous == next { return Err("cannot distinguish {staged} from the installed program") }
+    var v = record_value(entries, INSTALLING)
+    var ev = entry_value(entry)
+    ev.set("name", Value.str(entry.name.as_str()))
+    ev.set("staged", Value.str(next.as_str()))
+    ev.set("previous", Value.str(previous.as_str()))
+    v.set("installing", take ev)
+    Ok("{v.to_json()}\n")
 }
 
 // Only clean up a file we created. A previous attempt may have left
@@ -230,15 +308,61 @@ fn publish(root: str, dest: str, program: str?, present: bool, staged: str) -> R
     Ok(())
 }
 
-fn commit_record(root: str, entries: [Entry], dest: str, program: str?, present: bool) -> Result[(), String] {
+fn stage_record(root: str, text: str) -> Result[String, String] {
     const staged = "{root}/{RECORD}.{process.id()}-{wall_ns()}.tmp"
     var file = match File.create_new(staged.as_str()) {
         Ok(f) => f,
         Err(e) => return Err("{e}"),
     }
-    const written = file.write_str(record_json(entries).as_str())
+    const written = file.write_str(text)
     finish_stage(staged.as_str(), take file, take written)?
-    const result = publish(root, dest, program, present, staged.as_str())
+    Ok(staged)
+}
+
+fn write_record(root: str, text: str) -> Result[(), String] {
+    const temp = stage_record(root, text)?
+    if rename_file(temp.as_str(), "{root}/{RECORD}".as_str()) is Err(e) {
+        const _ = remove_file(temp.as_str())
+        return Err("{e}")
+    }
+    Ok(())
+}
+
+/// Publish the staged executable and record under the root lock. The
+/// destination has already passed the ownership check. The caller cleans
+/// up both staging paths on failure.
+pub fn publish_install(root: str, dest: str, program: str, staged: str, pending: str) -> Result[(), String] {
+    const record = "{root}/{RECORD}"
+    const present = program_present(dest)?
+    const before = identity(dest)?
+    const recorded = program_present(record.as_str())?
+    const original = if recorded {
+        match fs.read_to_string(record.as_str()) {
+            Ok(text) => text,
+            Err(_) => return Err("cannot read {record}"),
+        }
+    } else { String.new() }
+    write_record(root, pending)?
+    if publish(root, dest, Some(program), present, staged) is Err(e) {
+        // If the executable could not be restored, leave both possibilities
+        // recorded. The next reader must still recognize the staged file.
+        if identity(dest)? == before && program_present(dest)? == present {
+            if recorded {
+                if write_record(root, original.as_str()) is Err(undo) { return Err("{e}; cannot restore {record}: {undo}") }
+            } else if remove_file(record.as_str()) is Err(undo) {
+                return Err("{e}; cannot remove {record}: {undo}")
+            }
+        }
+        return Err(e)
+    }
+    Ok(())
+}
+
+fn commit_install(root: str, dest: str, program: str, mut entries: List[Entry], take entry: Entry) -> Result[(), String] {
+    const pending = pending_json(entries[..], entry, program)?
+    put(mut entries, take entry)
+    const staged = stage_record(root, record_json(entries[..]).as_str())?
+    const result = publish_install(root, dest, program, staged.as_str(), pending.as_str())
     if result is Err(_) { const _ = remove_file(staged.as_str()) }
     result
 }
@@ -312,15 +436,6 @@ pub fn install_program(root: str, name: str, source: str, exe: str, profile: str
     }
     const sum = hex(digest(bytes[..])[..])
     const entry = Entry { name: name.to_string(), source: source.to_string(), digest: sum, profile: profile.to_string() }
-    match find(entries[..], name) {
-        Some(k) => {
-            entries[k] = take entry
-        },
-        None => {
-            entries.push(take entry)
-        },
-    }
-    const present = program_present(dest.as_str())?
     const temp = "{root}/bin/.andlang-new-{process.id()}-{wall_ns()}"
     var file = match File.create_new(temp.as_str()) {
         Ok(f) => f,
@@ -332,7 +447,7 @@ pub fn install_program(root: str, name: str, source: str, exe: str, profile: str
         const _ = remove_file(temp.as_str())
         return Err("{e}")
     }
-    if commit_record(root, entries[..], dest.as_str(), Some(temp.as_str()), present) is Err(e) {
+    if commit_install(root, dest.as_str(), temp.as_str(), mut entries, take entry) is Err(e) {
         const _ = remove_file(temp.as_str())
         return Err(e)
     }
@@ -357,7 +472,7 @@ pub fn not_installed(root: str, name: str) -> String {
 /// Removes an unchanged installed program and its entry. The caller
 /// holds the root's lock.
 pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
-    var entries = read_record(root)?
+    var (entries, pending) = load_record(root)?
     const k = match find(entries[..], name) {
         Some(k) => k,
         None => return Err(not_installed(root, name)),
@@ -372,8 +487,15 @@ pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
     } else {
         said = "{dest} was already gone; forgot it"
     }
+    // If this uninstall is itself interrupted, retry must see an ordinary
+    // stale entry even after the file number is gone.
+    if pending { write_record(root, record_json(entries[..]).as_str())? }
     const _ = entries.remove(k)
-    commit_record(root, entries[..], dest.as_str(), None, present)?
+    const staged = stage_record(root, record_json(entries[..]).as_str())?
+    if publish(root, dest.as_str(), None, present, staged.as_str()) is Err(e) {
+        const _ = remove_file(staged.as_str())
+        return Err(e)
+    }
     Ok(said)
 }
 
