@@ -1670,7 +1670,7 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
     var tracked = List[String].new()
@@ -2417,7 +2417,7 @@ fn example_manifest() -> List[String] {
 @test
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
@@ -2463,7 +2463,8 @@ fn a_state_with_a_record_twice_is_empty() {
 @test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built[0].library_dirs.push("/lib/one=two\nlib".to_string())
     built[0].script_env.push(("LABEL".to_string(), "escaped=\\\r\noutput x".to_string()))
     built[0].script_env.push(("LABEL".to_string(), String.new()))
     var outs = List[Output].new()
@@ -2472,6 +2473,7 @@ fn a_cut_or_damaged_state_is_empty() {
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
     assert(back.built[0].manifest == example_manifest())
+    assert(back.built[0].library_dirs[0] == "/lib/one=two\nlib")
     assert_eq(back.built[0].script_env.len(), 2)
     assert_eq(back.built[0].script_env[0].1.as_str(), "escaped=\\\r\noutput x")
     assert(back.built[0].script_env[1].0 == "LABEL" && back.built[0].script_env[1].1.is_empty())
@@ -2479,6 +2481,17 @@ fn a_cut_or_damaged_state_is_empty() {
     // must not launch a program with the caller's values instead.
     const start = text.find("\n").unwrap() + 1
     const from = text.find("rustc-env ").unwrap()
+    const dirs = text.find("library /").unwrap()
+    const payload = "{text[start..dirs]}library /one;/two\nlibraries 1\n{text[from..text.len()]}"
+    const header = text[0..text.find(" ").unwrap()]
+    const signed_path = "{header} {text_digest(payload.as_str())}\n{payload}"
+    assert_eq(read_state(signed_path.as_str(), "/w", "run-debug ").inputs.is_empty(), env.target_os().as_str() == "linux")
+    for broken in ["", "libraries 1\n", "library /one:/two\nlibraries 1\n", "library relative\nlibraries 1\n"] {
+        const body = "{text[start..dirs]}{broken}{text[from..text.len()]}"
+        const version = text[0..text.find(" ").unwrap()]
+        const signed = "{version} {text_digest(body.as_str())}\n{body}"
+        assert(read_state(signed.as_str(), "/w", "run-debug ").inputs.is_empty())
+    }
     const to = text.find("dir /w").unwrap()
     for broken in ["", "script-end 1\n", "rustc-env NAME\nscript-end 1\n", "rustc-env =bad\nscript-end 1\n", "rustc-env A=ok\nscript-end 0\n"] {
         const body = "{text[start..from]}{broken}{text[to..text.len()]}"
@@ -4058,7 +4071,7 @@ fn an_ownership_note_that_is_a_pipe_is_refused() {
 }
 
 fn program_at(file: str) -> Built {
-    Built { script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
+    Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
 }
 
 /// Writes a program that notes its start in `begun`, waits until `go` is

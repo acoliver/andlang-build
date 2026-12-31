@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
+import build.managed.{cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, start_checked}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6181,6 +6181,12 @@ fn cargo_command(args: [String]) -> i32 {
                 return 2
             },
         }
+        if env.target_os().as_str() != "windows" {
+            if rust_libraries(program.as_str(), work.as_str(), mut built) is Err(m) {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            }
+        }
         // Before the state is saved, so a refused build is not reused.
         chosen = match launch_list(built[..], tests) {
             Ok(l) => l,
@@ -6389,7 +6395,7 @@ fn launch_list(built: [Built], tests: bool) -> Result[List[Built], String] {
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
-            chosen.push(Built { script_env: b.script_env.clone(), manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
+            chosen.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
         }
     }
     if chosen.is_empty() {
@@ -6653,6 +6659,10 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         var cmd = Command.new(b.path.as_str()).args(args).current_dir(cwd)
         for kv in settings {
             cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
+        }
+        if !b.library_dirs.is_empty() {
+            const (name, value) = library_path(b.library_dirs)
+            cmd = cmd.env(name.as_str(), value.as_str())
         }
         for kv in b.script_env {
             cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
@@ -7429,6 +7439,50 @@ fn lint_flag(o: Options, flag: str) -> bool {
         }
     }
     false
+}
+
+// A Rust dylib can depend on the toolchain's shared libstd. Ask the
+// compiler only on a Cargo build, in the same toolchain override directory.
+fn rust_libraries(program: str, work: str, mut built: List[Built]) -> Result[(), String] {
+    const compiler = cargo_compiler(program)?
+    var targets = List[String].new()
+    for b in built {
+        if b.launch && !targets.contains(b.library_target) { targets.push(b.library_target.clone()) }
+    }
+    for triple in targets {
+        var cmd = Command.new(compiler.as_str()).current_dir(program).arg("--print").arg("target-libdir").arg("--print").arg("sysroot")
+        if !triple.is_empty() { cmd = cmd.arg("--target").arg(triple.as_str()) }
+        const (status, out, err) = captured(take cmd, work, "rust-libraries")?
+        if !status.success() { return Err("cannot find Rust libraries with {compiler}: {status}: {err}") }
+        var lines = List[String].new()
+        for line in out.as_str().lines() { lines.push(line.to_string()) }
+        if lines.len() != 2 { return Err("unexpected library paths from {compiler}: {out}") }
+        for i in 0..built.len() {
+            if !built[i].launch || built[i].library_target != triple { continue }
+            built[i].library_dirs.push(lines[0].clone())
+            built[i].library_dirs.push("{lines[1]}/lib")
+            for dir in built[i].library_dirs {
+                if !valid_library_dir(dir.as_str()) { return Err("cannot use `{dir}` in the library search path") }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Only the build's prefix belongs in saved state. Re-read the caller's
+// path for each launch. Setting a fallback on macOS replaces dyld's defaults.
+fn library_path(dirs: List[String]) -> (String, String) {
+    const mac = env.target_os().as_str() == "macos"
+    const name = if mac { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }
+    var value = dirs.join(":")
+    if env.get(name) is Some(old) && !old.is_empty() {
+        value.push_str(":")
+        value.push_str(old.as_str())
+    } else if mac {
+        if env.get("HOME") is Some(home) && !home.is_empty() { value.push_str(":{home}/lib".as_str()) }
+        value.push_str(":/usr/local/lib:/usr/lib")
+    }
+    (name.to_string(), value)
 }
 
 // `targets` with Cargo's own host in place of its name for it.
