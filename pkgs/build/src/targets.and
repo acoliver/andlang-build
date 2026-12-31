@@ -6,6 +6,7 @@ import std.fs
 import sys.fs.{metadata, symlink_metadata, read_dir, symlink_to, remove_dir_all}
 import toml.{parse, quote}
 import self.graph.{Graph}
+import self.package.{is_language_version}
 
 /// Whether `s` can name an example or test: `[a-z][a-z0-9_]*`.
 pub fn valid_name(s: str) -> bool {
@@ -105,8 +106,12 @@ pub fn files_of(dir: str, rel: str, mut out: List[String]) -> Result[(), String]
     Ok(())
 }
 
-/// The edition in the manifest of the package at `dir`.
-fn edition_of(dir: str) -> Result[String, String] {
+/// The `edition` and `language-version` of the manifest of the
+/// package at `dir`, as `(edition, language_version)`. The language
+/// version is `None` when the manifest gives none, so a synthetic
+/// manifest stays byte-identical to one written before versions
+/// existed.
+fn package_version_of(dir: str) -> Result[(String, String?), String] {
     const file = "{dir}/andlang.toml"
     const text = match fs.read_to_string(file.as_str()) {
         Ok(t) => t,
@@ -120,20 +125,40 @@ fn edition_of(dir: str) -> Result[String, String] {
         Some(p) => p,
         None => return Err("{file} has no [package] table"),
     }
-    match table.get("edition") {
+    const edition = match table.get("edition") {
         Some(e) => match e.as_str() {
-            Some(s) => Ok(s.to_string()),
-            None => Err("{file}: `package.edition` must be a string"),
+            Some(s) => s.to_string(),
+            None => return Err("{file}: `package.edition` must be a string"),
         },
-        None => Err("{file} has no `package.edition`"),
+        None => return Err("{file} has no `package.edition`"),
     }
+    var language_version: String? = None
+    if table.get("language-version") is Some(lv) {
+        match lv.as_str() {
+            Some(s) => {
+                if !is_language_version(s) {
+                    return Err("{file}: unknown language version `{s}`: expected v0.1 or v0.2")
+                }
+                language_version = Some(s.to_string())
+            },
+            None => return Err("{file}: `package.language-version` must be a string"),
+        }
+    }
+    Ok((edition, language_version))
 }
 
 /// The manifest of the package that builds `sub/name.and` of the package
-/// whose graph is `g`.
-pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, is_library: bool) -> Result[String, String] {
+/// whose graph is `g`. The synthetic package takes the package's own
+/// `edition` and, when it names one, its `language-version`, so a
+/// program written for v0.2 is compiled for v0.2. Without a
+/// `language-version` the bytes are exactly as before.
+pub fn target_manifest(g: Graph, sub: str, name: str, edition: str, language_version: String?, is_library: bool) -> Result[String, String] {
     ref root = g.packages[0]
-    var out = "[package]\nname = {quote(name)}\nversion = \"0.0.0\"\nedition = {quote(edition)}\n\n[dependencies]\n"
+    var out = "[package]\nname = {quote(name)}\nversion = \"0.0.0\"\nedition = {quote(edition)}\n"
+    if language_version is Some(lv) {
+        out.push_str("language-version = {quote(lv.as_str())}\n")
+    }
+    out.push_str("\n[dependencies]\n")
     if is_library {
         if root.name.as_str() == name {
             return Err("{root.dir}/{sub}/{name}.and has the name of its package, `{name}`, which it imports; rename the file")
@@ -158,8 +183,8 @@ fn prepare(dir: str, g: Graph, sub: str, name: str, is_library: bool) -> Result[
         Ok(()) => {},
         Err(e) => return Err("create {root}: {e}"),
     }
-    const edition = edition_of(dir)?
-    const manifest = target_manifest(g, sub, name, edition.as_str(), is_library)?
+    const (edition, language_version) = package_version_of(dir)?
+    const manifest = target_manifest(g, sub, name, edition.as_str(), language_version, is_library)?
     write_if_changed("{root}/andlang.toml".as_str(), manifest.as_str())?
     Ok(root)
 }

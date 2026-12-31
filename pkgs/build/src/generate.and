@@ -18,10 +18,15 @@ import store.{Store, Output, Lookup}
 import self.graph.{Graph, Generated, valid_generate_name}
 import self.actions.{Step, Failure, Reason, Produced, fail, key_of_text, lookup_and_pin, store_outputs, work_dir, wait_for_slot, store_error, pinned}
 import self.toolchain.{find_on_path, tool_digest}
+import self.package.{is_language_version}
 import self.view.{materialize}
 
 /// Bump when the meaning of a generate key's inputs changes.
-const GENERATE_SCHEMA: i64 = 2
+/// Schema 3 accepts `language-version` in a generated package's
+/// manifest (see `validate_output`); results stored under schema 2
+/// are not reused for the same inputs, so a generator that now
+/// writes the key is rebuilt rather than taken from the store.
+const GENERATE_SCHEMA: i64 = 3
 
 /// What `generate.toml` declares.
 pub struct Generator {
@@ -423,8 +428,18 @@ pub fn validate_output(out: str, package: str) -> Result[List[String], String] {
         return Err("the generated package must be a library with src/lib.and".to_string())
     }
     for field in meta.as_object().unwrap() {
-        if field.key.as_str() != "name" && field.key.as_str() != "version" && field.key.as_str() != "edition" && field.key.as_str() != "kind" {
+        if field.key.as_str() != "name" && field.key.as_str() != "version" && field.key.as_str() != "edition" && field.key.as_str() != "kind" && field.key.as_str() != "language-version" {
             return Err("the generated andlang.toml has an unsupported package key `{field.key}`")
+        }
+        if field.key.as_str() == "language-version" {
+            match field.value.as_str() {
+                Some(s) => {
+                    if !is_language_version(s) {
+                        return Err("the generated andlang.toml has an unknown language version: expected v0.1 or v0.2".to_string())
+                    }
+                },
+                None => return Err("the generated andlang.toml needs a string package.language-version".to_string()),
+            }
         }
     }
     files.sort()

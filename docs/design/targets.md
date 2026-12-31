@@ -37,7 +37,12 @@ mylib/target/andl/examples/show/
 
 - **`[package]`** has the file's name, version `0.0.0` and the package's
   own `edition`, since the edition chooses the language the file is
-  written in.
+  written in. When the package names a `language-version` (`v0.1` or
+  `v0.2`), the synthetic manifest carries it after `edition`; without
+  one the manifest is exactly as before. This applies to
+  `program_package` (doc tests) as well as to examples, tests and
+  benchmarks. The pinned compiler has no `language-version` support
+  yet; the build only prepares to carry the key.
 - **`[dependencies]`** has the package itself, under its own name, when it
   is a library package, and each of its Andlang path dependencies, by
   absolute path. An example imports them as the library does.

@@ -9,7 +9,7 @@
 
 import std.env
 import std.fs
-import sys.fs.{read_dir, read_bytes, remove_file, metadata, create_atomic_str, Metadata}
+import sys.fs.{read_dir, read_bytes, remove_file, metadata, symlink_metadata, create_atomic_str, Metadata}
 import store.{Store}
 import sys.proc.{Command}
 import sha256.{Sha256, digest, digest_str, hex}
@@ -204,23 +204,53 @@ pub fn publish_memo(mut st: Store, memo: str, text: str) -> Result[(), String] {
     }
 }
 
-/// Every file in `dir` with `suffix`, as [name, digest] pairs.
-fn directory_identity(dir: str, suffix: str) -> Result[Value, String] {
+/// Every file in `dir` with `suffix`, as [name, digest] pairs. A
+/// file named by `extra` is hashed in the same pass even without
+/// the suffix: absence needs no stat of its own, since a name that
+/// is not listed is simply not hashed. The `extra` file must be a
+/// regular file, checked without following links, so a dangling
+/// link or a directory at that name is refused by name rather than
+/// read through or silently omitted.
+fn directory_identity(dir: str, suffix: str, extra: String?) -> Result[Value, String] {
     var out = Value.array()
     const names = match read_dir(dir) {
         Ok(n) => n,
         Err(e) => return Err("{e}"),
     }
     for name in names {
-        if name.as_str().ends_with(suffix) {
-            var pair = Value.array()
-            pair.push(Value.str(name.as_str()))
-            const d = digest_of("{dir}/{name}".as_str())?
-            pair.push(Value.str(d.as_str()))
-            out.push(take pair)
+        const is_extra = match extra {
+            Some(e) => e.as_str() == name.as_str(),
+            None => false,
         }
+        if !(name.as_str().ends_with(suffix) || is_extra) {
+            continue
+        }
+        if is_extra {
+            const m = match symlink_metadata("{dir}/{name}".as_str()) {
+                Ok(m) => m,
+                Err(e) => return Err("{e}"),
+            }
+            if !m.is_file() {
+                return Err("{dir}/{name} is not a regular file")
+            }
+        }
+        var pair = Value.array()
+        pair.push(Value.str(name.as_str()))
+        const d = digest_of("{dir}/{name}".as_str())?
+        pair.push(Value.str(d.as_str()))
+        out.push(take pair)
     }
     Ok(out)
+}
+
+/// The identity of the std in `dir`: its `.and` files, plus the
+/// `language-version` marker when one is present. The marker is
+/// not a `.and` file, so without this a std rewritten for v0.2
+/// would reuse keys made against v0.1. An absent marker adds
+/// nothing, so the identity is exactly as before; a present one
+/// that is not a regular file is an error, not a missing one.
+pub fn std_identity(dir: str) -> Result[Value, String] {
+    directory_identity(dir, ".and", Some("language-version".to_string()))
 }
 
 fn cc_words() -> List[String] {
@@ -511,10 +541,10 @@ pub fn detect(mut st: Store) -> Result[Toolchain, String] {
     identity.set("compiler", Value.str(compiler_digest.as_str()))
     timings[0] = clock.elapsed_ns()
     clock = Instant.now()
-    identity.set("std", directory_identity(std_dir.as_str(), ".and")?)
+    identity.set("std", std_identity(std_dir.as_str())?)
     timings[1] = clock.elapsed_ns()
     clock = Instant.now()
-    identity.set("runtime", directory_identity(runtime_dir.as_str(), ".h")?)
+    identity.set("runtime", directory_identity(runtime_dir.as_str(), ".h", None)?)
     timings[2] = clock.elapsed_ns()
     clock = Instant.now()
     const cc = cc_words()

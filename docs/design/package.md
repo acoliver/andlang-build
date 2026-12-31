@@ -52,6 +52,7 @@ spacing and key order do not change the archive:
 name = "tables"
 version = "0.1.0"
 edition = "2027"
+language-version = "v0.2"  # only when the original gives one
 kind = ["lib"]          # only when the original gives one
 
 [dependencies]
@@ -59,6 +60,17 @@ search = { provider = "cargo", package = "memchr", version = "2", features = ["s
 ```
 
 - `name`, `version` and `edition` are required.
+- `language-version` is optional and independent of `edition`: `v0.1` or
+  `v0.2` only, as a string. When present it is kept, in place after
+  `edition`; when absent nothing is added. A package that names neither
+  keeps the default version the compiler gives it. The build keeps it
+  in generated manifests and in the synthetic manifests it writes for
+  examples, tests, benchmarks and doc tests, so a program written for
+  one version is compiled for that version. The pinned compiler
+  (`7d82d188`) has no `language-version` support yet: it does not
+  accept the key, and no `language-version` marker is written to a
+  std directory. This change only prepares the build to carry the
+  key; compiler support is a separate change.
 - `[dependencies]` is sorted by alias. A Cargo provider dependency on a
   crates.io package keeps `provider`, `package`, `version`, `features` and
   `import`, in that order.

@@ -71,7 +71,14 @@ generate (each) -> emit-c -> cargo -> cc-compile (each unit) -> link
 
 Its key holds:
 
-- the key schema;
+- the key schema (currently `GENERATE_SCHEMA` 3). Schema 3 accepts a
+  `language-version` key (`v0.1` or `v0.2`) in a generated package's
+  manifest, as `validate_output` checks it. Results stored under
+  schema 2 are not reused after the bump, so a generator that now
+  writes the key is rebuilt. The pinned compiler (`7d82d188`) does
+  not accept the key yet, so a generated package that names one
+  cannot be compiled until the compiler does; the build only
+  prepares to carry it.
 - the tool's identity: its digest, and its path only when it is a file
   inside the declaration's directory;
 - the arguments;
@@ -99,7 +106,11 @@ Running it:
    `andlang.toml` naming the declared package, `src/**/*.and` and nothing
    else, with no links and no files outside `src` except the manifest. The
    manifest must be one the compiler accepts, with no `[dependencies]`
-   of its own (a generated package is a leaf, for now).
+   of its own (a generated package is a leaf, for now). It may name a
+   `language-version` (`v0.1` or `v0.2`) after `edition`, as an ordinary
+   package does; a non-string or unknown value is refused, and the
+   schema bump in step 1 keeps results made before the key existed out
+   of the store.
 5. **Hash the inputs again.** If one changed while the tool ran, say so.
    The result still matches the key, since the tool read the copies, and
    the next build picks the edit up.

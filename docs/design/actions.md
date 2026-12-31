@@ -17,7 +17,7 @@ keyed and stored in the shared store (`pkgs/build/src/actions.and`):
 
 | Kind | Key inputs | Outputs |
 |---|---|---|
-| `emit-c` | the package graph (each package's manifest and `.and` files, by digest), the compiler's identity (compiler, top-level `std/*.and`, top-level `runtime/*.h`), the profile, `ANDLANG_SPLIT_FUNCTIONS` | the C units, `common.h`, `units`, `libraries`, `cflags`, `ldflags` |
+| `emit-c` | the package graph (each package's manifest and `.and` files, by digest), the compiler's identity (compiler, top-level `std/*.and` plus a `language-version` marker file when one is present, top-level `runtime/*.h`), the profile, `ANDLANG_SPLIT_FUNCTIONS` | the C units, `common.h`, `units`, `libraries`, `cflags`, `ldflags` |
 | `cc-compile` | `common.h` and one unit, by digest; the C compiler's identity and command; the args; the keyed environment; the target | one object |
 | `link` | the objects in unit order, by digest; the args; the C compiler's and linker's identities; the keyed environment; the target; every library file its `-l` names can find | the program |
 
@@ -121,6 +121,12 @@ cannot be run:
 - `toolchain` is a digest of `components`, `target`, `keyed_environment`
   and `split_functions`: what the keys depend on about the toolchain,
   plus andlang-build itself, which decides how keys are made.
+- The `std` component hashes top-level `std/*.and` files and, in the
+  same pass, a `language-version` marker file when one is present. An
+  absent marker adds nothing. A marker that is not a regular file, such
+  as a dangling link or a directory, is refused rather than read
+  through. The pinned compiler writes no marker; the check prepares
+  for one.
 - `target` is `null` when the C compiler does not name one.
 - `store` is the canonical store root and `store_from` one of
   `option`, `environment`, `config` or `default`. They are for diagnosis

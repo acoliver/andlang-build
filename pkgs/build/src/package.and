@@ -98,6 +98,21 @@ pub fn normalize_manifest(text: str, file: str) -> Result[(String, String, Strin
     normalize_manifest_with(text, file, [][..], false)
 }
 
+/// The only accepted `language-version` values. Used by every
+/// manifest that can name one, so generated and ordinary manifests
+/// accept the same strings and refuse the same ones.
+pub const LANGUAGE_VERSIONS: [str; 2] = ["v0.1", "v0.2"]
+
+/// Whether `s` is a `language-version` this build accepts.
+pub fn is_language_version(s: str) -> bool {
+    for v in LANGUAGE_VERSIONS {
+        if v == s {
+            return true
+        }
+    }
+    false
+}
+
 /// As `normalize_manifest`, for a manifest whose path dependencies travel
 /// with it: `paths` maps each such dependency's alias to its new relative
 /// path. With `cargo_export`, a Cargo provider dependency is refused: the
@@ -110,6 +125,7 @@ pub fn normalize_manifest_with(text: str, file: str, paths: [(String, String)], 
     var name = String.new()
     var version = String.new()
     var edition = String.new()
+    var language_version: String? = None
     var kind: String? = None
     var deps = List[(String, String)].new()
     for t in v.as_object().unwrap() {
@@ -126,6 +142,21 @@ pub fn normalize_manifest_with(text: str, file: str, paths: [(String, String)], 
                 const k = m.key.as_str()
                 if k == "kind" {
                     kind = Some(strings_of(m.value, "package.kind")?)
+                    continue
+                }
+                if k == "language-version" {
+                    // Optional, independent of edition. Absent stays
+                    // absent, so a package that never names a version
+                    // is unchanged. A second occurrence is refused by
+                    // the parser before this loop runs.
+                    const s = match m.value.as_str() {
+                        Some(s) => s.to_string(),
+                        None => return Err("{file}: `package.language-version` must be a string"),
+                    }
+                    if !is_language_version(s.as_str()) {
+                        return Err("{file}: unknown language version `{s}`: expected v0.1 or v0.2")
+                    }
+                    language_version = Some(s)
                     continue
                 }
                 const s = match m.value.as_str() {
@@ -219,6 +250,9 @@ pub fn normalize_manifest_with(text: str, file: str, paths: [(String, String)], 
         }
     }
     var out = "[package]\nname = {quote(name.as_str())}\nversion = {quote(version.as_str())}\nedition = {quote(edition.as_str())}\n"
+    if language_version is Some(lv) {
+        out.push_str("language-version = {quote(lv.as_str())}\n")
+    }
     if kind is Some(k) {
         out.push_str("kind = {k}\n")
     }

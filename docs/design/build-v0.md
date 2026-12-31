@@ -13,7 +13,7 @@ shape when finer actions arrive (acoliver/andlang#3, #4).
 
 | Action | Key inputs | Output |
 |---|---|---|
-| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
+| `emit-c` | key schema; digest of the compiler binary, every `std/*.and` plus a `language-version` marker file in the std directory when one is present (a non-regular marker is refused, not read through), and every `runtime/*.h`; release or debug; contract level; whether it is the test program; for each package in graph order: name, manifest digest, every `src/**/*.and` path and digest, dependency aliases with package indices | the units of `emit-c --units` (acoliver/andlang#29), `common.h`, the unit list, the `@link` library list, and the compiler's `cflags` and `ldflags` |
 | `cc-compile`, one per unit | key schema; the unit's name and blob; the common header's blob; digest of the C compiler command and its `--version` output; the compile arguments, which are the compiler's `cflags` plus `-c UNIT -o OBJECT`; the C tools' environment, when any of it is set | `unit-NNNN.o` |
 | `link` | key schema; every object's name and blob in link order; the C compiler digest; the link arguments, which are the objects followed by the compiler's `ldflags`; every file the linker could take for each `-l` name, by file name and digest; the C tools' environment, when any of it is set | `program`, stored executable |
 | `check`, for the `check` command only | key schema; the compiler, std and runtime digest; release or debug; contract level; test mode and diagnostic format; the packages, as for `emit-c` | `diagnostics`: what the compiler printed for a package it accepted, which is its warnings or nothing |
@@ -296,6 +296,14 @@ ran at once. A warm build took 0.126 s from start to program.
   a commit on andlang `main`. The tool reads the C compiler and linker
   flags from `emit-c --units` (`cflags`, `ldflags`) rather than keeping
   its own copy, and refuses a units format version other than 1.
+- The pinned compiler (`7d82d188`) has no `language-version` support
+  yet: it does not accept the key in a manifest, and it writes no
+  `language-version` marker to a std directory. The build carries the
+  key in normalized, generated and synthetic manifests and hashes a
+  marker when one appears, so a later compiler that writes one gets
+  fresh keys. Until then, a manifest that names a version is carried
+  by the build but refused by the compiler, so such packages do not
+  compile at the pin.
 - `andlang test` has no `emit-c` equivalent, so tests cannot go through the
   store yet.
 - The object is stored as well as the executable, so each distinct change
