@@ -1518,6 +1518,117 @@ fn shared_geom_signature(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, a_again.ok && a_again.out == "tag 7 area 6\n" && a_again.err.as_str().contains("provider   geom: built"), "released A takes the new signature and prints its own tag 7 ({a_again.out.as_str().trim()})")
 }
 
+fn managed_target_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("30c. An exact host target runner receives managed programs and test harnesses")
+    const root = "{work}/managed-target-runner"
+    const vars = without_var(geom_app(c, root.as_str(), fixture)[..], "CARGO_TARGET_DIR")
+    const app = "{root}/app"
+    var host = String.new()
+    for line in ran(c, root.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    const runner = "{root}/runner with spaces"
+    const calls = "{root}/runner.log"
+    write(runner.as_str(), "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{calls}\"\nshift\nexec \"$@\"\n".as_str())
+    set_permissions(runner.as_str(), 0o755).unwrap()
+    fs.create_dir_all("{root}/.cargo".as_str()).unwrap()
+    write("{root}/.cargo/config.toml".as_str(), "[target.\"{host}\"]\nrunner = [\"./missing-parent\"]\n".as_str())
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{root}/compiler".as_str(), "#!/bin/sh\nif [ \"$2\" = -vV ] && [ \"$PROBE\" != selected ]; then exit 42; fi\nexec \"$@\"\n")
+    set_permissions("{root}/compiler".as_str(), 0o755).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[env]\nPROBE = 'selected'\n[build]\nrustc-wrapper = '../compiler'\n[target.\"{host}\"]\nrunner = [\"../runner with spaces\", \"prefix with spaces\"]\n".as_str())
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"area {{}} {{}}\", geom::area(geom::make(2.0, 3.0)), std::env::args().nth(1).unwrap()); }}\n")
+    fs.create_dir_all("{app}/tests".as_str()).unwrap()
+    write("{app}/tests/harness.rs".as_str(), "#[test]\nfn runner_args() {{ assert!(std::env::args().any(|arg| arg == \"--exact\")); }}\n")
+    for mode in ["run", "test"] {
+        for turn in ["first", "second"] {
+            write(calls.as_str(), "")
+            clear_log(c)
+            const got = if mode == "run" {
+                ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "user arg"][..], vars[..])
+            } else {
+                ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test", "--", "--exact", "runner_args"][..], vars[..])
+            }
+            const log = read(calls.as_str())
+            const correct = if mode == "run" {
+                got.out == "area 6 user arg\n" && log == "prefix with spaces\n"
+            } else {
+                got.out.as_str().contains("1 passed") && log == "prefix with spaces\nprefix with spaces\n"
+            }
+            const warm = got.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty()
+            expect(mut failed, got.ok && correct && warm == (turn == "second"), "the {turn} {mode} uses the runner and preserves arguments ({log}; {got.err.as_str().trim()})")
+        }
+    }
+    // The child opens the program only after its runner and the driver
+    // have exited. It still needs the private links and inherited locks.
+    const go = "{root}/go"
+    const done = "{root}/done"
+    const output = "{root}/child.out"
+    write(runner.as_str(), "#!/bin/sh\nshift\n(\n  n=0; while [ ! -f '{go}' ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.1; done\n  if [ -f '{go}' ] && [ -r \"$ANDLANG_LAUNCH_MANIFEST\" ]; then \"$@\"; fi\n  touch '{done}'\n) > '{output}' 2>&1 &\nkill -KILL $$\n".as_str())
+    set_permissions(runner.as_str(), 0o755).unwrap()
+    const killed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "child"][..], vars[..])
+    if killed.status == "exit status 137" {
+        const nested = set_var(vars[..], "ANDLANG_LOCKS_HELD", "1")
+        const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], nested[..])
+        write(go.as_str(), "")
+        const finished = wait_flag(done.as_str())
+        expect(mut failed, other.status == "exit status 2" && other.err.as_str().contains("cannot wait") && finished && read(output.as_str()) == "area 6 child\n", "a child of a killed runner keeps the locks and can still load its provider ({other.err.as_str().trim()})")
+    } else {
+        write(go.as_str(), "")
+        expect(mut failed, false, "the runner exits by signal ({killed.status}; {killed.err.as_str().trim()})")
+    }
+    remove_file(runner.as_str()).unwrap()
+    const missing = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "user arg"][..], vars[..])
+    expect(mut failed, !missing.ok && missing.out.is_empty() && missing.err.as_str().contains("runner with spaces"), "a missing runner cannot start the program directly ({missing.err.as_str().trim()})")
+
+    var key = "CARGO_TARGET_".to_string()
+    for ch in host.as_str().chars() {
+        if ch == '-' { key.push('_') } else if ch >= 'a' && ch <= 'z' {
+            key.push(((ch as u32) - 32) as! u8 as char)
+        } else {
+            key.push(ch)
+        }
+    }
+    key.push_str("_RUNNER")
+    const explicit = set_var(vars[..], "CARGO_BUILD_TARGET", host.as_str())
+    const given = set_var(explicit[..], key.as_str(), "../stop   first second")
+    write("{root}/stop".as_str(), "#!/bin/sh\nprintf '%s:%s\\n' \"$1\" \"$2\"\nexit 37\n")
+    set_permissions("{root}/stop".as_str(), 0o755).unwrap()
+    const stopped = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], given[..])
+    expect(mut failed, stopped.status == "exit status 37" && stopped.out == "first:second\n", "the environment runner for an explicit target wins, and its status reaches the caller ({stopped.err.as_str().trim()})")
+    write("{root}/probe".as_str(), "#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'host: {host}'; exit 1; fi\nexec cargo \"$@\"\n".as_str())
+    set_permissions("{root}/probe".as_str(), 0o755).unwrap()
+    const alias = set_var(vars[..], "CARGO_BUILD_TARGET", "host-tuple")
+    const bad_probe = set_var(alias[..], "CARGO", "{root}/probe".as_str())
+    const refused = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], bad_probe[..])
+    expect(mut failed, refused.status == "exit status 2" && refused.out.is_empty() && refused.err.as_str().contains("cannot resolve `host-tuple`"), "a failed version probe cannot select a runner ({refused.err.as_str().trim()})")
+    // An implicit target must reflect the environment Cargo supplied to
+    // its compiler, including changes made by a forwarding command.
+    write("{root}/forward".as_str(), "#!/bin/sh\nexport VIA_CARGO=yes\nexec cargo \"$@\"\n")
+    set_permissions("{root}/forward".as_str(), 0o755).unwrap()
+    const forwarded = set_var(vars[..], "CARGO", "{root}/forward".as_str())
+    // An explicit target must match the host of the provider crate.
+    const alternate = if host == "x86_64-unknown-linux-gnu" { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+    write("{root}/compiler".as_str(), "#!/bin/sh\nif [ \"$2\" = -vV ] && [ \"$VIA_CARGO\" = yes ] && [ \"$ANDLANG_MANAGED\" = 1 ] && [ -n \"$ANDLANG\" ] && [ -z \"$DOCS_RS\" ] && [ -z \"$CARGO_BUILD_TARGET\" ]; then\n  \"$@\" | sed 's/^host:.*/host: {alternate}/'\n  exit\nfi\nexec \"$@\"\n".as_str())
+    set_permissions("{root}/compiler".as_str(), 0o755).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[build]\nrustc-wrapper = '../compiler'\n[target.'{host}']\nrunner = ['../stop', 'cargo', 'host']\n[target.'{alternate}']\nrunner = ['../stop', 'compiler', 'host']\n".as_str())
+    for target in ["implicit", "host-tuple"] {
+        // Do not share Cargo's cached rustc version between the two hosts.
+        const settings = if target == "implicit" { forwarded.clone() } else { set_var(alias[..], "CARGO_TARGET_DIR", "{root}/native".as_str()) }
+        const wanted = if target == "implicit" { "compiler:host\n" } else { "cargo:host\n" }
+        for turn in ["first", "second"] {
+            clear_log(c)
+            const result = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], settings[..])
+            const warm = result.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty()
+            expect(mut failed, result.status == "exit status 37" && result.out == wanted && warm == (turn == "second"), "{target}: the {turn} run uses the right host ({result.out}; {result.err.as_str().trim()})")
+        }
+    }
+    remove_file("{root}/.cargo/config.toml".as_str()).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[target.'cfg(unix)']\nrunner = 'missing'\n")
+    const conditional = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, conditional.status == "exit status 2" && conditional.out.is_empty() && conditional.err.as_str().contains("cfg(unix)"), "a conditional runner cannot silently become a direct launch")
+}
+
 fn managed_bin_exe(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("30. A managed cargo test integration harness invokes CARGO_BIN_EXE_reg1")
     const root = "{work}/managed-bin-exe"
@@ -11445,6 +11556,7 @@ fn main() {
     managed_registry_memchr(mut failed, c, work.as_str(), args[2].as_str())
     shared_geom_signature(mut failed, c, work.as_str(), args[2].as_str())
     managed_bin_exe(mut failed, c, work.as_str(), args[2].as_str())
+    managed_target_runner(mut failed, c, work.as_str(), args[2].as_str())
     managed_test_order(mut failed, c, work.as_str(), args[2].as_str())
     managed_assets_rerun(mut failed, c, work.as_str(), args[2].as_str())
     stale_static_interface(mut failed, c, work.as_str(), args[2].as_str())

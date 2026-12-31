@@ -4598,8 +4598,8 @@ fn is_generated(meta: Value, message: Value) -> Result[bool, String] {
 
 /// The directory of a generated crate that Cargo built in managed mode
 /// without being one of `crates`. The program would start and then find no
-/// provider for it.
-pub fn unlisted_provider(report: Report, metadata: str, crates: [String]) -> Result[String?, String] {
+/// provider for it. Collect the target only from listed managed crates.
+pub fn unlisted_provider(report: Report, metadata: str, crates: [String], mut reported_target: String) -> Result[String?, String] {
     if report.fault is Some(m) { return Err(m.clone()) }
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -4629,10 +4629,110 @@ pub fn unlisted_provider(report: Report, metadata: str, crates: [String]) -> Res
                 if !contains(listed[..], dir.as_str()) {
                     return Ok(Some(dir))
                 }
+                record_target(message.body, mut reported_target)?
             }
         }
     }
     Ok(None)
+}
+
+// Cargo reports this even for a fresh build script. Asking rustc separately
+// can select a different compiler or miss environment set by a Cargo shim.
+fn record_target(message: Value, mut target: String) -> Result[(), String] {
+    const Some(set) = message.get("env") else { return Ok(()) }
+    const Some(pairs) = set.as_array() else { return Err("malformed Cargo field env".to_string()) }
+    for pair in pairs {
+        const Some(both) = pair.as_array() else { return Err("malformed Cargo environment pair".to_string()) }
+        if both.len() != 2 || !(both[0].as_str() is Some(name) && name == "ANDLANG_MANAGED_TARGET") { continue }
+        const Some(triple) = both[1].as_str() else { return Err("invalid managed target".to_string()) }
+        if triple.is_empty() || (!target.is_empty() && target.as_str() != triple) {
+            return Err("Cargo did not report a single managed target".to_string())
+        }
+        target = triple.to_string()
+    }
+    Ok(())
+}
+
+// A runner string is split on whitespace, not interpreted by a shell.
+fn runner_words(text: str) -> List[String] {
+    var words = List[String].new()
+    var word = String.new()
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !word.is_empty() {
+                words.push(take word)
+                word = String.new()
+            }
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() { words.push(take word) }
+    words
+}
+
+// A bare name is searched on PATH. A path starts above `.cargo`, or in
+// Cargo's working directory for a setting from the environment.
+fn configured_exe(name: str, base: str) -> String {
+    if !is_absolute(name) && (name.contains("/") || env.target_os().as_str() == "windows" && name.contains("\\")) {
+        return relative_env(base, name)
+    }
+    name.to_string()
+}
+
+fn runner_command(take words: List[String], base: str, key: str) -> Result[List[String], String] {
+    if words.is_empty() || words[0].is_empty() { return Err("{key} names no runner") }
+    var out = words
+    const full = configured_exe(out[0].as_str(), base)
+    out[0] = take full
+    Ok(take out)
+}
+
+/// The runner for `triple`, or an empty command for a direct launch. None
+/// means we need the target from Cargo before we can select a runner.
+pub fn target_runner(program: str, triple: str, vars: [(String, String)]) -> Result[List[String]?, String] {
+    var key = "CARGO_TARGET_".to_string()
+    for c in triple.chars() {
+        if c == '-' { key.push('_') } else if c >= 'a' && c <= 'z' {
+            key.push(((c as u32) - 32) as! u8 as char)
+        } else {
+            key.push(c)
+        }
+    }
+    key.push_str("_RUNNER")
+    for v in vars {
+        if triple.is_empty() && v.0.starts_with("CARGO_TARGET_") && v.0.ends_with("_RUNNER") { return Ok(None) }
+        if v.0 == key { return Ok(Some(runner_command(runner_words(v.1.as_str()), program, key.as_str())?)) }
+    }
+    var conditional: String? = None
+    for config in config_files(program) {
+        const file = config.0.as_str()
+        const text = note_text(file)?
+        const Ok(doc) = parse_cargo(text.as_str()) else { return Err("cannot read Cargo configuration {file}") }
+        const Some(table) = doc.get("target") else { continue }
+        const Some(entries) = table.as_object() else { continue }
+        for entry in entries {
+            const Some(value) = entry.value.get("runner") else { continue }
+            if triple.is_empty() { return Ok(None) }
+            if entry.key.starts_with("cfg(") { conditional = Some(entry.key.clone()) }
+            // Cargo takes the nearest runner as a whole, even for arrays.
+            if entry.key.as_str() != triple { continue }
+            const Some(dir) = path.parent(file) else { return Err("no directory for {file}") }
+            const Some(base) = path.parent(dir) else { return Err("no parent for {dir}") }
+            var words = List[String].new()
+            if value.as_str() is Some(s) {
+                words = runner_words(s)
+            } else if value.as_array() is Some(items) {
+                for item in items {
+                    const Some(s) = item.as_str() else { return Err("non-string argument in target.{triple}.runner in {file}") }
+                    words.push(s.to_string())
+                }
+            }
+            return Ok(Some(runner_command(take words, base, file)?))
+        }
+    }
+    if conditional is Some(cfg) { return Err("cannot select a runner by `{cfg}`; set `target.{triple}.runner` or run Cargo directly") }
+    Ok(Some(List[String].new()))
 }
 
 /// One variable of Cargo's `[env]`, merged from the files that name it.
@@ -6701,6 +6801,8 @@ pub struct State {
     /// The command, profile and targets it was recorded for. The file's name
     /// says so too, but a copy can have any name.
     pub selection: String
+    /// Cargo's target when selecting a runner. Empty if none was configured.
+    pub runner_target: String
     pub inputs: String
     pub tracked: List[String]
     pub target_dir: String
@@ -6773,6 +6875,9 @@ pub fn state_text(s: State) -> String {
     var out = String.new()
     record(mut out, "program {s.program}".as_str())
     record(mut out, "selection {s.selection}".as_str())
+    if !s.runner_target.is_empty() {
+        record(mut out, "runner-target {s.runner_target}".as_str())
+    }
     record(mut out, "inputs {s.inputs}".as_str())
     for name in s.tracked {
         record(mut out, "tracked {name}".as_str())
@@ -6809,7 +6914,7 @@ pub fn state_text(s: State) -> String {
 }
 
 fn empty_state() -> State {
-    State { program: String.new(), selection: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), watched: List.new() }
+    State { program: String.new(), selection: String.new(), runner_target: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), watched: List.new() }
 }
 
 /// The state `text` records for `program` and `selection`, or an empty one,
@@ -6835,7 +6940,7 @@ fn parse_state(body: str) -> State? {
     for written in body.lines() {
         const Some(text) = recorded(written) else { return None }
         const line = text.as_str()
-        for kind in ["program ", "selection ", "inputs ", "target ", "build ", "workspace "] {
+        for kind in ["program ", "selection ", "runner-target ", "inputs ", "target ", "build ", "workspace "] {
             if line.starts_with(kind) {
                 if once.contains(kind.to_string()) {
                     return None
@@ -6847,6 +6952,8 @@ fn parse_state(body: str) -> State? {
             s.program = line[8..line.len()].to_string()
         } else if line.starts_with("selection ") {
             s.selection = line[10..line.len()].to_string()
+        } else if line.starts_with("runner-target ") {
+            s.runner_target = line[14..line.len()].to_string()
         } else if line.starts_with("inputs ") {
             s.inputs = line[7..line.len()].to_string()
         } else if line.starts_with("tracked ") {
