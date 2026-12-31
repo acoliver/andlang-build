@@ -4306,6 +4306,44 @@ fn metadata_is_required(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, online.ok && online.out == "area 6\n", "a package missing from Cargo's cache does not stop it ({online.out.as_str().trim()}; {online.err.as_str().trim()})")
 }
 
+fn rust_compile_failure(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("105a. A Rust compile error returns Cargo's status without starting an old executable")
+    for mode in ["run", "test"] {
+        const root = "{work}/compile-{mode}"
+        const vars = geom_app(c, root.as_str(), fixture)
+        const plain = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+        const app = "{root}/app"
+        const source = "{app}/src/main.rs"
+        const marker = "{root}/launched"
+        const good = "fn main() {{ std::fs::write(\"../launched\", \"yes\").unwrap(); }}\n#[test] fn starts() {{ main(); }}\n"
+        const args = ["cargo", mode]
+        for phase in ["first build", "good build", "rebuild"] {
+            const valid = phase == "good build"
+            if valid {
+                write(source.as_str(), good)
+            } else {
+                write(source.as_str(), "{good}fn broken() {{ let _: u32 = \"bad\"; }}\n".as_str())
+            }
+            // The managed build prepares the exported crate for plain Cargo.
+            for managed in [true, false] {
+                const r = if managed {
+                    ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+                } else {
+                    ran(c, app.as_str(), "cargo", args[1..2], plain[..])
+                }
+                const launched = fs.exists(marker.as_str()).unwrap()
+                if launched { remove_file(marker.as_str()).unwrap() }
+                const label = if managed { "managed" } else { "plain" }
+                if valid {
+                    expect(mut failed, r.ok && launched, "{label} {mode}: the good build starts ({r.status}; {r.err.as_str().trim()})")
+                } else {
+                    expect(mut failed, r.status == "exit status 101" && r.err.as_str().contains("E0308") && r.out.is_empty() && !launched, "{label} {mode}: the failed {phase} returns 101 and starts nothing ({r.status}; {r.err.as_str().trim()})")
+                }
+            }
+        }
+    }
+}
+
 fn linker_input_swapped(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("82. An object replaced after it was hashed is not stored under its old digest")
     const root = "{work}/swapped-object"
@@ -11612,6 +11650,7 @@ fn main() {
     one_program(mut failed, c, work.as_str(), args[2].as_str())
     stale_without_reuse(mut failed, c, work.as_str(), args[2].as_str())
     metadata_is_required(mut failed, c, work.as_str(), args[2].as_str())
+    rust_compile_failure(mut failed, c, work.as_str(), args[2].as_str())
     docs_of_one_item(mut failed, c, work.as_str(), args[2].as_str())
     codes_are_checked(mut failed, c, work.as_str(), args[2].as_str())
     archive_absorbs_a_library(mut failed, c, work.as_str(), args[2].as_str())

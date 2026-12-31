@@ -48,6 +48,10 @@ between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
 
+If `cargo build` or `cargo test --no-run` exits with an error, the driver
+returns that exit code (101 for a Rust compile error). It does not start
+a program or test harness left by an earlier build.
+
 `cargo-andlang` is a small installed program, `PREFIX/bin/cargo-andlang`,
 that Cargo finds on `PATH` for `cargo andlang`. It runs `andlang cargo` with
 the same arguments, finding `andlang` the way a crate's build script does
@@ -1129,6 +1133,9 @@ Sections 96 to 103 cover a third:
   time is still refused.
 - 105: `cargo metadata` fails, always or only after the build. Nothing is
   launched. If it fails only with `--offline`, the program runs.
+- 105a: plain and managed `run` and `test` return 101 for a Rust compile
+  error, both on the first build and after a successful launch. Neither
+  starts the old executable.
 - 106: `clean` runs while a crate is verified. It waits, and so does a
   second package command. With nothing running it leaves no `target`.
 - 107: none of the files a program has open is one of the driver's locks,
