@@ -4339,6 +4339,44 @@ fn metadata_is_required(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, online.ok && online.out == "area 6\n", "a package missing from Cargo's cache does not stop it ({online.out.as_str().trim()}; {online.err.as_str().trim()})")
 }
 
+fn rust_compile_failure(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("105a. A Rust compile error returns Cargo's status without starting an old executable")
+    for mode in ["run", "test"] {
+        const root = "{work}/compile-{mode}"
+        const vars = geom_app(c, root.as_str(), fixture)
+        const plain = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+        const app = "{root}/app"
+        const source = "{app}/src/main.rs"
+        const marker = "{root}/launched"
+        const good = "fn main() {{ std::fs::write(\"../launched\", \"yes\").unwrap(); }}\n#[test] fn starts() {{ main(); }}\n"
+        const args = ["cargo", mode]
+        for phase in ["first build", "good build", "rebuild"] {
+            const valid = phase == "good build"
+            if valid {
+                write(source.as_str(), good)
+            } else {
+                write(source.as_str(), "{good}fn broken() {{ let _: u32 = \"bad\"; }}\n".as_str())
+            }
+            // The managed build prepares the exported crate for plain Cargo.
+            for managed in [true, false] {
+                const r = if managed {
+                    ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+                } else {
+                    ran(c, app.as_str(), "cargo", args[1..2], plain[..])
+                }
+                const launched = fs.exists(marker.as_str()).unwrap()
+                if launched { remove_file(marker.as_str()).unwrap() }
+                const label = if managed { "managed" } else { "plain" }
+                if valid {
+                    expect(mut failed, r.ok && launched, "{label} {mode}: the good build starts ({r.status}; {r.err.as_str().trim()})")
+                } else {
+                    expect(mut failed, r.status == "exit status 101" && r.err.as_str().contains("E0308") && r.out.is_empty() && !launched, "{label} {mode}: the failed {phase} returns 101 and starts nothing ({r.status}; {r.err.as_str().trim()})")
+                }
+            }
+        }
+    }
+}
+
 fn linker_input_swapped(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("82. An object replaced after it was hashed is not stored under its old digest")
     const root = "{work}/swapped-object"
@@ -4492,6 +4530,188 @@ fn runtime_cargo_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
         write("{app}/.cargo/config.toml".as_str(), broken)
         const bad = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], own[..])
         expect(mut failed, !bad.ok && bad.out.is_empty() && bad.err.as_str().contains("metadata` failed") && read(launch.as_str()) == published, "nothing is published or launched with `{broken.trim()}`, which Cargo refuses ({bad.out.as_str().trim()}; {bad.err.as_str().trim()})")
+    }
+}
+
+fn managed_package_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87a. Programs and harnesses get their own package's values")
+    const root = "{work}/package-env"
+    var vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const manifest = "{app}/Cargo.toml"
+    edit(manifest.as_str(), "version = \"0.1.0\"", "version = \"1.2.3-beta.4+build\"\nauthors = [\"One\", \"Two\"]\nlicense = \"MIT\"\nrust-version = \"1.80\"")
+    const side = "{app}/side"
+    fs.create_dir_all("{side}/src".as_str()).unwrap()
+    write("{side}/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"5.6.7\"\nedition = \"2021\"\ndescription = \"second member\"\nhomepage = \"https://example.org\"\nrepository = \"https://example.org/git\"\nreadme = \"intro\"\nlicense-file = \"terms\"\n")
+    write("{side}/terms".as_str(), "terms")
+    write("{side}/intro".as_str(), "intro")
+    // Each target directory has its own counter. Only the caller's
+    // description changes between the first and second script runs.
+    write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-env-changed=CARGO_PKG_DESCRIPTION\");\n    let file = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap()).join(\"count\");\n    let n = if file.exists() {{ std::fs::read_to_string(&file).unwrap().parse::<u32>().unwrap() + 1 }} else {{ 1 }};\n    std::fs::write(file, n.to_string()).unwrap();\n    println!(\"cargo:rustc-env=SCRIPT_RUN={{n}}\");\n}}\n")
+    var names = String.new()
+    for key in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR", "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE", "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE", "CARGO_PKG_REPOSITORY", "CARGO_PKG_RUST_VERSION", "CARGO_PKG_README", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE", "CARGO_MANIFEST_PATH", "CARGO_MANIFEST_DIR"] {
+        vars = set_var(vars[..], key, "enclosing")
+        if key.starts_with("CARGO_MANIFEST_") { continue }
+        names.push_str("\"{key}\",".as_str())
+    }
+    // Compare runtime paths byte for byte with Cargo's native spellings
+    // for this crate, independent of the test driver's path separators.
+    const source = "fn values() {{\n    assert_eq!(std::env::var(\"CARGO_MANIFEST_DIR\").unwrap(), env!(\"CARGO_MANIFEST_DIR\"));\n    assert_eq!(std::env::var(\"CARGO_MANIFEST_PATH\").unwrap(), env!(\"CARGO_MANIFEST_PATH\"));\n    println!(\"{{}}\", [{names}].map(|k| std::env::var(k).unwrap()).join(\"|\"));\n}}\n#[test] fn package_values() {{ values(); }}\n"
+    write("{app}/src/main.rs".as_str(), "{source}fn main() {{ values(); println!(\"script {{}}\", env!(\"SCRIPT_RUN\")); }}\n".as_str())
+    write("{side}/src/main.rs".as_str(), "{source}fn main() {{ values(); }}\n".as_str())
+    const expected = "reg1|1.2.3-beta.4+build|1|2|3|beta.4|One:Two||||1.80||MIT|\n"
+    const other = "side|5.6.7|5|6|7|||second member|https://example.org|https://example.org/git||intro||terms\n"
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    for mode in ["run", "test"] {
+        if mode == "test" {
+            edit(manifest.as_str(), "[package]", "[workspace]\nmembers = [\"side\"]\ndefault-members = [\".\", \"side\"]\n[package]")
+        }
+        const args = ["cargo", mode, "--", "--nocapture"]
+        const n: usize = if mode == "test" { 4 } else { 2 }
+        for turn in ["first", "second"] {
+            clear_log(c)
+            const r = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+            const log = rust_tools(c)
+            var metadata: usize = 0
+            var builds: usize = 0
+            for line in log.as_str().lines() {
+                if line.starts_with("cargo metadata ") { metadata += 1 }
+                if line.starts_with("cargo build ") || line.starts_with("cargo test ") { builds += 1 }
+            }
+            const tools = if turn == "second" {
+                r.err.as_str().contains("cargo      skipped") && log.is_empty()
+            } else {
+                r.err.as_str().contains("cargo      ran") && metadata == 3 && builds == 1
+            }
+            expect(mut failed, r.ok && (if mode == "run" { r.out == "{expected}script 1\n" } else { r.out.as_str().contains(expected) && r.out.as_str().contains(other) }) && tools, "{mode}: the {turn} managed launch gets each package's values ({metadata} metadata, {builds} builds; {r.out.as_str().trim()}; {r.err.as_str().trim()})")
+            // The first managed run made the geom crate for plain Cargo.
+            const plain = ran(c, app.as_str(), "cargo", args[1..n], plain_vars[..])
+            expect(mut failed, plain.ok && (if mode == "run" { plain.out == "{expected}script 1\n" } else { plain.out.as_str().contains(expected) && plain.out.as_str().contains(other) }), "{mode}: the {turn} plain launch gets the package's values ({plain.out.as_str().trim()}; {plain.err.as_str().trim()})")
+        }
+        if mode == "run" {
+            const changed = set_var(vars[..], "CARGO_PKG_DESCRIPTION", "different")
+            const control = set_var(plain_vars[..], "CARGO_PKG_DESCRIPTION", "different")
+            for turn in ["changed", "unchanged"] {
+                clear_log(c)
+                const r = ran(c, app.as_str(), c.tool.as_str(), args[0..n], changed[..])
+                const tools = if turn == "changed" { r.err.as_str().contains("cargo      ran") } else { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() }
+                const plain = ran(c, app.as_str(), "cargo", args[1..n], control[..])
+                expect(mut failed, plain.ok && plain.out == "{expected}script 2\n" && r.ok && r.out == plain.out && tools, "{turn} caller description: the script ran twice and the package still has no description ({plain.out}; {r.out}; {r.err.as_str().trim()})")
+            }
+        }
+    }
+}
+
+fn runtime_libraries(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87d. Runtime paths include local Rust and native shared libraries")
+    if env.target_os().as_str() == "windows" {
+        println("  skipped: shared-library fixture is for macOS and Linux")
+        return
+    }
+    const root = "{work}/runtime-libraries"
+    const rust = "{root}/rustdep"
+    const native = "{root}/nativewrap"
+    const app = "{root}/app"
+    fs.create_dir_all("{rust}/src".as_str()).unwrap()
+    fs.create_dir_all("{native}/src".as_str()).unwrap()
+    const vars = geom_app(c, root.as_str(), fixture)
+    write("{rust}/Cargo.toml".as_str(), "[package]\nname = \"runtime_rustdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"dylib\"]\n")
+    write("{rust}/src/lib.rs".as_str(), "pub fn answer() -> i32 {{ 20 }}\n")
+    write("{native}/Cargo.toml".as_str(), "[package]\nname = \"runtime_nativewrap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{native}/src/lib.rs".as_str(), "extern \"C\" {{ fn native_answer() -> i32; }}\npub fn answer() -> i32 {{ unsafe {{ native_answer() }} }}\n")
+    write("{native}/probe.c".as_str(), "int native_answer(void) {{ return 22; }}\n")
+    write("{native}/build.rs".as_str(), "use std::{{env, path::PathBuf, process::Command}};\nfn main() {{\n    let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap()).join(\"nested/../native\");\n    std::fs::create_dir_all(&out).unwrap();\n    let mac = env::var(\"CARGO_CFG_TARGET_OS\").unwrap() == \"macos\";\n    let (ext, flag, soname) = if mac {{ (\"dylib\", \"-dynamiclib\", \"-Wl,-install_name,@rpath/libfixture_native.dylib\") }} else {{ (\"so\", \"-shared\", \"-Wl,-soname,libfixture_native.so\") }};\n    let lib = out.join(format!(\"libfixture_native.{{ext}}\"));\n    let mut cc = Command::new(\"cc\"); cc.arg(flag); if !mac {{ cc.arg(\"-fPIC\"); }}\n    assert!(cc.arg(soname).arg(\"probe.c\").arg(\"-o\").arg(&lib).status().unwrap().success());\n    println!(\"cargo:rustc-link-search=native={{}}\", out.display());\n    println!(\"cargo:rustc-link-lib=dylib=fixture_native\");\n    println!(\"cargo:rerun-if-changed=probe.c\");\n}}\n")
+    write("{app}/Cargo.toml".as_str(), "[package]\nname = \"runtime_libraries_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\nruntime_rustdep = {{ path = \"../rustdep\" }}\nruntime_nativewrap = {{ path = \"../nativewrap\" }}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"ANSWER|{{}}\", runtime_rustdep::answer() + runtime_nativewrap::answer()); }}\n#[test] fn local_libraries() {{ main(); }}\n")
+    var host = String.new()
+    for line in ran(c, app.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    for mode in ["run", "test"] {
+        // The managed launch packages geom for the plain Cargo control.
+        for managed in [true, false] {
+            const suffix = if managed { "managed" } else { "plain" }
+            const launcher = if managed { c.tool.as_str() } else { "cargo" }
+            const target = "{root}/{mode}-{suffix}-target"
+            var run_vars = set_var(vars[..], "CARGO_TARGET_DIR", target.as_str())
+            if mode == "test" { run_vars = set_var(run_vars[..], "CARGO_BUILD_TARGET", host.as_str()) }
+            for turn in ["cold", "warm"] {
+                clear_log(c)
+                const r = if mode == "run" {
+                    if managed { ran(c, app.as_str(), launcher, ["cargo", "run"][..], run_vars[..]) } else { ran(c, app.as_str(), launcher, ["run"][..], run_vars[..]) }
+                } else {
+                    if managed { ran(c, app.as_str(), launcher, ["cargo", "test", "--", "--nocapture"][..], run_vars[..]) } else { ran(c, app.as_str(), launcher, ["test", "--", "--nocapture"][..], run_vars[..]) }
+                }
+                const tools = if managed && turn == "warm" { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() } else if managed { r.err.as_str().contains("cargo      ran") } else { true }
+                expect(mut failed, r.ok && r.out.as_str().contains("ANSWER|42") && tools, "{mode}: {suffix} {turn} run loads both local libraries ({r.out.as_str().trim()}; {r.err.as_str().trim()})")
+            }
+        }
+    }
+}
+
+fn runtime_script_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87b. Each program gets the values its build script printed")
+    const root = "{work}/script-env"
+    var vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const side = "{app}/side"
+    fs.create_dir_all("{side}/src".as_str()).unwrap()
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[env]\nREG_LABEL = {{ value = \"config\", force = true }}\n")
+    write("{side}/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    for key in ["REG_LABEL", "REG_EMPTY", "REG_ONLY"] {
+        vars = set_var(vars[..], key, "caller")
+    }
+    for (dir, label) in [(app.as_str(), "main"), (side.as_str(), "side")] {
+        const only = if label == "main" { "println!(\"cargo:rustc-env=REG_ONLY=mine\");" } else { "" }
+        write("{dir}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    println!(\"cargo:rustc-env=REG_LABEL=first\");\n    println!(\"cargo:rustc-env=REG_LABEL={label} script=last\");\n    println!(\"cargo:rustc-env=REG_EMPTY=\");\n    {only}\n}}\n")
+        // Read REG_ONLY only at runtime. The other harness must not inherit it.
+        write("{dir}/src/main.rs".as_str(), "fn main() {{\n    let v = |k| std::env::var(k).unwrap();\n    println!(\"{{}}|{{}}|{{}}|{{}}\", env!(\"REG_LABEL\"), v(\"REG_LABEL\"), v(\"REG_EMPTY\"), v(\"REG_ONLY\"));\n}}\n#[test] fn script_values() {{ main(); }}\n")
+    }
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    const main_line = "main script=last|main script=last||mine\n"
+    const side_line = "side script=last|side script=last||caller\n"
+    for mode in ["run", "test"] {
+        if mode == "test" {
+            edit("{app}/Cargo.toml".as_str(), "[package]", "[workspace]\nmembers = [\"side\"]\ndefault-members = [\".\", \"side\"]\n[package]")
+        }
+        const args = ["cargo", mode, "--", "--nocapture"]
+        const n: usize = if mode == "test" { 4 } else { 2 }
+        for turn in ["first", "second"] {
+            clear_log(c)
+            const r = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+            const tools = if turn == "second" { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() } else { r.err.as_str().contains("cargo      ran") }
+            expect(mut failed, r.ok && tools && r.out.as_str().contains(main_line) && (mode == "run" || r.out.as_str().contains(side_line)), "{mode}: the {turn} managed launch gets its script's values ({r.out.as_str().trim()}; {r.err.as_str().trim()})")
+            // The first managed run made the geom crate for plain Cargo.
+            const plain = ran(c, app.as_str(), "cargo", args[1..n], plain_vars[..])
+            expect(mut failed, plain.ok && plain.out.as_str().contains(main_line) && (mode == "run" || plain.out.as_str().contains(side_line)), "{mode}: the {turn} plain launch gets its script's values ({plain.out.as_str().trim()}; {plain.err.as_str().trim()})")
+        }
+    }
+}
+
+fn managed_termination(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87c. An abort and an exit with code 134 have different wait statuses")
+    if env.target_os().as_str() == "windows" { return }
+    for mode in ["run", "test"] {
+        for action in ["abort()", "exit(134)"] {
+            const root = "{work}/termination-{mode}-{action}"
+            const vars = geom_app(c, root.as_str(), fixture)
+            const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+            const app = "{root}/app"
+            const runs = "{app}/target/andl/managed/runs"
+            write("{app}/src/main.rs".as_str(), "fn main() {{ std::process::{action}; }}\n#[test] fn exercise() {{ main() }}\n")
+            const args = ["cargo", mode]
+            const expected = if action == "exit(134)" { "exit status 134" } else if mode == "test" { "exit status 101" } else { "signal 6" }
+            for turn in ["cold", "warm"] {
+                clear_log(c)
+                const r = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+                const tools = if turn == "warm" { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() } else { r.err.as_str().contains("cargo      ran") }
+                // The first managed build prepares the exported crate for Cargo.
+                const plain = ran(c, app.as_str(), "cargo", args[1..2], plain_vars[..])
+                expect(mut failed, plain.status == expected, "plain {mode} {turn}: {action} gives {expected} ({plain.status}; {plain.err.as_str().trim()})")
+                expect(mut failed, r.status == expected && tools && read_dir(runs.as_str()).unwrap().is_empty(), "managed {mode} {turn}: {action} gives {expected} and leaves no private links ({r.status}; {r.err.as_str().trim()})")
+            }
+        }
     }
 }
 
@@ -10869,11 +11089,9 @@ fn main() {
     const r2_tools = rust_tools(c)
     const r3 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
     expect(mut failed, r1.ok && r1.out == "Area 1307.5\n" && r1.err.as_str().contains("/target/release/app") && r2.ok && r2.out == "Area 1407.5\n" && r2_tools.is_empty() && r2.err.as_str().contains("provider   geom: built") && r2.err.as_str().contains("cargo      skipped") && r3.ok && r3.out == "Area 1406\n" && r3.err.as_str().contains("/target/debug/app"), "--release runs the release program with a release provider, a body edit reaches it with no Cargo, and the debug program still has the debug provider ({r1.out.as_str().trim()}, {r2.out.as_str().trim()}, {r3.out.as_str().trim()}; {r2_tools.as_str().trim()})")
-    // The program's own status comes back, and a signal as a shell
-    // reports it, as with `andlang run`.
     const x1 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "exit"][..], menv[..])
     const x2 = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "abort"][..], menv[..])
-    expect(mut failed, x1.status == "exit status 7" && x2.status == "exit status 134", "a managed program's exit 7 comes back as 7, and SIGABRT as 134 ({x1.status}, {x2.status})")
+    expect(mut failed, x1.status == "exit status 7" && x2.status == "signal 6", "managed run preserves exit 7 and SIGABRT ({x1.status}, {x2.status})")
     const first_static_ms = (t2 - t1) / 1_000_000
     println("    a body edit took {managed_ms} ms managed, and {static_ms} ms static (package --for cargo --no-verify, then cargo run); the first static build took {first_static_ms} ms")
 
@@ -11549,6 +11767,10 @@ fn main() {
     edit_with_an_old_time(mut failed, c, work.as_str(), args[2].as_str())
     doctests_are_named(mut failed, c, work.as_str(), args[2].as_str())
     runtime_cargo_env(mut failed, c, work.as_str(), args[2].as_str())
+    managed_package_env(mut failed, c, work.as_str(), args[2].as_str())
+    runtime_libraries(mut failed, c, work.as_str(), args[2].as_str())
+    runtime_script_env(mut failed, c, work.as_str(), args[2].as_str())
+    managed_termination(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
@@ -11575,6 +11797,7 @@ fn main() {
     one_program(mut failed, c, work.as_str(), args[2].as_str())
     stale_without_reuse(mut failed, c, work.as_str(), args[2].as_str())
     metadata_is_required(mut failed, c, work.as_str(), args[2].as_str())
+    rust_compile_failure(mut failed, c, work.as_str(), args[2].as_str())
     docs_of_one_item(mut failed, c, work.as_str(), args[2].as_str())
     codes_are_checked(mut failed, c, work.as_str(), args[2].as_str())
     archive_absorbs_a_library(mut failed, c, work.as_str(), args[2].as_str())

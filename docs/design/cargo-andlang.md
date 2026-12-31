@@ -27,13 +27,14 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-8`, the driver ignores
-older state files and asks Cargo to build. Cargo may keep a local package
-built by plain Cargo or by an older driver that left no record of its
-inputs. If the driver refuses to start the program for that reason, run the
-`cargo clean` command it prints from the same directory, then repeat the
-managed command. For a release build, keep `--release` in the clean
-command. `--cargo` alone lets Cargo keep the same package.
+On the first run after upgrading to `andlang-state-12`, the driver ignores
+older state files, which lack the library search paths, and asks Cargo to
+build. Cargo may keep a local package built by plain Cargo or by an older
+driver that left no record of its inputs. If the driver refuses to start
+the program for that reason, run the `cargo clean` command it prints from
+the same directory, then repeat the managed command. For a release build,
+keep `--release` in the clean command. `--cargo` alone lets Cargo keep
+the same package.
 
 There is no `andlang cargo build`. A managed program needs the launch
 manifest the driver gives it, so one built and then started by hand would
@@ -46,6 +47,10 @@ selection keeps its own record of what Cargo last built, so switching
 between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
+
+If `cargo build` or `cargo test --no-run` exits with an error, the driver
+returns that exit code (101 for a Rust compile error). It does not start
+a program or test harness left by an earlier build.
 
 `cargo-andlang` is a small installed program, `PREFIX/bin/cargo-andlang`,
 that Cargo finds on `PATH` for `cargo andlang`. It runs `andlang cargo` with
@@ -861,6 +866,54 @@ so a body edit leaves both files byte for byte the same.
    `current.launch` names the published files in `providers/`. The driver
    removes the links after the last executable exits or on error.
 
+   On macOS and Linux, if `SIGABRT` ends the program, `run` releases
+   its resources and ends by the same signal. If `SIGABRT` ends a test
+   harness, `test` returns 101. Both commands preserve an explicit exit
+   code of 134. A shell can show 134 in both cases for `run`, but a parent
+   that waits for the process can tell them apart.
+
+   Each program or test harness gets `CARGO_MANIFEST_DIR`,
+   `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
+   The driver takes them from Cargo metadata and saves them with the
+   executable so a repeat can skip Cargo. They replace values from the
+   calling process and Cargo's `[env]` table. If the package has no
+   description, for example, `CARGO_PKG_DESCRIPTION` is empty even when
+   the caller has one. If the metadata after the build gives different
+   values, the driver refuses to publish or launch.
+
+   The caller's `CARGO*` variables still count as build inputs. For
+   example, if a build script prints
+   `cargo:rerun-if-env-changed=CARGO_PKG_DESCRIPTION`,
+   changing the caller's description makes Cargo run the script again.
+   The launched program still gets its own package's description.
+
+   A program or harness gets the `rustc-env` values its own build script
+   printed. The driver matches the package ID and the script run recorded
+   in the executable's dependencies. It saves the values with that
+   executable, so a repeat can skip Cargo. The last setting of a name wins,
+   even over a forced `[env]` entry. A script cannot replace the package
+   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way.
+
+   On macOS and Linux the driver gives each program and test harness a
+   library search path. It takes `rustc-link-search` directories under
+   the target profile from Cargo's report, then adds the profile itself,
+   the dependency directories and the Rust toolchain libraries. It asks
+   rustc for the library directory and sysroot once per distinct target
+   on a build, never on a skip. Host tools use the host libraries.
+   The driver queries `RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc` or
+   `rustc` on `PATH`, in that order. It does not replay compiler wrappers
+   or flags that change the sysroot. If a wrapper selects another toolchain,
+   set `RUSTC` to the compiler that reports that toolchain's paths.
+
+   With a separate build directory, Cargo still filters native searches
+   against the target profile. Put native libraries there or supply the
+   directory in the caller's path.
+
+   The saved directories precede the caller's current
+   `DYLD_FALLBACK_LIBRARY_PATH` or `LD_LIBRARY_PATH`. Without a caller
+   path, macOS also searches `$HOME/lib`, `/usr/local/lib` and `/usr/lib`.
+   A package's `rustc-env` directive can replace the resulting value.
+
    Plain Cargo does not take the driver's locks. The driver therefore checks
    that every executable of the build is still the file the build left, by
    its inode, size, modification time and change time. It does so before
@@ -1081,6 +1134,17 @@ check these:
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
   be parsed. The last launch manifest stays as it was.
+- 87a: a program and two workspace harnesses read their package values
+  at run time, even when the caller supplied other values. The second
+  managed launch uses no Rust tools.
+- 87d: a program and harness call local Rust and native shared libraries
+  under plain and managed Cargo on macOS and Linux, including a repeat
+  that starts no Rust tools in managed mode.
+- 87b: a program and two workspace harnesses read their build scripts'
+  values at runtime under plain and managed Cargo. The repeat starts no
+  Rust tools, and a variable set by one script stays local to its package.
+- 87c: compare the wait status of a program and a test harness that abort
+  or exit with 134 under plain and managed Cargo, on a build and a repeat.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1110,6 +1174,9 @@ Sections 96 to 103 cover a third:
   time is still refused.
 - 105: `cargo metadata` fails, always or only after the build. Nothing is
   launched. If it fails only with `--offline`, the program runs.
+- 105a: plain and managed `run` and `test` return 101 for a Rust compile
+  error, both on the first build and after a successful launch. Neither
+  starts the old executable.
 - 106: `clean` runs while a crate is verified. It waits, and so does a
   second package command. With nothing running it leaves no `target`.
 - 107: none of the files a program has open is one of the driver's locks,
@@ -1488,14 +1555,8 @@ Cargo run again. That is the intended behavior.
   The GNU and MSVC tests copy debug state over release state and remove
   an environment variable from dep-info with a check-only unit beside
   the program.
-- A test harness that needs shared libraries from the Rust toolchain can
-  fail to start. For example, on macOS a procedural macro harness can fail
-  to find `libstd`. Run `cargo test --lib` directly in that case.
 - `run` does not read `default-run`. With several binaries it asks for
-  `--bin`. A program gets `CARGO_MANIFEST_DIR`, but not the `CARGO_PKG_*`
-  variables or those that its build script sets with `rustc-env`, which
-  plain `cargo run` passes on. `env!` sees them, `std::env::var` does not
-  (issue #175).
+  `--bin` (issue #175).
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in
