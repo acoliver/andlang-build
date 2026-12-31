@@ -6062,7 +6062,7 @@ fn cargo_command(args: [String]) -> i32 {
         // it did not finish, but its report still has an end.
         var contradicted = List[String].new()
         var mismatch: String? = None
-        const checked = if whole { unreported_unit(said, build_meta.as_str(), asked, clean, mut contradicted, mut mismatch) } else { Ok(None) }
+        const checked = if whole { unreported_unit(said, build_meta.as_str(), asked, clean, mut built, mut contradicted, mut mismatch) } else { Ok(None) }
         const absent = if succeeded { take checked } else { Ok(None) }
         const left_out = !whole || (succeeded && missing is Some(_)) || !(absent is Ok(None))
         // A report without its end gives no notes, whether or not Cargo failed.
@@ -6389,7 +6389,7 @@ fn launch_list(built: [Built], tests: bool) -> Result[List[Built], String] {
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
-            chosen.push(Built { manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
+            chosen.push(Built { script_env: b.script_env.clone(), manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
         }
     }
     if chosen.is_empty() {
@@ -6652,6 +6652,9 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         const cwd = if tests && !b.dir.is_empty() { b.dir.as_str() } else { program }
         var cmd = Command.new(b.path.as_str()).args(args).current_dir(cwd)
         for kv in settings {
+            cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
+        }
+        for kv in b.script_env {
             cmd = cmd.env(kv.0.as_str(), kv.1.as_str())
         }
         for i in 0..MANIFEST_VARS.len() {

@@ -229,6 +229,8 @@ pub fn interface_id(interface_text: str) -> String {
 /// One executable Cargo built: its target's name, path, and the stamp
 /// of the file then.
 pub struct Built {
+    /// The rustc-env directives from the script run this executable used.
+    pub script_env: List[(String, String)]
     /// A test may start a binary through CARGO_BIN_EXE even though the
     /// driver only starts harnesses. Both must keep their build stamps.
     pub launch: bool
@@ -526,7 +528,7 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
             }
         }
         const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
-        out.push(Built { manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+        out.push(Built { script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
@@ -1872,8 +1874,9 @@ fn compiler_unit(v: Value, package: str, target_dir: str, build_dir: str) -> Res
 /// unit's fingerprint gives the number of each unit it was built with, also
 /// of those that only some features or platforms need. It is an error if a
 /// unit was built for another target or with other variables than `asked`.
-/// `clean` is the command that removes a unit whose fingerprint is damaged.
-pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, mut contradicted: List[String], mut mismatch: String?) -> Result[String?, String] {
+/// `clean` removes a unit whose fingerprint is damaged. While checking
+/// each executable's dependencies, save its build script values in `built`.
+pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, mut built: List[Built], mut contradicted: List[String], mut mismatch: String?) -> Result[String?, String] {
     if report.fault is Some(m) { return Err(m.clone()) }
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -1881,15 +1884,22 @@ pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, 
     }
     const target_dir = message_field(meta, "target_directory")?
     const build_dir = reported_build_dir(meta)?
-    const given = script_variables(report)
+    var given = List[ScriptValue].new()
     var first: String? = None
     var numbers = List[String].new()
     var uses = List[FingerprintUse].new()
-    for message in report.messages {
-        if check_unit(meta, message, target_dir.as_str(), build_dir.as_str(), asked, clean, given[..], mut numbers, mut uses, mut mismatch) is Err(m) {
-            const id = message_field(message.body, "package_id")?
-            add_exact(mut contradicted, id.as_str())
-            if first is None { first = Some(m) }
+    // Read each script's values with its checked fingerprint, before any
+    // consumer, even if Cargo reported the consumer first. An error must
+    // not stop the ownership checks for the remaining packages.
+    for scripts in [true, false] {
+        for message in report.messages {
+            if (message.reason.as_str() == "build-script-executed") != scripts { continue }
+            if check_unit(meta, message, target_dir.as_str(), build_dir.as_str(), asked, clean, mut given, mut built, mut numbers, mut uses, mut mismatch) is Err(m) {
+                if message.body.get("package_id") is Some(v) && v.as_str() is Some(id) {
+                    add_exact(mut contradicted, id)
+                }
+                if first is None { first = Some(m) }
+            }
         }
     }
     // A missing dependency may already have a valid note. Restoring it
@@ -1911,41 +1921,53 @@ struct ScriptValue {
     value: String
 }
 
+fn valid_script_pair(name: str, value: str) -> bool {
+    if name.is_empty() || name.contains("=") { return false }
+    for b in name.bytes() { if b == 0 { return false } }
+    for b in value.bytes() { if b == 0 { return false } }
+    true
+}
+
 // A package can have more than one build script execution. Its consumer
 // names the run fingerprint, not the fingerprint of the script compiler.
-fn script_variables(report: Report) -> List[ScriptValue] {
-    var out = List[ScriptValue].new()
-    for message in report.messages {
-        if message.reason.as_str() != "build-script-executed" { continue }
-        const Some(set) = message.body.get("env") else { continue }
-        const Some(pairs) = set.as_array() else { continue }
-        if pairs.is_empty() { continue }
-        // check_unit diagnoses missing and damaged run fingerprints.
-        const Ok(id) = message_field(message.body, "package_id") else { continue }
-        const Ok(dir) = message_field(message.body, "out_dir") else { continue }
-        const Ok(file) = script_run_fingerprint(forward_slashes(dir.as_str()).as_str()) else { continue }
-        const Ok(run) = saved_number(file.as_str()) else { continue }
-        for pair in pairs {
-            if pair.as_array() is Some(both) && both.len() == 2 && both[0].as_str() is Some(name) && both[1].as_str() is Some(value) {
-                out.push(ScriptValue { id: id.clone(), run: run.clone(), name: name.to_string(), value: value.to_string() })
+fn script_variables(message: Message, id: str, run: str, mut given: List[ScriptValue]) -> Result[(), String] {
+    const Some(set) = message.body.get("env") else { return Err("missing Cargo field env".to_string()) }
+    const Some(pairs) = set.as_array() else { return Err("malformed Cargo field env".to_string()) }
+    for pair in pairs {
+        if pair.as_array() is Some(both) && both.len() == 2 && both[0].as_str() is Some(name) && both[1].as_str() is Some(value) && valid_script_pair(name, value) {
+            given.push(ScriptValue { id: id.to_string(), run: run.to_string(), name: name.to_string(), value: value.to_string() })
+        } else {
+            return Err("malformed Cargo field env".to_string())
+        }
+    }
+    Ok(())
+}
+
+// A host tool and a target can use different runs of the same package's
+// script. Keep directive order: the last setting of a name wins.
+fn script_environment(given: [ScriptValue], deps: [(String, String)], id: str) -> List[(String, String)] {
+    var values = List[(String, String)].new()
+    for entry in given {
+        if entry.id != id { continue }
+        for dep in deps {
+            if entry.run == dep.1 {
+                values.push((entry.name.clone(), entry.value.clone()))
+                break
             }
         }
     }
-    out
+    values
 }
 
-fn script_value(given: [ScriptValue], deps: [(String, String)], id: str, name: str) -> String? {
+fn script_value(values: [(String, String)], name: str) -> String? {
     var value: String? = None
-    for entry in given {
-        if entry.id != id || !env_name_equal(entry.name.as_str(), name) { continue }
-        for dep in deps {
-            if entry.run == dep.1 { value = Some(entry.value.clone()) }
-        }
+    for kv in values {
+        if env_name_equal(kv.0.as_str(), name) { value = Some(kv.1.clone()) }
     }
     value
 }
 
-fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, asked: Asked, clean: str, given: [ScriptValue], mut numbers: List[String], mut uses: List[FingerprintUse], mut mismatch: String?) -> Result[(), String] {
+fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, asked: Asked, clean: str, mut given: List[ScriptValue], mut built: List[Built], mut numbers: List[String], mut uses: List[FingerprintUse], mut mismatch: String?) -> Result[(), String] {
     const script = message.reason.as_str() == "build-script-executed"
     if !script && message.reason.as_str() != "compiler-artifact" { return Ok(()) }
     const package = package_name(meta, message.body)?
@@ -1972,13 +1994,14 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             return Err("the fingerprint {file}.json of {package} is damaged ({m}); run `{clean} -p {spec}` and try again")
         },
     }
-    numbers.push(take number)
+    numbers.push(number.clone())
     const deps = fingerprint_deps(text.as_str())?
     if script {
         const out = message_field(message.body, "out_dir")?
         const origin = origin_of(meta, message.body)?
         check_directives(text.as_str(), out.as_str(), origin.0.as_str(), package.as_str(), build_dir)?
         check_values(script_values(text.as_str())?[..], package.as_str(), false, asked, mut mismatch)?
+        script_variables(message, id.as_str(), number.as_str(), mut given)?
     } else {
         check_features(message.body, package.as_str(), text.as_str())?
         check_requested(meta, message.body, package.as_str())?
@@ -1989,10 +2012,11 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
         const _ = artifact_fresh(message.body)?
         const role = unit_role(message.body)?
         const custom = role.class.as_str() == "custom-build"
+        const printed = script_environment(given[..], deps[..], id.as_str())
         var values = List[(String, String?)].new()
         for v in copied_values(file.as_str())? {
             // A script cannot set an input to its own compilation.
-            if !custom && script_value(given, deps[..], id.as_str(), v.0.as_str()) is Some(value) {
+            if !custom && script_value(printed[..], v.0.as_str()) is Some(value) {
                 if v.1 != Some(value.clone()) {
                     const spec = package_spec(meta, message.body)?
                     return Err("the unit of {package} disagrees with its build script about {v.0}; run `{clean} -p {spec}` and try again")
@@ -2002,6 +2026,14 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             }
         }
         check_values(values[..], package.as_str(), true, asked, mut mismatch)?
+        if message.body.get("executable") is Some(e) && e.as_str() is Some(exe) {
+            // The harness list has already been sorted into launch order.
+            for i in 0..built.len() {
+                if built[i].launch && built[i].path == exe {
+                    built[i].script_env = printed.clone()
+                }
+            }
+        }
     }
     for dep in deps {
         uses.push(FingerprintUse { consumer: id.clone(), package: package.clone(), dependency: dep.0.clone(), number: dep.1.clone() })
@@ -6769,7 +6801,7 @@ pub struct State {
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
+        out.push(Built { script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
     }
     out
 }
@@ -6783,7 +6815,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-10"
+const STATE_FORMAT: str = "andlang-state-11"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -6844,6 +6876,12 @@ pub fn state_text(s: State) -> String {
     for b in s.built {
         const kind = if b.launch { "exe" } else { "aux" }
         record(mut out, "{kind} {b.name} {b.stamp} {b.path}".as_str())
+        if b.launch {
+            for kv in b.script_env {
+                record(mut out, "rustc-env {kv.0}={kv.1}".as_str())
+            }
+            record(mut out, "script-end {b.script_env.len()}".as_str())
+        }
         if !b.dir.is_empty() {
             record(mut out, "dir {b.dir}".as_str())
         }
@@ -6887,9 +6925,24 @@ pub fn read_state(text: str, program: str, selection: str) -> State {
 fn parse_state(body: str) -> State? {
     var s = empty_state()
     var once = List[String].new()
+    var in_script = false
     for written in body.lines() {
         const Some(text) = recorded(written) else { return None }
         const line = text.as_str()
+        if in_script {
+            const last = s.built.len() - 1
+            if line.starts_with("rustc-env ") {
+                const rest = line[10..line.len()]
+                const Some(at) = rest.find("=") else { return None }
+                const (name, value) = (rest[0..at], rest[at + 1..rest.len()])
+                if !valid_script_pair(name, value) { return None }
+                s.built[last].script_env.push((name.to_string(), value.to_string()))
+            } else {
+                if line != "script-end {s.built[last].script_env.len()}" { return None }
+                in_script = false
+            }
+            continue
+        }
         for kind in ["program ", "selection ", "inputs ", "target ", "build ", "workspace "] {
             if line.starts_with(kind) {
                 if once.contains(kind.to_string()) {
@@ -6935,13 +6988,14 @@ fn parse_state(body: str) -> State? {
             const last = s.built.len() - 1
             s.built[last].doctests = true
         } else if line.starts_with("exe ") || line.starts_with("aux ") {
+            in_script = line.starts_with("exe ")
             const rest = line[4..line.len()]
             match rest.find(" ") {
                 Some(at) => {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        Some(at2) => s.built.push(Built { script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
                         None => return None,
                     }
                 },
@@ -6963,6 +7017,7 @@ fn parse_state(body: str) -> State? {
             return None
         }
     }
+    if in_script { return None }
     for b in s.built {
         if b.launch && b.manifest.len() != MANIFEST_VARS.len() { return None }
     }

@@ -717,7 +717,8 @@ fn missing_artifact(lines: str, metadata: str, program: str, ca: CargoArgs) -> R
 fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str) -> Result[String?, String] {
     var contradicted = List[String].new()
     var mismatch: String? = None
-    unreported_in(report, metadata, asked, clean, mut contradicted, mut mismatch)
+    var built = List[Built].new()
+    unreported_in(report, metadata, asked, clean, mut built, mut contradicted, mut mismatch)
 }
 
 fn reported_units(messages: str, metadata: str, began: i64, finished: i64) -> Result[Owners, String] {
@@ -1669,7 +1670,7 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
     var tracked = List[String].new()
@@ -2416,7 +2417,7 @@ fn example_manifest() -> List[String] {
 @test
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
@@ -2462,13 +2463,29 @@ fn a_state_with_a_record_twice_is_empty() {
 @test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built.push(Built { script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built[0].script_env.push(("LABEL".to_string(), "escaped=\\\r\noutput x".to_string()))
+    built[0].script_env.push(("LABEL".to_string(), String.new()))
     var outs = List[Output].new()
     outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
     const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, watched: List.new() })
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
     assert(back.built[0].manifest == example_manifest())
+    assert_eq(back.built[0].script_env.len(), 2)
+    assert_eq(back.built[0].script_env[0].1.as_str(), "escaped=\\\r\noutput x")
+    assert(back.built[0].script_env[1].0 == "LABEL" && back.built[0].script_env[1].1.is_empty())
+    // Even with a matching checksum, a partial or malformed environment
+    // must not launch a program with the caller's values instead.
+    const start = text.find("\n").unwrap() + 1
+    const from = text.find("rustc-env ").unwrap()
+    const to = text.find("dir /w").unwrap()
+    for broken in ["", "script-end 1\n", "rustc-env NAME\nscript-end 1\n", "rustc-env =bad\nscript-end 1\n", "rustc-env A=ok\nscript-end 0\n"] {
+        const body = "{text[start..from]}{broken}{text[to..text.len()]}"
+        const version = text[0..text.find(" ").unwrap()]
+        const signed = "{version} {text_digest(body.as_str())}\n{body}"
+        assert(read_state(signed.as_str(), "/w", "run-debug ").inputs.is_empty())
+    }
     // Another program's file, as a copied checkout carries.
     assert(read_state(text.as_str(), "/copy", "run-debug ").built.is_empty())
     // Cut anywhere, the file is not a state.
@@ -4041,7 +4058,7 @@ fn an_ownership_note_that_is_a_pipe_is_refused() {
 }
 
 fn program_at(file: str) -> Built {
-    Built { manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
+    Built { script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
 }
 
 /// Writes a program that notes its start in `begun`, waits until `go` is
@@ -5701,7 +5718,7 @@ fn a_script_output_that_cargo_did_not_record_is_refused() {
     fs.create_dir_all("{unit}/out".as_str()).unwrap()
     fs.create_dir_all(fingerprint.as_str()).unwrap()
     const (_, meta) = unit_report(root.as_str(), "{root}/target".as_str(), true)
-    const said = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"out_dir\":\"{json_path(unit.as_str())}/out\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
+    const said = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"env\":[],\"out_dir\":\"{json_path(unit.as_str())}/out\"}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n"
     const run = "{fingerprint}/run-build-script-build-script-build"
     fs.write_file(run.as_str(), "0123456789abcdef").unwrap()
     fs.write_file("{run}.json".as_str(), "{{\"deps\":[],\"local\":[{{\"RerunIfChanged\":{{\"output\":\"x\",\"paths\":[\"data.txt\"]}}}},{{\"RerunIfEnvChanged\":{{\"var\":\"MODE\",\"val\":\"new\"}}}}]}}").unwrap()
@@ -5727,6 +5744,22 @@ fn a_script_output_that_cargo_did_not_record_is_refused() {
             assert(got is Err(e) && e.as_str().contains(reason))
         }
     }
+    // A malformed script environment must not hide another contradiction.
+    fs.write_file("{unit}/output".as_str(), "{mode}{data}").unwrap()
+    const other = "{{\"reason\":\"compiler-artifact\",\"package_id\":\"unknown\"}}\n"
+    const asked = asked_for([][..], [("MODE", "new")][..])
+    for field in ["", ",\"env\":[[\"LABEL\"]]", ",\"env\":[[\"\",\"bad\"]]"] {
+        const script = "{{\"reason\":\"build-script-executed\",\"package_id\":\"app\",\"out_dir\":\"{json_path(unit.as_str())}/out\"{field}}}\n"
+        var built = List[Built].new()
+        var contradicted = List[String].new()
+        var mismatch: String? = None
+        const result = unreported_in(parse_report("{script}{other}".as_str()), meta.as_str(), asked, "cargo clean", mut built, mut contradicted, mut mismatch)
+        assert(result is Err(m) && m.as_str().contains("Cargo field env"))
+        assert(contradicted.contains("app".to_string()) && contradicted.contains("unknown".to_string()))
+    }
+    fs.write_file(run.as_str(), "damaged").unwrap()
+    const damaged = unreported_unit(parse_report(said.as_str()), meta.as_str(), asked, "cargo clean")
+    assert(damaged is Err(m) && m.as_str().contains("damaged"))
     remove_dir_all(d.as_str()).unwrap()
 }
 
