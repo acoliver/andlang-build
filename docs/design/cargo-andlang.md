@@ -101,10 +101,10 @@ so a body edit leaves both files byte for byte the same.
 
 1. **Regenerate each crate** from its Andlang package, as `package --for
    cargo` does but without verification, writing only the files whose bytes
-   changed and removing the ones under `andlang/` and `andlang-deps/` that
-   are no longer generated. Other files in the crate directory stay until
-   `package --for cargo` replaces it whole. An unchanged file keeps its bytes
-   and modification time.
+   changed and removing the ones that are no longer generated, but only when
+   the old `Cargo.toml` include list names them. An unlisted file under
+   `andlang/` or `andlang-deps/` stops the update and stays in place. An
+   unchanged file keeps its bytes and modification time.
 2. **Build each provider**, the library as a shared library (`build
    --lib=shared`) from the crate's `andlang/` and `andlang-deps/`. It is an
    action of the shared store. It uses the same inputs as the static

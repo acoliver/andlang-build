@@ -2775,6 +2775,73 @@ fn replaced_whole(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, first.ok && resumed.ok && resumed.out == first.out && !fs.exists("{geom_dir}/.replaced-geom-0.1.0".as_str()).unwrap(), "andlang cargo run puts the previous crate back too ({first.err.as_str().trim()}; {resumed.err.as_str().trim()})")
 }
 
+fn export_keeps_unrelated(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("163. Cargo export keeps files it did not generate")
+    const root = "{work}/keeps-unrelated"
+    const vars = export_env(c, root.as_str())
+    const dir = export_library(root.as_str(), "one", "/// One.\n@export(\"one_one\")\npub extern \"C\" fn one() -> i32 {{\n    1\n}}\n")
+    const args = ["package", "--for", "cargo", "--no-license", "--no-verify"]
+    const out = "{dir}/target/andl/package/cargo/one-0.1.0"
+    const first = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    fs.create_dir_all("{out}/.git".as_str()).unwrap()
+    write("{out}/.git/marker".as_str(), "preserve git data\n")
+    write("{out}/notes.txt".as_str(), "preserve notes\n")
+    const before = tree_text(out.as_str(), "")
+    const manifest = read("{out}/Cargo.toml".as_str())
+    const lib = read("{out}/src/lib.rs".as_str())
+    const refused = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, first.ok && !refused.ok && refused.status == "exit status 2" && refused.err.as_str().contains(".git") && refused.err.as_str().contains("move") && read("{out}/Cargo.toml".as_str()) == manifest && read("{out}/src/lib.rs".as_str()) == lib && fs.exists("{out}/.git/marker".as_str()).unwrap() && read("{out}/notes.txt".as_str()) == "preserve notes\n" && tree_text(out.as_str(), "") == before, "refusal names the entry and leaves generated and user files unchanged ({refused.err.as_str().trim()})")
+    remove_dir_all("{out}/.git".as_str()).unwrap()
+    remove_file("{out}/notes.txt".as_str()).unwrap()
+    const accepted = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, accepted.ok, "packaging succeeds after unrelated files are moved away ({accepted.err.as_str().trim()})")
+    const checked = ran(c, out.as_str(), "cargo", ["check", "-q"][..], vars[..])
+    const cargo_again = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, checked.ok && cargo_again.ok, "Cargo.lock and target from cargo check are allowed ({checked.err.as_str().trim()}; {cargo_again.err.as_str().trim()})")
+    write("{dir}/src/extra.and".as_str(), "pub fn extra() -> i32 {{\n    9\n}}\n")
+    edit("{dir}/src/lib.and".as_str(), "@export(\"one_one\")", "import self.extra.{{extra}}\n@export(\"one_one\")")
+    const with_source = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    const source_exists = fs.exists("{out}/andlang/src/extra.and".as_str()).unwrap()
+    remove_file("{dir}/src/extra.and".as_str()).unwrap()
+    edit("{dir}/src/lib.and".as_str(), "import self.extra.{{extra}}\n", "")
+    const without_source = ran(c, dir.as_str(), c.tool.as_str(), args[..], vars[..])
+    expect(mut failed, with_source.ok && without_source.ok && source_exists && !fs.exists("{out}/andlang/src/extra.and".as_str()).unwrap(), "packaging removes a generated source no longer in the library")
+    const case_root = "{root}/case-names"
+    const case_vars = export_env(c, case_root.as_str())
+    const case_lib = export_library(case_root.as_str(), "case_root", "/// Root.\n@export(\"case_root_value\")\npub extern \"C\" fn value() -> i32 {{\n    1\n}}\n")
+    for dep in [("first", "Shared"), ("second", "shared")] {
+        const dep_dir = "{case_root}/{dep.0}"
+        fs.create_dir_all("{dep_dir}/src".as_str()).unwrap()
+        write("{dep_dir}/andlang.toml".as_str(), "[package]\nname = \"{dep.1}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
+        write("{dep_dir}/src/lib.and".as_str(), "pub fn value() -> i32 {{\n    1\n}}\n")
+    }
+    write("{case_lib}/andlang.toml".as_str(), "[package]\nname = \"case_root\"\nversion = \"0.1.0\"\nedition = \"2027\"\n[dependencies]\nfirst = {{ path = \"../first\" }}\nsecond = {{ path = \"../second\" }}\n")
+    const case_refused = ran(c, case_lib.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-license", "--no-verify"][..], case_vars[..])
+    expect(mut failed, !case_refused.ok && case_refused.status == "exit status 2" && case_refused.err.as_str().contains("Shared") && case_refused.err.as_str().contains("shared") && case_refused.err.as_str().contains("ignores case"), "carried package names that differ only in case are refused ({case_refused.err.as_str().trim()})")
+    const loop_root = "{root}/loop"
+    const loop_vars = geom_app(c, loop_root.as_str(), fixture)
+    const app = "{loop_root}/app"
+    const first_loop = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], loop_vars[..])
+    const geom = "{loop_root}/geom/target/andl/package/cargo/geom-0.1.0"
+    fs.create_dir_all("{loop_root}/geom/src/extra".as_str()).unwrap()
+    write("{loop_root}/geom/src/extra/deep.and".as_str(), "// Not imported.\n")
+    write("{loop_root}/geom/LICENSE-extra".as_str(), "Terms.\n")
+    const with_deep = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], loop_vars[..])
+    const deep = "{geom}/andlang/src/extra/deep.and"
+    const terms = "{geom}/LICENSE-extra"
+    const deep_exists = fs.exists(deep.as_str()).unwrap() && fs.exists(terms.as_str()).unwrap()
+    remove_dir_all("{loop_root}/geom/src/extra".as_str()).unwrap()
+    remove_file("{loop_root}/geom/LICENSE-extra".as_str()).unwrap()
+    const without_deep = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], loop_vars[..])
+    const deep_gone = !fs.exists(deep.as_str()).unwrap() && !fs.exists(terms.as_str()).unwrap()
+    const repackaged = ran(c, "{loop_root}/geom".as_str(), c.tool.as_str(), args[..], loop_vars[..])
+    expect(mut failed, with_deep.ok && deep_exists && without_deep.ok && deep_gone && repackaged.ok, "the managed loop removes a source and a license the library no longer has, and the crate can still be packaged ({without_deep.err.as_str().trim()}; {repackaged.err.as_str().trim()})")
+    write("{geom}/andlang/user.txt".as_str(), "mine\n")
+    edit("{loop_root}/geom/src/lib.and".as_str(), "r.w * r.h", "r.w * (r.h + 0.0)")
+    const refused_loop = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], loop_vars[..])
+    expect(mut failed, first_loop.ok && !refused_loop.ok && refused_loop.err.as_str().contains("andlang/user.txt") && read("{geom}/andlang/user.txt".as_str()) == "mine\n", "the managed loop refuses and keeps a user file under andlang ({refused_loop.err.as_str().trim()})")
+}
+
 fn stage_is_no_version(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("73. Packaging one version leaves every other version alone")
     const root = "{work}/versions"
@@ -11709,6 +11776,7 @@ fn main() {
     plugin_finds_andlang(mut failed, c, work.as_str(), args[2].as_str())
     names_rust_reserves(mut failed, c, work.as_str(), args[2].as_str())
     replaced_whole(mut failed, c, work.as_str(), args[2].as_str())
+    export_keeps_unrelated(mut failed, c, work.as_str(), args[2].as_str())
     stage_is_no_version(mut failed, c, work.as_str(), args[2].as_str())
     optimized_link_test(mut failed, c, work.as_str(), args[2].as_str())
     header_inputs_as_built(mut failed, c, work.as_str(), args[2].as_str())

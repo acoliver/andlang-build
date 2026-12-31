@@ -24,7 +24,7 @@ import sys.proc.{Command, Exit, abort_process, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
-import toml.{add_key, remove_key, quote}
+import toml.{add_key, remove_key, quote, parse as parse_toml}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import json.{Value, parse}
 import store.{Store}
@@ -48,7 +48,7 @@ import build.ledger.{ledger, ledger_text}
 import build.launch.{status_of_new}
 import build.explain.{explain_text, trace_of}
 import sys.os.{set_env, load_average, Error}
-import build.cargo_export.{check_crate_identity, crate_name, Part, RustDep, SnapFile, merge_rust_dep, refuse_external_links, native_libraries, rust_link_flags, check_provider_sources, find_exports, capture_part, compiler_revision, compiler_revision_candidates, crate_files, read_interface, identity_rs, facade_interface_id, archive_key, without_target_dirs, verify_captured_interface}
+import build.cargo_export.{check_crate_identity, crate_name, Part, RustDep, SnapFile, merge_rust_dep, refuse_external_links, native_libraries, rust_link_flags, check_provider_sources, find_exports, capture_part, compiler_revision, compiler_revision_candidates, crate_files, read_interface, identity_rs, facade_interface_id, archive_key, without_target_dirs, verify_captured_interface, include_pattern}
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{code_under, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with_expected, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
@@ -3562,6 +3562,10 @@ fn cargo_package_command(o: Options) -> i32 {
             eprintln("andlang-build: {m}")
             return 2
         }
+        if existing_crate_is_safe(out.as_str(), true) is Err(m) {
+            eprintln("andlang-build: {m}")
+            return 2
+        }
         if !p.license && !o.no_license {
             eprintln("andlang-build: {mb.name} has no license file (LICENSE*, LICENCE* or COPYING*) to put in the crate; --no-license packages it without one")
             return 2
@@ -3695,6 +3699,7 @@ fn publish_crate(parent: str, leaf: str, files: [(String, String)]) -> Result[()
             return Err("write {path}: {e}")
         }
     }
+    existing_crate_is_safe(out.as_str(), true)?
     const had = symlink_metadata(out.as_str()) is Ok(_)
     if had && rename_file(out.as_str(), replaced.as_str()) is Err(e) {
         return Err("{e}")
@@ -3913,6 +3918,136 @@ fn files_below(dir: str, prefix: str, mut out: List[String]) -> Result[(), Strin
     Ok(())
 }
 
+/// Reads the generated file record from an existing crate.
+fn old_include(dir: str) -> Result[List[String], String] {
+    const manifest = "{dir}/Cargo.toml"
+    const text = match fs.read_to_string(manifest.as_str()) {
+        Ok(t) => t,
+        Err(e) => return Err("cannot read {manifest}: {e}"),
+    }
+    const value = match parse_toml(text.as_str()) {
+        Ok(v) => v,
+        Err(e) => return Err("cannot read {manifest}: {e}"),
+    }
+    const package = match value.get("package") {
+        Some(v) => v,
+        None => return Err("{manifest} has no readable `include` list".to_string()),
+    }
+    const field = match package.get("include") {
+        Some(v) => v,
+        None => return Err("{manifest} has no readable `include` list".to_string()),
+    }
+    const entries = match field.as_array() {
+        Some(a) => a,
+        None => return Err("{manifest} has no readable `include` list".to_string()),
+    }
+    var out = List[String].new()
+    for entry in entries {
+        const path = match entry.as_str() {
+            Some(s) => s,
+            None => return Err("{manifest} has no readable `include` list".to_string()),
+        }
+        out.push(path.to_string())
+    }
+    Ok(out)
+}
+
+fn allowed_tmp(path: str, list: [String]) -> bool {
+    for item in list {
+        const prefix = "{item}.tmp"
+        if path.starts_with(prefix.as_str()) && path.len() > prefix.len() {
+            var digits = true
+            for c in path[prefix.len()..path.len()].chars() { digits = digits && c.is_ascii_digit() }
+            if digits { return true }
+        }
+    }
+    false
+}
+
+fn included_file(path: str, list: [String]) -> bool {
+    const pattern = include_pattern(path)
+    for entry in list {
+        if entry == pattern || allowed_tmp(pattern.as_str(), [entry.clone()][..]) { return true }
+    }
+    false
+}
+
+/// Whether a crate may hold the directory `path`. `sync_crate` deletes files
+/// and leaves their directories, so any is allowed where the sources are.
+fn included_directory(path: str, list: [String]) -> bool {
+    if path.starts_with("andlang/") || path.starts_with("andlang-deps/") {
+        return true
+    }
+    const pattern = include_pattern("{path}/".as_str())
+    for entry in list {
+        if entry.starts_with(pattern.as_str()) { return true }
+    }
+    false
+}
+
+fn check_crate_entries(dir: str, here: str, list: [String], allow_cargo: bool, mut offense: String?) -> Result[(), String] {
+    var names = match read_dir(here) {
+        Ok(n) => n,
+        Err(e) => {
+            if e.is_not_found() { return Ok(()) }
+            return Err("{e}")
+        },
+    }
+    names.sort()
+    for name in names {
+        const relative = if here == dir { name.clone() } else { "{here[dir.len() + 1..here.len()]}/{name}" }
+        const full = "{here}/{name}"
+        const md = match symlink_metadata(full.as_str()) {
+            Ok(m) => m,
+            Err(e) => return Err("{e}"),
+        }
+        if allow_cargo && here == dir && ((name == "Cargo.lock" && md.is_file()) || (name == "target" && md.is_dir() && !md.is_symlink())) { continue }
+        if md.is_symlink() {
+            offense = Some(relative)
+        } else if md.is_dir() {
+            if !included_directory(relative.as_str(), list) { offense = Some(relative) }
+            else { check_crate_entries(dir, full.as_str(), list, allow_cargo, mut offense)? }
+        } else if !included_file(relative.as_str(), list) {
+            offense = Some(relative)
+        }
+        if offense is Some(_) { return Ok(()) }
+    }
+    Ok(())
+}
+
+fn existing_crate_is_safe(dir: str, allow_cargo: bool) -> Result[(), String] {
+    if !is_present(dir)? { return Ok(()) }
+    const list = match old_include(dir) {
+        Ok(l) => l,
+        Err(m) => {
+            var offense: String? = None
+            check_crate_entries(dir, dir, [][..], false, mut offense)?
+            if offense is None { return Ok(()) }
+            return Err("refusing to replace {dir}: {m}; move it away")
+        },
+    }
+    var offense: String? = None
+    check_crate_entries(dir, dir, list[..], allow_cargo, mut offense)?
+    match offense {
+        Some(entry) => Err("refusing to replace {dir}: {entry} is not in its include list; move it away"),
+        None => Ok(()),
+    }
+}
+
+fn same_case_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    var right = List[u8].new()
+    for byte in b.bytes() { right.push(byte) }
+    for (i, byte) in a.bytes().enumerate() {
+        var x = byte
+        var y = right[i]
+        if x >= 0x41 && x <= 0x5a { x += 0x20 }
+        if y >= 0x41 && y <= 0x5a { y += 0x20 }
+        if x != y { return false }
+    }
+    true
+}
+
 /// The Andlang packages a crate made from the library in `dir` carries:
 /// the library at `andlang`, and each package it depends on, directly or not, at `andlang-deps/NAME`, with
 /// the paths between them rewritten.
@@ -3936,8 +4071,8 @@ fn export_parts(dir: str) -> Result[(List[Part], List[RustDep]), String] {
     while i < g.packages.len() {
         var j: usize = i + 1
         while j < g.packages.len() {
-            if g.packages[i].name == g.packages[j].name {
-                return Err("two packages named {g.packages[i].name} ({g.packages[i].dir} and {g.packages[j].dir}) would share a directory in the crate")
+            if same_case_name(g.packages[i].name.as_str(), g.packages[j].name.as_str()) {
+                return Err("two packages named {g.packages[i].name} and {g.packages[j].name} ({g.packages[i].dir} and {g.packages[j].dir}) would share a directory in the crate on a file system that ignores case")
             }
             j += 1
         }
@@ -3993,20 +4128,48 @@ fn by_package(a: RustDep, b: RustDep) -> Ordering {
 /// unchanged file keeps its bytes and modification time, so Cargo sees
 /// nothing new.
 fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
-    for f in files {
-        no_links_below(dir, f.0.as_str())?
-    }
+    for f in files { no_links_below(dir, f.0.as_str())? }
+    for sub in ["andlang", "andlang-deps"] { no_links_below(dir, sub)? }
+    var old = List[String].new()
+    if is_present("{dir}/Cargo.toml".as_str())? { old = old_include(dir)? }
+    var wanted = List[String].new()
+    for f in files { wanted.push(f.0.clone()) }
+    var present = List[String].new()
     for sub in ["andlang", "andlang-deps"] {
-        no_links_below(dir, sub)?
+        files_below("{dir}/{sub}".as_str(), sub, mut present)?
+    }
+    for path in present {
+        if symlink_metadata("{dir}/{path}".as_str()) is Ok(m) && m.is_symlink() {
+            return Err("refusing to update {dir}: {path} is a link; move it away")
+        }
+        if !included_file(path.as_str(), old[..]) {
+            return Err("refusing to update {dir}: {path} is not in its include list; move it away")
+        }
+    }
+    // A license file the library no longer has is at the crate's root.
+    if !old.is_empty() {
+        const names = match read_dir(dir) {
+            Ok(n) => n,
+            Err(e) => return Err("{e}"),
+        }
+        for name in names {
+            if symlink_metadata("{dir}/{name}".as_str()) is Ok(m) && m.is_file() && included_file(name.as_str(), old[..]) {
+                present.push(name.clone())
+            }
+        }
     }
     var changed: usize = 0
-    var wanted = List[String].new()
-    for f in files {
-        wanted.push(f.0.clone())
-        const p = "{dir}/{f.0}"
-        if note_text(p.as_str()) is Ok(old) && old == f.1 {
-            continue
+    for path in present {
+        if !has(wanted[..], path.as_str()) {
+            match remove_file("{dir}/{path}".as_str()) {
+                Ok(()) => { changed += 1 },
+                Err(e) => return Err("{e}"),
+            }
         }
+    }
+    for f in files {
+        const p = "{dir}/{f.0}"
+        if note_text(p.as_str()) is Ok(old_text) && old_text == f.1 { continue }
         match fs.create_dir_all(parent_dir(p.as_str()).as_str()) {
             Ok(()) => {},
             Err(e) => return Err("create {parent_dir(p.as_str())}: {e}"),
@@ -4017,20 +4180,6 @@ fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
             Err(e) => return Err("{e}"),
         }
         changed += 1
-    }
-    for sub in ["andlang", "andlang-deps"] {
-        var present = List[String].new()
-        files_below("{dir}/{sub}".as_str(), sub, mut present)?
-        for f in present {
-            if !has(wanted[..], f.as_str()) {
-                match remove_file("{dir}/{f}".as_str()) {
-                    Ok(()) => {
-                        changed += 1
-                    },
-                    Err(e) => return Err("{e}"),
-                }
-            }
-        }
     }
     Ok(changed)
 }
