@@ -862,6 +862,12 @@ so a body edit leaves both files byte for byte the same.
    `current.launch` names the published files in `providers/`. The driver
    removes the links after the last executable exits or on error.
 
+   On macOS and Linux, if `SIGABRT` ends the program, `run` releases
+   its resources and ends by the same signal. If `SIGABRT` ends a test
+   harness, `test` returns 101. Both commands preserve an explicit exit
+   code of 134. A shell can show 134 in both cases for `run`, but a parent
+   that waits for the process can tell them apart.
+
    Each program or test harness gets `CARGO_MANIFEST_DIR`,
    `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
    The driver takes them from Cargo metadata and saves them with the
@@ -1110,6 +1116,8 @@ check these:
 - 87b: a program and two workspace harnesses read their build scripts'
   values at runtime under plain and managed Cargo. The repeat starts no
   Rust tools, and a variable set by one script stays local to its package.
+- 87c: compare the wait status of a program and a test harness that abort
+  or exit with 134 under plain and managed Cargo, on a build and a repeat.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in

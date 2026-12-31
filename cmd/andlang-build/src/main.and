@@ -20,7 +20,7 @@ import std.fs
 import std.process
 import std.path
 import sys.text.{from_utf8, log_text}
-import sys.proc.{Command, Exit, environment}
+import sys.proc.{Command, Exit, abort_process, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
@@ -5400,7 +5400,7 @@ fn selection_matches(program: str, text: str) -> bool {
     false
 }
 
-fn cargo_command(args: [String]) -> i32 {
+fn cargo_command(args: [String], mut abort_run: bool) -> i32 {
     const ca = match parse_cargo_args(args) {
         Ok(a) => a,
         Err(m) => {
@@ -6373,7 +6373,7 @@ fn cargo_command(args: [String]) -> i32 {
         locks.push(take l)
     }
     var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, ca.args[..], mut retained, mut locks)
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, ca.args[..], mut retained, mut locks, mut abort_run)
     // This also releases a partial selection if a later link failed.
     for r in retained {
         const _ = remove_file(r.path.as_str())
@@ -6575,7 +6575,7 @@ fn managed_lock(dir: str, name: str) -> Result[Held, String] {
     }
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, args: [String], mut retained: List[Selected], mut locks: List[Held]) -> i32 {
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, args: [String], mut retained: List[Selected], mut locks: List[Held], mut abort_run: bool) -> i32 {
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
     // Without a value `cargo run` would set, the program can do something else.
@@ -6683,6 +6683,12 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         }
         match ran {
             Ok(e) => {
+                if e.aborted() {
+                    // Cargo reports an aborted harness as a failed test. For
+                    // run, preserve the signal separately from an exit of 134.
+                    if tests { return 101 }
+                    abort_run = true
+                }
                 if !e.success() {
                     status = program_status(e)
                 }
@@ -8173,7 +8179,12 @@ fn main() {
             eprintln("andlang-build: {STRICT_REFUSED}")
             process.exit(2)
         }
-        process.exit(cargo_command(args[2..args.len()]))
+        var abort_run = false
+        const status = cargo_command(args[2..args.len()], mut abort_run)
+        // Let cargo_command remove private links, release locks and drop
+        // the scratch directory before terminating by signal.
+        if abort_run { abort_process() }
+        process.exit(status)
     }
     const o = match parse_options(args[..]) {
         Ok(o) => o,
