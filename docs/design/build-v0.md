@@ -221,10 +221,12 @@ build` exit with 0xC0000409 and name nothing. `tests/cli` section 24
 checks an exit 4 and a SIGABRT. `fmt` in a package follows the same rule
 (section 17 crashes the compiler with SIGSEGV).
 
-A program run for the user, by `run` or by `cargo run` in managed mode,
-exits with the program's own status, or 128 plus the signal that ended
-it, as a shell reports it. `cargo run` had turned a signal into 1; the
-Cargo suite's section 16 checks an exit 7 and an abort, 134.
+`run` and managed `cargo run` preserve a program's exit code. For a
+signal, they return 128 plus the signal number, with one exception:
+on macOS and Linux, managed `cargo run` ends by `SIGABRT` if the program
+did. The Cargo suite checks exit 7 and `SIGABRT` in section 16. Section
+87c distinguishes an abort from exit 134 for both `cargo run` and
+`cargo test`.
 
 `emit-c` reads the sources from the checkout, not from the store, so they
 can change after the build hashed them. When the compiler exits, the build

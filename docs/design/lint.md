@@ -135,8 +135,9 @@ The first route #23 asks for: stock `ast-grep` with
 
 ### Installing it
 
-`scripts/install.sh` needs only a C compiler, and does not install lint.
-`scripts/install-lint.sh PREFIX` adds it to an installation:
+`scripts/install.sh` needs only a C compiler. It keeps an existing lint
+installation without updating the parser or rules. To add lint or update
+it after a grammar or rule change, run `scripts/install-lint.sh PREFIX`:
 
 | File | What |
 |---|---|

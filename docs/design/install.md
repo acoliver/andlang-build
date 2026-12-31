@@ -29,14 +29,44 @@ For each selected program, as `build` selects them (libraries are skipped
 with a note, and a selection with no program is an error):
 
 1. Build it, release unless `--debug`, through the store as usual.
-2. Copy the program into `ROOT/bin` under a temporary name, then rename it
-   to `NAME`. A copy, not a link into the store or the worktree, so
-   `clean`, collection and editing the source leave it working.
-3. Record it in `ROOT/.andlang-installs.json`.
+2. Write the program under a fresh name in `ROOT/bin` and the updated
+   record under a fresh name in `ROOT`. Sync and close both files. The
+   program is a copy, so `clean`, collection and edits to the source
+   leave it working.
+3. Replace the record with a version 2 record that describes the previous
+   programs and the one about to be installed. It includes the device and
+   file numbers of the old and staged programs. The two files have different
+   identities even when they contain the same bytes.
+4. If replacing a program, keep a hard link to the old one in `ROOT/bin`.
+   For a symbolic link, move the link itself aside instead. Rename the
+   staged program to `NAME`, then publish the ordinary version 1 record.
+   If the last rename fails, restore the old program or remove the new one
+   if there was none before.
 
-Everything from reading the record to writing it holds an exclusive lock
-on `ROOT/.andlang-installs.lock`, so two installs into one root do not lose
-each other's entries.
+Writers hold an exclusive lock on `ROOT/.andlang-installs.lock` from
+reading the record through publication or rollback, one program at a time.
+
+## Interruption
+
+If the installer stops between renames, `install --list`, `install` and
+`uninstall` read the intermediate record. The file number follows the
+program across the rename. The reader selects the entry for the file now
+at `ROOT/bin/NAME`, without writing anything. The next successful change
+writes a version 1 record. Older drivers refuse version 2.
+
+Retry the install or uninstall normally, without `--force`. Both commands
+still compare the program with the digest saved before the rename. A file
+edited in place fails that check. A different file or a symbolic link does
+not acquire the new program's entry.
+
+`uninstall` stages the record and keeps the same backup before removing
+an installed program. If the record is still at version 2, uninstall first
+writes the selected entries as version 1. A retry after removal drops the stale
+entry. If restoring the old program fails, the diagnostic gives the path
+to the backup. A killed process can leave temporary files or a backup in
+`ROOT/bin`. Neither command uses these leftovers or the old fixed
+`.andlang-installs.json.tmp` to establish ownership. This covers process
+interruption, not loss of power or a prefix moved to another filesystem.
 
 ## Ownership and collisions
 

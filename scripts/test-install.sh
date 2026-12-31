@@ -435,5 +435,62 @@ ln -sfn nowhere "$work/linked/lib/andlang/lint"
 lint_status "$work/linked"
 expect "$([ "$status" = 2 ] && [ -L "$work/linked/lib/andlang/lint" ] && echo yes || echo no)" "a link that leads nowhere is kept"
 
+echo "15. Reinstalling a toolchain with lint installed"
+mkdir "$work/reinstall" "$work/no-lint-copy"
+p="$work/reinstall/prefix"
+previous "$p"
+printf '#!/bin/sh\n' > "$p/lib/andlang/andlang-build"; chmod +x "$p/lib/andlang/andlang-build"
+echo rule > "$lint/lint/rules/example.yml"
+echo test > "$lint/lint/rule-tests/example.and"
+succeeds env PATH="$work/node:$PATH" sh "$lint/scripts/install-lint.sh" "$p"
+tree="$p/lib/andlang/lint"
+chmod 700 "$tree"
+cp -R "$tree" "$work/original-lint"
+intact() {
+    holds "$p" "$1" && only_prefix "$work/reinstall" && diff -r "$work/original-lint" "$tree" > /dev/null 2>&1
+}
+cat > "$work/no-lint-copy/cp" <<END
+#!/bin/sh
+case \$* in */lib/andlang/lint) exit 7 ;; esac
+exec "$(command -v cp)" "\$@"
+END
+chmod +x "$work/no-lint-copy/cp"
+with_tools "$work/no-lint-copy" "$p"
+expect "$([ "$status" = 7 ] && answer intact old || echo no)" "a failed lint copy restores the toolchain and lint"
+with_tools "$work/bin" "$p"
+expect "$([ "$status" != 0 ] && answer intact old || echo no)" "a failed final move restores the toolchain and lint"
+succeeds sh "$repo/scripts/install.sh" "$p"
+expect "$(answer intact new)" "reinstalling replaces the toolchain but keeps lint"
+case $(ls -ld "$tree" 2> /dev/null) in drwx------*) private=yes ;; *) private=no ;; esac
+expect "$private" "the copied lint directory stays private"
+succeeds sh "$repo/scripts/install.sh" "$p"
+expect "$(answer intact new)" "a repeated reinstall keeps the same lint files"
+
+# A toolchain and lint installed before either installer kept a list.
+previous "$work/legacy"
+legacy="$work/legacy/lib/andlang/lint"
+mkdir -p "$legacy/rules"; echo parser > "$legacy/parser.so"
+echo rule > "$repo/lint/rules/new.yml"
+succeeds sh "$repo/scripts/install.sh" "$work/legacy"
+succeeds sh "$repo/scripts/install.sh" "$work/legacy"
+expect "$([ "$(cat "$legacy/parser.so" 2> /dev/null)" = parser ] && echo yes || echo no)" "lint from before the file lists survives both installs"
+echo keep > "$legacy/rules/new.yml"
+with_tools "$work/no-such" "$work/legacy"
+expect "$([ "$status" = 2 ] && answer kept "$legacy/rules/new.yml" || echo no)" "the migrated list does not claim a rule only the checkout had"
+
+# A writer with the old directory open adds a file after only_toolchain.
+previous "$work/late-lint"
+mkdir "$work/late-lint/lib/andlang/lint" "$work/add-rule"
+cat > "$work/add-rule/cp" <<END
+#!/bin/sh
+for arg do
+    case \$arg in */old/lib/andlang/lint) echo keep > "\$arg/mine" ;; esac
+done
+exec "$(command -v cp)" "\$@"
+END
+chmod +x "$work/add-rule/cp"
+with_tools "$work/add-rule" "$work/late-lint"
+expect "$([ "$status" != 0 ] && holds "$work/late-lint" old && answer kept "$work/late-lint/lib/andlang/lint/mine" || echo no)" "a file added during the lint copy stays with the previous toolchain"
+
 [ "$failed" = 0 ] && echo "all expectations met"
 exit "$failed"

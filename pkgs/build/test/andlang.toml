@@ -9,3 +9,4 @@ json = { path = "../../json" }
 sys = { path = "../../sys" }
 store = { path = "../../store" }
 toml = { path = "../../toml" }
+bounded = { path = "../../../tests/bounded" }

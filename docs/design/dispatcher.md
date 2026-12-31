@@ -19,6 +19,10 @@ if `PREFIX` holds any other file, at any depth, before the builds or after
 them. An `andlang-NAME` extension is such a file. `files` lists what the
 installation owns, and `lint/files` what `scripts/install-lint.sh` added.
 An installation from before these lists may hold what the new one installs.
+When replacing a directory, the installer copies its checked `lint` tree
+into the new installation, leaving the old one intact for rollback. For
+lint installed before the lists, it writes `lint/files` so the next install
+can still recognize those files.
 `.DS_Store` files are not counted. A tree that cannot be listed, or holds a
 file name with a newline, is refused too. Only listed files are deleted from
 the earlier tree: if a program adds one after the last check, the rest of
@@ -86,7 +90,7 @@ other. Version 1 is what the dispatcher has always done, written down:
 |---|---|
 | Request | The arguments after `andlang`, unchanged, for `andlang-build`; the arguments after `NAME` for `andlang-NAME`. The working directory and environment of the caller |
 | Added environment | `ANDLANG_PROTOCOL=1`, replacing any value the caller had; `ANDLANG_COMPILER`, the installed compiler, unless the caller names one; `ANDLANG_STD_DIR` and `ANDLANG_RUNTIME_DIR`, the installed copies, unless the caller names others |
-| Response | The tool's own exit status: 0 success; 1 the work failed (a test, a compile error); 2 a usage or setup error; 101 a panic; a signal as the shell reports it. Standard output carries results (program output, `metadata` JSON, test reports), standard error carries progress and diagnostics |
+| Response | The tool's own exit status: 0 success; 1 the work failed (a test, a compile error); 2 a usage or setup error; 101 a panic or a Rust compile error under `andlang cargo`; a signal as the shell reports it. Standard output carries results (program output, `metadata` JSON, test reports), standard error carries progress and diagnostics |
 | Cancellation | On Unix the tool is the process the caller started, so its signals reach it directly. On Windows the tool is a child of that process, and ending the dispatcher does not end it |
 | Diagnostics | The compiler's `--error-format=short`, or its JSON lines with `--error-format=json`, passed through unchanged |
 
