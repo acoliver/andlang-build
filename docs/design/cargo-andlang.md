@@ -41,6 +41,13 @@ manifest the driver gives it, so one built and then started by hand would
 stop at its first call into a library ("The loader"). `cargo build` builds
 the static program, which starts anywhere.
 
+When `run` selects one package, it uses that package's `default-run`
+from Cargo metadata unless you name a binary with `--bin`. The driver
+passes the name to `cargo build --bin`, so a disabled default fails
+instead of starting another program. It does not choose between packages
+by their defaults. Changing the manifest invalidates the saved choice.
+The first implicit run ignores records made before this selection rule.
+
 `-p NAME` selects a package of a Cargo workspace, and may be repeated;
 `--lib` tests only the libraries. Both are passed to Cargo, and each
 selection keeps its own record of what Cargo last built, so switching
@@ -1167,8 +1174,9 @@ Sections 96 to 103 cover a third:
 - 102: the driver, Cargo or both are killed while a build script runs. If
   only Cargo was, the first driver fails. The next driver waits for the
   script each time, and then runs its own build as in section 81.
-- 103: a run of a package with two binaries is refused each time until
-  `--bin` names one. That one runs, and runs again without Cargo.
+- 103: a package with two binaries needs `--bin` or `default-run`. Check
+  warm reuse, an explicit override, a changed default and a default whose
+  required feature is off.
 - 104: a workspace member glob, or a build script that names no inputs,
   sends every run to Cargo. A source edited and given an old modification
   time is still refused.
@@ -1555,8 +1563,6 @@ Cargo run again. That is the intended behavior.
   The GNU and MSVC tests copy debug state over release state and remove
   an environment variable from dep-info with a check-only unit beside
   the program.
-- `run` does not read `default-run`. With several binaries it asks for
-  `--bin` (issue #175).
 - `andlang cargo` takes only the options listed under "Commands". It has no
   option for features, a profile, a target, a manifest path or a test name,
   so a binary whose `required-features` are not on by default cannot run in

@@ -1307,6 +1307,9 @@ fn selection_identity(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, url.ok && by_url.ok && by_url.out == "foo main\n", "-p with a package URL runs that package ({url.out.as_str().trim()}; {by_url.out.as_str().trim()}; {by_url.err.as_str().trim()})")
     const by_pattern = ran(c, ws.as_str(), c.tool.as_str(), ["cargo", "run", "-p", "fo*"][..], env[..])
     expect(mut failed, by_pattern.ok && by_pattern.out == "foo main\n", "-p with a pattern runs the package it matches ({by_pattern.out.as_str().trim()}; {by_pattern.err.as_str().trim()})")
+    edit(manifest.as_str(), "[package]\n", "[package]\ndefault-run = \"p-foo\"\n")
+    const both = ran(c, ws.as_str(), c.tool.as_str(), ["cargo", "run", "-p", "reg1", "-p", "foo"][..], env[..])
+    expect(mut failed, !both.ok && both.out.is_empty() && both.err.as_str().contains("name one with `--bin`"), "a default cannot choose between packages ({both.err.as_str().trim()})")
 }
 
 fn projection_edit(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -3853,6 +3856,34 @@ fn one_program(mut failed: u64, c: Ctx, work: str, fixture: str) {
     const one = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "two"][..], vars[..])
     const warm = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "two"][..], vars[..])
     expect(mut failed, one.ok && one.out == "two 6\n" && warm.ok && warm.out == one.out && warm.err.as_str().contains("cargo      skipped"), "the one named runs, and again without Cargo ({one.err.as_str().trim()}; {warm.err.as_str().trim()})")
+
+    const manifest = "{app}/Cargo.toml"
+    edit(manifest.as_str(), "[package]\n", "[package]\ndefault-run = \"two\"\n")
+    const default = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const default_warm = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, default.ok && default.out == "two 6\n" && default_warm.ok && default_warm.out == default.out && default_warm.err.as_str().contains("cargo      skipped"), "default-run selects two and its warm repeat skips Cargo ({default.err.as_str().trim()}; {default_warm.err.as_str().trim()})")
+
+    // Keep the inputs and digest valid but restore the old implicit selection.
+    const state = "{app}/target/andl/managed/state-run-debug.txt"
+    const saved = read(state.as_str())
+    const first = saved.as_str().find("\n").unwrap()
+    const format = saved.as_str()[0..saved.as_str().find(" ").unwrap()]
+    const body = replaced(saved.as_str()[first + 1..], "selection run-debug default:\n", "selection run-debug \n")
+    write(state.as_str(), "{format} {hex(digest_str(body.as_str())[..])}\n{body}".as_str())
+    const upgraded = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, upgraded.ok && upgraded.out == default.out && upgraded.err.as_str().contains("cargo      ran"), "a run saved before default selection must ask Cargo again ({upgraded.err.as_str().trim()})")
+
+    const overlap = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "-p", "reg1", "-p", "reg*"][..], vars[..])
+    expect(mut failed, overlap.ok && overlap.out == "two 6\n", "two selectors for one package use its default ({overlap.err.as_str().trim()})")
+    const explicit = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--bin", "reg1"][..], vars[..])
+    expect(mut failed, explicit.ok && explicit.out == "area 6\n", "--bin reg1 overrides default-run ({explicit.err.as_str().trim()})")
+    edit(manifest.as_str(), "default-run = \"two\"", "default-run = \"reg1\"")
+    const changed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, changed.ok && changed.out == "area 6\n" && changed.err.as_str().contains("cargo      ran"), "changing default-run invalidates the warm run record ({changed.err.as_str().trim()})")
+
+    write(manifest.as_str(), "{read(manifest.as_str())}[features]\nextra = []\n[[bin]]\nname = \"reg1\"\npath = \"src/main.rs\"\nrequired-features = [\"extra\"]\n".as_str())
+    const gated = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, !gated.ok && gated.out.is_empty() && gated.err.as_str().contains("extra"), "a disabled default cannot fall back to two ({gated.err.as_str().trim()})")
 }
 
 fn stale_without_reuse(mut failed: u64, c: Ctx, work: str, fixture: str) {
