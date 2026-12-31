@@ -27,7 +27,7 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-8`, the driver ignores
+On the first run after upgrading to `andlang-state-9`, the driver ignores
 older state files and asks Cargo to build. Cargo may keep a local package
 built by plain Cargo or by an older driver that left no record of its
 inputs. If the driver refuses to start the program for that reason, run the
@@ -46,6 +46,13 @@ selection keeps its own record of what Cargo last built, so switching
 between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
+
+`andlang cargo test` runs the executables built by `cargo test --no-run`.
+It does not run Rust doc tests. Unless you select `--lib`, it names each
+selected package with doc tests enabled and tells you where to run
+`cargo test --doc`. A library with `test = false` can still have doc tests.
+If there are no harnesses, the driver prints the same notice before it
+refuses to launch. A passing harness says nothing about the doc tests.
 
 `cargo-andlang` is a small installed program, `PREFIX/bin/cargo-andlang`,
 that Cargo finds on `PATH` for `cargo andlang`. It runs `andlang cargo` with
@@ -1076,7 +1083,7 @@ check these:
 - 85: a Rust source edited and given an old modification time is refused,
   since Cargo would keep the old program. After `touch` the new one runs.
 - 86: `andlang cargo test` says which package's doctests it does not run,
-  also when it skips Cargo.
+  also when it skips Cargo or the library has `test = false`.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot

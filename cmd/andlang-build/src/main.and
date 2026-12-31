@@ -6047,7 +6047,8 @@ fn cargo_command(args: [String]) -> i32 {
         var dep_info: List[(String, String)] = List.new()
         // A report that contradicts the request gives no notes. One that only
         // leaves something out still tells about the units it names.
-        const missing = match missing_artifact(said, build_meta.as_str(), program.as_str(), ca, ids[..]) {
+        var doctests = List[(String, String)].new()
+        const missing = match missing_artifact(said, build_meta.as_str(), program.as_str(), ca, ids[..], mut doctests) {
             Ok(m) => m,
             Err(m) => {
                 if succeeded {
@@ -6182,7 +6183,7 @@ fn cargo_command(args: [String]) -> i32 {
             },
         }
         // Before the state is saved, so a refused build is not reused.
-        chosen = match launch_list(built[..], tests) {
+        chosen = match launch_list(built[..], tests, doctests[..]) {
             Ok(l) => l,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -6314,19 +6315,19 @@ fn cargo_command(args: [String]) -> i32 {
                 Err(m) => eprintln("cargo      cannot record inputs: {m}"),
             }
         }
-        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), outputs: List.new(), watched: List.new() })
+        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), selection: recorded_for, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests, outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("cargo      ran: {built.len()} executables")
     } else {
-        chosen = match launch_list(built[..], tests) {
+        chosen = match launch_list(built[..], tests, before.doctests[..]) {
             Ok(l) => l,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -6341,13 +6342,6 @@ fn cargo_command(args: [String]) -> i32 {
     // No generated file is read after this point.
     while !writers.is_empty() {
         const _ = writers.pop()
-    }
-    if tests && !ca.lib {
-        for b in chosen {
-            if b.doctests {
-                eprintln("doctests   of {b.name} are not run here; `cargo test --doc` in {b.dir} runs them")
-            }
-        }
     }
     // The last one is released first, so the program's own lock goes last.
     var locks = List[Held].new()
@@ -6368,11 +6362,15 @@ fn cargo_command(args: [String]) -> i32 {
 
 /// The executables of `built` to start: every harness of a test run, and
 /// the one program of any other.
-fn launch_list(built: [Built], tests: bool) -> Result[List[Built], String] {
+fn launch_list(built: [Built], tests: bool, doctests: [(String, String)]) -> Result[List[Built], String] {
+    // Name the omissions even when there is no harness to launch.
+    for package in doctests {
+        eprintln("doctests   of {package.0} are not run here; `cargo test --doc` in {package.1} runs them")
+    }
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
-            chosen.push(Built { name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true, doctests: b.doctests })
+            chosen.push(Built { name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true })
         }
     }
     if chosen.is_empty() {
