@@ -4484,6 +4484,32 @@ fn doctests_are_named(mut failed: u64, c: Ctx, work: str, fixture: str) {
         expect(mut failed, t.ok && t.err.as_str().contains("doctests   of reg1 are not run here"), "the {turn} run names them ({t.err.as_str().trim()})")
         expect(mut failed, t.err.as_str().contains("cargo      skipped") == (turn == "second"), "only the second run skips Cargo")
     }
+
+    // A library without a unit test harness can still have doc tests.
+    const manifest = "{app}/Cargo.toml"
+    const original = read(manifest.as_str())
+    for kind in ["bin", "disabled", "none"] {
+        const extra = match kind {
+            "disabled" => "doctest = false\n",
+            "none" => "[[bin]]\nname = \"reg1\"\ntest = false\n",
+            _ => "",
+        }
+        write(manifest.as_str(), "{original}[lib]\ntest = false\n{extra}".as_str())
+        for turn in ["first", "second"] {
+            const t = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+            var notices: usize = 0
+            for line in t.err.as_str().lines() {
+                if line.starts_with("doctests   of reg1 are not run here") { notices += 1 }
+            }
+            const expected: usize = if kind == "disabled" { 0 } else { 1 }
+            expect(mut failed, notices == expected, "{kind}: the {turn} run reports {expected} omissions ({t.err.as_str().trim()})")
+            if kind == "none" {
+                expect(mut failed, t.status == "exit status 2" && t.out.is_empty() && t.err.as_str().contains("no launchable"), "without a harness the {turn} run still refuses to launch")
+            } else {
+                expect(mut failed, t.ok && t.out.as_str().contains("test result: ok") && t.err.as_str().contains("cargo      skipped") == (turn == "second"), "{kind}: the bin harness passes and only the second run skips Cargo")
+            }
+        }
+    }
 }
 
 fn runtime_cargo_env(mut failed: u64, c: Ctx, work: str, fixture: str) {

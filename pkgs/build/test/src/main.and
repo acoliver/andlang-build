@@ -863,7 +863,8 @@ fn export_plan_refuses_a_manifest_changed_after_the_graph_read_it() {
 // Synthetic reports have no Cargo output file to timestamp.
 // The driver parses a report once; each of these tests has its own.
 fn missing_artifact(lines: str, metadata: str, program: str, ca: CargoArgs) -> Result[String?, String] {
-    missing_in(parse_report(lines), metadata, program, ca, [("path+file:///x/other#0.1.0".to_string(), "b#1".to_string())][..])
+    var doctests = List[(String, String)].new()
+    missing_in(parse_report(lines), metadata, program, ca, [("path+file:///x/other#0.1.0".to_string(), "b#1".to_string())][..], mut doctests)
 }
 
 fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str) -> Result[String?, String] {
@@ -1822,14 +1823,14 @@ fn cargo_messages_give_the_programs_it_built() {
 @test
 fn the_driver_state_round_trips_with_stamps_and_spaces() {
     var built = List[Built].new()
-    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string(), doctests: false })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: false, name: "app".to_string(), path: "/w/my app/target/debug/app".to_string(), dir: String.new(), stamp: "1-2-3".to_string() })
     var roots = List[String].new()
     roots.push("/w/my app".to_string())
     var tracked = List[String].new()
     tracked.push("APP_MODE".to_string())
     var watched = List[Output].new()
     watched.push(Output { path: "/w/my app/a flag".to_string(), stamp: "17".to_string() })
-    const back = read_state(state_text(State { program: "/w/my app".to_string(), selection: "run-debug bin:3:app".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, outputs: List.new(), watched }).as_str(), "/w/my app", "run-debug bin:3:app")
+    const back = read_state(state_text(State { program: "/w/my app".to_string(), selection: "run-debug bin:3:app".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, doctests: List.new(), outputs: List.new(), watched }).as_str(), "/w/my app", "run-debug bin:3:app")
     assert(back.watched.len() == 1 && back.watched[0].path.as_str() == "/w/my app/a flag" && back.watched[0].stamp.as_str() == "17")
     assert(back.target_dir.as_str() == "/build here")
     assert(back.tracked.len() == 1 && back.tracked[0].as_str() == "APP_MODE")
@@ -2569,8 +2570,8 @@ fn example_manifest() -> List[String] {
 @test
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: false })
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, outputs: List.new(), watched: List.new() })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, doctests: List.new(), outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
     for t in [("/copy", "run-debug "), ("/w", "run-release "), ("/w", "run-debug bin:3:app")] {
@@ -2583,7 +2584,7 @@ fn a_copied_state_is_empty() {
 fn a_path_in_a_state_adds_no_record() {
     // Cargo builds in a directory with any of these names.
     for dir in ["/b\nselection run-release ", "/b\r\nbuild /c", "C:\\new\\r"] {
-        const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: dir.to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), outputs: List.new(), watched: List.new() })
+        const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: dir.to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
         const back = read_state(text.as_str(), "/w", "run-debug ")
         assert(back.inputs == "abc" && back.build_dir == dir)
         assert(read_state(text.as_str(), "/w", "run-release ").inputs.is_empty())
@@ -2600,7 +2601,7 @@ fn text_digest(text: str) -> String {
 
 @test
 fn a_state_with_a_record_twice_is_empty() {
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), outputs: List.new(), watched: List.new() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
     const Some(end) = text.find("\n") else { panic("a state has a first line") }
     const (head, body) = (text[0..end], text[end + 1..text.len()])
     const digest = text_digest(body)
@@ -2615,15 +2616,18 @@ fn a_state_with_a_record_twice_is_empty() {
 @test
 fn a_cut_or_damaged_state_is_empty() {
     var built = List[Built].new()
-    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string(), doctests: true })
+    built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
     built[0].library_dirs.push("/lib/one=two\nlib".to_string())
     built[0].script_env.push(("LABEL".to_string(), "escaped=\\\r\noutput x".to_string()))
     built[0].script_env.push(("LABEL".to_string(), String.new()))
+    var doctests = List[(String, String)].new()
+    doctests.push(("other-lib".to_string(), "/w/other lib".to_string()))
     var outs = List[Output].new()
     outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, outputs: outs, watched: List.new() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, doctests, outputs: outs, watched: List.new() })
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
+    assert(back.doctests.len() == 1 && back.doctests[0].0.as_str() == "other-lib" && back.doctests[0].1.as_str() == "/w/other lib")
     assert(back.built[0].manifest == example_manifest())
     assert(back.built[0].library_dirs[0] == "/lib/one=two\nlib")
     assert_eq(back.built[0].script_env.len(), 2)
@@ -4235,7 +4239,7 @@ fn an_ownership_note_that_is_a_pipe_is_refused() {
 }
 
 fn program_at(file: str) -> Built {
-    Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file), doctests: false }
+    Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: true, name: "p".to_string(), path: file.to_string(), dir: String.new(), stamp: stamp(file) }
 }
 
 /// Writes a program that notes its start in `begun`, waits until `go` is

@@ -249,9 +249,6 @@ pub struct Built {
     /// program another build replaced (plain `cargo run` builds it
     /// statically) is not launched as the managed one.
     pub stamp: String
-    /// The unit tests of a library whose documentation Cargo also tests.
-    /// No executable holds those tests, so the driver does not run them.
-    pub doctests: bool
 }
 
 /// What the generated crate's build script writes to `andlang_identity.rs`
@@ -531,8 +528,7 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
                 _ => return Err("Cargo artifact names no manifest directory".to_string()),
             }
         }
-        const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
-        out.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+        out.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
@@ -1544,7 +1540,8 @@ pub fn select_default_run(meta: Value, program: str, mut ca: CargoArgs, ids: [(S
 /// script's result, their inputs are not known. A target with
 /// `required-features` can be absent if they are off, since Cargo skips it then.
 /// `ids` has the package ID of each `-p` in `unresolved_packages`.
-pub fn missing_artifact(report: Report, metadata: str, program: str, ca: CargoArgs, ids: [(String, String)]) -> Result[String?, String] {
+/// `doctests` collects the selected packages whose doc tests Cargo would run.
+pub fn missing_artifact(report: Report, metadata: str, program: str, ca: CargoArgs, ids: [(String, String)], mut doctests: List[(String, String)]) -> Result[String?, String] {
     if report.fault is Some(m) { return Err(m.clone()) }
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -1631,6 +1628,14 @@ pub fn missing_artifact(report: Report, metadata: str, program: str, ca: CargoAr
         for target in targets {
             const class = target_class(target)?
             const name = message_field(target, "name")?
+            // `test = false` removes the library harness, not the doc tests.
+            // `cargo test --no-run` gives us no executable for the latter.
+            if tests && !ca.lib && class.as_str() == "lib" && target.get("doctest") is Some(d) && d.as_bool() == Some(true) {
+                const manifest = message_field(info, "manifest_path")?
+                const file = forward_slashes(manifest.as_str())
+                const Some(dir) = path.parent(file.as_str()) else { return Err("no manifest directory for {package}") }
+                doctests.push((package.clone(), dir.to_string()))
+            }
             if links_into_programs(target) { library = name.clone() }
             const wanted = if tests {
                 test_harness(target, class.as_str(), ca.lib)
@@ -6903,6 +6908,8 @@ pub struct State {
     pub workspace: String
     pub roots: List[String]
     pub built: List[Built]
+    /// Package names and directories, independent of the test harnesses.
+    pub doctests: List[(String, String)]
     pub outputs: List[Output]
     /// What local build scripts watch, each with its script's start time.
     pub watched: List[Output]
@@ -6912,7 +6919,7 @@ pub struct State {
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
+        out.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone() })
     }
     out
 }
@@ -6926,7 +6933,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-12"
+const STATE_FORMAT: str = "andlang-state-13"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -7001,9 +7008,9 @@ pub fn state_text(s: State) -> String {
         for i in 0..b.manifest.len() {
             record(mut out, "manifest {MANIFEST_VARS[i]} {b.manifest[i]}".as_str())
         }
-        if b.doctests {
-            record(mut out, "doctests")
-        }
+    }
+    for package in s.doctests {
+        record(mut out, "doctests {package.0} {package.1}".as_str())
     }
     for o in s.outputs {
         record(mut out, "output {o.stamp} {o.path}".as_str())
@@ -7015,7 +7022,7 @@ pub fn state_text(s: State) -> String {
 }
 
 fn empty_state() -> State {
-    State { program: String.new(), selection: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), outputs: List.new(), watched: List.new() }
+    State { program: String.new(), selection: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() }
 }
 
 /// The state `text` records for `program` and `selection`, or an empty one,
@@ -7100,6 +7107,11 @@ fn parse_state(body: str) -> State? {
             }
             const last = s.built.len() - 1
             s.built[last].dir = line[4..line.len()].to_string()
+        } else if line.starts_with("doctests ") {
+            const rest = line[9..line.len()]
+            const Some(at) = rest.find(" ") else { return None }
+            if at == 0 || at + 1 == rest.len() { return None }
+            s.doctests.push((rest[0..at].to_string(), rest[at + 1..rest.len()].to_string()))
         } else if line.starts_with("manifest ") {
             if s.built.is_empty() { return None }
             const last = s.built.len() - 1
@@ -7108,12 +7120,6 @@ fn parse_state(body: str) -> State? {
             const prefix = "manifest {MANIFEST_VARS[i]} "
             if !line.starts_with(prefix.as_str()) { return None }
             s.built[last].manifest.push(line[prefix.len()..line.len()].to_string())
-        } else if line == "doctests" {
-            if s.built.is_empty() {
-                return None
-            }
-            const last = s.built.len() - 1
-            s.built[last].doctests = true
         } else if line.starts_with("exe ") || line.starts_with("aux ") {
             in_libraries = line.starts_with("exe ")
             const rest = line[4..line.len()]
@@ -7122,7 +7128,7 @@ fn parse_state(body: str) -> State? {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        Some(at2) => s.built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string() }),
                         None => return None,
                     }
                 },
