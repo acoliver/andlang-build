@@ -1770,6 +1770,8 @@ fn shim_bad_parse_output(mut failed: u64, c: Ctx, work: str, fixture: str) {
         const bad = ran(c, consumer.as_str(), "cargo", ["build", "--offline"][..], envs[..])
         expect(mut failed, !bad.ok && bad.err.as_str().contains(said), "a {mode} parse of the extra source file does not pass the stock shim ({bad.err.as_str().trim()})")
     }
+    // Packaging refuses a crate that holds a file it did not write.
+    remove_file("{crate_dir}/andlang/src/extra.and".as_str()).unwrap()
     write("{lib}/src/broken.and".as_str(), "pub fn ok() -> i32 {{\n    1\n}}\n\npub fn broken( -> i32 {{\n    2\n}}\n")
     const broken = ran(c, root.as_str(), c.tool.as_str(), ["package", "--for", "cargo", "--no-verify", lib.as_str()][..], tool_env[..])
     expect(mut failed, !broken.ok && broken.err.as_str().contains("calc/src/broken.and:5: does not parse (error E0203)"), "a syntax error is reported with its file, line and code ({broken.err.as_str().trim()})")
