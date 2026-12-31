@@ -6113,7 +6113,7 @@ fn cargo_command(args: [String]) -> i32 {
                     eprintln("andlang-build: cannot tell which workspace built what: {m}")
                 }
                 eprintln("andlang-build: cargo failed ({e}); nothing was published or launched")
-                return 1
+                return e.code.unwrap_or(1)
             },
             Err(e) => {
                 eprintln("andlang-build: cannot run {cargo}: {e}")
