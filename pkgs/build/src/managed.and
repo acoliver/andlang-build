@@ -229,6 +229,10 @@ pub fn interface_id(interface_text: str) -> String {
 /// One executable Cargo built: its target's name, path, and the stamp
 /// of the file then.
 pub struct Built {
+    /// Target triple during the build. Only the resolved directories are saved.
+    pub library_target: String
+    /// Cargo's part of the loader path. The caller supplies the rest at launch.
+    pub library_dirs: List[String]
     /// The rustc-env directives from the script run this executable used.
     pub script_env: List[(String, String)]
     /// A test may start a binary through CARGO_BIN_EXE even though the
@@ -528,7 +532,7 @@ pub fn executables(report: Report, tests: bool) -> Result[List[Built], String] {
             }
         }
         const documented = target.get("doctest") is Some(d) && d.as_bool() == Some(true)
-        out.push(Built { script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
+        out.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), name, path: exe, dir, stamp: String.new(), launch: is_test == tests, doctests: tests && is_test && documented })
     }
     if !finished {
         return Err("missing Cargo build-finished".to_string())
@@ -582,7 +586,8 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
     var out = List[Built].new()
     var ordered = List[(String, u8, Built)].new()
     var at: usize = 0
-    for b in take built {
+    for item in take built {
+        var b = take item
         const example = targets[at].example
         const host = targets[at].host
         const file = lexical_path(b.path.as_str())
@@ -597,7 +602,16 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
             // Cargo links a program into the target directory, and leaves a
             // harness in its unit.
             if (harness || k == 0) && under_dir(file.as_str(), root) && file.len() > root.len() {
-                placed = placed || in_profile(file[root.len() + 1..file.len()], profile, b.name.as_str(), harness, example, host, asked)
+                const rest = file[root.len() + 1..file.len()]
+                if in_profile(rest, profile, b.name.as_str(), harness, example, host, asked) {
+                    if b.launch && env.target_os().as_str() != "windows" {
+                        const prefix = if rest.starts_with("{profile}/".as_str()) { String.new() } else { rest[0..rest.find("/").unwrap() + 1].to_string() }
+                        b.library_target = if prefix.is_empty() { String.new() } else { prefix[0..prefix.len() - 1].to_string() }
+                        b.library_dirs = profile_libraries(report, "{roots[0]}/{prefix}{profile}".as_str())?
+                    }
+                    placed = true
+                    break
+                }
             }
         }
         if !placed {
@@ -623,6 +637,46 @@ pub fn reported_programs(report: Report, metadata: str, ca: CargoArgs, asked: As
         out.push(take item.2)
     }
     Ok(out)
+}
+
+// Cargo only promotes link searches inside the target profile to runtime
+// searches. In particular a system -L directory must not shadow a library
+// from the caller. A search kind precedes the path, which can contain '='.
+fn profile_libraries(report: Report, profile: str) -> Result[List[String], String] {
+    var dirs = List[String].new()
+    for m in report.messages {
+        if m.reason.as_str() != "build-script-executed" { continue }
+        const Some(paths) = m.body.get("linked_paths") else { return Err("missing Cargo field linked_paths".to_string()) }
+        const Some(items) = paths.as_array() else { return Err("invalid Cargo field linked_paths".to_string()) }
+        for item in items {
+            const Some(value) = item.as_str() else { return Err("invalid Cargo link search path".to_string()) }
+            var dir = value.to_string()
+            for kind in ["native=", "dependency=", "crate=", "framework=", "all="] {
+                if value.starts_with(kind) { dir = value[kind.len()..value.len()].to_string() }
+            }
+            const clean = lexical_path(dir.as_str())
+            if !under_dir(clean.as_str(), profile) { continue }
+            // Keep the spelling Cargo passed to the linker. Folding `..`
+            // can change its meaning when the preceding component is a link.
+            if clean.as_str().contains("/../") || clean.as_str().ends_with("/..") {
+                const Ok(actual) = canonical(clean.as_str()) else { continue }
+                const Ok(root) = canonical(profile) else { continue }
+                if !under_dir(actual.as_str(), root.as_str()) { continue }
+            }
+            add_exact(mut dirs, clean.as_str())
+        }
+    }
+    add_exact(mut dirs, profile)
+    Ok(dirs)
+}
+
+/// The loader reads a list even when libstd is the only dynamic dependency.
+/// Never split one reported directory into two searches.
+pub fn valid_library_dir(dir: str) -> bool {
+    if !dir.starts_with("/") || dir.contains(":") { return false }
+    if env.target_os().as_str() == "linux" && dir.contains(";") { return false }
+    for b in dir.bytes() { if b == 0 { return false } }
+    true
 }
 
 // Cargo calls both kinds of example "example" in its messages, but runs
@@ -725,6 +779,26 @@ pub fn asked_now(program: str, take targets: List[String]?, set: [(String, Strin
     for pair in configured { all.push((pair.0.clone(), Some(pair.1.clone()))) }
     for pair in set { all.push((pair.0.clone(), same_value(pair.1))) }
     Asked { targets: take targets, set: all, complete: left_out.is_empty() }
+}
+
+/// Cargo resolves a relative build.rustc path from the directory above
+/// the configuration directory. A bare command still goes through PATH.
+pub fn cargo_compiler(program: str) -> Result[String, String] {
+    for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+        if env.get(key) is Some(value) { return Ok(value.clone()) }
+    }
+    for config in config_files(program) {
+        const file = config.0.as_str()
+        const text = note_text(file)?
+        const Ok(doc) = parse_cargo(text.as_str()) else { return Err("cannot read Cargo configuration {file}") }
+        if doc.get("build") is Some(build) && build.get("rustc") is Some(entry) && entry.as_str() is Some(cmd) {
+            if !is_absolute(cmd) && cmd.contains("/") && path.parent(file) is Some(dir) && path.parent(dir) is Some(root) {
+                return Ok("{root}/{cmd}")
+            }
+            return Ok(cmd.to_string())
+        }
+    }
+    Ok("rustc".to_string())
 }
 
 /// The targets Cargo builds for in `program`: from `CARGO_BUILD_TARGET`, else
@@ -1982,6 +2056,24 @@ fn check_unit(meta: Value, message: Message, target_dir: str, build_dir: str, as
             return Err("no dep-info for {package}")
         }
         file = "{unit.fingerprint}/{unit.role.completion()}"
+        // The reported library may be a promotion. Its dep-info is in
+        // deps (old layout) or that unit's own out directory (new layout).
+        if env.target_os().as_str() != "windows" && path.parent(unit.dep.as_str()) is Some(dir) {
+            var dynamic = false
+            if message.body.get("target") is Some(t) && t.get("crate_types") is Some(k) && k.as_array() is Some(types) {
+                for kind in types { if kind.as_str() == Some("dylib") { dynamic = true } }
+            }
+            if dynamic || dir.ends_with("/deps") {
+                for i in 0..built.len() {
+                    if !built[i].launch { continue }
+                    const triple = built[i].library_target.as_str()
+                    const root = if triple.is_empty() { build_dir.to_string() } else { "{build_dir}/{triple}" }
+                    if under_dir(dir, "{root}/debug".as_str()) || under_dir(dir, "{root}/release".as_str()) {
+                        add_exact(mut built[i].library_dirs, dir)
+                    }
+                }
+            }
+        }
         configured_results(unit.fingerprint.as_str(), package.as_str(), mut numbers)?
     }
     const (number, text) = match whole_fingerprint(file.as_str(), script) {
@@ -6801,7 +6893,7 @@ pub struct State {
 pub fn copy_built(bs: [Built]) -> List[Built] {
     var out = List[Built].new()
     for b in bs {
-        out.push(Built { script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
+        out.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), launch: b.launch, name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), doctests: b.doctests })
     }
     out
 }
@@ -6815,7 +6907,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-11"
+const STATE_FORMAT: str = "andlang-state-12"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -6877,6 +6969,8 @@ pub fn state_text(s: State) -> String {
         const kind = if b.launch { "exe" } else { "aux" }
         record(mut out, "{kind} {b.name} {b.stamp} {b.path}".as_str())
         if b.launch {
+            for dir in b.library_dirs { record(mut out, "library {dir}".as_str()) }
+            record(mut out, "libraries {b.library_dirs.len()}".as_str())
             for kv in b.script_env {
                 record(mut out, "rustc-env {kv.0}={kv.1}".as_str())
             }
@@ -6925,10 +7019,24 @@ pub fn read_state(text: str, program: str, selection: str) -> State {
 fn parse_state(body: str) -> State? {
     var s = empty_state()
     var once = List[String].new()
+    var in_libraries = false
     var in_script = false
     for written in body.lines() {
         const Some(text) = recorded(written) else { return None }
         const line = text.as_str()
+        if in_libraries {
+            const last = s.built.len() - 1
+            if line.starts_with("library ") {
+                const dir = line[8..line.len()]
+                if !valid_library_dir(dir) { return None }
+                s.built[last].library_dirs.push(dir.to_string())
+            } else {
+                if line != "libraries {s.built[last].library_dirs.len()}" { return None }
+                in_libraries = false
+                in_script = true
+            }
+            continue
+        }
         if in_script {
             const last = s.built.len() - 1
             if line.starts_with("rustc-env ") {
@@ -6988,14 +7096,14 @@ fn parse_state(body: str) -> State? {
             const last = s.built.len() - 1
             s.built[last].doctests = true
         } else if line.starts_with("exe ") || line.starts_with("aux ") {
-            in_script = line.starts_with("exe ")
+            in_libraries = line.starts_with("exe ")
             const rest = line[4..line.len()]
             match rest.find(" ") {
                 Some(at) => {
                     const name = rest[0..at].to_string()
                     const tail = rest[at + 1..rest.len()]
                     match tail.find(" ") {
-                        Some(at2) => s.built.push(Built { script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
+                        Some(at2) => s.built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: List.new(), launch: line.starts_with("exe "), name, path: tail[at2 + 1..tail.len()].to_string(), dir: String.new(), stamp: tail[0..at2].to_string(), doctests: false }),
                         None => return None,
                     }
                 },
@@ -7017,7 +7125,7 @@ fn parse_state(body: str) -> State? {
             return None
         }
     }
-    if in_script { return None }
+    if in_libraries || in_script { return None }
     for b in s.built {
         if b.launch && b.manifest.len() != MANIFEST_VARS.len() { return None }
     }

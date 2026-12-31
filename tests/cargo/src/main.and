@@ -4569,6 +4569,53 @@ fn managed_package_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
     }
 }
 
+fn runtime_libraries(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87d. Runtime paths include local Rust and native shared libraries")
+    if env.target_os().as_str() == "windows" {
+        println("  skipped: shared-library fixture is for macOS and Linux")
+        return
+    }
+    const root = "{work}/runtime-libraries"
+    const rust = "{root}/rustdep"
+    const native = "{root}/nativewrap"
+    const app = "{root}/app"
+    fs.create_dir_all("{rust}/src".as_str()).unwrap()
+    fs.create_dir_all("{native}/src".as_str()).unwrap()
+    const vars = geom_app(c, root.as_str(), fixture)
+    write("{rust}/Cargo.toml".as_str(), "[package]\nname = \"runtime_rustdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"dylib\"]\n")
+    write("{rust}/src/lib.rs".as_str(), "pub fn answer() -> i32 {{ 20 }}\n")
+    write("{native}/Cargo.toml".as_str(), "[package]\nname = \"runtime_nativewrap\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{native}/src/lib.rs".as_str(), "extern \"C\" {{ fn native_answer() -> i32; }}\npub fn answer() -> i32 {{ unsafe {{ native_answer() }} }}\n")
+    write("{native}/probe.c".as_str(), "int native_answer(void) {{ return 22; }}\n")
+    write("{native}/build.rs".as_str(), "use std::{{env, path::PathBuf, process::Command}};\nfn main() {{\n    let out = PathBuf::from(env::var_os(\"OUT_DIR\").unwrap()).join(\"nested/../native\");\n    std::fs::create_dir_all(&out).unwrap();\n    let mac = env::var(\"CARGO_CFG_TARGET_OS\").unwrap() == \"macos\";\n    let (ext, flag, soname) = if mac {{ (\"dylib\", \"-dynamiclib\", \"-Wl,-install_name,@rpath/libfixture_native.dylib\") }} else {{ (\"so\", \"-shared\", \"-Wl,-soname,libfixture_native.so\") }};\n    let lib = out.join(format!(\"libfixture_native.{{ext}}\"));\n    let mut cc = Command::new(\"cc\"); cc.arg(flag); if !mac {{ cc.arg(\"-fPIC\"); }}\n    assert!(cc.arg(soname).arg(\"probe.c\").arg(\"-o\").arg(&lib).status().unwrap().success());\n    println!(\"cargo:rustc-link-search=native={{}}\", out.display());\n    println!(\"cargo:rustc-link-lib=dylib=fixture_native\");\n    println!(\"cargo:rerun-if-changed=probe.c\");\n}}\n")
+    write("{app}/Cargo.toml".as_str(), "[package]\nname = \"runtime_libraries_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngeom = {{ path = \"../geom/target/andl/package/cargo/geom-0.1.0\" }}\nruntime_rustdep = {{ path = \"../rustdep\" }}\nruntime_nativewrap = {{ path = \"../nativewrap\" }}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"ANSWER|{{}}\", runtime_rustdep::answer() + runtime_nativewrap::answer()); }}\n#[test] fn local_libraries() {{ main(); }}\n")
+    var host = String.new()
+    for line in ran(c, app.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    for mode in ["run", "test"] {
+        // The managed launch packages geom for the plain Cargo control.
+        for managed in [true, false] {
+            const suffix = if managed { "managed" } else { "plain" }
+            const launcher = if managed { c.tool.as_str() } else { "cargo" }
+            const target = "{root}/{mode}-{suffix}-target"
+            var run_vars = set_var(vars[..], "CARGO_TARGET_DIR", target.as_str())
+            if mode == "test" { run_vars = set_var(run_vars[..], "CARGO_BUILD_TARGET", host.as_str()) }
+            for turn in ["cold", "warm"] {
+                clear_log(c)
+                const r = if mode == "run" {
+                    if managed { ran(c, app.as_str(), launcher, ["cargo", "run"][..], run_vars[..]) } else { ran(c, app.as_str(), launcher, ["run"][..], run_vars[..]) }
+                } else {
+                    if managed { ran(c, app.as_str(), launcher, ["cargo", "test", "--", "--nocapture"][..], run_vars[..]) } else { ran(c, app.as_str(), launcher, ["test", "--", "--nocapture"][..], run_vars[..]) }
+                }
+                const tools = if managed && turn == "warm" { r.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty() } else if managed { r.err.as_str().contains("cargo      ran") } else { true }
+                expect(mut failed, r.ok && r.out.as_str().contains("ANSWER|42") && tools, "{mode}: {suffix} {turn} run loads both local libraries ({r.out.as_str().trim()}; {r.err.as_str().trim()})")
+            }
+        }
+    }
+}
+
 fn runtime_script_env(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("87b. Each program gets the values its build script printed")
     const root = "{work}/script-env"
@@ -11688,6 +11735,7 @@ fn main() {
     doctests_are_named(mut failed, c, work.as_str(), args[2].as_str())
     runtime_cargo_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_package_env(mut failed, c, work.as_str(), args[2].as_str())
+    runtime_libraries(mut failed, c, work.as_str(), args[2].as_str())
     runtime_script_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_termination(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
