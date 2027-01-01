@@ -1,7 +1,7 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
 import build.install.{lock_root, install_program, uninstall_program, read_record, record_json, pending_json, publish_install, Entry}
-import build.managed.{cfg_matches, target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
+import build.managed.{cfg_matches, target_runner_with_cfg, target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
@@ -4654,6 +4654,21 @@ fn target_runner_prefers_nearest_exact_runner_over_cfg() {
     fs.write_file("{d}/member/.cargo/config.toml".as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = [\"exact-runner\"]\n").unwrap()
     const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", [][..]).unwrap().unwrap()
     assert_eq(got.join("|"), "exact-runner")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn target_runner_selects_matching_cfg_and_ignores_malformed_or_unmatched_keys() {
+    const d = scratch_dir("target-runner-cfg")
+    fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
+    fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.'cfg(all(unix, target_os = \"linux\"))']\nrunner = ['cfg-runner']\n[target.'cfg(windows']\nrunner = ['bad']\n").unwrap()
+    var cfgs = List[String].new()
+    cfgs.push("unix".to_string())
+    cfgs.push("target_os=\"linux\"".to_string())
+    const got = target_runner_with_cfg(d.as_str(), "x86_64-unknown-linux-gnu", [][..], cfgs[..]).unwrap().unwrap()
+    assert_eq(got.join("|"), "cfg-runner")
+    fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.'cfg(windows)']\nrunner = ['windows']\n[target.'cfg(unix']\nrunner = ['bad']\n").unwrap()
+    assert(target_runner_with_cfg(d.as_str(), "x86_64-unknown-linux-gnu", [][..], cfgs[..]).unwrap().unwrap().is_empty())
     remove_dir_all(d.as_str()).unwrap()
 }
 

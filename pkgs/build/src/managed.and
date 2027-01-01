@@ -4952,20 +4952,21 @@ pub fn cfg_matches(expression: str, cfgs: [String]) -> bool {
 /// The runner for `triple`, or an empty command for a direct launch. None
 /// means we need the target from Cargo before we can select a runner.
 pub fn target_runner(program: str, triple: str, vars: [(String, String)]) -> Result[List[String]?, String] {
+    target_runner_with_cfg(program, triple, vars, [][..])
+}
+
+pub fn target_runner_with_cfg(program: str, triple: str, vars: [(String, String)], cfgs: [String]) -> Result[List[String]?, String] {
     var key = "CARGO_TARGET_".to_string()
     for c in triple.chars() {
-        if c == '-' { key.push('_') } else if c >= 'a' && c <= 'z' {
-            key.push(((c as u32) - 32) as! u8 as char)
-        } else {
-            key.push(c)
-        }
+        if c == '-' { key.push('_') } else if c >= 'a' && c <= 'z' { key.push(((c as u32) - 32) as! u8 as char) } else { key.push(c) }
     }
     key.push_str("_RUNNER")
     for v in vars {
         if triple.is_empty() && v.0.starts_with("CARGO_TARGET_") && v.0.ends_with("_RUNNER") { return Ok(None) }
         if v.0 == key { return Ok(Some(runner_command(runner_words(v.1.as_str()), program, key.as_str())?)) }
     }
-    var conditional: String? = None
+    var matched_key: String? = None
+    var matched_runner: List[String]? = None
     for config in config_files(program) {
         const file = config.0.as_str()
         const text = note_text(file)?
@@ -4975,24 +4976,26 @@ pub fn target_runner(program: str, triple: str, vars: [(String, String)]) -> Res
         for entry in entries {
             const Some(value) = entry.value.get("runner") else { continue }
             if triple.is_empty() { return Ok(None) }
-            if entry.key.starts_with("cfg(") { conditional = Some(entry.key.clone()) }
-            // Cargo takes the nearest runner as a whole, even for arrays.
-            if entry.key.as_str() != triple { continue }
+            const exact = entry.key.as_str() == triple
+            const conditional = entry.key.starts_with("cfg(") && entry.key.ends_with(")") && cfg_matches(entry.key[4..entry.key.len() - 1], cfgs)
+            if !exact && !conditional { continue }
             const Some(dir) = path.parent(file) else { return Err("no directory for {file}") }
             const Some(base) = path.parent(dir) else { return Err("no parent for {dir}") }
             var words = List[String].new()
-            if value.as_str() is Some(s) {
-                words = runner_words(s)
-            } else if value.as_array() is Some(items) {
+            if value.as_str() is Some(v) { words = runner_words(v) } else if value.as_array() is Some(items) {
                 for item in items {
-                    const Some(s) = item.as_str() else { return Err("non-string argument in target.{triple}.runner in {file}") }
-                    words.push(s.to_string())
+                    const Some(v) = item.as_str() else { return Err("non-string argument in target.{triple}.runner in {file}") }
+                    words.push(v.to_string())
                 }
-            }
-            return Ok(Some(runner_command(take words, base, file)?))
+            } else { continue }
+            const resolved = runner_command(take words, base, file)?
+            if exact { return Ok(Some(resolved)) }
+            if matched_key is Some(previous) && previous.as_str() != entry.key.as_str() { return Err("target runner conditions `{previous}` and `{entry.key}` both match") }
+            matched_key = Some(entry.key.clone())
+            matched_runner = Some(resolved)
         }
     }
-    if conditional is Some(cfg) { return Err("cannot select a runner by `{cfg}`; set `target.{triple}.runner` or run Cargo directly") }
+    if matched_runner is Some(words) { return Ok(Some(words.clone())) }
     Ok(Some(List[String].new()))
 }
 
