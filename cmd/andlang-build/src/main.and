@@ -20,7 +20,7 @@ import std.fs
 import std.process
 import std.path
 import sys.text.{from_utf8, log_text}
-import sys.proc.{Command, Exit, abort_process, environment}
+import sys.proc.{Command, Exit, TermRelay, SIGTERM, abort_process, end_by_signal, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
@@ -5549,7 +5549,7 @@ fn selection_matches(program: str, text: str) -> bool {
     false
 }
 
-fn cargo_command(args: [String], mut abort_run: bool) -> i32 {
+fn cargo_command(args: [String], mut ended_by: i32?) -> i32 {
     var ca = match parse_cargo_args(args) {
         Ok(a) => a,
         Err(m) => {
@@ -6545,7 +6545,7 @@ fn cargo_command(args: [String], mut abort_run: bool) -> i32 {
         locks.push(take l)
     }
     var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut abort_run)
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by)
     // This also releases a partial selection if a later link failed.
     for r in retained {
         const _ = remove_file(r.path.as_str())
@@ -6759,7 +6759,7 @@ fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner
     Ok(())
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut abort_run: bool) -> i32 {
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?) -> i32 {
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
     // Without a value `cargo run` would set, the program can do something else.
@@ -6855,6 +6855,10 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
             cmd = cmd.env(MANIFEST_VARS[i], b.manifest[i].as_str())
         }
         cmd = cmd.env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
+        // `cargo run` becomes the program, so a SIGTERM for it reaches the
+        // program. `cargo test` stays the parent and ends alone.
+        const relay = TermRelay.start(!tests)
+        cmd = relay.prepare(take cmd)
         // Only a failed spawn proves a runner could not have started a child.
         var spawned = false
         const started = match cmd.spawn() {
@@ -6870,7 +6874,7 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         const ran = match take started {
             Ok(child) => {
                 var process = take child
-                match process.wait() {
+                match relay.wait(mut process) {
                     Ok(e) => Ok(e),
                     Err(e) => Err("{e}"),
                 }
@@ -6900,8 +6904,9 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
                     // Cargo reports an aborted harness as a failed test. For
                     // run, preserve the signal separately from an exit of 134.
                     if tests { return 101 }
-                    abort_run = true
+                    ended_by = e.signal
                 }
+                if !tests && e.signal == Some(SIGTERM) { ended_by = e.signal }
                 if !e.success() {
                     status = program_status(e)
                 }
@@ -8445,11 +8450,15 @@ fn main() {
             eprintln("andlang-build: {STRICT_REFUSED}")
             process.exit(2)
         }
-        var abort_run = false
-        const status = cargo_command(args[2..args.len()], mut abort_run)
+        var ended_by: i32? = None
+        const status = cargo_command(args[2..args.len()], mut ended_by)
         // Let cargo_command remove private links, release locks and drop
         // the scratch directory before terminating by signal.
-        if abort_run { abort_process() }
+        if ended_by == Some(SIGTERM) {
+            end_by_signal(SIGTERM)
+        } else if ended_by is Some(_) {
+            abort_process()
+        }
         process.exit(status)
     }
     const o = match parse_options(args[..]) {

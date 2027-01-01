@@ -913,6 +913,14 @@ so a body edit leaves both files byte for byte the same.
    code of 134. A shell can show 134 in both cases for `run`, but a parent
    that waits for the process can tell them apart.
 
+   On macOS and Linux, plain `cargo run` becomes the program, so a
+   `SIGTERM` sent to it reaches the program. The driver stays the parent
+   and passes a `SIGTERM` on to the program or its runner. It then releases
+   its resources and ends as the program did, by `SIGTERM` or with the
+   program's exit code. If the signal goes to the whole process group, the
+   program can receive it twice. `cargo test` does not pass the signal on,
+   and neither does `andlang cargo test`: the harness keeps running.
+
    Each program or test harness gets `CARGO_MANIFEST_DIR`,
    `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
    The driver takes them from Cargo metadata and saves them with the
@@ -1194,6 +1202,9 @@ check these:
   Rust tools, and a variable set by one script stays local to its package.
 - 87c: compare the wait status of a program and a test harness that abort
   or exit with 134 under plain and managed Cargo, on a build and a repeat.
+- 87e: send `SIGTERM` to plain Cargo and to the driver while a program
+  runs, with and without a handler in the program, and while a harness
+  runs. Compare the wait status and whether the program is still running.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1544,7 +1555,8 @@ Cargo run again. That is the intended behavior.
   links alone, including those for libraries not yet loaded. Killing the
   driver can leave links and manifests in `runs/` until manual cleanup
   after the programs have exited.
-- A signal sent only to the driver leaves the program running. A program
+- A signal sent only to the driver leaves the program running, except a
+  `SIGTERM` during `andlang cargo run` on macOS and Linux. A program
   that has not loaded its library yet fails if `clean` runs in its
   directory, and so does a process that outlives the program and loads the
   library later (issue #190).

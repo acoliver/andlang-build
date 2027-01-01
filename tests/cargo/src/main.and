@@ -4954,6 +4954,50 @@ fn managed_termination(mut failed: u64, c: Ctx, work: str, fixture: str) {
     }
 }
 
+fn managed_sigterm(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87e. A SIGTERM sent to the driver alone has the effect it has on Cargo")
+    if env.target_os().as_str() == "windows" { return }
+    // `cargo run` becomes the program; `cargo test` leaves its harness running.
+    for (mode, action, group, want, survives) in [("run", "default", false, "signal 15", false), ("run", "handled", false, "exit status 7", false), ("run", "default", true, "signal 15", false), ("test", "default", false, "signal 15", true)] {
+        const to = if group { "group" } else { "process" }
+        const root = "{work}/sigterm-{mode}-{action}-{to}"
+        const vars = geom_app(c, root.as_str(), fixture)
+        const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+        const app = "{root}/app"
+        const ready = "{root}/ready"
+        const install = if action == "handled" { "unsafe {{ signal(15, on_term) }};" } else { "" }
+        write("{app}/src/main.rs".as_str(), "extern \"C\" {{ fn signal(s: i32, h: extern \"C\" fn(i32)) -> usize; fn _exit(c: i32) -> !; }}\n#[allow(dead_code)] extern \"C\" fn on_term(_: i32) {{ unsafe {{ _exit(7) }} }}\nfn main() {{\n    {install}\n    std::fs::write(\"{ready}.tmp\", std::process::id().to_string()).unwrap();\n    std::fs::rename(\"{ready}.tmp\", \"{ready}\").unwrap();\n    std::thread::sleep(std::time::Duration::from_secs(120));\n}}\n#[test] fn exercise() {{ main() }}\n")
+        // The first managed build prepares the exported crate for Cargo.
+        for who in ["managed", "plain"] {
+            const _ = remove_file(ready.as_str())
+            const err = "{root}/{who}.err"
+            const program = if who == "managed" { c.tool.as_str() } else { "cargo" }
+            const words = ["cargo", mode]
+            const args = words[(if who == "managed" { 0 } else { 1 })..2]
+            const with = if who == "managed" { vars[..] } else { plain_vars[..] }
+            const cmd = held_command(c, app.as_str(), program, args, with, "{root}/{who}.out".as_str(), err.as_str())
+            var child = (if group { cmd.own_process_group() } else { cmd }).spawn().unwrap()
+            var polls: u64 = 0
+            while !fs.exists(ready.as_str()).unwrap() && child.try_wait().unwrap() is None && polls < WAIT_POLLS {
+                sleep_ns(100_000_000)
+                polls += 1
+            }
+            const pid = read_or_empty(ready.as_str())
+            const _ = child.kill(15)
+            const status = "{wait_bounded(mut child).unwrap()}"
+            sleep_ns(300_000_000)
+            const alive = !pid.is_empty() && Command.new("/bin/kill").arg("-0").arg(pid.as_str()).stderr_to("/dev/null").status().unwrap().success()
+            if alive {
+                const _ = Command.new("/bin/kill").arg("-9").arg(pid.as_str()).status()
+            }
+            expect(mut failed, !pid.is_empty() && status == want && alive == survives, "{who} {mode}, {action}, sent to the {to}: {want}, program left running: {survives} ({status}; {alive}; {read_or_empty(err.as_str()).as_str().trim()})")
+            if who == "managed" && !survives {
+                expect(mut failed, read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().is_empty(), "managed {mode}, {action}, sent to the {to}: no private links are left")
+            }
+        }
+    }
+}
+
 fn built_without_the_driver(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("149. What plain Cargo built in a shared directory is not taken for this checkout's")
     const root = "{work}/plain-shared"
@@ -12041,6 +12085,7 @@ fn main() {
     runtime_libraries(mut failed, c, work.as_str(), args[2].as_str())
     runtime_script_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_termination(mut failed, c, work.as_str(), args[2].as_str())
+    managed_sigterm(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
