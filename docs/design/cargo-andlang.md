@@ -871,7 +871,8 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`, and removed when the program exits. Two
+   `ANDLANG_LAUNCH_MANIFEST`. The driver removes it once the program has
+   ended, or, if it became the program, the next managed command does. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -881,8 +882,9 @@ so a body edit leaves both files byte for byte the same.
    them before saving the list.
    The first failure then stops the same run of tests on a build and on a
    repeat. Each executable gets its own manifest naming the private links.
-   `current.launch` names the published files in `providers/`. The driver
-   normally removes the links after the last executable exits or on error.
+   `current.launch` names the published files in `providers/`. When
+   the driver stays the parent, it normally removes the links after the
+   last executable exits. It also removes them on error.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -907,20 +909,29 @@ so a body edit leaves both files byte for byte the same.
    an exact match, it stops even if the condition might not apply. Use an
    exact target setting or run Cargo directly.
 
-   On macOS and Linux, if a signal ends the program, `run` releases its
-   resources and ends by the same signal, without a core file of its own.
-   If a signal ends a test harness, `test` names the signal and returns
-   101. Both commands preserve an explicit exit code such as 134. A shell
-   can show 134 for `run` after a `SIGABRT` too, but a parent that waits
-   for the process can tell them apart.
+   On macOS and Linux, `run` without a runner becomes the program by
+   `exec`, as plain `cargo run` does. The program keeps the driver's
+   process id, receives every signal sent to it once, and its exit code or
+   signal is what the caller sees. A parent could not pass signals on
+   reliably: it cannot tell whether one went to the whole process group
+   and reached the program too.
 
-   On macOS and Linux, plain `cargo run` becomes the program, so a
-   `SIGTERM` sent to it reaches the program. The driver stays the parent
-   and passes a `SIGTERM` on to the program or its runner. It then releases
-   its resources and ends as the program did, by `SIGTERM` or with the
-   program's exit code. If the signal goes to the whole process group, the
-   program can receive it twice. `cargo test` does not pass the signal on,
-   and neither does `andlang cargo test`: the harness keeps running.
+   Nothing is left to remove the manifest and private links when such a
+   program ends. The program inherits a lock on its manifest, and so do
+   the processes it starts. The next managed command removes the files of
+   every manifest that nobody has locked, and keeps the others. So does
+   `clean`, which then leaves `runs/` in place and removes the rest.
+
+   The driver unlocks its other locks just before `exec`, so a process that
+   a build script left running does not hold up the next command. A managed
+   build that starts in that moment can replace the program before it runs.
+
+   With a runner, and for `test`, the driver stays the parent. `run`
+   passes a `SIGTERM` on to the runner and ends by the signal that ended
+   it, without a core file of its own. If a signal ends a test harness,
+   `test` names the signal and returns 101. A `SIGTERM` sent to `test`
+   ends the driver and leaves the harness running, as under Cargo. Exit
+   codes such as 134 stay distinct from signals.
 
    Each program or test harness gets `CARGO_MANIFEST_DIR`,
    `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
@@ -967,9 +978,12 @@ so a body edit leaves both files byte for byte the same.
    Plain Cargo does not take the driver's locks. The driver therefore checks
    that every executable of the build is still the file the build left, by
    its inode, size, modification time and change time. It does so before
-   publishing, before each start and right after it. If a file was replaced
-   by then, the driver kills the program it just started and exits with
-   status 2. The replacement can run for a moment before that. Starting a
+   publishing and before each start. When it stays the parent, it also does
+   so right after the start. If a file was replaced by then, it kills the
+   program it just started and exits with status 2. The replacement can run
+   for a moment before that. When `run` becomes the program, nothing can
+   check after the start, so a file replaced between the last check and
+   `exec` runs, as it would under plain Cargo. Starting a
    private copy would close that gap, but a program can look up its own path
    and find other files from there, so the driver starts the file Cargo
    made. A build that runs at the same time as the driver therefore needs a
@@ -1054,7 +1068,7 @@ start.
 - **Delayed first call:** nine body edits each produce a new answer without
   running Cargo or rustc. The original provider name has been pruned when
   the waiting program makes its first call and gets the original answer.
-  The run directory is empty after exit.
+  The next run removes the files of the ended ones.
 - **Stale and wrong manifests:** a provider whose bytes do not match,
   another interface, another protocol and no manifest each stop the
   program with their own message.
@@ -1065,8 +1079,9 @@ start.
   whole, and names a provider whose bytes match its digest, and the next
   run shows the edit. Section 90 kills it at two known points: with Cargo
   done and nothing published, and with the program started. The first
-  leaves the old selection and the second the new one. The program left
-  running by the second loads the library it was started with.
+  leaves the old selection and the second the new one. The driver has
+  become the program by then, so the second kill ends the program, and the
+  next run removes its files.
 - **An edit during the provider build:** section 20 holds the compiler
   before it reads any source, edits the generated crate, and resumes.
   The build fails before publication, names the changed path, and no
@@ -1163,9 +1178,9 @@ Section 70 runs `cargo-andlang` with `ANDLANG` unset and `andlang` on
 `PATH`.
 
 Sections 81 to 91 cover later fixes. Run against the driver from before
-those fixes, each fails at least one check, except section 90 (described
-above), which passes there too and guards what already worked. The others
-check these:
+those fixes, each fails at least one check. In section 90 (described
+above) that is only the check that the second kill ends the program; the
+rest guards what already worked. The others check these:
 
 - 81: a driver is killed while the script it runs as Cargo is still open.
   The next driver waits for that script at each of the three locks
@@ -1203,12 +1218,19 @@ check these:
   Rust tools, and a variable set by one script stays local to its package.
 - 87c: compare the wait status of a program and a test harness that abort
   or exit with 134 under plain and managed Cargo, on a build and a repeat.
-- 87e: send `SIGTERM` to plain Cargo and to the driver while a program
-  runs, with and without a handler in the program, and while a harness
-  runs. Compare the wait status and whether the program is still running.
+- 87e: send `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1` and `SIGTERM` to
+  plain Cargo and to the driver while a program runs, and `SIGTERM` while
+  a harness runs. Compare the wait status and whether the program is still
+  running. A program that counts `SIGINT` receives one, whether it was
+  sent to the process or to its group.
 - 87f: end a program and a harness by `SIGINT`, `SIGKILL`, `SIGTERM` and a
   bad memory access. Compare the wait status with plain Cargo, cold and
   warm.
+- 87g: a program, and a copy that outlives it, load their library after
+  another managed run. Once they have ended, the next run removes their
+  files. `clean` keeps the files of a running program and removes them once
+  it has ended. A process that a build script left running does not hold up
+  the next run.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1556,14 +1578,19 @@ Cargo run again. That is the intended behavior.
   without a `[patch]`.
 - Provider files in `target/andl/managed/providers` are pruned to the
   current selection and the seven newest others. Pruning leaves private
-  links alone, including those for libraries not yet loaded. Killing the
-  driver can leave links and manifests in `runs/` until manual cleanup
-  after the programs have exited.
-- A signal sent only to the driver leaves the program running, except a
-  `SIGTERM` during `andlang cargo run` on macOS and Linux. A program
-  that has not loaded its library yet fails if `clean` runs in its
-  directory, and so does a process that outlives the program and loads the
-  library later (issue #190).
+  links alone, including those for libraries not yet loaded. On macOS and
+  Linux, the files of an ended `run` stay in `runs/` until the next managed
+  command or `clean`. On Windows, killing the driver can leave files there until
+  manual cleanup after the programs have exited.
+- A process that outlives its `run` and has closed the descriptors it
+  inherited no longer holds the lock on its manifest. The next managed
+  command then removes its files, even if it has not loaded its library.
+- A signal sent only to the driver leaves the program running on Windows,
+  for `test`, and with a runner, except a `SIGTERM` to `run` with a runner.
+- A process that outlives a harness, a runner or, on Windows, any program
+  fails if it loads the library later. On Windows, so does a program
+  started without a runner if `clean` runs in its directory before it has
+  loaded its library (issue #190).
 - The driver trusts a state file that names the same program directory and
   selection and whose SHA-256 matches its contents. An older one put back
   whole is accepted.
