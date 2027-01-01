@@ -871,9 +871,10 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`. The driver removes it once the program and
-   the processes it started have ended. If the driver has ended by then, the
-   next managed command does. Two
+   `ANDLANG_LAUNCH_MANIFEST`. On macOS and Linux it stays until the program
+   and the processes it started have ended. The driver removes it then, or
+   the next managed command if the driver has ended. On Windows the driver
+   removes it when the program ends. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -886,7 +887,10 @@ so a body edit leaves both files byte for byte the same.
    `current.launch` names the published files in `providers/`. When
    the driver stays the parent, it normally removes the links after the
    last executable exits. It also removes them on error. On macOS and Linux
-   it keeps those that a process left running can still load.
+   it keeps those that a process left running can still load. If a signal
+   ended a runner, the driver removes nothing: a child of the runner may
+   not have opened the program yet, and it holds the driver's locks until
+   it ends. The next managed command then removes the files.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -923,7 +927,8 @@ so a body edit leaves both files byte for byte the same.
    inherits a lock on its manifest, and so do the processes it starts. The
    next managed command removes the files of every manifest that nobody has
    locked, and keeps the others. So does `clean`, which then leaves `runs/`
-   in place and removes the rest.
+   in place and removes the rest. If `clean` cannot read `runs/`, it stops
+   and removes nothing.
 
    The driver unlocks its other locks just before `exec`, so a process that
    a build script left running does not hold up the next command. A managed

@@ -2642,7 +2642,16 @@ fn clean(o: Options) -> i32 {
         const outputs = "{mb.dir}/target/andl"
         const managed = "{outputs}/managed"
         const runs = "{managed}/runs"
-        const in_use = locking && env.target_os().as_str() != "windows" && no_links_below("{mb.dir}/target".as_str(), "andl/managed/runs") is Ok(_) && sweep_runs(runs.as_str())
+        var in_use = false
+        if locking && env.target_os().as_str() != "windows" {
+            match run_files_in_use("{mb.dir}/target".as_str()) {
+                Ok(used) => { in_use = used },
+                Err(m) => {
+                    eprintln("andlang-build: {m}; nothing was removed from {outputs}")
+                    return 2
+                },
+            }
+        }
         if in_use {
             dirs = List.new()
             for (dir, kept) in [(outputs.as_str(), "managed"), (managed.as_str(), "runs")] {
@@ -5584,8 +5593,12 @@ struct Successor {
 /// Removes what ended runs left in `runs`. Call it with the program lock
 /// held: a run makes its files under that lock, and the processes it starts
 /// keep its manifest locked until they end. Returns whether one is in use.
-fn sweep_runs(runs: str) -> bool {
-    const Ok(names) = read_dir(runs) else { return false }
+fn sweep_runs(runs: str) -> Result[bool, String] {
+    const names = match read_dir(runs) {
+        Ok(n) => n,
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) => return Err("cannot read {runs}: {e}"),
+    }
     var kept = List[String].new()
     for name in names {
         if !name.as_str().ends_with(".launch") { continue }
@@ -5599,9 +5612,9 @@ fn sweep_runs(runs: str) -> bool {
         }
         if ended { continue }
         // Without its list, any link could belong to the running program.
-        const Ok(bytes) = read_regular(path.as_str()) else { return true }
-        const Some(text) = from_utf8(bytes[..]) else { return true }
-        const Ok(libs) = read_launch(text) else { return true }
+        const Ok(bytes) = read_regular(path.as_str()) else { return Ok(true) }
+        const Some(text) = from_utf8(bytes[..]) else { return Ok(true) }
+        const Ok(libs) = read_launch(text) else { return Ok(true) }
         for l in libs { kept.push(l.path.clone()) }
         kept.push(path.clone())
     }
@@ -5612,7 +5625,22 @@ fn sweep_runs(runs: str) -> bool {
         for k in kept { used = used || k.as_str().ends_with(end.as_str()) }
         if !used { const _ = remove_file("{runs}/{name}".as_str()) }
     }
-    !kept.is_empty()
+    Ok(!kept.is_empty())
+}
+
+/// Sweeps the runs below `target` for `clean`, which removes a link there
+/// and not what it names.
+fn run_files_in_use(target: str) -> Result[bool, String] {
+    var p = target.to_string()
+    for part in ["andl", "managed", "runs"] {
+        p = "{p}/{part}"
+        match symlink_metadata(p.as_str()) {
+            Ok(m) => if m.is_symlink() { return Ok(false) },
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err("cannot read {p}: {e}"),
+        }
+    }
+    sweep_runs(p.as_str())
 }
 
 /// Locks the manifest `path` for the process about to start, which inherits
@@ -5689,7 +5717,10 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         }
     }
     // On Windows the driver stays the parent and removes them itself.
-    if env.target_os().as_str() != "windows" { const _ = sweep_runs(runs.as_str()) }
+    if env.target_os().as_str() != "windows" && sweep_runs(runs.as_str()) is Err(m) {
+        eprintln("andlang-build: {m}")
+        return 2
+    }
     // An edit made while this waited selects the libraries.
     const (config_text, libraries) = match managed_libraries(program.as_str()) {
         Ok(r) => r,
