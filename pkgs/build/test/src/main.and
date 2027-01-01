@@ -78,23 +78,35 @@ fn unreadable_package_id() {
     check("something else", "something else", "", "unknown")
 }
 
-// The line `log show --style compact` printed on macOS 26.4 when the
-// kernel refused tests/cli's freshly built test program, 2026-12-11.
-const REFUSED: str = "2026-12-11 00:07:28.365 Df kernel[0:10a02112] (AppleSystemPolicy) ASP: Security policy would not allow process: 41500, /private/var/folders/qd/962lhrjj0232rjykgg3lgmrw0000gn/T/andlang-cli.zmCQgy/scratch/tpkg/target/andl/debug-test/3f5272b711fa068ee37d8c756a405a84c23b16d028f69c29cb0bd2c1ba17b951.x\n"
+// What `log show --style ndjson` printed on macOS 26.4 when the kernel
+// refused a freshly built program, 2027-01-01, less the fields not read.
+const REFUSED: str = "{{\"timestamp\":\"2027-01-01 01:08:30.913840-0300\",\"machTimestamp\":10328064335838,\"eventMessage\":\"ASP: Security policy would not allow process: 25440, \\/Volumes\\/ext3\\/acoliver\\/projects\\/andlang\\/compiler-3\\/target\\/tmp\\/merge356\\/target\\/tmp\\/land356\\/boot\\/andlang1\",\"processID\":0}}\n{{\"count\":1,\"finished\":1}}\n"
+const REFUSED_TICKS: i64 = 10328064335838
+const REFUSED_FILE: str = "/Volumes/ext3/acoliver/projects/andlang/compiler-3/target/tmp/merge356/target/tmp/land356/boot/andlang1"
 
-// The file that line names, which is long gone.
-const REFUSED_FILE: str = "/private/var/folders/qd/962lhrjj0232rjykgg3lgmrw0000gn/T/andlang-cli.zmCQgy/scratch/tpkg/target/andl/debug-test/3f5272b711fa068ee37d8c756a405a84c23b16d028f69c29cb0bd2c1ba17b951.x"
+/// A line of the log that says process 7 was refused at tick 100.
+fn refusal_of(path: str) -> String {
+    "{{\"machTimestamp\":100,\"eventMessage\":\"ASP: Security policy would not allow process: 7, {path}\"}}\n"
+}
 
 @test
 fn a_refusal_names_its_process() {
-    assert(names_refusal(REFUSED, 41500, REFUSED_FILE))
+    assert(names_refusal(REFUSED, 25440, REFUSED_FILE, REFUSED_TICKS))
+}
+
+@test
+fn a_refusal_before_the_start_does_not_count() {
+    // An earlier process had the same number and ran the same file.
+    assert(!names_refusal(REFUSED, 25440, REFUSED_FILE, REFUSED_TICKS + 1))
+    // A line without a time cannot be placed.
+    assert(!names_refusal("{{\"eventMessage\":\"ASP: Security policy would not allow process: 7, /x\"}}\n", 7, "/x", 0))
 }
 
 @test
 fn a_refusal_of_another_file_does_not_count() {
     // The same number, given to another program within the second.
-    assert(!names_refusal(REFUSED, 41500, "/bin/sh"))
-    assert(!names_refusal(REFUSED, 41500, "/private/var/folders/other.x"))
+    assert(!names_refusal(REFUSED, 25440, "/bin/sh", REFUSED_TICKS))
+    assert(!names_refusal(REFUSED, 25440, "/private/var/folders/other.x", REFUSED_TICKS))
 }
 
 @test
@@ -106,9 +118,9 @@ fn a_refusal_may_name_the_file_by_another_path() {
     hard_link(file.as_str(), "{dir}/hard.x".as_str()).unwrap()
     symlink_to(file.as_str(), "{dir}/link.x".as_str()).unwrap()
     for name in ["program.x", "hard.x", "link.x"] {
-        const log = "Timestamp\nkernel ASP: Security policy would not allow process: 7, {dir}/{name}\n"
-        assert(names_refusal(log.as_str(), 7, file.as_str()))
-        assert(!names_refusal(log.as_str(), 7, "{dir}/other.x".as_str()))
+        const log = refusal_of("{dir}/{name}".as_str())
+        assert(names_refusal(log.as_str(), 7, file.as_str(), 100))
+        assert(!names_refusal(log.as_str(), 7, "{dir}/other.x".as_str(), 100))
     }
     remove_dir_all(dir.as_str()).unwrap()
 }
@@ -124,30 +136,29 @@ fn a_refusal_may_name_the_stored_file_in_the_views_directory() {
     fs.write_file("{dir}/other".as_str(), "two").unwrap()
     const one = contents_digest(file.as_str()).unwrap()
     const two = contents_digest("{dir}/other".as_str()).unwrap()
-    const line = "kernel ASP: Security policy would not allow process: 7, "
-    assert(names_refusal("{line}{dir}/{one}.x\n".as_str(), 7, file.as_str()))
-    assert(!names_refusal("{line}{dir}/{two}.x\n".as_str(), 7, file.as_str()))
-    assert(!names_refusal("{line}{dir}/{one}\n".as_str(), 7, file.as_str()))
-    assert(!names_refusal("{line}{dir}/elsewhere/{one}.x\n".as_str(), 7, file.as_str()))
+    assert(names_refusal(refusal_of("{dir}/{one}.x".as_str()).as_str(), 7, file.as_str(), 100))
+    assert(!names_refusal(refusal_of("{dir}/{two}.x".as_str()).as_str(), 7, file.as_str(), 100))
+    assert(!names_refusal(refusal_of("{dir}/{one}".as_str()).as_str(), 7, file.as_str(), 100))
+    assert(!names_refusal(refusal_of("{dir}/elsewhere/{one}.x".as_str()).as_str(), 7, file.as_str(), 100))
     remove_dir_all(dir.as_str()).unwrap()
 }
 
 @test
 fn only_the_kernels_refusals_since_the_start_are_read() {
-    assert_eq(refusal_query(41500, 1797000000).join("|"), "show|--start|@1797000000|--style|compact|--predicate|processID == 0 AND eventMessage BEGINSWITH \"ASP: Security policy would not allow process: 41500,\"")
+    assert_eq(refusal_query(41500, 1797000000).join("|"), "show|--start|@1797000000|--style|ndjson|--predicate|processID == 0 AND eventMessage BEGINSWITH \"ASP: Security policy would not allow process: 41500,\"")
 }
 
 @test
 fn a_refusal_of_another_process_does_not_count() {
-    // 4150 is a prefix of 41500.
-    assert(!names_refusal(REFUSED, 4150, REFUSED_FILE))
-    assert(!names_refusal(REFUSED, 41501, REFUSED_FILE))
+    // 2544 is a prefix of 25440.
+    assert(!names_refusal(REFUSED, 2544, REFUSED_FILE, REFUSED_TICKS))
+    assert(!names_refusal(REFUSED, 25441, REFUSED_FILE, REFUSED_TICKS))
 }
 
 @test
 fn no_refusal_in_an_empty_log() {
-    assert(!names_refusal("", 41500, REFUSED_FILE))
-    assert(!names_refusal("Timestamp               Ty Process[PID:TID]\n", 41500, REFUSED_FILE))
+    assert(!names_refusal("", 25440, REFUSED_FILE, 0))
+    assert(!names_refusal("{{\"count\":0,\"finished\":1}}\n", 25440, REFUSED_FILE, 0))
 }
 
 fn diff(a: str, b: str) -> String {
@@ -1554,6 +1565,8 @@ fn a_launch_manifest_round_trips_and_refuses_what_it_does_not_know() {
     assert(back.len() == 1 && back[0].path.as_str() == "/x/a b/andlang_geom-bb.dylib" && back[0].digest.as_str() == "bb")
     assert(read_launch("andlang-launch 2\n").is_err())
     assert(read_launch("andlang-launch 1\nlibrary geom aa\n").is_err())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa bb /x\nlibrary calc aa bb /x\n").is_ok())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa bb /x\nlibrary geom cc dd /y\n").is_err())
     assert(read_launch("").is_err())
 }
 

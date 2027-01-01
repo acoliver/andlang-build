@@ -3,7 +3,7 @@
 # downloaded bytes, with no credentials or access to a remote repository.
 set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-release-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 unset GH_TOKEN GITHUB_TOKEN
