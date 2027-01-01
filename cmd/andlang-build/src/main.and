@@ -7188,6 +7188,47 @@ fn cargo_shim() -> i32 {
     // the library as a provider chosen at launch, so nothing here depends
     // on its sources, and no digest of them reaches Rust.
     if env.get("ANDLANG_MANAGED") is Some(m) && m.as_str() == "1" {
+        const Some(rustc) = env.get("RUSTC") else {
+            eprintln("andlang-build: Cargo did not set RUSTC for its build script")
+            return 2
+        }
+        var rustc_args = List[String].new()
+        if env.get("CARGO_ENCODED_RUSTFLAGS") is Some(encoded) {
+            var flag = String.new()
+            for c in encoded.chars() {
+                if c as u32 == 31 {
+                    if !flag.is_empty() { rustc_args.push(take flag); flag = String.new() }
+                } else { flag.push(c) }
+            }
+            if !flag.is_empty() { rustc_args.push(take flag) }
+        }
+        if env.get("TARGET") is Some(target) {
+            rustc_args.push("--target".to_string())
+            rustc_args.push(target.clone())
+        }
+        rustc_args.push("--print=cfg".to_string())
+        var compiler = Command.new(rustc.as_str())
+        if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(workspace_wrapper) {
+            compiler = Command.new(workspace_wrapper.as_str()).arg(rustc.as_str())
+        }
+        if env.get("RUSTC_WRAPPER") is Some(wrapper) {
+            var args = List[String].new()
+            args.push(if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(workspace_wrapper) { workspace_wrapper } else { rustc.clone() })
+            if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(_) { args.push(rustc.clone()) }
+            compiler = Command.new(wrapper.as_str()).args(args[..])
+        }
+        compiler = compiler.args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
+        match compiler.status() {
+            Ok(status) if status.success() => {},
+            Ok(status) => {
+                eprintln("andlang-build: rustc --print=cfg failed with {status}")
+                return 2
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run rustc --print=cfg: {e}")
+                return 2
+            },
+        }
         if fs.write_file("{out}/andlang_identity.rs".as_str(), MANAGED_IDENTITY) is Err(e) {
             eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
             return 2
