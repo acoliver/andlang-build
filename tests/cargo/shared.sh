@@ -4,7 +4,7 @@
 set -eu
 driver=$1
 fixture=$2
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/andlang-cargo-shared.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin" "$tmp/other"
 export ANDLANG_CACHE_DIR="$tmp/store" ANDLANG_CARGO_INPUTS=../value.txt

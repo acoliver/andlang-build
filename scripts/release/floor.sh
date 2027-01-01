@@ -10,7 +10,7 @@ set -euo pipefail
 : "${PLATFORM:?platform}" "${ROOT:?extracted bundle}" "${SOURCE:?release script}"
 conf="$SOURCE/scripts/release/floors.conf"
 
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/andlang-floor.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 # Writes the files under ROOT whose first four bytes are $1, as hex, to

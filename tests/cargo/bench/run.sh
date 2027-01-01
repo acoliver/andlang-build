@@ -9,7 +9,7 @@ export ANDLANG_COMPILER="$root/out/bin/andlang"
 . "$root/scripts/compiler-layout.sh"
 resolve_layout_checkout_bound "$root/third_party/andlang" "cargo bench"
 export ANDLANG_STD_DIR ANDLANG_RUNTIME_DIR
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/andlang-cargo-bench.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
 for tool in cargo rustc; do
