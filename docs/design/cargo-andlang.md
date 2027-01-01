@@ -871,7 +871,8 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`, and removed once the program has ended. Two
+   `ANDLANG_LAUNCH_MANIFEST`. The driver removes it once the program has
+   ended, or, if it became the program, the next managed command does. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -1067,7 +1068,7 @@ start.
 - **Delayed first call:** nine body edits each produce a new answer without
   running Cargo or rustc. The original provider name has been pruned when
   the waiting program makes its first call and gets the original answer.
-  The run directory is empty after exit.
+  The next run removes the files of the ended ones.
 - **Stale and wrong manifests:** a provider whose bytes do not match,
   another interface, another protocol and no manifest each stop the
   program with their own message.
@@ -1078,8 +1079,9 @@ start.
   whole, and names a provider whose bytes match its digest, and the next
   run shows the edit. Section 90 kills it at two known points: with Cargo
   done and nothing published, and with the program started. The first
-  leaves the old selection and the second the new one. The program left
-  running by the second loads the library it was started with.
+  leaves the old selection and the second the new one. The driver has
+  become the program by then, so the second kill ends the program, and the
+  next run removes its files.
 - **An edit during the provider build:** section 20 holds the compiler
   before it reads any source, edits the generated crate, and resumes.
   The build fails before publication, names the changed path, and no
@@ -1176,9 +1178,9 @@ Section 70 runs `cargo-andlang` with `ANDLANG` unset and `andlang` on
 `PATH`.
 
 Sections 81 to 91 cover later fixes. Run against the driver from before
-those fixes, each fails at least one check, except section 90 (described
-above), which passes there too and guards what already worked. The others
-check these:
+those fixes, each fails at least one check. In section 90 (described
+above) that is only the check that the second kill ends the program; the
+rest guards what already worked. The others check these:
 
 - 81: a driver is killed while the script it runs as Cargo is still open.
   The next driver waits for that script at each of the three locks
