@@ -18,7 +18,7 @@ import std.fs
 import std.process
 import build.launch.{status_of_new}
 import sys.dirs.{canonical}
-import sys.fs.{metadata, symlink_metadata, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file, set_modified, set_permissions, symlink_to, touch}
+import sys.fs.{metadata, symlink_metadata, open_lock, read_dir, read_bytes, write_bytes, remove_dir_all, remove_file, set_modified, set_permissions, symlink_to, touch}
 import sys.proc.{Command, Child, Exit}
 import sys.time.{sleep_ns, wall_ns}
 import sha256.{digest, digest_str, hex}
@@ -806,6 +806,19 @@ fn wait_flag(flag: str) -> bool {
 /// the limit is killed with its whole process group and reaped, so a
 /// stuck build never leaves a zombie, a held wrapper, or a compiler the
 /// wrapper started behind; its exit is then that SIGKILL.
+/// Waits until no process holds the launch manifest that `flag` names.
+fn wait_unlocked(flag: str) -> bool {
+    const manifest = read_or_empty(flag)
+    var waited: u64 = 0
+    while !manifest.is_empty() && waited < WAIT_POLLS {
+        var file = open_lock(manifest.as_str()).unwrap()
+        if file.try_lock_exclusive().unwrap() { return true }
+        sleep_ns(100_000_000)
+        waited += 1
+    }
+    false
+}
+
 fn wait_bounded(mut child: Child) -> Exit? {
     var waited: u64 = 0
     while waited < WAIT_POLLS {
@@ -5076,7 +5089,7 @@ fn managed_runs_swept(mut failed: u64, c: Ctx, work: str, fixture: str) {
     const ready = "{root}/ready"
     const go = "{root}/go"
     const done = "{root}/done"
-    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let role = std::env::var(\"ROLE\").unwrap_or_default();\n    if role == \"parent\" {{\n        std::process::Command::new(std::env::current_exe().unwrap()).env(\"ROLE\", \"waits\").spawn().unwrap();\n        return;\n    }}\n    if role == \"waits\" {{\n        std::fs::write(\"{ready}\", \"\").unwrap();\n        for _ in 0..1200 {{\n            if std::path::Path::new(\"{go}\").exists() {{ break; }}\n            std::thread::sleep(std::time::Duration::from_millis(100));\n        }}\n    }}\n    let text = format!(\"area {{}}\\n\", geom::area(geom::make(2.0, 3.0)));\n    if role == \"waits\" {{\n        std::fs::write(\"{done}.tmp\", text).unwrap();\n        std::fs::rename(\"{done}.tmp\", \"{done}\").unwrap();\n    }} else {{\n        print!(\"{{}}\", text);\n    }}\n}}\n")
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let role = std::env::var(\"ROLE\").unwrap_or_default();\n    if role == \"parent\" {{\n        std::process::Command::new(std::env::current_exe().unwrap()).env(\"ROLE\", \"waits\").spawn().unwrap();\n        return;\n    }}\n    if role == \"waits\" {{\n        std::fs::write(\"{ready}.tmp\", std::env::var(\"ANDLANG_LAUNCH_MANIFEST\").unwrap()).unwrap();\n        std::fs::rename(\"{ready}.tmp\", \"{ready}\").unwrap();\n        let told = (0..{WAIT_POLLS}).any(|_| {{\n            std::thread::sleep(std::time::Duration::from_millis(100));\n            std::path::Path::new(\"{go}\").exists()\n        }});\n        assert!(told);\n    }}\n    let text = format!(\"area {{}}\\n\", geom::area(geom::make(2.0, 3.0)));\n    if role == \"waits\" {{\n        std::fs::write(\"{done}.tmp\", text).unwrap();\n        std::fs::rename(\"{done}.tmp\", \"{done}\").unwrap();\n    }} else {{\n        print!(\"{{}}\", text);\n    }}\n}}\n")
     for role in ["waits", "parent"] {
         for f in [ready.as_str(), go.as_str(), done.as_str()] { const _ = remove_file(f) }
         const err = "{root}/{role}.err"
@@ -5085,14 +5098,15 @@ fn managed_runs_swept(mut failed: u64, c: Ctx, work: str, fixture: str) {
         const started = wait_flag(ready.as_str())
         // Neither has called the library yet, so both still need their files.
         const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+        const early = fs.exists(done.as_str()).unwrap()
         write(go.as_str(), "")
-        const finished = wait_flag(done.as_str())
+        const finished = !early && wait_flag(done.as_str())
         const status = "{wait_bounded(mut child).unwrap()}"
         const who = if role == "waits" { "a running program" } else { "a copy that outlives its program" }
         expect(mut failed, started && other.ok && other.out == "area 6\n" && finished && read_or_empty(done.as_str()) == "area 6\n" && status == "exit status 0", "{who} loads its library after another run ({status}; {other.err.as_str().trim()}; {read_or_empty(err.as_str()).as_str().trim()})")
-        sleep_ns(300_000_000)
+        const ended = wait_unlocked(ready.as_str())
         const last = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-        expect(mut failed, last.ok && left_in_runs(app.as_str(), "run"), "the next run removes the files of {who} once it has ended ({last.err.as_str().trim()})")
+        expect(mut failed, ended && last.ok && left_in_runs(app.as_str(), "run"), "the next run removes the files of {who} once it has ended ({last.err.as_str().trim()})")
     }
     // `clean` works on Andlang packages, so make the directory both.
     write("{app}/andlang.toml".as_str(), "[package]\nname = \"reg1\"\nversion = \"0.1.0\"\nedition = \"2027\"\n")
@@ -5100,6 +5114,15 @@ fn managed_runs_swept(mut failed: u64, c: Ctx, work: str, fixture: str) {
     for f in [ready.as_str(), go.as_str(), done.as_str()] { const _ = remove_file(f) }
     var child = held_command(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], set_var(vars[..], "ROLE", "waits")[..], "{root}/clean.out".as_str(), "{root}/clean.err".as_str()).spawn().unwrap()
     const started = wait_flag(ready.as_str())
+    const runs = "{app}/target/andl/managed/runs"
+    set_permissions(runs.as_str(), 0o300).unwrap()
+    // Root can read it all the same.
+    if read_dir(runs.as_str()) is Err(_) {
+        const unread = ran(c, app.as_str(), c.tool.as_str(), ["clean"][..], vars[..])
+        const whole = fs.exists("{app}/target/andl/managed/providers".as_str()).unwrap() && fs.exists("{app}/target/andl/managed/current.launch".as_str()).unwrap()
+        expect(mut failed, unread.status == "exit status 2" && whole && unread.err.as_str().contains("cannot read"), "`clean` removes nothing when it cannot tell what is in use ({unread.status}; {unread.err.as_str().trim()})")
+    }
+    set_permissions(runs.as_str(), 0o755).unwrap()
     const during = ran(c, app.as_str(), c.tool.as_str(), ["clean"][..], vars[..])
     const pruned = !fs.exists("{app}/target/andl/managed/providers".as_str()).unwrap()
     write(go.as_str(), "")
@@ -5120,6 +5143,48 @@ fn managed_runs_swept(mut failed: u64, c: Ctx, work: str, fixture: str) {
     write(stop.as_str(), "")
     expect(mut failed, first.ok && running && second.ok && second.out == "area 6\n", "a process that a build script left running does not hold up the next run (still running: {running}; {second.status}; {first.err.as_str().trim()}; {second.err.as_str().trim()})")
     expect(mut failed, wait_flag(gone.as_str()), "that process ends when told to")
+}
+
+fn managed_outlives_parent(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87h. A process that outlives a test harness or a runner can still load its library")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/outlives-parent"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const ready = "{root}/ready"
+    const go = "{root}/go"
+    const done = "{root}/done"
+    var host = String.new()
+    for line in ran(c, root.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    // The harness starts a copy of itself. The runner leaves the program
+    // itself behind.
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let role = std::env::var(\"ROLE\").unwrap_or_default();\n    if role == \"parent\" {{\n        std::process::Command::new(std::env::current_exe().unwrap()).env(\"ROLE\", \"waits\").spawn().unwrap();\n        return;\n    }}\n    if role == \"waits\" {{\n        std::fs::write(\"{ready}.tmp\", std::env::var(\"ANDLANG_LAUNCH_MANIFEST\").unwrap()).unwrap();\n        std::fs::rename(\"{ready}.tmp\", \"{ready}\").unwrap();\n        let told = (0..{WAIT_POLLS}).any(|_| {{\n            std::thread::sleep(std::time::Duration::from_millis(100));\n            std::path::Path::new(\"{go}\").exists()\n        }});\n        assert!(told);\n    }}\n    let text = format!(\"area {{}}\\n\", geom::area(geom::make(2.0, 3.0)));\n    if role == \"waits\" {{\n        std::fs::write(\"{done}.tmp\", text).unwrap();\n        std::fs::rename(\"{done}.tmp\", \"{done}\").unwrap();\n    }} else {{\n        print!(\"{{}}\", text);\n    }}\n}}\n#[test] fn exercise() {{ main() }}\n")
+    write("{root}/runner".as_str(), "#!/bin/sh\nif [ \"$ROLE\" = waits ]; then \"$@\" & exit 0; fi\nexec \"$@\"\n")
+    set_permissions("{root}/runner".as_str(), 0o755).unwrap()
+    for (mode, role, who) in [("test", "parent", "a harness"), ("run", "waits", "a runner")] {
+        for f in [ready.as_str(), go.as_str(), done.as_str()] { const _ = remove_file(f) }
+        if mode == "run" {
+            fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+            write("{app}/.cargo/config.toml".as_str(), "[target.'{host}']\nrunner = '../runner'\n".as_str())
+        }
+        const err = "{root}/{mode}.err"
+        var child = held_command(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], set_var(vars[..], "ROLE", role)[..], "{root}/{mode}.out".as_str(), err.as_str()).spawn().unwrap()
+        const status = "{wait_bounded(mut child).unwrap()}"
+        const started = wait_flag(ready.as_str())
+        // So marked, a command fails where it would otherwise wait for a lock.
+        const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], set_var(vars[..], "ANDLANG_LOCKS_HELD", "1")[..])
+        expect(mut failed, status == "exit status 0" && started && other.ok, "a process that outlives {who} does not hold up the next {mode} ({status}; {other.err.as_str().trim()})")
+        const early = fs.exists(done.as_str()).unwrap()
+        write(go.as_str(), "")
+        const finished = !early && wait_flag(done.as_str())
+        expect(mut failed, finished && read_or_empty(done.as_str()) == "area 6\n", "a process that outlives {who} loads its library after another {mode} ({read_or_empty(err.as_str()).as_str().trim()})")
+        const ended = wait_unlocked(ready.as_str())
+        const last = ran(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], vars[..])
+        const left = read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().len()
+        expect(mut failed, ended && last.ok && left == 0, "once it has ended, the next {mode} leaves no files ({left}; {last.err.as_str().trim()})")
+    }
 }
 
 fn built_without_the_driver(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -8713,7 +8778,9 @@ fn reports_of_a_selection(mut failed: u64, c: Ctx, root: str, fixture: str) {
     for file in found {
         var dotted = false
         for part in file.as_str().split("/") { dotted = part.contains(".") }
-        if (file.as_str().contains("/deps/") || file.as_str().contains("/out/")) && !dotted { variant = file.clone() }
+        // The directories above can have these names too.
+        const below = file[app.len()..file.len()]
+        if (below.contains("/deps/") || below.contains("/out/")) && !dotted { variant = file.clone() }
     }
     const checked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, unchecked.out == "checked false 6\n" && checked.out == "checked true 6\n" && !variant.is_empty(), "two variants of a program run ({unchecked.err.as_str().trim()}; {checked.err.as_str().trim()}; {variant})")
@@ -12209,6 +12276,7 @@ fn main() {
     managed_sigterm(mut failed, c, work.as_str(), args[2].as_str())
     managed_signal_status(mut failed, c, work.as_str(), args[2].as_str())
     managed_runs_swept(mut failed, c, work.as_str(), args[2].as_str())
+    managed_outlives_parent(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
