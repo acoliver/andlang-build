@@ -124,7 +124,7 @@ gh release view "$TAG" --json tagName,isDraft,isPrerelease,body,assets |
 
 # Download every asset and compare the bytes with the verified bundle,
 # the manifest with both commits, and the tag with its target.
-remote=$(mktemp -d)
+remote=$(mktemp -d "${TMPDIR:-/tmp}/andlang-publish.XXXXXX")
 trap 'rm -rf "$remote"' EXIT
 gh release download "$TAG" --dir "$remote"
 check_bundle "$remote"
