@@ -485,6 +485,14 @@ modes links no archive and a crate that cannot link would pass.
 Cargo missing is an error, exit 2, unless `--no-verify`.
 
 The crate is written to `.staged-NAME-VERSION` beside its final directory.
+Before replacement, the driver reads the existing `Cargo.toml` include list
+and checks every entry. It refuses to replace an unlisted file, directory or
+link, and says to move it away. `Cargo.lock` and a root `target/` are allowed,
+and so are empty directories under `andlang/` and `andlang-deps/`, which the
+managed loop can leave. The check runs before Cargo verification and again
+before the old crate is renamed, so a file added in between is kept. Edits to
+the generated files themselves are replaced.
+
 The crate already there is renamed to `.replaced-NAME-VERSION`, the new one
 is renamed into place, and the old one is deleted. If the second rename
 fails, the old crate is renamed back. A run that is killed between the two
@@ -1020,6 +1028,9 @@ before its fix:
   private. Structs named `std` and `lib`, a parameter named `_`, and `-> ()`
   on an export and a callback compile in both modes. `--list` refuses a
   version that packaging refuses.
+- 163: a crate with user files is refused without changing its generated
+  files; Cargo output is allowed, and stale sources are removed only when
+  listed by the old manifest. The managed loop refuses an unlisted source.
 
 The mutex was also run under ThreadSanitizer on Linux arm64, with the
 library, the façade and Rust's standard library all instrumented. Two
