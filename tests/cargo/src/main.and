@@ -11928,7 +11928,7 @@ fn main() {
     clear_log(c)
     const test2 = ran(c, env_app.as_str(), c.tool.as_str(), ["cargo", "test"][..], env_run_vars(test_vars[..], "beta", "two", "script2", Some("present"))[..])
     const tools = rust_tools(c)
-    expect(mut failed, test1.ok && test1.err.as_str().contains("cargo      ran") && fs.exists("{env_app}/target/debug/examples/show".as_str()).unwrap() && test2.ok && test2.err.as_str().contains("cargo      skipped") && tools.as_str().starts_with("cargo test --doc ") && tools.as_str().lines().count() == 1, "a test run builds but does not start an ordinary example, and the repeat starts only the doc tests ({test1.err.as_str().trim()}; {tools.as_str().trim()})")
+    expect(mut failed, test1.ok && test1.err.as_str().contains("cargo      ran") && fs.exists("{env_app}/target/debug/examples/show".as_str()).unwrap() && test2.ok && test2.err.as_str().contains("cargo      skipped") && tools.as_str().starts_with("cargo test --doc ") && !tools.as_str().trim().contains("\n"), "a test run builds but does not start an ordinary example, and the repeat starts only the doc tests ({test1.err.as_str().trim()}; {tools.as_str().trim()})")
 
     println("16b. Several managed libraries in one program, and one library in two programs")
     const md2 = "{work}/managed2"
