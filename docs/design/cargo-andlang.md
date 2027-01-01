@@ -907,11 +907,12 @@ so a body edit leaves both files byte for byte the same.
    an exact match, it stops even if the condition might not apply. Use an
    exact target setting or run Cargo directly.
 
-   On macOS and Linux, if `SIGABRT` ends the program, `run` releases
-   its resources and ends by the same signal. If `SIGABRT` ends a test
-   harness, `test` returns 101. Both commands preserve an explicit exit
-   code of 134. A shell can show 134 in both cases for `run`, but a parent
-   that waits for the process can tell them apart.
+   On macOS and Linux, if a signal ends the program, `run` releases its
+   resources and ends by the same signal, without a core file of its own.
+   If a signal ends a test harness, `test` names the signal and returns
+   101. Both commands preserve an explicit exit code such as 134. A shell
+   can show 134 for `run` after a `SIGABRT` too, but a parent that waits
+   for the process can tell them apart.
 
    On macOS and Linux, plain `cargo run` becomes the program, so a
    `SIGTERM` sent to it reaches the program. The driver stays the parent
@@ -1205,6 +1206,9 @@ check these:
 - 87e: send `SIGTERM` to plain Cargo and to the driver while a program
   runs, with and without a handler in the program, and while a harness
   runs. Compare the wait status and whether the program is still running.
+- 87f: end a program and a harness by `SIGINT`, `SIGKILL`, `SIGTERM` and a
+  bad memory access. Compare the wait status with plain Cargo, cold and
+  warm.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
