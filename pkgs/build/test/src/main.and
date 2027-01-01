@@ -1,7 +1,7 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
 import build.install.{lock_root, install_program, uninstall_program, read_record, record_json, pending_json, publish_install, Entry}
-import build.managed.{target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
+import build.managed.{cfg_matches, target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
@@ -4617,6 +4617,21 @@ fn configured_variables_have_the_precedence_cargo_gives_them() {
     }
     assert(asked.value("ANDLANG_TEST_ABSENT") is None)
     remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn cargo_cfg_expressions_match_rustc_cfg_lines() {
+    var cfgs = List[String].new()
+    for value in ["unix", "target_os=\"linux\"", "target_pointer_width=\"64\"", "debug_assertions"] { cfgs.push(value.to_string()) }
+    assert(cfg_matches("unix", cfgs[..]))
+    assert(cfg_matches("target_os = \"linux\"", cfgs[..]))
+    assert(cfg_matches("all(unix, any(windows, target_pointer_width = \"64\"), not(target_os = \"none\"))", cfgs[..]))
+    assert(!cfg_matches("all(unix, target_os = \"none\")", cfgs[..]))
+    assert(cfg_matches("all()", cfgs[..]))
+    assert(!cfg_matches("any()", cfgs[..]))
+    assert(cfg_matches("true", cfgs[..]))
+    assert(!cfg_matches("false", cfgs[..]))
+    assert(!cfg_matches("not(unix, windows)", cfgs[..]))
 }
 
 @test

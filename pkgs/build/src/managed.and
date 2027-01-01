@@ -4888,6 +4888,67 @@ fn runner_command(take words: List[String], base: str, key: str) -> Result[List[
     Ok(take out)
 }
 
+fn cfg_arguments(text: str) -> List[String]? {
+    var parts = List[String].new()
+    var part = String.new()
+    var depth: usize = 0
+    var quoted = false
+    var escaped = false
+    for c in text.chars() {
+        if quoted {
+            part.push(c)
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+        } else if c == '"' {
+            quoted = true
+            part.push(c)
+        } else if c == '(' {
+            depth += 1
+            part.push(c)
+        } else if c == ')' {
+            if depth == 0 { return None }
+            depth -= 1
+            part.push(c)
+        } else if c == ',' && depth == 0 {
+            parts.push(part.as_str().trim().to_string())
+            part = String.new()
+        } else {
+            part.push(c)
+        }
+    }
+    if quoted || depth != 0 { return None }
+    if !part.as_str().trim().is_empty() { parts.push(part.as_str().trim().to_string()) }
+    Some(parts)
+}
+
+pub fn cfg_matches(expression: str, cfgs: [String]) -> bool {
+    const expr = expression.trim()
+    if expr == "true" { return true }
+    if expr == "false" { return false }
+    for (name, is_all) in [("all(", true), ("any(", false), ("not(", false)] {
+        if expr.starts_with(name) && expr.ends_with(")") {
+            const inside = expr[name.len()..expr.len() - 1]
+            const Some(args) = cfg_arguments(inside) else { return false }
+            if name == "not(" { return args.len() == 1 && !cfg_matches(args[0].as_str(), cfgs) }
+            if is_all {
+                for arg in args { if !cfg_matches(arg.as_str(), cfgs) { return false } }
+                return true
+            }
+            for arg in args { if cfg_matches(arg.as_str(), cfgs) { return true } }
+            return false
+        }
+    }
+    for line in cfgs {
+        if line.as_str().trim() == expr { return true }
+        if expr.contains("=") {
+            const Some(at) = expr.find("=") else { continue }
+            const name = expr[0..at].trim()
+            const value = expr[at + 1..expr.len()].trim()
+            if line.starts_with("{name}=") && line[line.find("=").unwrap() + 1..line.len()] == value { return true }
+        }
+    }
+    false
+}
+
 /// The runner for `triple`, or an empty command for a direct launch. None
 /// means we need the target from Cargo before we can select a runner.
 pub fn target_runner(program: str, triple: str, vars: [(String, String)]) -> Result[List[String]?, String] {
