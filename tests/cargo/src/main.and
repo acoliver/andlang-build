@@ -9335,14 +9335,9 @@ fn killed_around_publication(mut failed: u64, c: Ctx, work: str, fixture: str) {
     const last = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], held[..])
     expect(mut failed, started && after_exit.signal is Some(9) && newest != new && read(current.as_str()) == newest, "killed after it publishes, the new selection is whole and the next run keeps it")
     expect(mut failed, last.ok && last.out == "area 206\n" && last.err.as_str().contains("provider   geom: hit"), "the next run uses it ({last.out.as_str().trim()}; {last.err.as_str().trim()})")
-    // The program the killed driver left loads its library only now.
-    var left = String.new()
-    for _ in 0..WAIT_POLLS {
-        left = read_or_empty("{root}/after.out".as_str())
-        if !left.is_empty() { break }
-        sleep_ns(100_000_000)
-    }
-    expect(mut failed, left == "area 206\n", "the program left running has the library it was started with ({left.as_str().trim()})")
+    // The driver had become the program, so the kill ended that.
+    const left = read_or_empty("{root}/after.out".as_str())
+    expect(mut failed, left.is_empty() && left_in_runs(app.as_str(), "run"), "the kill ended the program, and the next run removed its files ({left.as_str().trim()})")
     // What a kill between the state and the selection leaves.
     write(current.as_str(), new.as_str())
     const between = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], held[..])
