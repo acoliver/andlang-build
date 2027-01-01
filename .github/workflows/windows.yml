@@ -500,6 +500,98 @@ jobs:
           Run-Managed 'time-settled' '1660000000 106' @('cargo      skipped')
           Pop-Location
           exit 0
+      - name: A process that outlives a managed program or harness
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with status $LASTEXITCODE" }
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          New-Item -ItemType Directory -Force -Path 'outlives/app/src' | Out-Null
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'outlives/geom'
+          Set-Content 'outlives/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'outlives/app/andlang-managed.toml' 'libraries = ["../geom"]'
+          # `andlang clean` works on Andlang packages, so the app is both.
+          Set-Content 'outlives/app/andlang.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content 'outlives/app/src/lib.and' ''
+          # As in tests/cargo sections 87g and 87h: the parent starts a copy
+          # of itself and ends. The copy calls the library only after GO.
+          Set-Content 'outlives/app/src/main.rs' @'
+          use std::{env, fs, path::Path, process::{self, Command}, thread, time::Duration};
+          fn put(name: &str, text: String) {
+              let path = env::var(name).unwrap();
+              let partial = format!("{path}.tmp");
+              fs::write(&partial, text).unwrap();
+              fs::rename(&partial, &path).unwrap();
+          }
+          fn main() {
+              let role = env::var("ROLE").unwrap_or_default();
+              if role == "parent" {
+                  Command::new(env::current_exe().unwrap()).env("ROLE", "waits").spawn().unwrap();
+                  return;
+              }
+              if role == "waits" {
+                  put("READY", process::id().to_string());
+                  let go = env::var("GO").unwrap();
+                  assert!((0..6000).any(|_| {
+                      thread::sleep(Duration::from_millis(100));
+                      Path::new(&go).exists()
+                  }));
+              }
+              let text = format!("area {}", geom::area(geom::make(2.0, 3.0)));
+              if role == "waits" { put("DONE", text) } else { println!("{text}") }
+          }
+          #[test]
+          fn exercise() { main() }
+          '@
+          Push-Location 'outlives/app'
+          $env:READY = "$pwd/../ready"; $env:GO = "$pwd/../go"; $env:DONE = "$pwd/../done"
+          $runs = 'target/andl/managed/runs'
+          # Output goes to files: the copy inherits the handles, and a pipe
+          # would stay open until it ends.
+          function Invoke-Tool($label, $role, $arguments) {
+            $env:ROLE = $role
+            $p = Start-Process -FilePath $tool -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput "../$label.out" -RedirectStandardError "../$label.log"
+            $null = $p.Handle
+            $env:ROLE = ''
+            $ended = $p.WaitForExit(600000)
+            if (!$ended) { $p.Kill($true) }
+            Write-Host "== $label"
+            Get-Content "../$label.out", "../$label.log" | Write-Host
+            if (!$ended) { throw "$label did not end" }
+            if ($p.ExitCode -ne 0) { throw "$label failed with status $($p.ExitCode)" }
+          }
+          function Wait-File($path, $what) {
+            for ($i = 0; !(Test-Path $path) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
+            if (!(Test-Path $path)) { throw $what }
+          }
+          foreach ($mode in 'run', 'test') {
+            Remove-Item -Force -ErrorAction SilentlyContinue $env:READY, $env:GO, $env:DONE
+            $copy = 0
+            try {
+              Invoke-Tool "$mode-parent" 'parent' @('cargo', $mode)
+              Wait-File $env:READY "${mode}: the copy did not start"
+              $copy = [int](Get-Content $env:READY)
+              Invoke-Tool "$mode-other" '' @('cargo', $mode)
+              Invoke-Tool "$mode-clean" '' @('clean')
+              if (!(Select-String -SimpleMatch 'which a running program uses' "../$mode-clean.log")) { throw "${mode}: clean does not say that a program is running" }
+              if (Test-Path 'target/andl/managed/providers') { throw "${mode}: clean kept the providers" }
+              if (Test-Path $env:DONE) { throw "${mode}: the copy did not wait" }
+              New-Item -ItemType File $env:GO | Out-Null
+              Wait-File $env:DONE "${mode}: the copy could not load its library after its parent ended"
+              if ((Get-Content $env:DONE) -ne 'area 6') { throw "${mode}: the copy wrote $(Get-Content $env:DONE)" }
+              Wait-Process -Id $copy -Timeout 60 -ErrorAction SilentlyContinue
+              if (Get-Process -Id $copy -ErrorAction SilentlyContinue) { throw "${mode}: the copy did not end" }
+            } finally {
+              if (!(Test-Path $env:GO)) { New-Item -ItemType File $env:GO | Out-Null }
+            }
+            Invoke-Tool "$mode-last" '' @('cargo', $mode)
+            if (Get-ChildItem -Force $runs) { throw "${mode}: run files left after the copy ended" }
+            Invoke-Tool "$mode-last-clean" '' @('clean')
+            if (Test-Path 'target/andl') { throw "${mode}: clean left target/andl after the copy ended" }
+          }
+          Pop-Location
+          exit 0
       - name: A program with no Rust dependency, and a native workspace member
         shell: pwsh
         run: |
