@@ -1776,6 +1776,16 @@ fn managed_doctests_run(mut failed: u64, c: Ctx, work: str, fixture: str) {
         expect(mut failed, got.ok && test_lines(got.out.as_str()) == "test src/lib.rs - area (line 1) ... ok\n", "`[env]` with ANDLANG_LAUNCH_MANIFEST = {entry} does not replace the doc tests' manifest ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
     }
     write("{app}/.cargo/config.toml".as_str(), "")
+    const script = "{app}/build.rs"
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n\n#[test]\nfn unit() {{ assert_eq!(area() as i32, 6); }}\n")
+    write(script.as_str(), "fn main() {{ println!(\"cargo:rustc-env=ANDLANG_LAUNCH_MANIFEST=other\"); }}\n")
+    for turn in ["first", "second"] {
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("the build script of reg1 sets ANDLANG_LAUNCH_MANIFEST"), "the {turn} run refuses a build script that would replace the doc tests' manifest ({got.status}; {got.out.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    const without_docs = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test", "--lib"][..], vars[..])
+    expect(mut failed, without_docs.ok && test_lines(without_docs.out.as_str()) == "test unit ... ok\n", "with `--lib` the same package runs its harness ({without_docs.out.as_str().trim()}; {without_docs.err.as_str().trim()})")
+    const _ = remove_file(script.as_str())
     write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n")
     const side = "{app}/side"
     fs.create_dir_all("{side}/src".as_str()).unwrap()

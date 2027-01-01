@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{env_forces, cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
+import build.managed.{script_sets_manifest, env_forces, cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6428,6 +6428,17 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             eprintln("andlang-build: {reason}; check the Cargo wrapper and configuration; nothing was published or launched")
             return 2
         }
+        match script_sets_manifest(said, build_meta.as_str(), doctests[..]) {
+            Ok(None) => {},
+            Ok(Some(package)) => {
+                eprintln("andlang-build: the build script of {package} sets ANDLANG_LAUNCH_MANIFEST, which would replace the launch manifest of its doc tests; remove that `rustc-env` line, or use `--lib` to leave the doc tests out. Nothing was published or launched")
+                return 2
+            },
+            Err(m) => {
+                eprintln("andlang-build: {m}; nothing was published or launched")
+                return 2
+            },
+        }
         if foreign is Some(owner) && !carried.is_empty() {
             eprintln("andlang-build: Cargo kept what was built for {owner}, as after a build directory is moved or copied from another checkout; run `{clean}{carried}` and try again; nothing was published or launched")
             return 2
@@ -7138,7 +7149,7 @@ fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_relea
         if interrupted {
             for i in 0..locks.len() { locks[i].leave() }
         }
-        if replaced_program(built) is Some(file) {
+        if ran is Ok(_) && replaced_program(built) is Some(file) {
             eprintln("andlang-build: {file} was replaced while doc tests ran; another Cargo build may be using the same target directory")
             return 2
         }
