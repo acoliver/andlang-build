@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
+import build.managed.{cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -2590,7 +2590,8 @@ fn edit_command(o: Options) -> i32 {
 /// `clean`: removes the selected packages' local outputs, target/andl, or
 /// with `--release` only the release outputs. The shared store is not
 /// touched; other checkouts' outputs and running programs keep their
-/// files, which are separate links to the store's blobs.
+/// files, which are separate links to the store's blobs. What a program
+/// started by `cargo run` still has to load stays until it has ended.
 fn clean(o: Options) -> i32 {
     const (ws, selected) = match selection(o) {
         Ok(s) => s,
@@ -2638,6 +2639,26 @@ fn clean(o: Options) -> i32 {
                 }
             }
         }
+        const outputs = "{mb.dir}/target/andl"
+        const managed = "{outputs}/managed"
+        const runs = "{managed}/runs"
+        const in_use = locking && env.target_os().as_str() != "windows" && no_links_below("{mb.dir}/target".as_str(), "andl/managed/runs") is Ok(_) && sweep_runs(runs.as_str())
+        if in_use {
+            dirs = List.new()
+            for (dir, kept) in [(outputs.as_str(), "managed"), (managed.as_str(), "runs")] {
+                match read_dir(dir) {
+                    Ok(names) => {
+                        for name in names {
+                            if name != kept { dirs.push("{dir}/{name}") }
+                        }
+                    },
+                    Err(e) => {
+                        eprintln("andlang-build: cannot read {dir}: {e}")
+                        return 2
+                    },
+                }
+            }
+        }
         var files: u64 = 0
         var bytes: u64 = 0
         for d in dirs {
@@ -2673,6 +2694,7 @@ fn clean(o: Options) -> i32 {
             const _ = fs.remove_dir("{mb.dir}/target".as_str())
         }
         eprintln("clean      {mb.name}: removed {files} files, {bytes} bytes")
+        if in_use { eprintln("clean      {mb.name}: kept {runs}, which a running program uses") }
     }
     0
 }
@@ -5549,7 +5571,51 @@ fn selection_matches(program: str, text: str) -> bool {
     false
 }
 
-fn cargo_command(args: [String], mut ended_by: i32?) -> i32 {
+/// The program that `cargo run` becomes, once everything else is done.
+struct Successor {
+    cmd: Command
+    path: String
+    /// Its launch manifest, locked for as long as the program has it open.
+    manifest: File
+    /// The manifest and the private links, for a failed start.
+    files: List[String]
+}
+
+/// Removes what ended runs left in `runs`. Call it with the program lock
+/// held: a run makes its files under that lock, and `cargo run` then keeps
+/// its manifest locked until the program ends. Returns whether one is in use.
+fn sweep_runs(runs: str) -> bool {
+    const Ok(names) = read_dir(runs) else { return false }
+    var kept = List[String].new()
+    for name in names {
+        if !name.as_str().ends_with(".launch") { continue }
+        const path = "{runs}/{name}"
+        const ended = match open_lock(path.as_str()) {
+            Ok(f) => {
+                var file = take f
+                file.try_lock_exclusive() is Ok(true)
+            },
+            Err(_) => false,
+        }
+        if ended { continue }
+        // Without its list, any link could belong to the running program.
+        const Ok(bytes) = read_regular(path.as_str()) else { return true }
+        const Some(text) = from_utf8(bytes[..]) else { return true }
+        const Ok(libs) = read_launch(text) else { return true }
+        for l in libs { kept.push(l.path.clone()) }
+        kept.push(path.clone())
+    }
+    for name in names {
+        // By name: that run can have spelled the directory differently.
+        const end = "/{name}"
+        var used = false
+        for k in kept { used = used || k.as_str().ends_with(end.as_str()) }
+        if !used { const _ = remove_file("{runs}/{name}".as_str()) }
+    }
+    !kept.is_empty()
+}
+
+fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut held: List[Held]) -> i32 {
     var ca = match parse_cargo_args(args) {
         Ok(a) => a,
         Err(m) => {
@@ -5604,6 +5670,8 @@ fn cargo_command(args: [String], mut ended_by: i32?) -> i32 {
             },
         }
     }
+    // On Windows the driver stays the parent and removes them itself.
+    if env.target_os().as_str() != "windows" { const _ = sweep_runs(runs.as_str()) }
     // An edit made while this waited selects the libraries.
     const (config_text, libraries) = match managed_libraries(program.as_str()) {
         Ok(r) => r,
@@ -6545,7 +6613,11 @@ fn cargo_command(args: [String], mut ended_by: i32?) -> i32 {
         locks.push(take l)
     }
     var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by)
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by, mut next)
+    if next is Some(_) {
+        held = take locks
+        return status
+    }
     // This also releases a partial selection if a later link failed.
     for r in retained {
         const _ = remove_file(r.path.as_str())
@@ -6759,7 +6831,7 @@ fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner
     Ok(())
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?) -> i32 {
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
     // Without a value `cargo run` would set, the program can do something else.
@@ -6855,8 +6927,41 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
             cmd = cmd.env(MANIFEST_VARS[i], b.manifest[i].as_str())
         }
         cmd = cmd.env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
-        // `cargo run` becomes the program, so a SIGTERM for it reaches the
-        // program. `cargo test` stays the parent and ends alone.
+        // As under Cargo, the program takes this process over, and with it
+        // every signal. A parent could not pass them on: nothing tells it
+        // whether one went to the whole group and reached the program too.
+        if !tests && runner.is_empty() && env.target_os().as_str() != "windows" {
+            var files = List[String].new()
+            for r in retained { files.push(r.path.clone()) }
+            files.push(mine.clone())
+            const locked = match open_lock(mine.as_str()) {
+                Ok(f) => {
+                    var file = take f
+                    match file.try_lock_exclusive() {
+                        Ok(true) => match file.inherit() {
+                            Ok(()) => Ok(take file),
+                            Err(e) => Err("{e}"),
+                        },
+                        Ok(false) => Err("{mine} is locked"),
+                        Err(e) => Err("{e}"),
+                    }
+                },
+                Err(e) => Err("{e}"),
+            }
+            match take locked {
+                Ok(manifest) => {
+                    next = Some(Successor { cmd: take cmd, path: b.path.clone(), manifest: take manifest, files: take files })
+                    return 0
+                },
+                Err(m) => {
+                    const _ = remove_file(mine.as_str())
+                    eprintln("andlang-build: cannot run {b.path}: {m}")
+                    return 2
+                },
+            }
+        }
+        // Cargo becomes the runner too, but the driver has to check the
+        // program after one. `cargo test` stays the parent and ends alone.
         const relay = TermRelay.start(!tests)
         cmd = relay.prepare(take cmd)
         // Only a failed spawn proves a runner could not have started a child.
@@ -8453,7 +8558,18 @@ fn main() {
             process.exit(2)
         }
         var ended_by: i32? = None
-        const status = cargo_command(args[2..args.len()], mut ended_by)
+        var next: Successor? = None
+        var held = List[Held].new()
+        const status = cargo_command(args[2..args.len()], mut ended_by, mut next, mut held)
+        if next is Some(n) {
+            // Closing them is not enough: a process that a build script left
+            // running has them open too.
+            release(mut held)
+            const e = n.cmd.exec()
+            for f in n.files { const _ = remove_file(f.as_str()) }
+            eprintln("andlang-build: cannot run {n.path}: {e}")
+            process.exit(2)
+        }
         // Let cargo_command remove private links, release locks and drop
         // the scratch directory before terminating by signal.
         if ended_by is Some(s) { end_by_signal(s) }
