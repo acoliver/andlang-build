@@ -2893,6 +2893,37 @@ fn replaced_whole(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, first.ok && resumed.ok && resumed.out == first.out && !fs.exists("{geom_dir}/.replaced-geom-0.1.0".as_str()).unwrap(), "andlang cargo run puts the previous crate back too ({first.err.as_str().trim()}; {resumed.err.as_str().trim()})")
 }
 
+/// The manifest joins the interface of one build to the library of another,
+/// so only the library can say that it does not fit the program.
+fn provider_names_its_interface(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("164. The loader checks the interface the library itself was built for")
+    const root = "{work}/own-interface"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const exe = "{root}/target/debug/reg1"
+    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const good = read_or_empty(launch.as_str())
+    const one = words_of(line_of(good.as_str(), 1).as_str())
+    edit("{root}/geom/src/lib.and".as_str(), "fn area(r: Rect) -> f64 {{\n    r.w * r.h\n", "fn area(r: Rect) -> i64 {{\n    (r.w * r.h) as! i64\n")
+    // A target directory of its own leaves the first program in place.
+    const second = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], set_var(vars[..], "CARGO_TARGET_DIR", "{root}/target-second")[..])
+    const two = words_of(line_of(read_or_empty(launch.as_str()).as_str(), 1).as_str())
+    const ready = first.ok && first.out == "area 6\n" && second.ok && second.out == "area 6\n" && one.len() == 5 && two.len() == 5 && one[2] != two[2] && one[3] != two[3]
+    expect(mut failed, ready, "a changed result type gives another interface and another library ({first.err.as_str().trim()}; {second.err.as_str().trim()})")
+    if !ready { return }
+    write("{root}/good.launch".as_str(), good.as_str())
+    write("{root}/mixed.launch".as_str(), "andlang-launch 1\nlibrary geom {one[2]} {two[3]} {two[4]}\n")
+    write("{root}/twice.launch".as_str(), "{good}library geom {two[2]} {two[3]} {two[4]}\n")
+    var seen = List[Ran].new()
+    for m in ["good", "mixed", "twice"] {
+        seen.push(ran(c, app.as_str(), exe.as_str(), [][..], with_var(vars[..], "ANDLANG_LAUNCH_MANIFEST", "{root}/{m}.launch")[..]))
+    }
+    expect(mut failed, seen[0].ok && seen[0].out == "area 6\n", "the first program runs with its own manifest ({seen[0].err.as_str().trim()})")
+    expect(mut failed, !seen[1].ok && seen[1].out.is_empty() && seen[1].err.as_str().contains("was not built for interface {one[2]}".as_str()), "a library of another interface is refused, though the manifest gives it the program's ({seen[1].out.as_str().trim()}; {seen[1].err.as_str().trim()})")
+    expect(mut failed, !seen[2].ok && seen[2].out.is_empty() && seen[2].err.as_str().contains("names the library `geom` twice"), "a manifest with two records for one library is refused ({seen[2].out.as_str().trim()}; {seen[2].err.as_str().trim()})")
+}
+
 fn export_keeps_unrelated(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("163. Cargo export keeps files it did not generate")
     const root = "{work}/keeps-unrelated"
@@ -12012,6 +12043,7 @@ fn main() {
     names_rust_reserves(mut failed, c, work.as_str(), args[2].as_str())
     replaced_whole(mut failed, c, work.as_str(), args[2].as_str())
     export_keeps_unrelated(mut failed, c, work.as_str(), args[2].as_str())
+    provider_names_its_interface(mut failed, c, work.as_str(), args[2].as_str())
     stage_is_no_version(mut failed, c, work.as_str(), args[2].as_str())
     optimized_link_test(mut failed, c, work.as_str(), args[2].as_str())
     header_inputs_as_built(mut failed, c, work.as_str(), args[2].as_str())

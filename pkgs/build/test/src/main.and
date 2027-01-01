@@ -1554,6 +1554,8 @@ fn a_launch_manifest_round_trips_and_refuses_what_it_does_not_know() {
     assert(back.len() == 1 && back[0].path.as_str() == "/x/a b/andlang_geom-bb.dylib" && back[0].digest.as_str() == "bb")
     assert(read_launch("andlang-launch 2\n").is_err())
     assert(read_launch("andlang-launch 1\nlibrary geom aa\n").is_err())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa bb /x\nlibrary calc aa bb /x\n").is_ok())
+    assert(read_launch("andlang-launch 1\nlibrary geom aa bb /x\nlibrary geom cc dd /y\n").is_err())
     assert(read_launch("").is_err())
 }
 
