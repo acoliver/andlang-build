@@ -25,6 +25,16 @@ extern "C" {
     fn posix_spawnattr_destroy(attr: *mut u64) -> i32
     fn posix_spawnattr_setflags(attr: *mut u64, flags: i16) -> i32
     fn posix_spawnattr_setpgroup(attr: *mut u64, group: i32) -> i32
+    fn posix_spawnattr_setsigmask(attr: *mut u64, mask: *u64) -> i32
+    fn signal(sig: i32, handler: usize) -> usize
+    fn raise(sig: i32) -> i32
+    fn sigemptyset(set: *mut u64) -> i32
+    fn sigaddset(set: *mut u64, sig: i32) -> i32
+    fn sigismember(set: *u64, sig: i32) -> i32
+    fn sigprocmask(how: i32, set: *u64, old: *mut u64) -> i32
+    fn sigpending(set: *mut u64) -> i32
+    fn sigsuspend(mask: *u64) -> i32
+    fn sigwait(set: *u64, sig: *mut i32) -> i32
     fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut u64) -> i32
     fn kill(pid: i32, signal: i32) -> i32
     fn execve(path: *u8, argv: *usize, envp: *usize) -> i32
@@ -81,6 +91,21 @@ const O_TRUNC: i32 = 0x200
 const O_APPEND: i32 = 0x400
 
 const POSIX_SPAWN_SETPGROUP: i16 = 2
+const POSIX_SPAWN_SETSIGMASK: i16 = 8
+@cfg(target_os = "macos")
+const SIGCHLD: i32 = 20
+@cfg(target_os = "linux")
+const SIGCHLD: i32 = 17
+@cfg(target_os = "macos")
+const SIG_BLOCK: i32 = 1
+@cfg(target_os = "linux")
+const SIG_BLOCK: i32 = 0
+@cfg(target_os = "macos")
+const SIG_SETMASK: i32 = 3
+@cfg(target_os = "linux")
+const SIG_SETMASK: i32 = 2
+const SIG_DFL: usize = 0
+const SIG_IGN: usize = 1
 const WNOHANG: i32 = 1
 
 pub const SIGKILL: i32 = 9
@@ -130,6 +155,20 @@ extern "C" {
 pub fn abort_process() {
     unsafe { abort() }
 }
+
+/// Ends this process by `sig`, for a program that stands in for one which
+/// ended that way. Returns if the caller of this process blocked `sig`.
+@cfg(not(target_os = "windows"))
+pub fn end_by_signal(sig: i32) {
+    unsafe {
+        signal(sig, SIG_DFL)
+        raise(sig)
+    }
+}
+
+/// Windows has no signals to end by.
+@cfg(target_os = "windows")
+pub fn end_by_signal(sig: i32) {}
 
 /// How a process ended and what it used.
 pub copy struct Exit {
@@ -197,6 +236,8 @@ pub struct Command {
     stderr: String?
     append: bool
     own_group: bool
+    // The signals the child starts with blocked; None passes on our own.
+    mask: [u64; STRUCT_WORDS]?
 }
 
 /// Windows compares environment names without regard to case. A failed
@@ -407,7 +448,7 @@ impl Command {
         Command {
             program: program.to_string(), args: List.new(), dir: None, clear_env: false,
             env_edits: List.new(), stdin: None, stdout: None, stderr: None,
-            append: false, own_group: false,
+            append: false, own_group: false, mask: None,
         }
     }
 
@@ -648,11 +689,16 @@ impl Command {
         if code == 0 && cwd is Some(d) {
             code = unsafe { posix_spawn_file_actions_addchdir_np(actions.as_mut_ptr(), d.as_ptr()) }
         }
+        const group_flag = if self.own_group { POSIX_SPAWN_SETPGROUP } else { 0 }
+        const mask_flag = if self.mask is Some(_) { POSIX_SPAWN_SETSIGMASK } else { 0 }
+        if code == 0 && (group_flag | mask_flag) != 0 {
+            code = unsafe { posix_spawnattr_setflags(attr.as_mut_ptr(), group_flag | mask_flag) }
+        }
         if code == 0 && self.own_group {
-            code = unsafe { posix_spawnattr_setflags(attr.as_mut_ptr(), POSIX_SPAWN_SETPGROUP) }
-            if code == 0 {
-                code = unsafe { posix_spawnattr_setpgroup(attr.as_mut_ptr(), 0) }
-            }
+            code = unsafe { posix_spawnattr_setpgroup(attr.as_mut_ptr(), 0) }
+        }
+        if code == 0 && self.mask is Some(mask) {
+            code = unsafe { posix_spawnattr_setsigmask(attr.as_mut_ptr(), mask.as_ptr()) }
         }
         if code == 0 {
             code = unsafe {
@@ -766,6 +812,122 @@ fn reap(pid: i32, options: i32) -> Result[(i32, Exit)?, Error] {
             return Err(last_error("wait {pid}"))
         }
     }
+}
+
+@cfg(not(target_os = "windows"))
+extern "C" fn wake(sig: i32) {}
+
+// The signal is blocked while this runs and after `sigsuspend` returns, so
+// it stays pending for `TermRelay.wait` to find. A handler has no variable
+// to set here: the language has no `static mut` yet.
+@cfg(not(target_os = "windows"))
+extern "C" fn keep_pending(sig: i32) {
+    const _ = unsafe { raise(sig) }
+}
+
+@cfg(not(target_os = "windows"))
+fn handler_address(h: extern "C" fn(i32)) -> usize {
+    unsafe { *(std.ptr.addr_of(h) as *usize) }
+}
+
+/// While it lives, a SIGTERM sent to this process goes to the child that
+/// `wait` waits for, as if this process had become the child. Start it
+/// before the child, so that no signal falls between the two. Other signals
+/// act as before. It does nothing if it is not `on`, if the caller ignores
+/// SIGTERM, or on Windows.
+pub struct TermRelay {
+    on: bool
+    mask: [u64; STRUCT_WORDS]
+    on_term: usize
+    on_child: usize
+}
+
+@cfg(not(target_os = "windows"))
+impl TermRelay {
+    pub fn start(on: bool) -> TermRelay {
+        var held = [0u64; STRUCT_WORDS]
+        var mask = [0u64; STRUCT_WORDS]
+        if !on {
+            return TermRelay { on, mask, on_term: SIG_DFL, on_child: SIG_DFL }
+        }
+        unsafe {
+            sigemptyset(held.as_mut_ptr())
+            sigaddset(held.as_mut_ptr(), SIGTERM)
+            sigaddset(held.as_mut_ptr(), SIGCHLD)
+            sigprocmask(SIG_BLOCK, held.as_ptr(), mask.as_mut_ptr())
+            const on_term = signal(SIGTERM, handler_address(keep_pending))
+            if on_term == SIG_IGN {
+                signal(SIGTERM, SIG_IGN)
+                sigprocmask(SIG_SETMASK, mask.as_ptr(), held.as_mut_ptr())
+                return TermRelay { on: false, mask, on_term, on_child: SIG_DFL }
+            }
+            // macOS discards a SIGCHLD that has no handler, even a blocked one.
+            const on_child = signal(SIGCHLD, handler_address(wake))
+            TermRelay { on: true, mask, on_term, on_child }
+        }
+    }
+
+    /// `cmd`, with the signals blocked that were before `start`.
+    pub fn prepare(self, take cmd: Command) -> Command {
+        var c = cmd
+        if self.on { c.mask = Some(self.mask) }
+        c
+    }
+
+    /// Blocks until `child` ends, and passes each SIGTERM on to it.
+    pub fn wait(self, mut child: Child) -> Result[Exit, Error] {
+        if !self.on { return child.wait() }
+        loop {
+            const ended = child.try_wait()?
+            // One sent to the whole process group reached the child too and
+            // can arrive here after the child has ended.
+            const asked = take_term()
+            if ended is Some(e) { return Ok(e) }
+            if asked {
+                child.kill(SIGTERM)?
+            } else {
+                const _ = unsafe { sigsuspend(self.mask.as_ptr()) }
+            }
+        }
+    }
+}
+
+/// Whether a SIGTERM was pending, which it no longer is.
+@cfg(not(target_os = "windows"))
+fn take_term() -> bool {
+    var set = [0u64; STRUCT_WORDS]
+    var got: i32 = 0
+    unsafe {
+        sigpending(set.as_mut_ptr())
+        if sigismember(set.as_ptr(), SIGTERM) != 1 { return false }
+        sigemptyset(set.as_mut_ptr())
+        sigaddset(set.as_mut_ptr(), SIGTERM)
+        sigwait(set.as_ptr(), std.ptr.addr_of_mut(mut got)) == 0
+    }
+}
+
+@cfg(not(target_os = "windows"))
+impl Drop for TermRelay {
+    fn drop(mut self) {
+        if !self.on { return }
+        var unused = [0u64; STRUCT_WORDS]
+        unsafe {
+            signal(SIGTERM, self.on_term)
+            signal(SIGCHLD, self.on_child)
+            sigprocmask(SIG_SETMASK, self.mask.as_ptr(), unused.as_mut_ptr())
+        }
+    }
+}
+
+@cfg(target_os = "windows")
+impl TermRelay {
+    pub fn start(on: bool) -> TermRelay {
+        TermRelay { on: false, mask: [0u64; STRUCT_WORDS], on_term: SIG_DFL, on_child: SIG_DFL }
+    }
+
+    pub fn prepare(self, take cmd: Command) -> Command { cmd }
+
+    pub fn wait(self, mut child: Child) -> Result[Exit, Error] { child.wait() }
 }
 
 /// Blocks until any child of this process ends, and returns its process id
