@@ -13,7 +13,7 @@ import json.{Value, parse as parse_json}
 import toml.{parse as parse_toml, parse_cargo}
 import self.package.{sha256_hex}
 import self.toolchain.{resolve_command}
-import self.cargo.{dep_info_files, config_files, rustup_home, cargo_home}
+import self.cargo.{dep_info_files, config_files, may_exist, rustup_home, cargo_home}
 import sha256.{Sha256, digest_str, hex}
 
 /// The configuration file, in the Rust program's directory.
@@ -3336,9 +3336,6 @@ pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [Stri
     }
     for v in vars {
         lines.push("env {hex(digest_str(v.0.as_str())[..])}={hex(digest_str(v.1.as_str())[..])}")
-        if (v.0.as_str() == "RUSTFLAGS" || v.0.as_str() == "CARGO_ENCODED_RUSTFLAGS") && v.1.contains("@") && no_skip is None {
-            no_skip = Some("rustflags use an argument file whose contents are not tracked".to_string())
-        }
     }
     // A script can test for a directory without reading any files in it.
     for dir in dirs {
@@ -4854,7 +4851,11 @@ fn record_target(message: Value, mut target: String, mut cfgs: List[String]) -> 
         target = triple.to_string()
         // The shim put the answer of Cargo's compiler there.
         const out = message_field(message, "out_dir")?
-        const text = note_text("{out}/andlang-cfg.txt".as_str())?
+        const file = "{out}/andlang-cfg.txt"
+        // Cargo can keep the output of an older andlang-build, which wrote
+        // no values. Only a `cfg(...)` runner needs them.
+        if !may_exist(file.as_str()) { continue }
+        const text = note_text(file.as_str())?
         var printed = List[String].new()
         for line in text.as_str().lines() { printed.push(line.to_string()) }
         if printed.is_empty() || (!cfgs.is_empty() && cfgs.join("\n") != printed.join("\n")) {
@@ -5071,6 +5072,14 @@ struct Setting {
 /// set stays, unless the entry has `force`.
 pub fn launch_env(program: str) -> (List[(String, String)], List[String]) {
     configured_env(program, [][..])
+}
+
+/// Whether `[env]` replaces `name` even when Cargo's caller sets it.
+pub fn env_forces(program: str, name: str) -> bool {
+    for entry in configured_env(program, [(name.to_string(), Some(String.new()))][..]).0 {
+        if entry.0.as_str() == name { return true }
+    }
+    false
 }
 
 // The same for a caller whose environment has the changes in `set`.

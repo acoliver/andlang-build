@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
+import build.managed.{env_forces, cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6882,7 +6882,7 @@ fn managed_lock(dir: str, name: str) -> Result[Held, String] {
 
 fn choose_runner(program: str, triple: str, vars: [(String, String)], cfgs: [String], mut runner: List[String]) -> Result[(), String] {
     const Some(words) = target_runner(program, triple, vars, cfgs)? else {
-        if !triple.is_empty() { return Err("the selection builds no managed crate, which supplies the values for a `cfg(...)` runner; set `target.{triple}.runner` instead") }
+        if !triple.is_empty() { return Err("no managed crate supplied the values for a `cfg(...)` runner; if an older andlang-build built this target directory, run `cargo clean`, otherwise set `target.{triple}.runner`") }
         return Err("Cargo reported no managed target for the runner; set `CARGO_BUILD_TARGET` explicitly".to_string())
     }
     runner = take words
@@ -7091,8 +7091,10 @@ fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_relea
             eprintln("andlang-build: {e}")
             return 2
         }
-        const private_value = quote(mine.as_str())
-        var cmd = Command.new(cargo).arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.value={private_value}").arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.force=true").arg("test").arg("--doc").arg("--target-dir").arg(target)
+        var cmd = Command.new(cargo)
+        // Cargo rejects this option when `[env]` has no table for the name.
+        if env_forces(program, "ANDLANG_LAUNCH_MANIFEST") { cmd = cmd.arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.force=false") }
+        cmd = cmd.arg("test").arg("--doc").arg("--target-dir").arg(target)
         if is_release { cmd = cmd.arg("--release") }
         for name in packages { cmd = cmd.arg("-p").arg(name.as_str()) }
         cmd = cmd.arg("--").args(args).current_dir(program).env("ANDLANG", andlang).env(NESTED, "1").env("ANDLANG_MANAGED", "1").env("ANDLANG_CARGO_DIR", program).env_remove("DOCS_RS").env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
@@ -7319,7 +7321,10 @@ fn cargo_shim() -> i32 {
             if env.get(name) is Some(w) && !w.is_empty() { words.push(w.clone()) }
         }
         words.push(rustc.clone())
-        const compiler = Command.new(words[0].as_str()).args(words[1..words.len()]).args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
+        var compiler = Command.new(words[0].as_str()).args(words[1..words.len()]).args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
+        // Cargo asks rustc from the directory it was started in, and a flag
+        // such as `@flags` is relative to that.
+        if env.get("ANDLANG_CARGO_DIR") is Some(dir) { compiler = compiler.current_dir(dir.as_str()) }
         match compiler.status() {
             Ok(status) if status.success() => {},
             Ok(status) => {

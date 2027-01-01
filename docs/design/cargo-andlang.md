@@ -917,9 +917,9 @@ so a body edit leaves both files byte for byte the same.
 
    A bare runner name uses `PATH`. A relative path starts above `.cargo`
    for a config file and in the invocation directory for the environment.
-   For doc tests the driver passes a forced `--config` value for
-   `ANDLANG_LAUNCH_MANIFEST`, which takes precedence over a forced file entry
-   without dropping the other `[env]` settings.
+   The driver sets `ANDLANG_LAUNCH_MANIFEST` for the doc-test Cargo, which
+   keeps it over an ordinary `[env]` entry. If the entry has `force`, the
+   driver turns that off with `--config`; the other entries still apply.
    The saved state records the target, not the command. A repeat reads the
    setting again without starting Cargo. If an older state lacks a target
    and a runner is configured, Cargo runs once to supply it. A missing
@@ -929,15 +929,16 @@ so a body edit leaves both files byte for byte the same.
    `cfg(...)` keys as Cargo does. In managed mode the build script runs
    `rustc --print=cfg` with the compiler, wrappers, target and rustflags
    Cargo gave it, from Cargo's invocation directory, and leaves the output
-   in `OUT_DIR`. A rustflags argument file disables reuse because its
-   contents are not represented by the `RUSTFLAGS` value. The saved state
-   otherwise keeps those values, so a repeat evaluates the conditions
-   without starting Cargo. `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
+   in `OUT_DIR`. The saved state keeps those values, so a repeat evaluates
+   the conditions without starting Cargo. Like Cargo, it does not notice a
+   change to the contents of a rustflags argument file (`@file`) alone.
+   `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
    release build, where Cargo still matches it for a runner. A condition
    that does not match or is malformed has no effect. If two different
    conditions with runners match, the driver stops, as Cargo does. It also
-   stops at a `cfg(...)` runner if the selection builds no managed crate,
-   because nothing then supplies the values.
+   stops at a `cfg(...)` runner if it has no values: when the selection
+   builds no managed crate, or when Cargo kept the build script output of an
+   older andlang-build, which `cargo clean` removes.
 
    On macOS and Linux, `run` without a runner becomes the program by
    `exec`, as plain `cargo run` does. The program keeps the driver's
@@ -1183,8 +1184,9 @@ Section 30c counts one runner call for a program and two for a pair of
 harnesses, checks the arguments on a build and a repeat, then removes the
 runner and checks that the driver does not launch the program directly.
 Section 30d compares `cfg(...)` runners with plain Cargo: nested, unmatched
-and malformed conditions, two matches, an exact target beside a match, and
-a cfg set by rustflags and then removed.
+and malformed conditions, two matches, an exact target beside a match, a
+cfg set by rustflags and then removed, and one from a relative `@file`.
+Without the saved values, only a `cfg(...)` runner stops the run.
 Sections 30 and 31 replace a harness's auxiliary binary with a static
 build and watch a directory containing an excluded native tree. Sections
 33 through 36 check lock contention from a harness and a build script,
@@ -1247,7 +1249,8 @@ rest guards what already worked. The others check these:
 - 86a: managed tests match plain Cargo's doc-test results, statuses and
   runner calls, including a workspace selection of two doc-test packages.
   If a harness changes the library before the doc tests, the next managed
-  run refuses until `cargo clean -p`.
+  run refuses until `cargo clean -p`. An `[env]` entry for
+  `ANDLANG_LAUNCH_MANIFEST`, forced or not, does not reach the doc tests.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
@@ -1280,6 +1283,8 @@ rest guards what already worked. The others check these:
   its runner, load their library after another managed command of the same
   kind, which does not wait for them. Once they have ended, the next such
   command leaves no files of theirs.
+- 87i: a signal ends the doc-test Cargo while an example runs. The example
+  loads its library, and no other managed command starts until it ends.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
