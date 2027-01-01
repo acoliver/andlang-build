@@ -8747,7 +8747,9 @@ fn reports_of_a_selection(mut failed: u64, c: Ctx, root: str, fixture: str) {
     for file in found {
         var dotted = false
         for part in file.as_str().split("/") { dotted = part.contains(".") }
-        if (file.as_str().contains("/deps/") || file.as_str().contains("/out/")) && !dotted { variant = file.clone() }
+        // The directories above can have these names too.
+        const below = file[app.len()..file.len()]
+        if (below.contains("/deps/") || below.contains("/out/")) && !dotted { variant = file.clone() }
     }
     const checked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, unchecked.out == "checked false 6\n" && checked.out == "checked true 6\n" && !variant.is_empty(), "two variants of a program run ({unchecked.err.as_str().trim()}; {checked.err.as_str().trim()}; {variant})")
