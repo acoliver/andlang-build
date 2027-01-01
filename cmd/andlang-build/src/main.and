@@ -7207,17 +7207,13 @@ fn cargo_shim() -> i32 {
             rustc_args.push(target.clone())
         }
         rustc_args.push("--print=cfg".to_string())
-        var compiler = Command.new(rustc.as_str())
-        if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(workspace_wrapper) {
-            compiler = Command.new(workspace_wrapper.as_str()).arg(rustc.as_str())
+        // Cargo takes an empty wrapper as none.
+        var words = List[String].new()
+        for name in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+            if env.get(name) is Some(w) && !w.is_empty() { words.push(w.clone()) }
         }
-        if env.get("RUSTC_WRAPPER") is Some(wrapper) {
-            var args = List[String].new()
-            args.push(if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(workspace_wrapper) { workspace_wrapper } else { rustc.clone() })
-            if env.get("RUSTC_WORKSPACE_WRAPPER") is Some(_) { args.push(rustc.clone()) }
-            compiler = Command.new(wrapper.as_str()).args(args[..])
-        }
-        compiler = compiler.args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
+        words.push(rustc.clone())
+        const compiler = Command.new(words[0].as_str()).args(words[1..words.len()]).args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
         match compiler.status() {
             Ok(status) if status.success() => {},
             Ok(status) => {
