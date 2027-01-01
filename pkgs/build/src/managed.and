@@ -2012,6 +2012,29 @@ pub fn unreported_unit(report: Report, metadata: str, asked: Asked, clean: str, 
     Ok(missing)
 }
 
+/// A package of `doctests` whose build script sets ANDLANG_LAUNCH_MANIFEST.
+/// Cargo gives that value to the doc tests in place of the driver's.
+pub fn script_sets_manifest(report: Report, metadata: str, doctests: [(String, String)]) -> Result[String?, String] {
+    const Ok(meta) = parse_json(metadata) else { return Err("`cargo metadata` did not print JSON".to_string()) }
+    const Some(ps) = meta.get("packages") else { return Err("`cargo metadata` names no packages".to_string()) }
+    const Some(items) = ps.as_array() else { return Err("`cargo metadata` names no packages".to_string()) }
+    for message in report.messages {
+        if message.reason.as_str() != "build-script-executed" { continue }
+        const id = message_field(message.body, "package_id")?
+        var given = List[ScriptValue].new()
+        script_variables(message, id.as_str(), "", mut given)?
+        var sets = false
+        for v in given { sets = sets || env_name_equal(v.name.as_str(), "ANDLANG_LAUNCH_MANIFEST") }
+        if !sets { continue }
+        const manifest = message_field(items[package_index(items, id.as_str())?], "manifest_path")?
+        const file = forward_slashes(manifest.as_str())
+        for d in doctests {
+            if path.parent(file.as_str()) == Some(d.1.as_str()) { return Ok(Some(d.0.clone())) }
+        }
+    }
+    Ok(None)
+}
+
 struct ScriptValue {
     id: String
     run: String

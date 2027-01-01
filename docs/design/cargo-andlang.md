@@ -27,8 +27,8 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-13`, the driver ignores
-older state files, which lack the packages with doc tests, and asks Cargo to
+On the first run after upgrading to `andlang-state-14`, the driver ignores
+older state files, which lack the compiler's `cfg` values, and asks Cargo to
 build. Cargo may keep a local package built by plain Cargo or by an older
 driver that left no record of its inputs. If the driver refuses to start
 the program for that reason, run the `cargo clean` command it prints from
@@ -986,7 +986,10 @@ so a body edit leaves both files byte for byte the same.
    in the executable's dependencies. It saves the values with that
    executable, so a repeat can skip Cargo. The last setting of a name wins,
    even over a forced `[env]` entry. A script cannot replace the package
-   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way.
+   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way. Cargo
+   itself starts the doc tests and would let the script replace the
+   manifest there, so the driver refuses such a script in a package
+   whose doc tests it is about to run.
 
    On macOS and Linux the driver gives each program and test harness a
    library search path. It takes `rustc-link-search` directories under
@@ -1245,7 +1248,8 @@ rest guards what already worked. The others check these:
 - 85: a Rust source edited and given an old modification time is refused,
   since Cargo would keep the old program. After `touch` the new one runs.
 - 86: `andlang cargo test` runs doc tests for a library without a harness,
-  skips them when `doctest = false`, and skips Cargo on a warm repeat.
+  skips them when `doctest = false`, and skips Cargo's build on a warm
+  repeat.
 - 86a: managed tests match plain Cargo's doc-test results, statuses and
   runner calls, including a workspace selection of two doc-test packages.
   If a harness changes the library before the doc tests, the next managed
