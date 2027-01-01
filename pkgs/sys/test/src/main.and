@@ -9,7 +9,7 @@ import sys.os.{EINVAL, ENOTDIR, effective_uid, cpath}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs}
 import sys.text.{from_utf8, from_utf8_lossy, log_text}
-import sys.proc.{Command, Child, Exit, TermRelay, wait_any, environment, SIGKILL}
+import sys.proc.{Command, Child, Exit, TermRelay, HeldSignals, wait_any, environment, SIGKILL}
 import bounded.{in_bounded_child}
 
 fn main() {}
@@ -704,6 +704,38 @@ fn a_relayed_sigterm_reaches_the_child_and_not_this_process() {
     assert_eq(unsafe { signal(15, 0) }, 0)
     const plain = sh("kill -TERM $$").status().unwrap()
     assert_eq("{plain}", "signal 15")
+}
+
+@test
+fn a_held_signal_waits_and_an_ignored_one_is_left_alone() {
+    {
+        const signals = HeldSignals.start(true)
+        assert(signals.arrived() is None)
+        assert(sh("kill -TERM $PPID").status().unwrap().success())
+        assert(signals.arrived() is Some(15))
+        // It is not consumed by asking.
+        assert(signals.arrived() is Some(15))
+        // A prepared child has the signal unblocked; another one does not.
+        const prepared = signals.prepare(sh("kill -TERM $$")).status().unwrap()
+        assert_eq("{prepared}", "signal 15")
+        const other = sh("kill -TERM $$").status().unwrap()
+        assert_eq("{other}", "exit status 0")
+        // Ignoring it discards the one that waits, which would end this test.
+        unsafe {
+            signal(15, 1)
+            signal(15, 0)
+        }
+        assert(signals.arrived() is None)
+    }
+    const after = sh("kill -TERM $$").status().unwrap()
+    assert_eq("{after}", "signal 15")
+    unsafe { signal(15, 1) }
+    {
+        const signals = HeldSignals.start(true)
+        assert(sh("kill -TERM $PPID").status().unwrap().success())
+        assert(signals.arrived() is None)
+    }
+    unsafe { signal(15, 0) }
 }
 
 @test

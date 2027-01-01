@@ -366,6 +366,19 @@ Windows failed with status 2 (`cannot read the jobserver`).
   ends the helper first. If no token can be lent, because the pipe to return
   them on is broken, the build ends its helper, which would otherwise outlive
   it and take one more.
+- **Signals:** a signal that ended the build at once would lose the tokens
+  it holds, and leave a helper that takes one more. So while it runs tools
+  under a jobserver, the build blocks SIGTERM, SIGINT and SIGHUP and asks on
+  each pass whether one has arrived. If so it starts nothing more, sends
+  SIGTERM to the tools it is running and waits for them, and returns its
+  tokens and settles its helper as after an error. It then unblocks the
+  signal, which ends it. A signal its caller ignores stays ignored. Tools
+  start with the caller's signal mask. A helper starts with the three
+  blocked, so one sent to the whole process group cannot end it between its
+  read and its report. This has limits. SIGKILL still loses tokens. Only the
+  process the build started is sent SIGTERM, so a program run by a `CC`
+  script may outlive it. Cargo takes tokens itself while it builds a Rust
+  dependency, and that time is not covered.
 - **Not passed down:** make passes the descriptors only to recipes it knows
   run make, such as lines starting with `+`. If they are not open, or are
   not pipes because the recipe opened something else at those numbers, or
@@ -386,6 +399,8 @@ Windows failed with status 2 (`cannot read the jobserver`).
 | The pipe's last writer goes during a build | the build fails after its running compiles end |
 | A compile fails and its token cannot be returned | both errors are reported, and no helper is left |
 | A helper takes a token and cannot write its value | its status still says it took one |
+| SIGTERM or SIGHUP to the build alone, or SIGTERM or SIGINT to its process group, during two compiles | the build ends by that signal, the token is back in the pipe, and no compile or helper is left |
+| SIGHUP that the caller ignores, during two compiles | the build goes on and succeeds |
 
 A unit test in `pkgs/build/test` has a helper fail after the loan and
 expects no token left in the pipe.
