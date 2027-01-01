@@ -11321,7 +11321,8 @@ fn main() {
     const count = read_dir("{managed_dir}/providers".as_str()).unwrap().len()
     expect(mut failed, pruned && count == 8, "the original provider name is gone before the first call, leaving the current provider and seven others ({count})")
     expect(mut failed, held_exit.success() && read(held_out.as_str()) == "area 106\n", "a program first calling its library after nine publications still gets its original answer ({read(held_out.as_str()).as_str().trim()})")
-    expect(mut failed, read_dir("{managed_dir}/runs".as_str()).unwrap().is_empty(), "the run manifest and private provider names are gone after exit")
+    const swept = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], menv[..])
+    expect(mut failed, swept.ok && swept.out == "area 206\n" && left_in_runs(app.as_str(), "run"), "the next run removes the manifests and private provider names of the ended ones ({swept.out.as_str().trim()}; {swept.err.as_str().trim()})")
     // Manifests that do not match the program or the provider.
     const good = read(current.as_str())
     const fields = words_of(line_of(good.as_str(), 1).as_str())
