@@ -6102,6 +6102,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
     var runner = List[String].new()
     var built = copy_built(before.built[..])
     var chosen = List[Built].new()
+    var doctests = List[(String, String)].new()
     if !reuse {
         var identity = List[(String, String)].new()
         var ci: usize = 0
@@ -6328,7 +6329,6 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         var dep_info: List[(String, String)] = List.new()
         // A report that contradicts the request gives no notes. One that only
         // leaves something out still tells about the units it names.
-        var doctests = List[(String, String)].new()
         const missing = match missing_artifact(said, build_meta.as_str(), program.as_str(), ca, ids[..], mut doctests) {
             Ok(m) => m,
             Err(m) => {
@@ -6628,14 +6628,15 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests, outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, inputs: recorded, tracked, target_dir: target.clone(), build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests: doctests.clone(), outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("cargo      ran: {built.len()} executables")
     } else {
-        chosen = match launch_list(built[..], tests, before.doctests[..]) {
+        doctests = before.doctests.clone()
+        chosen = match launch_list(built[..], tests, doctests[..]) {
             Ok(l) => l,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -6662,7 +6663,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         locks.push(take l)
     }
     var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by, mut next)
+    const status = publish_and_run(cargo.as_str(), program.as_str(), target.clone(), andlang.as_str(), ca.release, ca.packages[..], doctests.clone()[..], selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by, mut next)
     if next is Some(_) {
         held = take locks
         return status
@@ -6685,17 +6686,13 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
 /// The executables of `built` to start: every harness of a test run, and
 /// the one program of any other.
 fn launch_list(built: [Built], tests: bool, doctests: [(String, String)]) -> Result[List[Built], String] {
-    // Name the omissions even when there is no harness to launch.
-    for package in doctests {
-        eprintln("doctests   of {package.0} are not run here; `cargo test --doc` in {package.1} runs them")
-    }
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
             chosen.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true })
         }
     }
-    if chosen.is_empty() {
+    if chosen.is_empty() && !(tests && !doctests.is_empty()) {
         return Err("no launchable executables in the Cargo report; nothing was published or launched".to_string())
     }
     if !tests && chosen.len() != 1 {
@@ -6886,7 +6883,7 @@ fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner
     Ok(())
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
+fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_release: bool, packages: [String], doctests: [(String, String)], selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
     // Without a value `cargo run` would set, the program can do something else.
@@ -7076,6 +7073,49 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         }
         if status != 0 {
             return status
+        }
+    }
+    if tests && !doctests.is_empty() {
+        if replaced_program(built) is Some(file) {
+            eprintln("andlang-build: {file} was replaced before doc tests ran; another Cargo build may be using the same target directory")
+            return 2
+        }
+        const mine = "{runs}/{process.id()}-{wall_ns()}.doctests.launch"
+        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), private_launch.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        var cmd = Command.new(cargo).arg("test").arg("--doc").arg("--target-dir").arg(target)
+        if is_release { cmd = cmd.arg("--release") }
+        for name in packages { cmd = cmd.arg("-p").arg(name.as_str()) }
+        cmd = cmd.arg("--").args(args).current_dir(program).env("ANDLANG", andlang).env(NESTED, "1").env("ANDLANG_MANAGED", "1").env_remove("DOCS_RS").env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
+        eprintln("launch     cargo test --doc")
+        var manifest = match lock_manifest(mine.as_str()) {
+            Ok(f) => Some(f),
+            Err(m) => {
+                const _ = remove_file(mine.as_str())
+                eprintln("andlang-build: cannot run doc tests: {m}")
+                return 2
+            },
+        }
+        const ran = cmd.status()
+        manifest = None
+        if env.target_os().as_str() == "windows" { const _ = remove_file(mine.as_str()) }
+        if replaced_program(built) is Some(file) {
+            eprintln("andlang-build: {file} was replaced while doc tests ran; another Cargo build may be using the same target directory")
+            return 2
+        }
+        match ran {
+            Ok(e) if e.signal is Some(signal) => {
+                eprintln("andlang-build: signal {signal} ended Cargo doc tests")
+                return 101
+            },
+            Ok(e) if !e.success() => return program_status(e),
+            Ok(_) => {},
+            Err(e) => {
+                eprintln("andlang-build: cannot run Cargo doc tests: {e}")
+                return 2
+            },
         }
     }
     status

@@ -55,12 +55,18 @@ between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
 
-`andlang cargo test` runs the executables built by `cargo test --no-run`.
-It does not run Rust doc tests. Unless you select `--lib`, it names each
-selected package with doc tests enabled and tells you where to run
-`cargo test --doc`. A library with `test = false` can still have doc tests.
-If there are no harnesses, the driver prints the same notice before it
-refuses to launch. A passing harness says nothing about the doc tests.
+`andlang cargo test` runs the executables built by `cargo test --no-run`,
+then runs one `cargo test --doc` for the same package selection when Cargo
+reports doc tests. It skips doc tests for `--lib` and for packages with
+them disabled. A library with `test = false` can still have doc tests, and
+a package with doc tests does not need a test harness. Harness failures
+return before Cargo starts the doc tests. Doc-test failures return Cargo's
+status. The doc-test command uses the same target directory, profile and
+`-p` selection as the build, so Cargo reuses those artifacts when sources
+remain unchanged. If a source changes between the driver's build and doc
+tests, Cargo may rebuild that unit outside the driver's view. The next
+managed run checks the changed input and runs Cargo again rather than
+skipping it.
 
 If `cargo build` or `cargo test --no-run` exits with an error, the driver
 returns that exit code (101 for a Rust compile error). It does not start
@@ -1022,6 +1028,12 @@ from the shared store.
 
 ## The launch manifest
 
+The driver gives every program and harness a private manifest. It also gives
+a private manifest to Cargo while it runs doc tests, so examples that load
+managed libraries use the same providers. Cargo inherits the driver's locks
+for the duration of the doc-test command. Cargo applies its own `[env]`
+configuration and target runner to doc-test executables.
+
 ```
 andlang-launch 1
 library geom 3f2a...(interface ID) 9c41...(provider SHA-256) /abs/path/andlang_geom-9c41....dylib
@@ -1209,8 +1221,10 @@ rest guards what already worked. The others check these:
   Cargo's configuration sets `ANDLANG_MANAGED` to `0`.
 - 85: a Rust source edited and given an old modification time is refused,
   since Cargo would keep the old program. After `touch` the new one runs.
-- 86: `andlang cargo test` says which package's doctests it does not run,
-  also when it skips Cargo or the library has `test = false`.
+- 86: `andlang cargo test` runs doc tests for a library without a harness,
+  skips them when `doctest = false`, and skips Cargo on a warm repeat.
+- 86a: managed tests match plain Cargo's doc-test results, statuses and
+  runner calls, including a workspace selection of two doc-test packages.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
