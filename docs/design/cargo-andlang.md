@@ -871,8 +871,9 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`. The driver removes it once the program has
-   ended, or, if it became the program, the next managed command does. Two
+   `ANDLANG_LAUNCH_MANIFEST`. The driver removes it once the program and
+   the processes it started have ended. If the driver has ended by then, the
+   next managed command does. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -884,7 +885,8 @@ so a body edit leaves both files byte for byte the same.
    repeat. Each executable gets its own manifest naming the private links.
    `current.launch` names the published files in `providers/`. When
    the driver stays the parent, it normally removes the links after the
-   last executable exits. It also removes them on error.
+   last executable exits. It also removes them on error. On macOS and Linux
+   it keeps those that a process left running can still load.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -917,10 +919,11 @@ so a body edit leaves both files byte for byte the same.
    and reached the program too.
 
    Nothing is left to remove the manifest and private links when such a
-   program ends. The program inherits a lock on its manifest, and so do
-   the processes it starts. The next managed command removes the files of
-   every manifest that nobody has locked, and keeps the others. So does
-   `clean`, which then leaves `runs/` in place and removes the rest.
+   program ends. On macOS and Linux, every program, harness and runner
+   inherits a lock on its manifest, and so do the processes it starts. The
+   next managed command removes the files of every manifest that nobody has
+   locked, and keeps the others. So does `clean`, which then leaves `runs/`
+   in place and removes the rest.
 
    The driver unlocks its other locks just before `exec`, so a process that
    a build script left running does not hold up the next command. A managed
@@ -1582,15 +1585,15 @@ Cargo run again. That is the intended behavior.
   Linux, the files of an ended `run` stay in `runs/` until the next managed
   command or `clean`. On Windows, killing the driver can leave files there until
   manual cleanup after the programs have exited.
-- A process that outlives its `run` and has closed the descriptors it
-  inherited no longer holds the lock on its manifest. The next managed
-  command then removes its files, even if it has not loaded its library.
+- A process that outlives its program, harness or runner and has closed the
+  descriptors it inherited no longer holds the lock on its manifest. Its
+  files are then removed, even if it has not loaded its library.
 - A signal sent only to the driver leaves the program running on Windows,
   for `test`, and with a runner, except a `SIGTERM` to `run` with a runner.
-- A process that outlives a harness, a runner or, on Windows, any program
-  fails if it loads the library later. On Windows, so does a program
-  started without a runner if `clean` runs in its directory before it has
-  loaded its library (issue #190).
+- On Windows, a process that outlives its program, harness or runner fails
+  if it loads the library later. So does a program started without a runner
+  if `clean` runs in its directory before it has loaded its library
+  (issue #190).
 - The driver trusts a state file that names the same program directory and
   selection and whose SHA-256 matches its contents. An older one put back
   whole is accepted.

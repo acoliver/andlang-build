@@ -5091,6 +5091,47 @@ fn managed_runs_swept(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, wait_flag(gone.as_str()), "that process ends when told to")
 }
 
+fn managed_outlives_parent(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87h. A process that outlives a test harness or a runner can still load its library")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/outlives-parent"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const ready = "{root}/ready"
+    const go = "{root}/go"
+    const done = "{root}/done"
+    var host = String.new()
+    for line in ran(c, root.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    // The harness starts a copy of itself. The runner leaves the program
+    // itself behind.
+    write("{app}/src/main.rs".as_str(), "fn main() {{\n    let role = std::env::var(\"ROLE\").unwrap_or_default();\n    if role == \"parent\" {{\n        std::process::Command::new(std::env::current_exe().unwrap()).env(\"ROLE\", \"waits\").spawn().unwrap();\n        return;\n    }}\n    if role == \"waits\" {{\n        std::fs::write(\"{ready}\", \"\").unwrap();\n        for _ in 0..1200 {{\n            if std::path::Path::new(\"{go}\").exists() {{ break; }}\n            std::thread::sleep(std::time::Duration::from_millis(100));\n        }}\n    }}\n    let text = format!(\"area {{}}\\n\", geom::area(geom::make(2.0, 3.0)));\n    if role == \"waits\" {{\n        std::fs::write(\"{done}.tmp\", text).unwrap();\n        std::fs::rename(\"{done}.tmp\", \"{done}\").unwrap();\n    }} else {{\n        print!(\"{{}}\", text);\n    }}\n}}\n#[test] fn exercise() {{ main() }}\n")
+    write("{root}/runner".as_str(), "#!/bin/sh\nif [ \"$ROLE\" = waits ]; then \"$@\" & exit 0; fi\nexec \"$@\"\n")
+    set_permissions("{root}/runner".as_str(), 0o755).unwrap()
+    for (mode, role, who) in [("test", "parent", "a harness"), ("run", "waits", "a runner")] {
+        for f in [ready.as_str(), go.as_str(), done.as_str()] { const _ = remove_file(f) }
+        if mode == "run" {
+            fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+            write("{app}/.cargo/config.toml".as_str(), "[target.'{host}']\nrunner = '../runner'\n".as_str())
+        }
+        const err = "{root}/{mode}.err"
+        var child = held_command(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], set_var(vars[..], "ROLE", role)[..], "{root}/{mode}.out".as_str(), err.as_str()).spawn().unwrap()
+        const status = "{wait_bounded(mut child).unwrap()}"
+        const started = wait_flag(ready.as_str())
+        // So marked, a command fails where it would otherwise wait for a lock.
+        const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], set_var(vars[..], "ANDLANG_LOCKS_HELD", "1")[..])
+        expect(mut failed, status == "exit status 0" && started && other.ok, "a process that outlives {who} does not hold up the next {mode} ({status}; {other.err.as_str().trim()})")
+        write(go.as_str(), "")
+        const finished = wait_flag(done.as_str())
+        expect(mut failed, finished && read_or_empty(done.as_str()) == "area 6\n", "a process that outlives {who} loads its library after another {mode} ({read_or_empty(err.as_str()).as_str().trim()})")
+        sleep_ns(300_000_000)
+        const last = ran(c, app.as_str(), c.tool.as_str(), ["cargo", mode][..], vars[..])
+        const left = read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().len()
+        expect(mut failed, last.ok && left == 0, "once it has ended, the next {mode} leaves no files ({left}; {last.err.as_str().trim()})")
+    }
+}
+
 fn built_without_the_driver(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("149. What plain Cargo built in a shared directory is not taken for this checkout's")
     const root = "{work}/plain-shared"
@@ -12177,6 +12218,7 @@ fn main() {
     managed_sigterm(mut failed, c, work.as_str(), args[2].as_str())
     managed_signal_status(mut failed, c, work.as_str(), args[2].as_str())
     managed_runs_swept(mut failed, c, work.as_str(), args[2].as_str())
+    managed_outlives_parent(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
