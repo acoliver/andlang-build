@@ -1572,7 +1572,7 @@ fn managed_target_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
     write(runner.as_str(), "#!/bin/sh\nshift\n(\n  n=0; while [ ! -f '{go}' ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.1; done\n  if [ -f '{go}' ] && [ -r \"$ANDLANG_LAUNCH_MANIFEST\" ]; then \"$@\"; fi\n  touch '{done}'\n) > '{output}' 2>&1 &\nkill -KILL $$\n".as_str())
     set_permissions(runner.as_str(), 0o755).unwrap()
     const killed = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "child"][..], vars[..])
-    if killed.status == "exit status 137" {
+    if killed.status == "signal 9" {
         const nested = set_var(vars[..], "ANDLANG_LOCKS_HELD", "1")
         const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], nested[..])
         write(go.as_str(), "")
@@ -1582,6 +1582,9 @@ fn managed_target_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
         write(go.as_str(), "")
         expect(mut failed, false, "the runner exits by signal ({killed.status}; {killed.err.as_str().trim()})")
     }
+    write(runner.as_str(), "#!/bin/sh\nkill -KILL $$\n")
+    const plain_killed = ran(c, app.as_str(), "cargo", ["run", "--", "child"][..], set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())[..])
+    expect(mut failed, plain_killed.status == killed.status, "plain Cargo ends by the signal that killed the runner too ({plain_killed.status}; {plain_killed.err.as_str().trim()})")
     remove_file(runner.as_str()).unwrap()
     const missing = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--", "user arg"][..], vars[..])
     expect(mut failed, !missing.ok && missing.out.is_empty() && missing.err.as_str().contains("runner with spaces"), "a missing runner cannot start the program directly ({missing.err.as_str().trim()})")
@@ -4949,6 +4952,33 @@ fn managed_termination(mut failed: u64, c: Ctx, work: str, fixture: str) {
                 const plain = ran(c, app.as_str(), "cargo", args[1..2], plain_vars[..])
                 expect(mut failed, plain.status == expected, "plain {mode} {turn}: {action} gives {expected} ({plain.status}; {plain.err.as_str().trim()})")
                 expect(mut failed, r.status == expected && tools && read_dir(runs.as_str()).unwrap().is_empty(), "managed {mode} {turn}: {action} gives {expected} and leaves no private links ({r.status}; {r.err.as_str().trim()})")
+            }
+        }
+    }
+}
+
+fn managed_signal_status(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87f. A program that a signal ends has the wait status it has under Cargo")
+    if env.target_os().as_str() == "windows" { return }
+    // 11 is a real bad access: Rust's own handler returns from a sent one.
+    for sig in [2, 9, 11, 15] {
+        const root = "{work}/signal-status-{sig}"
+        const vars = geom_app(c, root.as_str(), fixture)
+        const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+        const app = "{root}/app"
+        const action = if sig == 11 { "*(8 as *mut u8) = 1".to_string() } else { "raise({sig})".to_string() }
+        write("{app}/src/main.rs".as_str(), "#[allow(dead_code)] extern \"C\" {{ fn raise(s: i32) -> i32; }}\nfn main() {{ unsafe {{ {action}; }} }}\n#[test] fn exercise() {{ main() }}\n")
+        for mode in ["run", "test"] {
+            const args = ["cargo", mode]
+            const expected = if mode == "test" { "exit status 101".to_string() } else { "signal {sig}".to_string() }
+            for turn in ["cold", "warm"] {
+                const r = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+                // The first managed build prepares the exported crate for Cargo.
+                const plain = ran(c, app.as_str(), "cargo", args[1..2], plain_vars[..])
+                const turned = r.err.as_str().contains(if turn == "warm" { "cargo      skipped" } else { "cargo      ran" })
+                const named = mode == "run" || r.err.as_str().contains("andlang-build: signal {sig} ended ".as_str())
+                expect(mut failed, plain.status == expected, "plain {mode} {turn}: signal {sig} gives {expected} ({plain.status}; {plain.err.as_str().trim()})")
+                expect(mut failed, r.status == expected && turned && named && read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().is_empty(), "managed {mode} {turn}: signal {sig} gives {expected} and leaves no private links ({r.status}; {r.err.as_str().trim()})")
             }
         }
     }
@@ -12086,6 +12116,7 @@ fn main() {
     runtime_script_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_termination(mut failed, c, work.as_str(), args[2].as_str())
     managed_sigterm(mut failed, c, work.as_str(), args[2].as_str())
+    managed_signal_status(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())

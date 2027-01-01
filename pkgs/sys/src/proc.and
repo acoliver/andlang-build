@@ -28,6 +28,7 @@ extern "C" {
     fn posix_spawnattr_setsigmask(attr: *mut u64, mask: *u64) -> i32
     fn signal(sig: i32, handler: usize) -> usize
     fn raise(sig: i32) -> i32
+    fn setrlimit(resource: i32, limit: *u64) -> i32
     fn sigemptyset(set: *mut u64) -> i32
     fn sigaddset(set: *mut u64, sig: i32) -> i32
     fn sigismember(set: *u64, sig: i32) -> i32
@@ -104,6 +105,7 @@ const SIG_BLOCK: i32 = 0
 const SIG_SETMASK: i32 = 3
 @cfg(target_os = "linux")
 const SIG_SETMASK: i32 = 2
+const RLIMIT_CORE: i32 = 4
 const SIG_DFL: usize = 0
 const SIG_IGN: usize = 1
 const WNOHANG: i32 = 1
@@ -147,20 +149,15 @@ pub fn environment() -> Result[List[String], Error] {
     Ok(out)
 }
 
-extern "C" {
-    fn abort()
-}
-
-/// End this process with SIGABRT. Call only after releasing resources.
-pub fn abort_process() {
-    unsafe { abort() }
-}
-
 /// Ends this process by `sig`, for a program that stands in for one which
-/// ended that way. Returns if the caller of this process blocked `sig`.
+/// ended that way. Call only after releasing resources. Returns if the
+/// caller of this process blocked `sig`.
 @cfg(not(target_os = "windows"))
 pub fn end_by_signal(sig: i32) {
+    // A core file of this process could replace the program's own.
+    const no_core = [0u64; 2]
     unsafe {
+        setrlimit(RLIMIT_CORE, no_core.as_ptr())
         signal(sig, SIG_DFL)
         raise(sig)
     }
@@ -185,9 +182,6 @@ pub copy struct Exit {
 
 impl Exit {
     pub fn success(self) -> bool { self.code is Some(0) }
-
-    /// SIGABRT is 6 on macOS and Linux. Windows reports only exit codes.
-    pub fn aborted(self) -> bool { self.signal == Some(6) }
 }
 
 impl Display for Exit {

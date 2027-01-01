@@ -20,7 +20,7 @@ import std.fs
 import std.process
 import std.path
 import sys.text.{from_utf8, log_text}
-import sys.proc.{Command, Exit, TermRelay, SIGTERM, abort_process, end_by_signal, environment}
+import sys.proc.{Command, Exit, TermRelay, end_by_signal, environment}
 import sys.fs.{remove_dir_all, available_space, write_atomic_str, symlink_metadata, read_dir, rename_file, read_bytes, write_bytes, remove_file, hard_link, File, set_modified}
 import sys.dirs.{current_dir, absolute, canonical, current_exe, is_absolute}
 import build.scaffold.{name_for, create, init, check_name}
@@ -6900,13 +6900,15 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         }
         match ran {
             Ok(e) => {
-                if e.aborted() {
-                    // Cargo reports an aborted harness as a failed test. For
-                    // run, preserve the signal separately from an exit of 134.
-                    if tests { return 101 }
+                if e.signal is Some(s) {
+                    // Cargo reports a killed harness as a failed test. For
+                    // run, keep the signal apart from an exit of 128 plus it.
+                    if tests {
+                        eprintln("andlang-build: signal {s} ended {b.path}")
+                        return 101
+                    }
                     ended_by = e.signal
                 }
-                if !tests && e.signal == Some(SIGTERM) { ended_by = e.signal }
                 if !e.success() {
                     status = program_status(e)
                 }
@@ -8454,11 +8456,7 @@ fn main() {
         const status = cargo_command(args[2..args.len()], mut ended_by)
         // Let cargo_command remove private links, release locks and drop
         // the scratch directory before terminating by signal.
-        if ended_by == Some(SIGTERM) {
-            end_by_signal(SIGTERM)
-        } else if ended_by is Some(_) {
-            abort_process()
-        }
+        if ended_by is Some(s) { end_by_signal(s) }
         process.exit(status)
     }
     const o = match parse_options(args[..]) {
