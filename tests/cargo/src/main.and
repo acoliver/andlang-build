@@ -3540,17 +3540,50 @@ fn script_writes_what_it_watches(mut failed: u64, c: Ctx, work: str, fixture: st
     }
 }
 
-// The script reads the file and then gives it other contents.
+// Cargo reruns the script for a newer input but keeps its output on a tie.
+// Choose the timestamp in the script, before the driver checks the rewrite.
 fn script_changes_what_it_read(mut failed: u64, c: Ctx, root: str, fixture: str) {
-    const vars = geom_app(c, root, fixture)
-    const app = "{root}/app"
-    write("{app}/input".as_str(), "old")
-    write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = std::fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{ std::fs::write(\"input\", \"new\").unwrap(); }}\n}}\n")
-    write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
-    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("app/input appeared or got other contents while a build script that watches it ran"), "a program made from the old contents does not start ({first.out.as_str().trim()}; {first.err.as_str().trim()})")
-    const next = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, next.ok && next.out == "new 6\n", "the next run has the new ones ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
+    for timing in ["newer", "tied"] {
+        const base = "{root}-{timing}"
+        const vars = geom_app(c, base.as_str(), fixture)
+        const app = "{base}/app"
+        write("{app}/input".as_str(), "old")
+        // Cargo puts the marker next to OUT_DIR or in its sibling run directory.
+        const marker = "let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n        let unit = out.parent().unwrap();\n        let run = unit.join(\"run\");\n        let dir = if run.is_dir() {{ run.as_path() }} else {{ unit }};\n        let start = fs::metadata(dir.join(\"invoked.timestamp\")).unwrap().modified().unwrap();"
+        // Check what the filesystem stored. It can round two writes to the same tick.
+        const stamp = if timing == "newer" {
+            "for _ in 0..{WAIT_POLLS} {{\n            file.set_modified(std::time::SystemTime::now()).unwrap();\n            if file.metadata().unwrap().modified().unwrap() > start {{ return; }}\n            std::thread::sleep(std::time::Duration::from_millis(1));\n        }}\n        panic!(\"input did not advance past the script start\");"
+        } else {
+            "file.set_modified(start).unwrap();\n        assert_eq!(file.metadata().unwrap().modified().unwrap(), start);".to_string()
+        }
+        write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{\n        {marker}\n        fs::write(\"input\", \"new\").unwrap();\n        let file = fs::File::open(\"input\").unwrap();\n        {stamp}\n    }}\n}}\n".as_str())
+        write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
+        const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+        expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("app/input appeared or got other contents while a build script that watches it ran"), "{timing}: a program made from the old contents does not start ({first.out.as_str().trim()}; {first.err.as_str().trim()})")
+        if timing == "tied" {
+            for force in [false, true] {
+                const args = ["cargo", "run", "--cargo"]
+                const n: usize = if force { 3 } else { 2 }
+                const kept = ran(c, app.as_str(), c.tool.as_str(), args[0..n], vars[..])
+                const managed = "{app}/target/andl/managed"
+                expect(mut failed, kept.status == "exit status 2" && kept.out.is_empty() && kept.err.as_str().contains("app/input") && kept.err.as_str().contains("`touch`") && !fs.exists("{managed}/current.launch".as_str()).unwrap() && !fs.exists("{managed}/state-run-debug.txt".as_str()).unwrap(), "a tied rewrite leaves no launch or saved state (forced: {force}; {kept.out.as_str().trim()}; {kept.err.as_str().trim()})")
+            }
+            const input = "{app}/input"
+            const tied = metadata(input.as_str()).unwrap().modified_ns
+            var polls: u64 = 0
+            while polls < WAIT_POLLS {
+                touch(input.as_str()).unwrap()
+                if metadata(input.as_str()).unwrap().modified_ns > tied { break }
+                sleep_ns(1_000_000)
+                polls += 1
+            }
+            expect(mut failed, polls < WAIT_POLLS, "touch advances the tied input beyond the script start")
+        }
+        const next = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+        expect(mut failed, next.ok && next.out == "new 6\n", "{timing}: the next run has the new contents ({next.out.as_str().trim()}; {next.err.as_str().trim()})")
+        const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+        expect(mut failed, again.ok && again.out == "new 6\n" && again.err.as_str().contains("cargo      skipped"), "{timing}: a repeat skips Cargo and still has the new contents ({again.err.as_str().trim()})")
+    }
 }
 
 fn libraries_share_a_target(mut failed: u64, c: Ctx, work: str, fixture: str) {
