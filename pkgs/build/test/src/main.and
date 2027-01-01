@@ -4632,6 +4632,30 @@ fn cargo_cfg_expressions_match_rustc_cfg_lines() {
     assert(cfg_matches("true", cfgs[..]))
     assert(!cfg_matches("false", cfgs[..]))
     assert(!cfg_matches("not(unix, windows)", cfgs[..]))
+    // Checked against Cargo 1.99.1. A malformed part makes the whole false.
+    for held in ["not (windows)", "any ( unix )", "all(unix,)", "r#unix", "not(r#all)", "not(target_os = \"a\\\")"] { assert(cfg_matches(held, cfgs[..])) }
+    for refused in ["not(unix windows)", "not(windows,)", "any(unix, foo bar)", "any(windows,,unix)", "not(target_os = linux)", "not(1a)", "r#not(windows)", "not(all)", "unix)", ""] { assert(!cfg_matches(refused, cfgs[..])) }
+}
+
+@test
+fn target_runner_settles_conditions_over_all_files() {
+    const d = scratch_dir("target-runner-several")
+    fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
+    fs.create_dir_all("{d}/member/.cargo".as_str()).unwrap()
+    const far = "{d}/.cargo/config.toml"
+    const near = "{d}/member/.cargo/config.toml"
+    const member = "{d}/member"
+    const cfgs = ["unix".to_string()]
+    const triple = "x86_64-unknown-linux-gnu"
+    fs.write_file(near.as_str(), "[target.'cfg(unix)']\nrunner = ['near']\n").unwrap()
+    fs.write_file(far.as_str(), "[target.'cfg(unix)']\nrunner = ['far']\n").unwrap()
+    assert_eq(target_runner_with_cfg(member.as_str(), triple, [][..], cfgs[..]).unwrap().unwrap().join("|"), "near")
+    fs.write_file(far.as_str(), "[target.'cfg(not(windows))']\nrunner = ['far']\n").unwrap()
+    assert(target_runner_with_cfg(member.as_str(), triple, [][..], cfgs[..]).is_err())
+    fs.write_file(near.as_str(), "[target.'cfg(unix)']\nrunner = ['near']\n[target.'cfg(not(windows))']\nrunner = ['near']\n").unwrap()
+    fs.write_file(far.as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = ['exact']\n").unwrap()
+    assert_eq(target_runner_with_cfg(member.as_str(), triple, [][..], cfgs[..]).unwrap().unwrap().join("|"), "exact")
+    remove_dir_all(d.as_str()).unwrap()
 }
 
 @test
