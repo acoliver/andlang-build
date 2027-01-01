@@ -1697,6 +1697,9 @@ Cargo run again. That is the intended behavior.
 - The tests of damaged reports, replaced programs and killed drivers run on
   macOS and Linux. The Windows edit loop also tests a relative environment
   setting, the read-only attribute and a change between two old file times.
+  Another Windows step compares doc tests and `cfg(...)` runners with plain
+  Cargo, and a third checks processes that outlive a program, a harness or
+  a doc test.
   The GNU and MSVC tests copy debug state over release state and remove
   an environment variable from dep-info with a check-only unit beside
   the program.

@@ -631,6 +631,95 @@ jobs:
           }
           Pop-Location
           exit 0
+      - name: Doc tests and cfg runners, compared with plain Cargo
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with status $LASTEXITCODE" }
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $env:ANDLANG = $tool
+          New-Item -ItemType Directory -Force -Path 'like-cargo/app/src', 'like-cargo/app/.cargo' | Out-Null
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'like-cargo/geom'
+          Set-Content 'like-cargo/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'like-cargo/app/andlang-managed.toml' 'libraries = ["../geom"]'
+          Set-Content 'like-cargo/app/src/main.rs' 'fn main() { println!("area {}", app::area()); }'
+          # The runner logs its first argument and runs the rest.
+          Set-Content 'like-cargo/tag.rs' @'
+          use std::{env, fs::OpenOptions, io::Write, process::{exit, Command}};
+          fn main() {
+              let args: Vec<String> = env::args().collect();
+              let mut log = OpenOptions::new().create(true).append(true).open(env::var("CALLS").unwrap()).unwrap();
+              writeln!(log, "{}", args[1]).unwrap();
+              exit(Command::new(&args[2]).args(&args[3..]).status().unwrap().code().unwrap());
+          }
+          '@
+          Push-Location 'like-cargo/app'
+          rustc ../tag.rs -o ../tag.exe
+          if ($LASTEXITCODE -ne 0) { throw "rustc failed with status $LASTEXITCODE" }
+          $env:CALLS = "$pwd/../calls.log"
+          function Write-Lib($doc) {
+            Set-Content src/lib.rs "/// ``````"
+            Add-Content src/lib.rs "/// assert_eq!(app::area() as i32, $doc);"
+            Add-Content src/lib.rs "/// ``````"
+            Add-Content src/lib.rs 'pub fn area() -> f64 { geom::area(geom::make(2.0, 3.0)) }'
+            Add-Content src/lib.rs '#[test] fn unit() { assert_eq!(area() as i32, 6); }'
+          }
+          # The status, the results and program output, and the runner calls.
+          function Invoke-Case($label, $plain, $arguments) {
+            Set-Content $env:CALLS $null
+            if ($plain) {
+              $env:CARGO_TARGET_DIR = "$pwd/../plain"
+              $out = cargo @arguments 2> "../$label.log"
+            } else {
+              $out = & $tool cargo @arguments 2> "../$label.log"
+            }
+            $status = $LASTEXITCODE
+            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+            Write-Host "== $label"; $out | Write-Host; Get-Content "../$label.log" | Write-Host
+            $seen = @($out | Where-Object { ($_ -like 'test *' -and $_ -notlike 'test result*') -or $_ -like 'area *' }) -join '; '
+            @{ status = $status; seen = $seen; calls = @(Get-Content $env:CALLS) -join ' ' }
+          }
+          function Compare-Cargo($label, $arguments, $status, $calls) {
+            $want = Invoke-Case "$label-plain" $true $arguments
+            if ($want.status -ne $status) { throw "${label}: plain Cargo ended with $($want.status)" }
+            if ($calls -and $want.calls -notlike "*$calls*") { throw "${label}: plain Cargo called '$($want.calls)'" }
+            foreach ($turn in 'first', 'second') {
+              $got = Invoke-Case "$label-$turn" $false $arguments
+              foreach ($part in 'status', 'seen', 'calls') {
+                if ($got[$part] -ne $want[$part]) { throw "$label, $turn run: $part '$($got[$part])', plain Cargo '$($want[$part])'" }
+              }
+            }
+          }
+          Write-Lib 6
+          Set-Content .cargo/config.toml ''
+          # This also writes the crate that plain Cargo then builds.
+          $made = Invoke-Case 'made' $false @('run')
+          if ($made.status -ne 0 -or $made.seen -ne 'area 6') { throw "the program failed: $($made.status), $($made.seen)" }
+          Compare-Cargo 'doc-pass' @('test') 0
+          Write-Lib 7
+          Compare-Cargo 'doc-fail' @('test') 101
+          Write-Lib 6
+          $windows = "[target.'cfg(windows)']`nrunner = ['../tag.exe', 'windows']`n"
+          $gnu = "[target.'cfg(all(target_env = `"gnu`", not(unix)))']`nrunner = ['../tag.exe', 'gnu']`n"
+          $exact = "[target.x86_64-pc-windows-gnu]`nrunner = ['../tag.exe', 'exact']`n"
+          Set-Content .cargo/config.toml $windows
+          Compare-Cargo 'cfg-run' @('run') 0 'windows'
+          Compare-Cargo 'cfg-test' @('test') 0 'windows'
+          Set-Content .cargo/config.toml $gnu
+          Compare-Cargo 'cfg-nested' @('run') 0 'gnu'
+          Set-Content .cargo/config.toml "[target.'cfg(unix)']`nrunner = ['../tag.exe', 'unix']`n"
+          Compare-Cargo 'cfg-unmatched' @('run') 0
+          Set-Content .cargo/config.toml ($windows + $exact)
+          Compare-Cargo 'cfg-exact' @('run') 0 'exact'
+          Set-Content .cargo/config.toml ($windows + $gnu)
+          $want = Invoke-Case 'cfg-two-plain' $true @('run')
+          $got = Invoke-Case 'cfg-two' $false @('run')
+          if ($want.status -eq 0 -or $got.status -ne 2 -or $got.calls -or $got.seen) { throw "two matching runners: status $($got.status), plain Cargo $($want.status)" }
+          if (!(Select-String -SimpleMatch 'both match' ../cfg-two.log)) { throw 'two matching runners: missing reason' }
+          if (Get-ChildItem -Force target/andl/managed/runs) { throw 'run files left after exit' }
+          Pop-Location
+          exit 0
       - name: A program with no Rust dependency, and a native workspace member
         shell: pwsh
         run: |
