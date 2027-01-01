@@ -1708,6 +1708,15 @@ fn managed_doctests_run(mut failed: u64, c: Ctx, work: str, fixture: str) {
     const changed_during_docs = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
     const next = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
     expect(mut failed, changed_during_docs.ok && next.ok && next.err.as_str().contains("cargo      ran"), "a source changed by a doc test is noticed by the next managed run ({next.err.as_str().trim()})")
+    // Here Cargo rebuilds the library for the doc tests, and the driver has no record of that build.
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n\n#[test]\nfn unit() {{\n    let text = std::fs::read_to_string(\"src/lib.rs\").unwrap();\n    if !text.ends_with(\"// changed\\n\") {{ std::fs::write(\"src/lib.rs\", text + \"// changed\\n\").unwrap(); }}\n}}\n")
+    const rebuilt = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, rebuilt.ok && read("{app}/src/lib.rs".as_str()).as_str().ends_with("}}\n// changed\n") && test_lines(rebuilt.out.as_str()).as_str().contains("src/lib.rs - area"), "the doc tests run after a harness changed the library ({rebuilt.out.as_str().trim()}; {rebuilt.err.as_str().trim()})")
+    const refused = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, refused.status == "exit status 2" && refused.out.is_empty() && refused.err.as_str().contains("what it was built from cannot be told") && refused.err.as_str().contains("cargo clean -p reg1"), "the next managed run refuses the library Cargo rebuilt for the doc tests ({refused.status}; {refused.out.as_str().trim()}; {refused.err.as_str().trim()})")
+    const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-p", "reg1"][..], vars[..])
+    const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, cleaned.ok && again.ok && test_lines(again.out.as_str()) == test_lines(rebuilt.out.as_str()), "after `cargo clean -p reg1` the tests run again ({cleaned.err.as_str().trim()}; {again.out.as_str().trim()}; {again.err.as_str().trim()})")
 }
 
 fn managed_bin_exe(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -4769,10 +4778,10 @@ fn managed_doctests_run_without_harnesses(mut failed: u64, c: Ctx, work: str, fi
     const vars = geom_app(c, root.as_str(), fixture)
     const app = "{root}/app"
     write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn documented() {{}}\n\n#[test]\nfn unit() {{ assert_eq!(geom::area(geom::make(2.0, 3.0)), 6.0); }}\n")
-    // The second run skips Cargo, and must say it too.
+    // The second run skips the build, and must run them too.
     for turn in ["first", "second"] {
         const t = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
-        expect(mut failed, t.ok && t.out.as_str().contains("test src/lib.rs"), "the {turn} run names them ({t.err.as_str().trim()})")
+        expect(mut failed, t.ok && t.out.as_str().contains("test src/lib.rs"), "the {turn} run runs them ({t.err.as_str().trim()})")
         expect(mut failed, t.err.as_str().contains("cargo      skipped") == (turn == "second"), "only the second run skips Cargo")
     }
 
@@ -4788,12 +4797,12 @@ fn managed_doctests_run_without_harnesses(mut failed: u64, c: Ctx, work: str, fi
         write(manifest.as_str(), "{original}[lib]\ntest = false\n{extra}".as_str())
         for turn in ["first", "second"] {
             const t = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
-            var notices: usize = 0
+            var doc_tests: usize = 0
             for line in t.out.as_str().lines() {
-                if line.starts_with("test src/lib.rs") { notices += 1 }
+                if line.starts_with("test src/lib.rs") { doc_tests += 1 }
             }
             const expected: usize = if kind == "disabled" { 0 } else { 1 }
-            expect(mut failed, notices == expected, "{kind}: the {turn} run reports {expected} omissions ({t.err.as_str().trim()})")
+            expect(mut failed, doc_tests == expected, "{kind}: the {turn} run has {expected} doc tests ({t.err.as_str().trim()})")
             if kind == "none" {
                 expect(mut failed, t.ok && t.err.as_str().contains("launch     cargo test --doc"), "without a harness the {turn} run executes doc tests")
             } else {

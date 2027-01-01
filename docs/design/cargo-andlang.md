@@ -63,10 +63,12 @@ a package with doc tests does not need a test harness. Harness failures
 return before Cargo starts the doc tests. Doc-test failures return Cargo's
 status. The doc-test command uses the same target directory, profile and
 `-p` selection as the build, so Cargo reuses those artifacts when sources
-remain unchanged. If a source changes between the driver's build and doc
-tests, Cargo may rebuild that unit outside the driver's view. The next
-managed run checks the changed input and runs Cargo again rather than
-skipping it.
+remain unchanged. If a source changes after the driver's build and before
+the doc tests, for example because a harness writes it, Cargo rebuilds that
+unit and the driver has no record of what it was built from. The next
+managed run then refuses to launch, and its message names the
+`cargo clean -p NAME` to run first. A source that changes after Cargo has
+compiled it for the doc tests makes the next managed run start Cargo again.
 
 If `cargo build` or `cargo test --no-run` exits with an error, the driver
 returns that exit code (101 for a Rust compile error). It does not start
@@ -1225,6 +1227,8 @@ rest guards what already worked. The others check these:
   skips them when `doctest = false`, and skips Cargo on a warm repeat.
 - 86a: managed tests match plain Cargo's doc-test results, statuses and
   runner calls, including a workspace selection of two doc-test packages.
+  If a harness changes the library before the doc tests, the next managed
+  run refuses until `cargo clean -p`.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
