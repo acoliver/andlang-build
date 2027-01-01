@@ -326,9 +326,20 @@ fn crate_changed(snap: [SnapFile], crate_dir: str, checked: [(String, String)]) 
 /// The program root staged beside a library's own `src/lib.and`.
 const LIBRARY_ROOT: str = "import self.lib\n"
 
+/// The program root of a library. A managed provider also exports a symbol
+/// named after its interface ID, which the loader looks for.
+fn library_root(interface: String?) -> String {
+    match interface {
+        Some(id) => "{LIBRARY_ROOT}\n@export(\"andlang_interface_{id}\")\npub extern \"C\" fn andlang_interface() -> i32 {{\n    1\n}}\n",
+        None => LIBRARY_ROOT.to_string(),
+    }
+}
+
 /// Reuse an archive or compile the captured bytes under the producer lock.
 /// The child gets the same tool paths and environment that detection keyed.
-pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, String)], snap: [SnapFile], crate_dir: str, release: bool, shared: bool, archive: str, package: str, out: str, checked: [(String, String)]) -> Result[String, (String, i32)] {
+/// With `interface`, an interface ID, the library is a managed provider: a
+/// shared library that names it.
+pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, String)], snap: [SnapFile], crate_dir: str, release: bool, interface: String?, archive: str, package: str, out: str, checked: [(String, String)]) -> Result[String, (String, i32)] {
     if place_stored(st, key, archive, reads, snap, crate_dir, checked)? {
         return Ok("hit".to_string())
     }
@@ -339,6 +350,7 @@ pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, Str
     if place_stored(st, key, archive, reads, snap, crate_dir, checked)? {
         return Ok("waited".to_string())
     }
+    const shared = interface.is_some()
     const staged_root = st.scratch_path("")
     const built = st.scratch_path(if shared { ".so" } else { ".a" })
     match write_snapshot(snap[..], staged_root.as_str()) {
@@ -351,7 +363,7 @@ pub fn shim_archive(mut st: Store, key: str, tc: Toolchain, reads: [(String, Str
     // `build --lib` takes a package only by a `src/main.and`. The library
     // keeps its own root, which its other modules may import.
     var root_module = List[u8].new()
-    for b in LIBRARY_ROOT.bytes() {
+    for b in library_root(interface).as_str().bytes() {
         root_module.push(b)
     }
     match create_new("{staged_root}/andlang/src/main.and".as_str(), root_module[..]) {

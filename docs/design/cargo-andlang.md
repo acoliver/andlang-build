@@ -1000,7 +1000,8 @@ so a body edit leaves both files byte for byte the same.
 
 A program may name several libraries. Each is its own provider, with its
 own copy of the Andlang runtime, and one launch manifest selects them all.
-A provider's only visible symbols are its `@export` functions, on macOS
+A provider's only visible symbols are its `@export` functions and
+`andlang_interface_ID`, named after its interface ID, on macOS
 (`nm -gU`) and on Linux (`nm -D --defined-only`). The runtime inside one
 copy cannot bind to another's, and no copy is shared. The libraries
 therefore share no state: memory one allocates is freed by the same one,
@@ -1025,14 +1026,16 @@ On the first call into a managed library, the façade:
 
 1. reads the manifest that `ANDLANG_LAUNCH_MANIFEST` names, and refuses
    it unless its first line is `andlang-launch 1`;
-2. finds its library's line, and refuses it unless its interface ID is
-   the one compiled into the crate;
+2. finds its library's line, and refuses it unless it is the only one for
+   that library and its interface ID is the one compiled into the crate;
 3. reads the provider file and refuses it unless its SHA-256 is the one in
    the manifest. A file this read finds changed is never passed to
    `dlopen`, so none of its initializers run;
 4. opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, or on Windows with
-   `LoadLibraryW`, resolves every export with `dlsym` or `GetProcAddress`,
-   and refuses the library if one is missing;
+   `LoadLibraryW`, refuses it unless it exports `andlang_interface_ID` for
+   the crate's interface ID, resolves every export with `dlsym` or
+   `GetProcAddress`, and refuses the library if one is missing. The
+   library's initializers have run by then, but none of its functions;
 5. keeps the table until the process exits. It never unloads or replaces
    it.
 
@@ -1045,7 +1048,10 @@ not a sandbox: whoever can write the store or the program's `target/` can
 already change what runs. Step 4 opens the file by its path again, so a
 file replaced between the two steps is loaded unchecked. The driver never
 writes to a provider file it has published, and the program gets a link of
-its own to it, so only another program writing there can do that.
+its own to it, so only another program writing there can do that. Loading
+a private copy would not stop a program that can write there, and it costs
+time on every start: on macOS, in new processes, the median load took
+0.3 ms for the same file and 623 ms for a fresh copy.
 
 ## What is tested
 
@@ -1071,7 +1077,9 @@ start.
   The next run removes the files of the ended ones.
 - **Stale and wrong manifests:** a provider whose bytes do not match,
   another interface, another protocol and no manifest each stop the
-  program with their own message.
+  program with their own message. Section 164 gives a program a library of
+  another interface under the program's own interface ID, and a manifest
+  with two lines for one library. Both are refused.
 - **Interrupted publication:** the driver is sent a kill at six points
   spread across a run after an edit, and each must end it. If the driver
   finishes first, the edit is undone and tried again with a shorter wait.
