@@ -500,7 +500,7 @@ jobs:
           Run-Managed 'time-settled' '1660000000 106' @('cargo      skipped')
           Pop-Location
           exit 0
-      - name: A process that outlives a managed program or harness
+      - name: A process that outlives a managed program, harness or doc test
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -544,6 +544,43 @@ jobs:
           #[test]
           fn exercise() { main() }
           '@
+          # rustdoc reads an example's output through pipes until every holder
+          # has closed them, so the example keeps them from its copy.
+          Set-Content 'outlives/app/src/lib.rs' @'
+          /// ```
+          /// use std::{env, fs, path::Path, process::{self, Command, Stdio}, thread, time::Duration};
+          /// extern "system" {
+          ///     fn GetStdHandle(which: u32) -> usize;
+          ///     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
+          /// }
+          /// fn put(name: &str, text: String) {
+          ///     let path = env::var(name).unwrap();
+          ///     let partial = format!("{path}.tmp");
+          ///     fs::write(&partial, text).unwrap();
+          ///     fs::rename(&partial, &path).unwrap();
+          /// }
+          /// let role = env::var("ROLE").unwrap_or_default();
+          /// if role == "doc-parent" {
+          ///     for which in [-11i32, -12] {
+          ///         assert!(unsafe { SetHandleInformation(GetStdHandle(which as u32), 1, 0) } != 0);
+          ///     }
+          ///     Command::new(env::current_exe().unwrap()).env("ROLE", "waits")
+          ///         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+          ///     return;
+          /// }
+          /// if role == "waits" {
+          ///     put("READY", process::id().to_string());
+          ///     let go = env::var("GO").unwrap();
+          ///     assert!((0..6000).any(|_| {
+          ///         thread::sleep(Duration::from_millis(100));
+          ///         Path::new(&go).exists()
+          ///     }));
+          /// }
+          /// let text = format!("area {}", app::area());
+          /// if role == "waits" { put("DONE", text) }
+          /// ```
+          pub fn area() -> f64 { geom::area(geom::make(2.0, 3.0)) }
+          '@
           Push-Location 'outlives/app'
           $env:READY = "$pwd/../ready"; $env:GO = "$pwd/../go"; $env:DONE = "$pwd/../done"
           $runs = 'target/andl/managed/runs'
@@ -565,14 +602,16 @@ jobs:
             for ($i = 0; !(Test-Path $path) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
             if (!(Test-Path $path)) { throw $what }
           }
-          foreach ($mode in 'run', 'test') {
+          foreach ($mode in 'run', 'test', 'doctest') {
+            $sub = if ($mode -eq 'run') { 'run' } else { 'test' }
+            $role = if ($mode -eq 'doctest') { 'doc-parent' } else { 'parent' }
             Remove-Item -Force -ErrorAction SilentlyContinue $env:READY, $env:GO, $env:DONE
             $copy = 0
             try {
-              Invoke-Tool "$mode-parent" 'parent' @('cargo', $mode)
+              Invoke-Tool "$mode-parent" $role @('cargo', $sub)
               Wait-File $env:READY "${mode}: the copy did not start"
               $copy = [int](Get-Content $env:READY)
-              Invoke-Tool "$mode-other" '' @('cargo', $mode)
+              Invoke-Tool "$mode-other" '' @('cargo', $sub)
               Invoke-Tool "$mode-clean" '' @('clean')
               if (!(Select-String -SimpleMatch 'which a running program uses' "../$mode-clean.log")) { throw "${mode}: clean does not say that a program is running" }
               if (Test-Path 'target/andl/managed/providers') { throw "${mode}: clean kept the providers" }
@@ -585,7 +624,7 @@ jobs:
             } finally {
               if (!(Test-Path $env:GO)) { New-Item -ItemType File $env:GO | Out-Null }
             }
-            Invoke-Tool "$mode-last" '' @('cargo', $mode)
+            Invoke-Tool "$mode-last" '' @('cargo', $sub)
             if (Get-ChildItem -Force $runs) { throw "${mode}: run files left after the copy ended" }
             Invoke-Tool "$mode-last-clean" '' @('clean')
             if (Test-Path 'target/andl') { throw "${mode}: clean left target/andl after the copy ended" }

@@ -1,7 +1,7 @@
 // Unit tests of the build package's parsers of other tools' output, which
 // this program does not control.
 import build.install.{lock_root, install_program, uninstall_program, read_record, record_json, pending_json, publish_install, Entry}
-import build.managed.{target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
+import build.managed.{cfg_matches, target_runner, rewritten_input, regular_records, watch_snapshot, changed_watch, report_ended, conditional_dependencies, regular_sources, Asked, asked_now, Report, unreported_unit as unreported_in, parse_report, unit_role, unit_fingerprint, role_fingerprint, check_started, CargoArgs, missing_artifact as missing_in, readable_report, launch_env, begin_units, end_run, resolve_unit_dep, foreign_unit as note_units, Owners, static_library as static_in, fixed_source, Freshness, note_sources, cargo_var, parse_cargo_args, read_config, launch_text, read_launch, Selected, provider_name, is_provider_name, executables as programs_in, local_roots, state_text, read_state, State, Built, Output, tracked_inputs as inputs_of, cargo_inputs, combined_digest_seen, check_library_identity, excluded_dirs, build_directory, split_report, unlisted_provider as unlisted_in, contents_digest, stamp, start_checked, reported_programs, watch_newer, regular_manifests}
 import build.cargo.{package_of, dep_info_files, lock_entries, rustup_home, config_files}
 import build.launch.{names_refusal, refusal_query}
 import build.explain.{differences, explain_text}
@@ -899,7 +899,8 @@ fn executables(lines: str, tests: bool) -> Result[List[Built], String] {
 
 fn unlisted_provider(messages: str, metadata: str, crates: [String]) -> Result[String?, String] {
     var triple = String.new()
-    unlisted_in(parse_report(messages), metadata, crates, mut triple)
+    var cfgs = List[String].new()
+    unlisted_in(parse_report(messages), metadata, crates, mut triple, mut cfgs)
 }
 
 fn tracked_inputs(messages: str, metadata: str, inventory: [String], skip: [String], mut fresh: Freshness) -> Result[(List[String], List[Output]), String] {
@@ -1842,9 +1843,14 @@ fn the_driver_state_round_trips_with_stamps_and_spaces() {
     tracked.push("APP_MODE".to_string())
     var watched = List[Output].new()
     watched.push(Output { path: "/w/my app/a flag".to_string(), stamp: "17".to_string() })
-    const back = read_state(state_text(State { program: "/w/my app".to_string(), selection: "run-debug bin:3:app".to_string(), runner_target: "aarch64-apple-darwin".to_string(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, doctests: List.new(), outputs: List.new(), watched }).as_str(), "/w/my app", "run-debug bin:3:app")
+    var cfgs = List[String].new()
+    cfgs.push("unix".to_string())
+    cfgs.push("target_os=\"macos\"".to_string())
+    cfgs.push("feature=\"a\\\\b\"".to_string())
+    const back = read_state(state_text(State { program: "/w/my app".to_string(), selection: "run-debug bin:3:app".to_string(), runner_target: "aarch64-apple-darwin".to_string(), runner_cfgs: cfgs.clone(), inputs: "abc".to_string(), tracked, target_dir: "/build here".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots, built, doctests: List.new(), outputs: List.new(), watched }).as_str(), "/w/my app", "run-debug bin:3:app")
     assert(back.watched.len() == 1 && back.watched[0].path.as_str() == "/w/my app/a flag" && back.watched[0].stamp.as_str() == "17")
     assert(back.runner_target.as_str() == "aarch64-apple-darwin")
+    assert_eq(back.runner_cfgs.join("|"), cfgs.join("|"))
     assert(back.target_dir.as_str() == "/build here")
     assert(back.tracked.len() == 1 && back.tracked[0].as_str() == "APP_MODE")
     assert(back.inputs.as_str() == "abc" && back.workspace.as_str() == "/w" && back.roots.len() == 1 && back.built.len() == 1)
@@ -2584,7 +2590,7 @@ fn example_manifest() -> List[String] {
 fn a_copied_state_is_empty() {
     var built = List[Built].new()
     built.push(Built { library_target: String.new(), library_dirs: List.new(), script_env: List.new(), manifest: example_manifest(), launch: true, name: "app".to_string(), path: "/w/app".to_string(), dir: "/w".to_string(), stamp: "1-2-3".to_string() })
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, doctests: List.new(), outputs: List.new(), watched: List.new() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built, doctests: List.new(), outputs: List.new(), watched: List.new() })
     assert(!read_state(text.as_str(), "/w", "run-debug ").inputs.is_empty())
     // Another checkout, another profile, and another binary.
     for t in [("/copy", "run-debug "), ("/w", "run-release "), ("/w", "run-debug bin:3:app")] {
@@ -2597,7 +2603,7 @@ fn a_copied_state_is_empty() {
 fn a_path_in_a_state_adds_no_record() {
     // Cargo builds in a directory with any of these names.
     for dir in ["/b\nselection run-release ", "/b\r\nbuild /c", "C:\\new\\r"] {
-        const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: dir.to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
+        const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: dir.to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
         const back = read_state(text.as_str(), "/w", "run-debug ")
         assert(back.inputs == "abc" && back.build_dir == dir)
         assert(read_state(text.as_str(), "/w", "run-release ").inputs.is_empty())
@@ -2614,7 +2620,7 @@ fn text_digest(text: str) -> String {
 
 @test
 fn a_state_with_a_record_twice_is_empty() {
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: "/w".to_string(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
     const Some(end) = text.find("\n") else { panic("a state has a first line") }
     const (head, body) = (text[0..end], text[end + 1..text.len()])
     const digest = text_digest(body)
@@ -2637,7 +2643,7 @@ fn a_cut_or_damaged_state_is_empty() {
     doctests.push(("other-lib".to_string(), "/w/other lib".to_string()))
     var outs = List[Output].new()
     outs.push(Output { path: "/w/out/gen.rs".to_string(), stamp: "4-5-6".to_string() })
-    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, doctests, outputs: outs, watched: List.new() })
+    const text = state_text(State { program: "/w".to_string(), selection: "run-debug ".to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: "abc".to_string(), tracked: List.new(), target_dir: "/t".to_string(), build_dir: "/b".to_string(), workspace: String.new(), roots: List.new(), built, doctests, outputs: outs, watched: List.new() })
     const back = read_state(text.as_str(), "/w", "run-debug ")
     assert(back.inputs.as_str() == "abc" && back.build_dir.as_str() == "/b" && back.built.len() == 1 && back.built[0].dir.as_str() == "/w" && back.outputs.len() == 1 && back.outputs[0].stamp.as_str() == "4-5-6")
     assert(back.doctests.len() == 1 && back.doctests[0].0.as_str() == "other-lib" && back.doctests[0].1.as_str() == "/w/other lib")
@@ -4620,12 +4626,53 @@ fn configured_variables_have_the_precedence_cargo_gives_them() {
 }
 
 @test
+fn cargo_cfg_expressions_match_rustc_cfg_lines() {
+    var cfgs = List[String].new()
+    for value in ["unix", "target_os=\"linux\"", "target_pointer_width=\"64\"", "debug_assertions"] { cfgs.push(value.to_string()) }
+    assert(cfg_matches("unix", cfgs[..]))
+    assert(cfg_matches("target_os = \"linux\"", cfgs[..]))
+    assert(cfg_matches("all(unix, any(windows, target_pointer_width = \"64\"), not(target_os = \"none\"))", cfgs[..]))
+    assert(!cfg_matches("all(unix, target_os = \"none\")", cfgs[..]))
+    assert(cfg_matches("all()", cfgs[..]))
+    assert(!cfg_matches("any()", cfgs[..]))
+    assert(cfg_matches("true", cfgs[..]))
+    assert(!cfg_matches("false", cfgs[..]))
+    assert(!cfg_matches("not(unix, windows)", cfgs[..]))
+    // Checked against Cargo 1.99.1. A malformed part makes the whole false.
+    for held in ["not (windows)", "any ( unix )", "all(unix,)", "r#unix", "not(r#all)", "not(target_os = \"a\\\")"] { assert(cfg_matches(held, cfgs[..])) }
+    for refused in ["not(unix windows)", "not(windows,)", "any(unix, foo bar)", "any(windows,,unix)", "not(target_os = linux)", "not(1a)", "r#not(windows)", "not(all)", "unix)", ""] { assert(!cfg_matches(refused, cfgs[..])) }
+}
+
+@test
+fn target_runner_settles_conditions_over_all_files() {
+    const d = scratch_dir("target-runner-several")
+    fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
+    fs.create_dir_all("{d}/member/.cargo".as_str()).unwrap()
+    const far = "{d}/.cargo/config.toml"
+    const near = "{d}/member/.cargo/config.toml"
+    const member = "{d}/member"
+    const cfgs = ["unix".to_string()]
+    const triple = "x86_64-unknown-linux-gnu"
+    fs.write_file(near.as_str(), "[target.'cfg(unix)']\nrunner = ['near']\n").unwrap()
+    fs.write_file(far.as_str(), "[target.'cfg(unix)']\nrunner = ['far']\n").unwrap()
+    assert_eq(target_runner(member.as_str(), triple, [][..], cfgs[..]).unwrap().unwrap().join("|"), "near")
+    // Without rustc's values a condition cannot be settled either way.
+    assert(target_runner(member.as_str(), triple, [][..], [][..]).unwrap() is None)
+    fs.write_file(far.as_str(), "[target.'cfg(not(windows))']\nrunner = ['far']\n").unwrap()
+    assert(target_runner(member.as_str(), triple, [][..], cfgs[..]).is_err())
+    fs.write_file(near.as_str(), "[target.'cfg(unix)']\nrunner = ['near']\n[target.'cfg(not(windows))']\nrunner = ['near']\n").unwrap()
+    fs.write_file(far.as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = ['exact']\n").unwrap()
+    assert_eq(target_runner(member.as_str(), triple, [][..], cfgs[..]).unwrap().unwrap().join("|"), "exact")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
 fn target_runner_uses_parent_config_and_resolves_its_path_from_that_config() {
     const d = scratch_dir("target-runner-parent")
     fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
     fs.create_dir_all("{d}/member".as_str()).unwrap()
     fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = [\"tools/run\", \"--target\"]\n").unwrap()
-    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", [][..]).unwrap().unwrap()
+    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", [][..], [][..]).unwrap().unwrap()
     assert_eq(json_path(got.join("|").as_str()), json_path("{d}/tools/run|--target".as_str()))
     remove_dir_all(d.as_str()).unwrap()
 }
@@ -4637,8 +4684,23 @@ fn target_runner_prefers_nearest_exact_runner_over_cfg() {
     fs.create_dir_all("{d}/member/.cargo".as_str()).unwrap()
     fs.write_file("{d}/.cargo/config.toml".as_str(), "[target]\n\"cfg(unix)\".runner = [\"cfg-runner\"]\n").unwrap()
     fs.write_file("{d}/member/.cargo/config.toml".as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = [\"exact-runner\"]\n").unwrap()
-    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", [][..]).unwrap().unwrap()
+    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", [][..], [][..]).unwrap().unwrap()
     assert_eq(got.join("|"), "exact-runner")
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+@test
+fn target_runner_selects_matching_cfg_and_ignores_malformed_or_unmatched_keys() {
+    const d = scratch_dir("target-runner-cfg")
+    fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
+    fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.'cfg(all(unix, target_os = \"linux\"))']\nrunner = ['cfg-runner']\n[target.'cfg(windows']\nrunner = ['bad']\n").unwrap()
+    var cfgs = List[String].new()
+    cfgs.push("unix".to_string())
+    cfgs.push("target_os=\"linux\"".to_string())
+    const got = target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..], cfgs[..]).unwrap().unwrap()
+    assert_eq(got.join("|"), "cfg-runner")
+    fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.'cfg(windows)']\nrunner = ['windows']\n[target.'cfg(unix']\nrunner = ['bad']\n").unwrap()
+    assert(target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..], cfgs[..]).unwrap().unwrap().is_empty())
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -4647,7 +4709,7 @@ fn target_runner_keeps_empty_array_arguments() {
     const d = scratch_dir("target-runner-empty-arg")
     fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
     fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = [\"runner\", \"\", \"arg\"]\n").unwrap()
-    const got = target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..]).unwrap().unwrap()
+    const got = target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..], [][..]).unwrap().unwrap()
     assert_eq(got.join("|"), "runner||arg")
     remove_dir_all(d.as_str()).unwrap()
 }
@@ -4657,7 +4719,7 @@ fn target_runner_rejects_an_empty_array() {
     const d = scratch_dir("target-runner-empty-array")
     fs.create_dir_all("{d}/.cargo".as_str()).unwrap()
     fs.write_file("{d}/.cargo/config.toml".as_str(), "[target.x86_64-unknown-linux-gnu]\nrunner = []\n").unwrap()
-    assert(target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..]).is_err())
+    assert(target_runner(d.as_str(), "x86_64-unknown-linux-gnu", [][..], [][..]).is_err())
     remove_dir_all(d.as_str()).unwrap()
 }
 
@@ -4667,8 +4729,8 @@ fn target_runner_uses_env_for_implicit_discovery_and_program_relative_paths() {
     fs.create_dir_all("{d}/member".as_str()).unwrap()
     var vars = List[(String, String)].new()
     vars.push(("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".to_string(), "tools/run --flag".to_string()))
-    assert(target_runner("{d}/member".as_str(), "", vars[..]).unwrap() is None)
-    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", vars[..]).unwrap().unwrap()
+    assert(target_runner("{d}/member".as_str(), "", vars[..], [][..]).unwrap() is None)
+    const got = target_runner("{d}/member".as_str(), "x86_64-unknown-linux-gnu", vars[..], [][..]).unwrap().unwrap()
     assert_eq(json_path(got.join("|").as_str()), json_path("{d}/member/tools/run|--flag".as_str()))
     remove_dir_all(d.as_str()).unwrap()
 }
@@ -4679,7 +4741,7 @@ fn target_runner_keeps_native_windows_path_spelling() {
     const d = scratch_dir("target-runner-windows-path")
     var vars = List[(String, String)].new()
     vars.push(("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER".to_string(), "C:\\tools\\runner.exe --flag".to_string()))
-    const got = target_runner(d.as_str(), "x86_64-pc-windows-msvc", vars[..]).unwrap().unwrap()
+    const got = target_runner(d.as_str(), "x86_64-pc-windows-msvc", vars[..], [][..]).unwrap().unwrap()
     assert_eq(got.join("|"), "C:\\tools\\runner.exe|--flag")
     remove_dir_all(d.as_str()).unwrap()
 }

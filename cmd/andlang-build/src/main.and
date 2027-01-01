@@ -60,7 +60,7 @@ import build.jobserver.{Tokens, Found, take_one}
 import build.jobserver.{from_env as jobserver_from_env}
 import build.view.{Made}
 import build.view.{materialize, materialize_writable}
-import build.managed.{cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
+import build.managed.{env_forces, cargo_compiler, valid_library_dir, MANIFEST_VARS, names_before, places_with, rewritten_input, regular_records, watch_snapshot, changed_watch, watch_newer, regular_manifests, conditional_dependencies, script_overrides, select_default_run, regular_sources, parse_report, report_ended, split_report, readable_report, note_text, missing_artifact, unresolved_packages, unreported_unit, configured_targets, asked_now, begin_units, end_run, foreign_unit, check_promotion, Freshness, regular_digest, note_sources, CONFIG, CRATE_RUST_FILES, CargoArgs, Selected, Built, State, Output, parse_cargo_args, read_config, launch_text, read_launch, provider_name, is_provider_name, reported_programs, local_roots, cargo_inputs, cargo_var, tracked_inputs, MANAGED_IDENTITY, target_directory, build_directory, excluded_dirs, check_library_identity, static_library, unlisted_provider, launch_env, target_runner, env_name, combined_digest_seen, state_text, read_state, interface_id, copy_built, copy_outputs, stamp, replaced_program, check_started}
 import build.tests.{run_some_tests}
 import build.targets.{targets_in, target_package, program_package, replaced, is_directory, files_of}
 import build.doctests.{DocTest, doc_tests_in, program_of, at_source, error_codes}
@@ -6016,7 +6016,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         evidence = take saved_evidence
     }
     if reuse {
-        var all_there = !before.built.is_empty()
+        var all_there = !before.built.is_empty() || !before.doctests.is_empty()
         for b in before.built {
             if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
                 all_there = false
@@ -6034,7 +6034,11 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         reuse = all_there && !watch_newer(before.watched[..])
     }
     // A pre-runner state can lack the triple even when a runner is set.
-    if reuse && before.runner_target.is_empty() && !(target_runner(program.as_str(), "", vars[..]) is Ok(Some(_))) {
+    if reuse && before.runner_target.is_empty() && !(target_runner(program.as_str(), "", vars[..], [][..]) is Ok(Some(_))) {
+        reuse = false
+    }
+    // Nor does a state without a managed crate have values for `cfg(...)`.
+    if reuse && target_runner(program.as_str(), before.runner_target.as_str(), vars[..], before.runner_cfgs[..]) is Ok(None) {
         reuse = false
     }
     // Rediscovery can change the workspace, its lockfile and the target
@@ -6114,6 +6118,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
     var runner = List[String].new()
     var built = copy_built(before.built[..])
     var chosen = List[Built].new()
+    var doctests = List[(String, String)].new()
     if !reuse {
         var identity = List[(String, String)].new()
         var ci: usize = 0
@@ -6136,6 +6141,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             configured
         }
         var runner_target = String.new()
+        var runner_cfgs = List[String].new()
         // Cargo folds repeated triples, including aliases of the host. Two
         // different triples would give us two programs for the same request.
         if targets is Some(named) {
@@ -6194,7 +6200,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         if ca.lib {
             cmd = cmd.arg("--lib")
         }
-        cmd = cmd.env("ANDLANG", andlang.as_str()).env(NESTED, "1")
+        cmd = cmd.env("ANDLANG", andlang.as_str()).env(NESTED, "1").env("ANDLANG_CARGO_DIR", program.as_str())
         const (run_note, began) = match begin_units(build_meta.as_str(), "{process.id()}-{wall_ns()}".as_str()) {
             Ok(pair) => pair,
             Err(m) => {
@@ -6340,7 +6346,6 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         var dep_info: List[(String, String)] = List.new()
         // A report that contradicts the request gives no notes. One that only
         // leaves something out still tells about the units it names.
-        var doctests = List[(String, String)].new()
         const missing = match missing_artifact(said, build_meta.as_str(), program.as_str(), ca, ids[..], mut doctests) {
             Ok(m) => m,
             Err(m) => {
@@ -6508,7 +6513,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
-        match unlisted_provider(said, new_meta.as_str(), crates[..], mut runner_target) {
+        match unlisted_provider(said, new_meta.as_str(), crates[..], mut runner_target, mut runner_cfgs) {
             Ok(None) => {},
             Ok(Some(dir)) => {
                 eprintln("andlang-build: the program uses the generated crate {dir}, but {CONFIG} does not list its library; nothing was published or launched")
@@ -6631,30 +6636,31 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
                 Err(m) => eprintln("cargo      cannot record inputs: {m}"),
             }
         }
-        if choose_runner(program.as_str(), runner_target.as_str(), vars[..], mut runner) is Err(m) {
+        if choose_runner(program.as_str(), runner_target.as_str(), vars[..], runner_cfgs[..], mut runner) is Err(m) {
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
-        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), runner_target: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
+        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests, outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, runner_cfgs, inputs: recorded, tracked, target_dir: target.clone(), build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests: doctests.clone(), outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
         eprintln("cargo      ran: {built.len()} executables")
     } else {
-        chosen = match launch_list(built[..], tests, before.doctests[..]) {
+        doctests = before.doctests.clone()
+        chosen = match launch_list(built[..], tests, doctests[..]) {
             Ok(l) => l,
             Err(m) => {
                 eprintln("andlang-build: {m}")
                 return 2
             },
         }
-        if choose_runner(program.as_str(), before.runner_target.as_str(), vars[..], mut runner) is Err(m) {
+        if choose_runner(program.as_str(), before.runner_target.as_str(), vars[..], before.runner_cfgs[..], mut runner) is Err(m) {
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
@@ -6673,7 +6679,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
     for l in take output_locks {
         locks.push(take l)
     }
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut locks, mut ended_by, mut next)
+    const status = publish_and_run(cargo.as_str(), program.as_str(), target.clone(), andlang.as_str(), ca.release, ca.packages[..], doctests.clone()[..], selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut locks, mut ended_by, mut next)
     if next is Some(_) {
         held = take locks
         return status
@@ -6691,17 +6697,13 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
 /// The executables of `built` to start: every harness of a test run, and
 /// the one program of any other.
 fn launch_list(built: [Built], tests: bool, doctests: [(String, String)]) -> Result[List[Built], String] {
-    // Name the omissions even when there is no harness to launch.
-    for package in doctests {
-        eprintln("doctests   of {package.0} are not run here; `cargo test --doc` in {package.1} runs them")
-    }
     var chosen = List[Built].new()
     for b in built {
         if b.launch {
             chosen.push(Built { library_target: String.new(), library_dirs: b.library_dirs.clone(), script_env: b.script_env.clone(), manifest: b.manifest.clone(), name: b.name.clone(), path: b.path.clone(), dir: b.dir.clone(), stamp: b.stamp.clone(), launch: true })
         }
     }
-    if chosen.is_empty() {
+    if chosen.is_empty() && !(tests && !doctests.is_empty()) {
         return Err("no launchable executables in the Cargo report; nothing was published or launched".to_string())
     }
     if !tests && chosen.len() != 1 {
@@ -6884,15 +6886,16 @@ fn managed_lock(dir: str, name: str) -> Result[Held, String] {
     }
 }
 
-fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner: List[String]) -> Result[(), String] {
-    const Some(words) = target_runner(program, triple, vars)? else {
+fn choose_runner(program: str, triple: str, vars: [(String, String)], cfgs: [String], mut runner: List[String]) -> Result[(), String] {
+    const Some(words) = target_runner(program, triple, vars, cfgs)? else {
+        if !triple.is_empty() { return Err("no managed crate supplied the values for a `cfg(...)` runner; if an older andlang-build built this target directory, run `cargo clean`, otherwise set `target.{triple}.runner`") }
         return Err("Cargo reported no managed target for the runner; set `CARGO_BUILD_TARGET` explicitly".to_string())
     }
     runner = take words
     Ok(())
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
+fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_release: bool, packages: [String], doctests: [(String, String)], selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
     var retained = List[Selected].new()
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
@@ -7086,6 +7089,67 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
             return status
         }
     }
+    if tests && !doctests.is_empty() {
+        if replaced_program(built) is Some(file) {
+            eprintln("andlang-build: {file} was replaced before doc tests ran; another Cargo build may be using the same target directory")
+            return 2
+        }
+        const mine = "{runs}/{process.id()}-{wall_ns()}.doctests.launch"
+        if write_atomic_str(mine.as_str(), "{mine}.tmp".as_str(), private_launch.as_str()) is Err(e) {
+            eprintln("andlang-build: {e}")
+            return 2
+        }
+        var cmd = Command.new(cargo)
+        // Cargo rejects this option when `[env]` has no table for the name.
+        if env_forces(program, "ANDLANG_LAUNCH_MANIFEST") { cmd = cmd.arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.force=false") }
+        cmd = cmd.arg("test").arg("--doc").arg("--target-dir").arg(target)
+        if is_release { cmd = cmd.arg("--release") }
+        for name in packages { cmd = cmd.arg("-p").arg(name.as_str()) }
+        cmd = cmd.arg("--").args(args).current_dir(program).env("ANDLANG", andlang).env(NESTED, "1").env("ANDLANG_MANAGED", "1").env("ANDLANG_CARGO_DIR", program).env_remove("DOCS_RS").env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
+        eprintln("launch     cargo test --doc")
+        var manifest = match lock_manifest(mine.as_str()) {
+            Ok(f) => {
+                cmd = cmd.keep_open(f)
+                Some(take f)
+            },
+            Err(m) => {
+                const _ = remove_file(mine.as_str())
+                eprintln("andlang-build: cannot run doc tests: {m}")
+                return 2
+            },
+        }
+        const (spawned, ran) = match cmd.spawn() {
+            Ok(child) => {
+                var process = take child
+                (true, process.wait())
+            },
+            Err(e) => (false, Err(e)),
+        }
+        manifest = None
+        const interrupted = match ran {
+            Ok(e) => e.signal is Some(_),
+            Err(_) => spawned,
+        }
+        if interrupted {
+            for i in 0..locks.len() { locks[i].leave() }
+        }
+        if replaced_program(built) is Some(file) {
+            eprintln("andlang-build: {file} was replaced while doc tests ran; another Cargo build may be using the same target directory")
+            return 2
+        }
+        match ran {
+            Ok(e) if e.signal is Some(signal) => {
+                eprintln("andlang-build: signal {signal} ended Cargo doc tests")
+                return 101
+            },
+            Ok(e) if !e.success() => return program_status(e),
+            Ok(_) => {},
+            Err(e) => {
+                eprintln("andlang-build: cannot run Cargo doc tests: {e}")
+                return 2
+            },
+        }
+    }
     status
 }
 
@@ -7241,6 +7305,46 @@ fn cargo_shim() -> i32 {
     // the library as a provider chosen at launch, so nothing here depends
     // on its sources, and no digest of them reaches Rust.
     if env.get("ANDLANG_MANAGED") is Some(m) && m.as_str() == "1" {
+        const Some(rustc) = env.get("RUSTC") else {
+            eprintln("andlang-build: Cargo did not set RUSTC for its build script")
+            return 2
+        }
+        var rustc_args = List[String].new()
+        if env.get("CARGO_ENCODED_RUSTFLAGS") is Some(encoded) {
+            var flag = String.new()
+            for c in encoded.chars() {
+                if c as u32 == 31 {
+                    if !flag.is_empty() { rustc_args.push(take flag); flag = String.new() }
+                } else { flag.push(c) }
+            }
+            if !flag.is_empty() { rustc_args.push(take flag) }
+        }
+        if env.get("TARGET") is Some(target) {
+            rustc_args.push("--target".to_string())
+            rustc_args.push(target.clone())
+        }
+        rustc_args.push("--print=cfg".to_string())
+        // Cargo takes an empty wrapper as none.
+        var words = List[String].new()
+        for name in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+            if env.get(name) is Some(w) && !w.is_empty() { words.push(w.clone()) }
+        }
+        words.push(rustc.clone())
+        var compiler = Command.new(words[0].as_str()).args(words[1..words.len()]).args(rustc_args[..]).stdout_to("{out}/andlang-cfg.txt".as_str())
+        // Cargo asks rustc from the directory it was started in, and a flag
+        // such as `@flags` is relative to that.
+        if env.get("ANDLANG_CARGO_DIR") is Some(dir) { compiler = compiler.current_dir(dir.as_str()) }
+        match compiler.status() {
+            Ok(status) if status.success() => {},
+            Ok(status) => {
+                eprintln("andlang-build: rustc --print=cfg failed with {status}")
+                return 2
+            },
+            Err(e) => {
+                eprintln("andlang-build: cannot run rustc --print=cfg: {e}")
+                return 2
+            },
+        }
         if fs.write_file("{out}/andlang_identity.rs".as_str(), MANAGED_IDENTITY) is Err(e) {
             eprintln("andlang-build: write {out}/andlang_identity.rs: {e}")
             return 2
