@@ -6004,7 +6004,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         evidence = take saved_evidence
     }
     if reuse {
-        var all_there = !before.built.is_empty()
+        var all_there = !before.built.is_empty() || !before.doctests.is_empty()
         for b in before.built {
             if b.stamp.is_empty() || stamp(b.path.as_str()) != b.stamp {
                 all_there = false
@@ -6188,7 +6188,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         if ca.lib {
             cmd = cmd.arg("--lib")
         }
-        cmd = cmd.env("ANDLANG", andlang.as_str()).env(NESTED, "1")
+        cmd = cmd.env("ANDLANG", andlang.as_str()).env(NESTED, "1").env("ANDLANG_CARGO_DIR", program.as_str())
         const (run_note, began) = match begin_units(build_meta.as_str(), "{process.id()}-{wall_ns()}".as_str()) {
             Ok(pair) => pair,
             Err(m) => {
@@ -7091,10 +7091,11 @@ fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_relea
             eprintln("andlang-build: {e}")
             return 2
         }
-        var cmd = Command.new(cargo).arg("test").arg("--doc").arg("--target-dir").arg(target)
+        const private_value = quote(mine.as_str())
+        var cmd = Command.new(cargo).arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.value={private_value}").arg("--config").arg("env.ANDLANG_LAUNCH_MANIFEST.force=true").arg("test").arg("--doc").arg("--target-dir").arg(target)
         if is_release { cmd = cmd.arg("--release") }
         for name in packages { cmd = cmd.arg("-p").arg(name.as_str()) }
-        cmd = cmd.arg("--").args(args).current_dir(program).env("ANDLANG", andlang).env(NESTED, "1").env("ANDLANG_MANAGED", "1").env_remove("DOCS_RS").env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
+        cmd = cmd.arg("--").args(args).current_dir(program).env("ANDLANG", andlang).env(NESTED, "1").env("ANDLANG_MANAGED", "1").env("ANDLANG_CARGO_DIR", program).env_remove("DOCS_RS").env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
         eprintln("launch     cargo test --doc")
         var manifest = match lock_manifest(mine.as_str()) {
             Ok(f) => Some(f),
@@ -7104,8 +7105,22 @@ fn publish_and_run(cargo: str, program: str, target: str, andlang: str, is_relea
                 return 2
             },
         }
-        const ran = cmd.status()
+        const (spawned, ran) = match cmd.spawn() {
+            Ok(child) => {
+                var process = take child
+                (true, process.wait())
+            },
+            Err(e) => (false, Err(e)),
+        }
         manifest = None
+        const interrupted = match ran {
+            Ok(e) => e.signal is Some(_),
+            Err(_) => spawned,
+        }
+        if interrupted {
+            for i in 0..locks.len() { locks[i].leave() }
+            retained = List.new()
+        }
         if env.target_os().as_str() == "windows" { const _ = remove_file(mine.as_str()) }
         if replaced_program(built) is Some(file) {
             eprintln("andlang-build: {file} was replaced while doc tests ran; another Cargo build may be using the same target directory")

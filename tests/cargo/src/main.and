@@ -1696,6 +1696,16 @@ fn managed_cfg_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
             expect(mut failed, !got.ok || got.err.as_str().contains("cargo      skipped") == (turn == "second"), "{case.0}: only the second run skips Cargo")
         }
     }
+    write("{app}/.cargo/config.toml".as_str(), "[target.'cfg(relative_flag)']\nrunner = ['../tag', 'relative']\n")
+    write("{app}/flags".as_str(), "--cfg relative_flag\n")
+    const relative_flags = set_var(vars[..], "RUSTFLAGS", "@flags")
+    write(calls.as_str(), "")
+    const relative_one = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], relative_flags[..])
+    expect(mut failed, relative_one.ok && read(calls.as_str()) == "relative\n", "a relative rustflags argument file selects its runner ({relative_one.err.as_str().trim()})")
+    write("{app}/flags".as_str(), "--cfg removed_flag\n")
+    write(calls.as_str(), "")
+    const relative_two = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], relative_flags[..])
+    expect(mut failed, relative_two.ok && read(calls.as_str()).is_empty() && !relative_two.err.as_str().contains("cargo      skipped"), "changing the argument file rebuilds and removes the runner ({relative_two.err.as_str().trim()})")
 }
 
 /// The lines that name a test and its result, without times or paths.
@@ -1738,6 +1748,11 @@ fn managed_doctests_run(mut failed: u64, c: Ctx, work: str, fixture: str) {
             expect(mut failed, got.status == plain.status && have == want && read(calls.as_str()) == wanted, "{name}: the {turn} run has plain Cargo's tests and status ({plain.status}, got {got.status}; {want.as_str().trim()}; got {have.as_str().trim()}; {got.err.as_str().trim()})")
         }
     }
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{app}/.cargo/config.toml".as_str(), "[env]\nANDLANG_LAUNCH_MANIFEST = {{ value = \"other\", force = true }}\n")
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n")
+    const forced = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, forced.ok && test_lines(forced.out.as_str()).as_str().contains("src/lib.rs - area") && forced.out.as_str().contains("1 passed"), "a forced Cargo env entry cannot replace the private manifest used to load the managed library ({forced.out.as_str().trim()}; {forced.err.as_str().trim()})")
     const side = "{app}/side"
     fs.create_dir_all("{side}/src".as_str()).unwrap()
     write("{side}/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
@@ -4851,6 +4866,7 @@ fn managed_doctests_run_without_harnesses(mut failed: u64, c: Ctx, work: str, fi
             expect(mut failed, doc_tests == expected, "{kind}: the {turn} run has {expected} doc tests ({t.err.as_str().trim()})")
             if kind == "none" {
                 expect(mut failed, t.ok && t.err.as_str().contains("launch     cargo test --doc"), "without a harness the {turn} run executes doc tests")
+                expect(mut failed, t.err.as_str().contains("cargo      skipped") == (turn == "second"), "without executables only the second run skips Cargo")
             } else {
                 expect(mut failed, t.ok && t.out.as_str().contains("test result: ok") && t.err.as_str().contains("cargo      skipped") == (turn == "second"), "{kind}: the bin harness passes and only the second run skips Cargo")
             }

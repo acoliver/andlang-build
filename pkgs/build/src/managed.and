@@ -3336,6 +3336,9 @@ pub fn cargo_inputs(program: str, workspace: str, roots: [String], crates: [Stri
     }
     for v in vars {
         lines.push("env {hex(digest_str(v.0.as_str())[..])}={hex(digest_str(v.1.as_str())[..])}")
+        if (v.0.as_str() == "RUSTFLAGS" || v.0.as_str() == "CARGO_ENCODED_RUSTFLAGS") && v.1.contains("@") && no_skip is None {
+            no_skip = Some("rustflags use an argument file whose contents are not tracked".to_string())
+        }
     }
     // A script can test for a directory without reading any files in it.
     for dir in dirs {

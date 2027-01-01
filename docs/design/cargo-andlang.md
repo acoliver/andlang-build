@@ -896,9 +896,11 @@ so a body edit leaves both files byte for byte the same.
    the driver stays the parent, it normally removes the links after the
    last executable exits. It also removes them on error. On macOS and Linux
    it keeps those that a process left running can still load. If a signal
-   ended a runner, the driver removes nothing: a child of the runner may
-   not have opened the program yet, and it holds the driver's locks until
-   it ends. The next managed command then removes the files.
+   ends a runner or Cargo's doc-test command, the driver leaves the inherited
+   locks and private files in place. A child may not have opened its program
+   or manifest yet. The next managed command removes the files after the
+   child releases the locks. A doc-test Cargo spawn failure is different:
+   no child started, so the driver cleans up normally.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -915,6 +917,9 @@ so a body edit leaves both files byte for byte the same.
 
    A bare runner name uses `PATH`. A relative path starts above `.cargo`
    for a config file and in the invocation directory for the environment.
+   For doc tests the driver passes a forced `--config` value for
+   `ANDLANG_LAUNCH_MANIFEST`, which takes precedence over a forced file entry
+   without dropping the other `[env]` settings.
    The saved state records the target, not the command. A repeat reads the
    setting again without starting Cargo. If an older state lacks a target
    and a runner is configured, Cargo runs once to supply it. A missing
@@ -923,9 +928,11 @@ so a body edit leaves both files byte for byte the same.
    Without a runner for the exact target, the driver evaluates the
    `cfg(...)` keys as Cargo does. In managed mode the build script runs
    `rustc --print=cfg` with the compiler, wrappers, target and rustflags
-   Cargo gave it, and leaves the output in `OUT_DIR`. The saved state keeps
-   those values, so a repeat evaluates the conditions without starting
-   Cargo. `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
+   Cargo gave it, from Cargo's invocation directory, and leaves the output
+   in `OUT_DIR`. A rustflags argument file disables reuse because its
+   contents are not represented by the `RUSTFLAGS` value. The saved state
+   otherwise keeps those values, so a repeat evaluates the conditions
+   without starting Cargo. `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
    release build, where Cargo still matches it for a runner. A condition
    that does not match or is malformed has no effect. If two different
    conditions with runners match, the driver stops, as Cargo does. It also
