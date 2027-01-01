@@ -39,6 +39,39 @@ jobs:
           Copy-Item third_party/andlang/stage2.exe 'installed tools/lib/andlang/compiler.exe'
           Copy-Item -Recurse $layout.StdDir,$layout.RuntimeDir 'installed tools/lib/andlang/'
           git -C third_party/andlang rev-parse HEAD | Set-Content 'installed tools/lib/andlang/compiler.rev'
+      # A tool name is not a path: `\` would reach into a directory and `:`
+      # into a file's alternate stream.
+      - name: A tool name with a backslash or a colon is refused
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./scripts/release/compiler-layout.ps1
+          Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang" | Out-Null
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $lib = "$pwd/installed tools/lib/andlang"
+          New-Item -ItemType Directory -Force -Path 'planted/src', "$lib/andlang-foo" | Out-Null
+          Set-Content planted/andlang.toml "[package]`nname = `"planted`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content planted/src/main.and 'fn main() { println("planted tool ran") }'
+          ./third_party/andlang/stage2.exe build --error-format=short planted -o planted/planted.exe
+          Copy-Item planted/planted.exe "$lib/andlang-plain.exe"
+          Copy-Item planted/planted.exe "$lib/andlang-foo/bar.exe"
+          Set-Content "$lib/andlang-stream" 'a file with a program in a stream'
+          Set-Content -LiteralPath "$lib/andlang-stream" -Stream 'bar.exe' -AsByteStream -Value ([IO.File]::ReadAllBytes("$pwd/planted/planted.exe"))
+          # The plain name runs, and the other two are where the dispatcher
+          # would look for them.
+          if ((& $tool plain) -ne 'planted tool ran') { throw 'an installed tool did not run' }
+          if ((& "$lib/andlang-foo\bar.exe") -ne 'planted tool ran') { throw 'the tool in the subdirectory does not run by its path' }
+          if (!(Get-Item -LiteralPath "$lib/andlang-stream" -Stream 'bar.exe').Length) { throw 'the stream has no program' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($name in 'foo\bar', 'foo/bar', 'stream:bar') {
+            $out = & $tool $name 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            Write-Host "andlang ${name}: status $status, $out"
+            if ($out -match 'planted tool ran') { throw "andlang $name ran a file that is not an installed tool" }
+            if ($status -eq 0) { throw "andlang $name succeeded" }
+          }
+          Remove-Item -Recurse -Force planted, "$lib/andlang-plain.exe", "$lib/andlang-foo", "$lib/andlang-stream"
+          exit 0
       # What a child process receives: its environment block, arguments,
       # standard streams and handles. pkgs/sys/test does not build here.
       - name: Child processes (tests/process-env)
