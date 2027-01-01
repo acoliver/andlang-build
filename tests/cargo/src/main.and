@@ -8614,12 +8614,15 @@ fn reports_of_a_selection(mut failed: u64, c: Ctx, root: str, fixture: str) {
     write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"checked {{}} {{}}\", cfg!(debug_assertions), geom::area(geom::make(2.0, 3.0))); }}\n")
     const unchecked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], set_var(vars[..], "RUSTFLAGS", "-C debug-assertions=no")[..])
     var found = List[String].new()
-    files_named("{app}/target/debug".as_str(), "reg1", "", mut found)
+    const built = "{app}/target/debug"
+    files_named(built.as_str(), "reg1", "", mut found)
     var variant = String.new()
     for file in found {
+        // The directory the suite runs in may itself be below an `out`.
+        const below = file.as_str()[built.len()..file.len()]
         var dotted = false
         for part in file.as_str().split("/") { dotted = part.contains(".") }
-        if (file.as_str().contains("/deps/") || file.as_str().contains("/out/")) && !dotted { variant = file.clone() }
+        if (below.contains("/deps/") || below.contains("/out/")) && !dotted { variant = file.clone() }
     }
     const checked = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, unchecked.out == "checked false 6\n" && checked.out == "checked true 6\n" && !variant.is_empty(), "two variants of a program run ({unchecked.err.as_str().trim()}; {checked.err.as_str().trim()}; {variant})")
