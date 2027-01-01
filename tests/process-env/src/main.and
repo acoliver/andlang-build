@@ -111,7 +111,7 @@ fn run_child(cmd: Command, what: str) {
 fn exe() -> String {
     match current_exe() {
         Ok(e) => e,
-        Err(_) => fail("current_exe failed"),
+        Err(e) => fail("current_exe failed: {e}"),
     }
 }
 
@@ -615,7 +615,7 @@ extern "C" {
     fn GetCurrentProcess() -> usize
     fn OpenProcess(access: u32, inherit: i32, pid: i32) -> usize
     fn OpenProcessToken(h: usize, access: u32, token: *mut usize) -> i32
-    fn AdjustTokenPrivileges(token: usize, disable_all: i32, wanted: usize, size: u32, previous: usize, returned: usize) -> i32
+    fn AdjustTokenPrivileges(token: usize, disable_all: i32, wanted: *u32, size: u32, previous: usize, returned: usize) -> i32
     fn InitializeAcl(acl: *mut u64, size: u32, revision: u32) -> i32
     fn InitializeSecurityDescriptor(descriptor: *mut u64, revision: u32) -> i32
     fn SetSecurityDescriptorDacl(descriptor: *mut u64, present: i32, acl: *mut u64, defaulted: i32) -> i32
@@ -648,14 +648,17 @@ fn run_semaphore() {
 fn run_semaphore() {}
 
 // A process that may not be opened is alive. Run in a process of its own,
-// which gives up its privileges: with SeDebugPrivilege, which PowerShell
-// passes on to what it starts, it could open any process.
+// which gives up SeDebugPrivilege: PowerShell passes that on to what it
+// starts, and with it this could open any process. The others stay, since
+// opening a file by its path can need SeChangeNotifyPrivilege.
 @cfg(target_os = "windows")
 fn denied_child() {
     var token: usize = 0
     // TOKEN_ADJUST_PRIVILEGES
     check(unsafe { OpenProcessToken(GetCurrentProcess(), 0x20, std.ptr.addr_of_mut(mut token)) } != 0, "this process's token opens")
-    check(unsafe { AdjustTokenPrivileges(token, 1, 0, 0, 0, 0) } != 0, "this process gives up its privileges")
+    // One entry: SeDebugPrivilege, which is 20 in two halves, disabled.
+    const debug = [1u32, 20, 0, 0]
+    check(unsafe { AdjustTokenPrivileges(token, 0, debug.as_ptr(), 0, 0, 0) } != 0, "this process gives up SeDebugPrivilege")
     unsafe { CloseHandle(token) }
     const dir = scratch_dir()
     const go = path.join(dir.as_str(), "go.txt")
