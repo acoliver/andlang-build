@@ -631,10 +631,14 @@ fn run_semaphore() {
     const h = unsafe { CreateSemaphoreW(0, 1, 1, units[..].as_ptr()) }
     check(h != 0, "a semaphore is made")
     check(semaphore_exists(name.as_str()), "the semaphore {name} is found")
-    made(semaphore_wait(name.as_str()), "take the semaphore's unit")
+    if semaphore_wait(name.as_str()) is Err(e) {
+        fail("take the semaphore's unit: {e}")
+    }
     // WAIT_TIMEOUT
     check(unsafe { WaitForSingleObject(h, 0) } == 258, "the unit was taken from this semaphore")
-    made(semaphore_release(name.as_str()), "give the unit back")
+    if semaphore_release(name.as_str()) is Err(e) {
+        fail("give the unit back: {e}")
+    }
     check(unsafe { WaitForSingleObject(h, 0) } == 0, "the unit was given back to this semaphore")
     unsafe { CloseHandle(h) }
     check(!semaphore_exists(name.as_str()), "a closed semaphore is not found")
