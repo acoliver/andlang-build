@@ -3484,6 +3484,16 @@ fn macro_that_prints(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, cold.ok && cold.out == "area 6\n" && cold.err.as_str().contains("expanding a macro\n") && cold.err.as_str().contains("and no newline"), "the program runs and the macro's text is shown ({cold.out.as_str().trim()}; {cold.err.as_str().trim()})")
 }
 
+// Rust for a build script: `start` is when Cargo started it. Cargo puts the
+// marker next to OUT_DIR or in its sibling run directory.
+const SCRIPT_START: str = "let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n        let unit = out.parent().unwrap();\n        let run = unit.join(\"run\");\n        let dir = if run.is_dir() {{ run.as_path() }} else {{ unit }};\n        let start = fs::metadata(dir.join(\"invoked.timestamp\")).unwrap().modified().unwrap();"
+
+/// Rust that gives `file` a time after `start`. It checks what the filesystem
+/// stored, which can round two writes to the same tick.
+fn past_start() -> String {
+    "for _ in 0..{WAIT_POLLS} {{\n            file.set_modified(std::time::SystemTime::now()).unwrap();\n            if file.metadata().unwrap().modified().unwrap() > start {{ return; }}\n            std::thread::sleep(std::time::Duration::from_millis(1));\n        }}\n        panic!(\"the file did not advance past the script start\");"
+}
+
 // A script can also find no file and make it, or change its permissions.
 fn script_changes_what_it_found(mut failed: u64, c: Ctx, root: str, fixture: str) {
     for kind in ["absent", "mode"] {
@@ -3492,7 +3502,8 @@ fn script_changes_what_it_found(mut failed: u64, c: Ctx, root: str, fixture: str
         const vars = geom_app(c, base.as_str(), fixture)
         write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"READ\"), geom::area(geom::make(2.0, 3.0))); }}\n")
         const last = if kind == "absent" {
-            write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=data\");\n    let v = std::fs::read_to_string(\"data\").unwrap_or(\"before\".into());\n    println!(\"cargo:rustc-env=READ={{v}}\");\n    if v == \"before\" {{ std::fs::write(\"data\", \"after\").unwrap(); }}\n}}\n")
+            // Written in the tick the script started in, `data` would not make Cargo run it again.
+            write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=data\");\n    let v = fs::read_to_string(\"data\").unwrap_or(\"before\".into());\n    println!(\"cargo:rustc-env=READ={{v}}\");\n    if v == \"before\" {{\n        {SCRIPT_START}\n        fs::write(\"data\", \"after\").unwrap();\n        let file = fs::File::open(\"data\").unwrap();\n        {past_start()}\n    }}\n}}\n".as_str())
             "after 6\n"
         } else {
             write("{app}/data".as_str(), "abc")
@@ -3551,15 +3562,12 @@ fn script_changes_what_it_read(mut failed: u64, c: Ctx, root: str, fixture: str)
         const vars = geom_app(c, base.as_str(), fixture)
         const app = "{base}/app"
         write("{app}/input".as_str(), "old")
-        // Cargo puts the marker next to OUT_DIR or in its sibling run directory.
-        const marker = "let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n        let unit = out.parent().unwrap();\n        let run = unit.join(\"run\");\n        let dir = if run.is_dir() {{ run.as_path() }} else {{ unit }};\n        let start = fs::metadata(dir.join(\"invoked.timestamp\")).unwrap().modified().unwrap();"
-        // Check what the filesystem stored. It can round two writes to the same tick.
         const stamp = if timing == "newer" {
-            "for _ in 0..{WAIT_POLLS} {{\n            file.set_modified(std::time::SystemTime::now()).unwrap();\n            if file.metadata().unwrap().modified().unwrap() > start {{ return; }}\n            std::thread::sleep(std::time::Duration::from_millis(1));\n        }}\n        panic!(\"input did not advance past the script start\");"
+            past_start()
         } else {
             "file.set_modified(start).unwrap();\n        assert_eq!(file.metadata().unwrap().modified().unwrap(), start);".to_string()
         }
-        write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{\n        {marker}\n        fs::write(\"input\", \"new\").unwrap();\n        let file = fs::File::open(\"input\").unwrap();\n        {stamp}\n    }}\n}}\n".as_str())
+        write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{\n        {SCRIPT_START}\n        fs::write(\"input\", \"new\").unwrap();\n        let file = fs::File::open(\"input\").unwrap();\n        {stamp}\n    }}\n}}\n".as_str())
         write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
         const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
         expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("app/input appeared or got other contents while a build script that watches it ran"), "{timing}: a program made from the old contents does not start ({first.out.as_str().trim()}; {first.err.as_str().trim()})")
