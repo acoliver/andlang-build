@@ -7,7 +7,7 @@ case ${1-} in
 esac
 : "${ANDLANG_COMPILER:?}" "${ANDLANG_STD_DIR:?}" "${ANDLANG_RUNTIME_DIR:?}"
 
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/andlang-generated.XXXXXX")
 log=$tmp/driver.log
 phase=setup
 trap 'status=$?; if [ "$status" -ne 0 ]; then
