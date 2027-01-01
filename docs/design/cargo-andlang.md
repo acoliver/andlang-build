@@ -905,9 +905,18 @@ so a body edit leaves both files byte for byte the same.
    setting again without starting Cargo. If an older state lacks a target
    and a runner is configured, Cargo runs once to supply it. A missing
    runner fails the launch.
-   The driver does not evaluate `cfg(...)` runners. If it sees one without
-   an exact match, it stops even if the condition might not apply. Use an
-   exact target setting or run Cargo directly.
+
+   Without a runner for the exact target, the driver evaluates the
+   `cfg(...)` keys as Cargo does. In managed mode the build script runs
+   `rustc --print=cfg` with the compiler, wrappers, target and rustflags
+   Cargo gave it, and leaves the output in `OUT_DIR`. The saved state keeps
+   those values, so a repeat evaluates the conditions without starting
+   Cargo. `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
+   release build, where Cargo still matches it for a runner. A condition
+   that does not match or is malformed has no effect. If two different
+   conditions with runners match, the driver stops, as Cargo does. It also
+   stops at a `cfg(...)` runner if the selection builds no managed crate,
+   because nothing then supplies the values.
 
    On macOS and Linux, `run` without a runner becomes the program by
    `exec`, as plain `cargo run` does. The program keeps the driver's
@@ -1144,6 +1153,9 @@ provider edit, and two consumers sharing a crate across a signature change.
 Section 30c counts one runner call for a program and two for a pair of
 harnesses, checks the arguments on a build and a repeat, then removes the
 runner and checks that the driver does not launch the program directly.
+Section 30d compares `cfg(...)` runners with plain Cargo: nested, unmatched
+and malformed conditions, two matches, an exact target beside a match, and
+a cfg set by rustflags and then removed.
 Sections 30 and 31 replace a harness's auxiliary binary with a static
 build and watch a directory containing an excluded native tree. Sections
 33 through 36 check lock contention from a harness and a build script,

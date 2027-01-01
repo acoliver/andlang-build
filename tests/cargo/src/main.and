@@ -1634,7 +1634,55 @@ fn managed_target_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
     remove_file("{root}/.cargo/config.toml".as_str()).unwrap()
     write("{app}/.cargo/config.toml".as_str(), "[target.'cfg(unix)']\nrunner = 'missing'\n")
     const conditional = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, conditional.status == "exit status 2" && conditional.out.is_empty() && conditional.err.as_str().contains("cfg(unix)"), "a conditional runner cannot silently become a direct launch")
+    expect(mut failed, !conditional.ok && conditional.out.is_empty() && conditional.err.as_str().contains("missing"), "a missing conditional runner cannot start the program directly ({conditional.err.as_str().trim()})")
+}
+
+fn managed_cfg_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("30d. A `cfg(...)` runner is chosen as plain Cargo chooses it")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/cfg-runner"
+    const vars = without_var(geom_app(c, root.as_str(), fixture)[..], "CARGO_TARGET_DIR")
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    const app = "{root}/app"
+    const calls = "{root}/calls.log"
+    var host = String.new()
+    for line in ran(c, root.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    write("{root}/tag".as_str(), "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{calls}'\nshift\nexec \"$@\"\n".as_str())
+    set_permissions("{root}/tag".as_str(), 0o755).unwrap()
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    // The crate has to exist before plain Cargo can read the manifest.
+    const made = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, made.ok, "the program runs without a runner ({made.err.as_str().trim()})")
+    const one = "[target.'cfg(unix)']\nrunner = ['../tag', 'unix']\n"
+    const cases = [
+        ("one match", one.to_string()),
+        ("no match", "[target.'cfg(windows)']\nrunner = ['../tag', 'windows']\n".to_string()),
+        ("two matches", "{one}[target.'cfg(target_family = \"unix\")']\nrunner = ['../tag', 'family']\n"),
+        ("an exact target too", "{one}[target.{host}]\nrunner = ['../tag', 'exact']\n"),
+        ("a nested condition", "[target.'cfg(all(unix, not(target_os = \"none\"), any(windows, target_pointer_width = \"64\")))']\nrunner = ['../tag', 'nested']\n".to_string()),
+        ("a flag from rustflags", "[build]\nrustflags = ['--cfg', 'mine']\n[target.'cfg(mine)']\nrunner = ['../tag', 'mine']\n".to_string()),
+        ("that flag removed", "[target.'cfg(mine)']\nrunner = ['../tag', 'mine']\n".to_string()),
+        ("debug_assertions in a release build", "[target.'cfg(debug_assertions)']\nrunner = ['../tag', 'debug']\n".to_string()),
+        ("debug_assertions", "[target.'cfg(debug_assertions)']\nrunner = ['../tag', 'debug']\n".to_string()),
+        ("a malformed condition", "[target.'cfg(unix']\nrunner = ['../tag', 'bad']\n".to_string()),
+    ]
+    for case in cases {
+        const count: usize = if case.0.ends_with("release build") { 3 } else { 2 }
+        const words = ["cargo", "run", "--release"]
+        write("{app}/.cargo/config.toml".as_str(), case.1.as_str())
+        write(calls.as_str(), "")
+        const plain = ran(c, app.as_str(), "cargo", words[1..count], plain_vars[..])
+        const wanted = read(calls.as_str())
+        for turn in ["first", "second"] {
+            write(calls.as_str(), "")
+            const got = ran(c, app.as_str(), c.tool.as_str(), words[0..count], vars[..])
+            const log = read(calls.as_str())
+            expect(mut failed, got.ok == plain.ok && got.out == plain.out && log == wanted, "{case.0}: the {turn} run starts the program as plain Cargo does (runner: {wanted.as_str().trim()}, got {log.as_str().trim()}; {plain.status}, got {got.status}; {got.err.as_str().trim()})")
+            expect(mut failed, !got.ok || got.err.as_str().contains("cargo      skipped") == (turn == "second"), "{case.0}: only the second run skips Cargo")
+        }
+    }
 }
 
 fn managed_bin_exe(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -12098,6 +12146,7 @@ fn main() {
     shared_geom_signature(mut failed, c, work.as_str(), args[2].as_str())
     managed_bin_exe(mut failed, c, work.as_str(), args[2].as_str())
     managed_target_runner(mut failed, c, work.as_str(), args[2].as_str())
+    managed_cfg_runner(mut failed, c, work.as_str(), args[2].as_str())
     managed_test_order(mut failed, c, work.as_str(), args[2].as_str())
     managed_assets_rerun(mut failed, c, work.as_str(), args[2].as_str())
     stale_static_interface(mut failed, c, work.as_str(), args[2].as_str())

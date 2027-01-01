@@ -4799,7 +4799,7 @@ fn is_generated(meta: Value, message: Value) -> Result[bool, String] {
 /// The directory of a generated crate that Cargo built in managed mode
 /// without being one of `crates`. The program would start and then find no
 /// provider for it. Collect the target only from listed managed crates.
-pub fn unlisted_provider(report: Report, metadata: str, crates: [String], mut reported_target: String) -> Result[String?, String] {
+pub fn unlisted_provider(report: Report, metadata: str, crates: [String], mut reported_target: String, mut reported_cfgs: List[String]) -> Result[String?, String] {
     if report.fault is Some(m) { return Err(m.clone()) }
     const meta = match parse_json(metadata) {
         Ok(v) => v,
@@ -4829,7 +4829,7 @@ pub fn unlisted_provider(report: Report, metadata: str, crates: [String], mut re
                 if !contains(listed[..], dir.as_str()) {
                     return Ok(Some(dir))
                 }
-                record_target(message.body, mut reported_target)?
+                record_target(message.body, mut reported_target, mut reported_cfgs)?
             }
         }
     }
@@ -4838,7 +4838,7 @@ pub fn unlisted_provider(report: Report, metadata: str, crates: [String], mut re
 
 // Cargo reports this even for a fresh build script. Asking rustc separately
 // can select a different compiler or miss environment set by a Cargo shim.
-fn record_target(message: Value, mut target: String) -> Result[(), String] {
+fn record_target(message: Value, mut target: String, mut cfgs: List[String]) -> Result[(), String] {
     const Some(set) = message.get("env") else { return Ok(()) }
     const Some(pairs) = set.as_array() else { return Err("malformed Cargo field env".to_string()) }
     for pair in pairs {
@@ -4849,6 +4849,15 @@ fn record_target(message: Value, mut target: String) -> Result[(), String] {
             return Err("Cargo did not report a single managed target".to_string())
         }
         target = triple.to_string()
+        // The shim put the answer of Cargo's compiler there.
+        const out = message_field(message, "out_dir")?
+        const text = note_text("{out}/andlang-cfg.txt".as_str())?
+        var printed = List[String].new()
+        for line in text.as_str().lines() { printed.push(line.to_string()) }
+        if printed.is_empty() || (!cfgs.is_empty() && cfgs.join("\n") != printed.join("\n")) {
+            return Err("Cargo did not report a single set of cfg values".to_string())
+        }
+        cfgs = take printed
     }
     Ok(())
 }
@@ -4980,24 +4989,25 @@ pub fn cfg_matches(expression: str, cfgs: [String]) -> bool {
     value && at == tokens.len()
 }
 
-/// The runner for `triple`, or an empty command for a direct launch. None
-/// means we need the target from Cargo before we can select a runner.
-pub fn target_runner(program: str, triple: str, vars: [(String, String)]) -> Result[List[String]?, String] {
-    target_runner_with_cfg(program, triple, vars, [][..])
-}
-
-pub fn target_runner_with_cfg(program: str, triple: str, vars: [(String, String)], cfgs: [String]) -> Result[List[String]?, String] {
+/// The runner for `triple`, or an empty command for a direct launch. `cfgs`
+/// is what `rustc --print=cfg` printed for it. None means we need the
+/// target or those values from Cargo before we can select a runner.
+pub fn target_runner(program: str, triple: str, vars: [(String, String)], cfgs: [String]) -> Result[List[String]?, String] {
     var key = "CARGO_TARGET_".to_string()
     for c in triple.chars() {
-        if c == '-' { key.push('_') } else if c >= 'a' && c <= 'z' { key.push(((c as u32) - 32) as! u8 as char) } else { key.push(c) }
+        if c == '-' { key.push('_') } else if c >= 'a' && c <= 'z' {
+            key.push(((c as u32) - 32) as! u8 as char)
+        } else {
+            key.push(c)
+        }
     }
     key.push_str("_RUNNER")
     for v in vars {
         if triple.is_empty() && v.0.starts_with("CARGO_TARGET_") && v.0.ends_with("_RUNNER") { return Ok(None) }
         if v.0 == key { return Ok(Some(runner_command(runner_words(v.1.as_str()), program, key.as_str())?)) }
     }
-    var matched_key: String? = None
-    var matched_runner: List[String]? = None
+    var unknown = false
+    var matched: (String, List[String])? = None
     // An exact runner in a farther file still wins over two conditions.
     var several: String? = None
     for config in config_files(program) {
@@ -5010,31 +5020,36 @@ pub fn target_runner_with_cfg(program: str, triple: str, vars: [(String, String)
             const Some(value) = entry.value.get("runner") else { continue }
             if triple.is_empty() { return Ok(None) }
             const exact = entry.key.as_str() == triple
-            const conditional = entry.key.starts_with("cfg(") && entry.key.ends_with(")") && cfg_matches(entry.key[4..entry.key.len() - 1], cfgs)
-            if !exact && !conditional { continue }
+            if !exact {
+                if !entry.key.starts_with("cfg(") || !entry.key.ends_with(")") { continue }
+                // rustc always prints some values, so none means not asked.
+                if cfgs.is_empty() { unknown = true }
+                if !cfg_matches(entry.key[4..entry.key.len() - 1], cfgs) { continue }
+                if matched is Some(first) {
+                    if first.0 != entry.key { several = Some("the runner conditions `{first.0}` and `{entry.key}` both match") }
+                    continue
+                }
+            }
+            // Cargo takes the nearest runner as a whole, even for arrays.
             const Some(dir) = path.parent(file) else { return Err("no directory for {file}") }
             const Some(base) = path.parent(dir) else { return Err("no parent for {dir}") }
             var words = List[String].new()
-            if value.as_str() is Some(v) { words = runner_words(v) } else if value.as_array() is Some(items) {
+            if value.as_str() is Some(s) {
+                words = runner_words(s)
+            } else if value.as_array() is Some(items) {
                 for item in items {
-                    const Some(v) = item.as_str() else { return Err("non-string argument in target.{triple}.runner in {file}") }
-                    words.push(v.to_string())
+                    const Some(s) = item.as_str() else { return Err("non-string argument in target.{triple}.runner in {file}") }
+                    words.push(s.to_string())
                 }
-            } else { continue }
-            const resolved = runner_command(take words, base, file)?
-            if exact { return Ok(Some(resolved)) }
-            if matched_key is Some(previous) && previous.as_str() != entry.key.as_str() {
-                several = Some("target runner conditions `{previous}` and `{entry.key}` both match")
-                continue
             }
-            // The nearest file decides for a key that several files have.
-            if matched_key is Some(_) { continue }
-            matched_key = Some(entry.key.clone())
-            matched_runner = Some(resolved)
+            const command = runner_command(take words, base, file)?
+            if exact { return Ok(Some(command)) }
+            matched = Some((entry.key.clone(), command))
         }
     }
+    if unknown { return Ok(None) }
     if several is Some(m) { return Err(m.clone()) }
-    if matched_runner is Some(words) { return Ok(Some(words.clone())) }
+    if matched is Some(found) { return Ok(Some(found.1.clone())) }
     Ok(Some(List[String].new()))
 }
 
@@ -7114,6 +7129,8 @@ pub struct State {
     pub selection: String
     /// Cargo's target when selecting a runner. Empty if none was configured.
     pub runner_target: String
+    /// What `rustc --print=cfg` printed for it, for `cfg(...)` runners.
+    pub runner_cfgs: List[String]
     pub inputs: String
     pub tracked: List[String]
     pub target_dir: String
@@ -7146,7 +7163,7 @@ pub fn copy_outputs(os: [Output]) -> List[Output] {
 }
 
 /// The first word of every state file this version writes.
-const STATE_FORMAT: str = "andlang-state-13"
+const STATE_FORMAT: str = "andlang-state-14"
 
 // Adds the line for one record. A path can hold a line break, which would
 // start a record of its own.
@@ -7190,6 +7207,9 @@ pub fn state_text(s: State) -> String {
     record(mut out, "selection {s.selection}".as_str())
     if !s.runner_target.is_empty() {
         record(mut out, "runner-target {s.runner_target}".as_str())
+    }
+    for value in s.runner_cfgs {
+        record(mut out, "runner-cfg {value}".as_str())
     }
     record(mut out, "inputs {s.inputs}".as_str())
     for name in s.tracked {
@@ -7238,7 +7258,7 @@ pub fn state_text(s: State) -> String {
 }
 
 fn empty_state() -> State {
-    State { program: String.new(), selection: String.new(), runner_target: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() }
+    State { program: String.new(), selection: String.new(), runner_target: String.new(), runner_cfgs: List.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: String.new(), roots: List.new(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() }
 }
 
 /// The state `text` records for `program` and `selection`, or an empty one,
@@ -7307,6 +7327,8 @@ fn parse_state(body: str) -> State? {
             s.selection = line[10..line.len()].to_string()
         } else if line.starts_with("runner-target ") {
             s.runner_target = line[14..line.len()].to_string()
+        } else if line.starts_with("runner-cfg ") {
+            s.runner_cfgs.push(line[11..line.len()].to_string())
         } else if line.starts_with("inputs ") {
             s.inputs = line[7..line.len()].to_string()
         } else if line.starts_with("tracked ") {

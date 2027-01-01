@@ -5973,7 +5973,11 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         reuse = all_there && !watch_newer(before.watched[..])
     }
     // A pre-runner state can lack the triple even when a runner is set.
-    if reuse && before.runner_target.is_empty() && !(target_runner(program.as_str(), "", vars[..]) is Ok(Some(_))) {
+    if reuse && before.runner_target.is_empty() && !(target_runner(program.as_str(), "", vars[..], [][..]) is Ok(Some(_))) {
+        reuse = false
+    }
+    // Nor does a state without a managed crate have values for `cfg(...)`.
+    if reuse && target_runner(program.as_str(), before.runner_target.as_str(), vars[..], before.runner_cfgs[..]) is Ok(None) {
         reuse = false
     }
     // Rediscovery can change the workspace, its lockfile and the target
@@ -6075,6 +6079,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             configured
         }
         var runner_target = String.new()
+        var runner_cfgs = List[String].new()
         // Cargo folds repeated triples, including aliases of the host. Two
         // different triples would give us two programs for the same request.
         if targets is Some(named) {
@@ -6447,7 +6452,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
-        match unlisted_provider(said, new_meta.as_str(), crates[..], mut runner_target) {
+        match unlisted_provider(said, new_meta.as_str(), crates[..], mut runner_target, mut runner_cfgs) {
             Ok(None) => {},
             Ok(Some(dir)) => {
                 eprintln("andlang-build: the program uses the generated crate {dir}, but {CONFIG} does not list its library; nothing was published or launched")
@@ -6570,16 +6575,16 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
                 Err(m) => eprintln("cargo      cannot record inputs: {m}"),
             }
         }
-        if choose_runner(program.as_str(), runner_target.as_str(), vars[..], mut runner) is Err(m) {
+        if choose_runner(program.as_str(), runner_target.as_str(), vars[..], runner_cfgs[..], mut runner) is Err(m) {
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
-        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), runner_target: String.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
+        const roots_text = state_text(State { program: program.clone(), selection: ROOTS.to_string(), runner_target: String.new(), runner_cfgs: List.new(), inputs: String.new(), tracked: List.new(), target_dir: String.new(), build_dir: String.new(), workspace: new_workspace, roots: new_roots.clone(), built: List.new(), doctests: List.new(), outputs: List.new(), watched: List.new() })
         if write_atomic_str(roots_path.as_str(), "{roots_path}.tmp{process.id()}".as_str(), roots_text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
         }
-        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests, outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
+        const text = state_text(State { program: program.clone(), selection: recorded_for, runner_target, runner_cfgs, inputs: recorded, tracked, target_dir: target, build_dir, workspace: String.new(), roots: List.new(), built: copy_built(built[..]), doctests, outputs: copy_outputs(recorded_outputs[..]), watched: copy_outputs(fresh.watched[..]) })
         if write_atomic_str(state_path.as_str(), "{state_path}.tmp{process.id()}".as_str(), text.as_str()) is Err(e) {
             eprintln("andlang-build: {e}")
             return 2
@@ -6593,7 +6598,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
                 return 2
             },
         }
-        if choose_runner(program.as_str(), before.runner_target.as_str(), vars[..], mut runner) is Err(m) {
+        if choose_runner(program.as_str(), before.runner_target.as_str(), vars[..], before.runner_cfgs[..], mut runner) is Err(m) {
             eprintln("andlang-build: {m}; nothing was published or launched")
             return 2
         }
@@ -6823,8 +6828,9 @@ fn managed_lock(dir: str, name: str) -> Result[Held, String] {
     }
 }
 
-fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner: List[String]) -> Result[(), String] {
-    const Some(words) = target_runner(program, triple, vars)? else {
+fn choose_runner(program: str, triple: str, vars: [(String, String)], cfgs: [String], mut runner: List[String]) -> Result[(), String] {
+    const Some(words) = target_runner(program, triple, vars, cfgs)? else {
+        if !triple.is_empty() { return Err("the selection builds no managed crate, which supplies the values for a `cfg(...)` runner; set `target.{triple}.runner` instead") }
         return Err("Cargo reported no managed target for the runner; set `CARGO_BUILD_TARGET` explicitly".to_string())
     }
     runner = take words
