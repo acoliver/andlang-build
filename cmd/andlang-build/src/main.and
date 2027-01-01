@@ -2643,7 +2643,7 @@ fn clean(o: Options) -> i32 {
         const managed = "{outputs}/managed"
         const runs = "{managed}/runs"
         var in_use = false
-        if locking && env.target_os().as_str() != "windows" {
+        if locking {
             match run_files_in_use("{mb.dir}/target".as_str()) {
                 Ok(used) => { in_use = used },
                 Err(m) => {
@@ -5592,7 +5592,8 @@ struct Successor {
 
 /// Removes what ended runs left in `runs`. Call it with the program lock
 /// held: a run makes its files under that lock, and the processes it starts
-/// keep its manifest locked until they end. Returns whether one is in use.
+/// keep its manifest locked until they end, or on Windows open, which stops
+/// its removal. Returns whether one is in use.
 fn sweep_runs(runs: str) -> Result[bool, String] {
     const names = match read_dir(runs) {
         Ok(n) => n,
@@ -5603,12 +5604,16 @@ fn sweep_runs(runs: str) -> Result[bool, String] {
     for name in names {
         if !name.as_str().ends_with(".launch") { continue }
         const path = "{runs}/{name}"
-        const ended = match open_lock(path.as_str()) {
-            Ok(f) => {
-                var file = take f
-                file.try_lock_exclusive() is Ok(true)
-            },
-            Err(_) => false,
+        const ended = if env.target_os().as_str() == "windows" {
+            remove_file(path.as_str()) is Ok(_)
+        } else {
+            match open_lock(path.as_str()) {
+                Ok(f) => {
+                    var file = take f
+                    file.try_lock_exclusive() is Ok(true)
+                },
+                Err(_) => false,
+            }
         }
         if ended { continue }
         // Without its list, any link could belong to the running program.
@@ -5644,8 +5649,16 @@ fn run_files_in_use(target: str) -> Result[bool, String] {
 }
 
 /// Locks the manifest `path` for the process about to start, which inherits
-/// the lock and passes it on to those it starts.
+/// the lock and passes it on to those it starts. On Windows they inherit
+/// the open file, which nobody can remove until all have closed it. A lock
+/// there would end with the driver and keep the program from reading it.
 fn lock_manifest(path: str) -> Result[File, String] {
+    if env.target_os().as_str() == "windows" {
+        return match open_regular(path) {
+            Ok(f) => Ok(take f),
+            Err(e) => Err("{e}"),
+        }
+    }
     var file = match open_lock(path) {
         Ok(f) => f,
         Err(e) => return Err("{e}"),
@@ -5716,8 +5729,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
             },
         }
     }
-    // On Windows the driver stays the parent and removes them itself.
-    if env.target_os().as_str() != "windows" && sweep_runs(runs.as_str()) is Err(m) {
+    if sweep_runs(runs.as_str()) is Err(m) {
         eprintln("andlang-build: {m}")
         return 2
     }
@@ -6661,22 +6673,16 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
     for l in take output_locks {
         locks.push(take l)
     }
-    var retained = List[Selected].new()
-    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut retained, mut locks, mut ended_by, mut next)
+    const status = publish_and_run(program.as_str(), selected[..], keep[..], chosen[..], built[..], tests, runner[..], ca.args[..], mut locks, mut ended_by, mut next)
     if next is Some(_) {
         held = take locks
         return status
     }
-    // This also releases a partial selection if a later link failed.
-    if env.target_os().as_str() == "windows" {
-        for r in retained {
-            const _ = remove_file(r.path.as_str())
-        }
-    } else {
-        var left = false
-        for l in locks { left = left || l.left }
-        if !left { const _ = sweep_runs(runs.as_str()) }
-    }
+    // This also releases a partial selection if a later link failed. Without
+    // the locks another run can be making its files.
+    var left = locks.is_empty()
+    for l in locks { left = left || l.left }
+    if !left { const _ = sweep_runs(runs.as_str()) }
     // A process a harness left running can still have these files open.
     release(mut locks)
     status
@@ -6886,7 +6892,8 @@ fn choose_runner(program: str, triple: str, vars: [(String, String)], mut runner
     Ok(())
 }
 
-fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut retained: List[Selected], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
+fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [Built], built: [Built], tests: bool, runner: [String], args: [String], mut locks: List[Held], mut ended_by: i32?, mut next: Successor?) -> i32 {
+    var retained = List[Selected].new()
     const managed = "{program}/target/andl/managed"
     const runs = "{managed}/runs"
     // Without a value `cargo run` would set, the program can do something else.
@@ -6983,15 +6990,16 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         }
         cmd = cmd.env("ANDLANG_LAUNCH_MANIFEST", mine.as_str())
         var manifest: File? = None
-        if env.target_os().as_str() != "windows" {
-            match lock_manifest(mine.as_str()) {
-                Ok(f) => { manifest = Some(take f) },
-                Err(m) => {
-                    const _ = remove_file(mine.as_str())
-                    eprintln("andlang-build: cannot run {b.path}: {m}")
-                    return 2
-                },
-            }
+        match lock_manifest(mine.as_str()) {
+            Ok(f) => {
+                cmd = cmd.keep_open(f)
+                manifest = Some(take f)
+            },
+            Err(m) => {
+                const _ = remove_file(mine.as_str())
+                eprintln("andlang-build: cannot run {b.path}: {m}")
+                return 2
+            },
         }
         // As under Cargo, the program takes this process over, and with it
         // every signal. A parent could not pass them on: nothing tells it
@@ -7040,9 +7048,9 @@ fn publish_and_run(program: str, selected: [Selected], keep: [String], chosen: [
         }
         if !runner.is_empty() && spawned && interrupted {
             for i in 0..locks.len() { locks[i].leave() }
-            retained = List.new()
-        } else if env.target_os().as_str() == "windows" {
-            const _ = remove_file(mine.as_str())
+        } else if !holds_paths && remove_file(mine.as_str()) is Ok(_) {
+            // The locks are gone, so only this run's own files can go.
+            for r in retained { const _ = remove_file(r.path.as_str()) }
         }
         if holds_paths && ran is Ok(_) && replaced_program(built) is Some(file) {
             eprintln("andlang-build: {file} was replaced while {b.path} ran, so its result does not count; another Cargo build may be using the same target directory")

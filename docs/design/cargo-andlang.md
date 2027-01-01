@@ -871,10 +871,11 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`. On macOS and Linux it stays until the program
+   `ANDLANG_LAUNCH_MANIFEST`. It stays until the program
    and the processes it started have ended. The driver removes it then, or
-   the next managed command if the driver has ended. On Windows the driver
-   removes it when the program ends. Two
+   the next managed command if the driver has ended. On macOS and Linux
+   these processes inherit a lock on the manifest. On Windows they inherit
+   the open file, which cannot be removed while one of them has it. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -1592,17 +1593,14 @@ Cargo run again. That is the intended behavior.
   current selection and the seven newest others. Pruning leaves private
   links alone, including those for libraries not yet loaded. On macOS and
   Linux, the files of an ended `run` stay in `runs/` until the next managed
-  command or `clean`. On Windows, killing the driver can leave files there until
-  manual cleanup after the programs have exited.
+  command or `clean`. On Windows this happens only if the driver was killed
+  or a process outlived the program.
 - A process that outlives its program, harness or runner and has closed the
-  descriptors it inherited no longer holds the lock on its manifest. Its
+  descriptors or handles it inherited, or was started without them, no
+  longer keeps its manifest in use. Its
   files are then removed, even if it has not loaded its library.
 - A signal sent only to the driver leaves the program running on Windows,
   for `test`, and with a runner, except a `SIGTERM` to `run` with a runner.
-- On Windows, a process that outlives its program, harness or runner fails
-  if it loads the library later. So does a program started without a runner
-  if `clean` runs in its directory before it has loaded its library
-  (issue #190).
 - The driver trusts a state file that names the same program directory and
   selection and whose SHA-256 matches its contents. An older one put back
   whole is accepted.
