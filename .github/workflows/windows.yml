@@ -658,12 +658,14 @@ jobs:
           rustc ../tag.rs -o ../tag.exe
           if ($LASTEXITCODE -ne 0) { throw "rustc failed with status $LASTEXITCODE" }
           $env:CALLS = "$pwd/../calls.log"
-          function Write-Lib($doc) {
+          function Write-Lib($doc, $unit = 6, $debug = 'true') {
             Set-Content src/lib.rs "/// ``````"
             Add-Content src/lib.rs "/// assert_eq!(app::area() as i32, $doc);"
+            Add-Content src/lib.rs "/// assert_eq!(app::debug(), $debug);"
             Add-Content src/lib.rs "/// ``````"
             Add-Content src/lib.rs 'pub fn area() -> f64 { geom::area(geom::make(2.0, 3.0)) }'
-            Add-Content src/lib.rs '#[test] fn unit() { assert_eq!(area() as i32, 6); }'
+            Add-Content src/lib.rs 'pub fn debug() -> bool { cfg!(debug_assertions) }'
+            Add-Content src/lib.rs "#[test] fn unit() { assert_eq!(area() as i32, $unit); }"
           }
           # The status, the results and program output, and the runner calls.
           function Invoke-Case($label, $plain, $arguments) {
@@ -699,7 +701,15 @@ jobs:
           Compare-Cargo 'doc-pass' @('test') 0
           Write-Lib 7
           Compare-Cargo 'doc-fail' @('test') 101
+          Write-Lib 6 7
+          Compare-Cargo 'harness-fail' @('test') 101
+          Write-Lib 6 6 'false'
+          Compare-Cargo 'doc-release' @('test', '--release') 0
           Write-Lib 6
+          $manifest = Get-Content -Raw Cargo.toml
+          Set-Content Cargo.toml "$manifest`n[lib]`ntest = false`n`n[[bin]]`nname = `"app`"`ntest = false"
+          Compare-Cargo 'no-harness' @('test') 0
+          Set-Content Cargo.toml $manifest
           $windows = "[target.'cfg(windows)']`nrunner = ['../tag.exe', 'windows']`n"
           $gnu = "[target.'cfg(all(target_env = `"gnu`", not(unix)))']`nrunner = ['../tag.exe', 'gnu']`n"
           $exact = "[target.x86_64-pc-windows-gnu]`nrunner = ['../tag.exe', 'exact']`n"
@@ -715,8 +725,9 @@ jobs:
           Set-Content .cargo/config.toml ($windows + $gnu)
           $want = Invoke-Case 'cfg-two-plain' $true @('run')
           $got = Invoke-Case 'cfg-two' $false @('run')
-          if ($want.status -eq 0 -or $got.status -ne 2 -or $got.calls -or $got.seen) { throw "two matching runners: status $($got.status), plain Cargo $($want.status)" }
-          if (!(Select-String -SimpleMatch 'both match' ../cfg-two.log)) { throw 'two matching runners: missing reason' }
+          # Cargo itself refuses this, in the build the driver asks it for.
+          if ($want.status -ne 101 -or $got.status -ne 101 -or $got.calls -or $got.seen) { throw "two matching runners: status $($got.status), plain Cargo $($want.status)" }
+          if (!(Select-String -SimpleMatch 'several matching instances' ../cfg-two.log)) { throw 'two matching runners: missing reason' }
           if (Get-ChildItem -Force target/andl/managed/runs) { throw 'run files left after exit' }
           Pop-Location
           exit 0

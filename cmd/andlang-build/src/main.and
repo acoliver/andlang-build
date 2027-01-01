@@ -5617,7 +5617,12 @@ fn sweep_runs(runs: str) -> Result[bool, String] {
         }
         if ended { continue }
         // Without its list, any link could belong to the running program.
-        const Ok(bytes) = read_regular(path.as_str()) else { return Ok(true) }
+        const bytes = match read_regular(path.as_str()) {
+            Ok(b) => b,
+            // On Windows a driver removes its own manifest without the lock.
+            Err(e) if e.is_not_found() => continue,
+            Err(_) => return Ok(true),
+        }
         const Some(text) = from_utf8(bytes[..]) else { return Ok(true) }
         const Ok(libs) = read_launch(text) else { return Ok(true) }
         for l in libs { kept.push(l.path.clone()) }

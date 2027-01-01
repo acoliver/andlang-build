@@ -523,9 +523,11 @@ impl Command {
         c
     }
 
-    /// Leaves the open file `f` open in the child, and in what the child
-    /// starts in turn. `f` must stay open until the child has started.
-    /// Elsewhere than on Windows, `File.inherit` alone does this.
+    /// On Windows, leaves the open file `f` open in the child. A process
+    /// the child starts gets it only if the child passes on all its
+    /// inheritable handles, which `Command` does not. `f` must stay open
+    /// until the child has started. On other systems this does nothing;
+    /// use `File.inherit`.
     pub fn keep_open(take self, f: File) -> Command {
         var c = self
         c.kept.push(f.fd())
