@@ -1234,6 +1234,10 @@ rest guards what already worked. The others check these:
   files. `clean` keeps the files of a running program and removes them once
   it has ended. A process that a build script left running does not hold up
   the next run.
+- 87h: a copy that outlives its test harness, and a program that outlives
+  its runner, load their library after another managed command of the same
+  kind, which does not wait for them. Once they have ended, the next such
+  command leaves no files of theirs.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
