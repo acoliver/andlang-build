@@ -72,6 +72,90 @@ jobs:
           }
           Remove-Item -Recurse -Force planted, "$lib/andlang-plain.exe", "$lib/andlang-foo", "$lib/andlang-stream"
           exit 0
+      # acoliver/andlang-build#181.
+      - name: Quoted PATH entries, relative toolchain directories and installed programs
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          . ./scripts/release/compiler-layout.ps1
+          $layout = Set-CompilerLayoutEnv -Checkout "$pwd/third_party/andlang"
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $driver = "$pwd/installed tools/lib/andlang/andlang-build.exe"
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-paths"
+          $failed = 0
+          function Expect($ok, $what) {
+            if ($ok) { Write-Output "  ok    $what" } else { Write-Output "  FAIL  $what"; $script:failed++ }
+          }
+          $root = "$pwd\paths"
+          $pkg = "$root\pkg"
+          New-Item -ItemType Directory -Force -Path "$pkg\src", "$pkg\sub", "$root\tools;quoted" | Out-Null
+          Set-Content "$pkg\andlang.toml" "[package]`nname = `"andl-hello`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content "$pkg\src\main.and" 'fn main() { println("hello from a program") }'
+          $path = $env:PATH
+          # A compiler named without its directory, which is a quoted entry
+          # of PATH with a `;` in it.
+          Copy-Item third_party/andlang/stage2.exe "$root\tools;quoted\quoted-compiler.exe"
+          $env:ANDLANG_COMPILER = 'quoted-compiler'
+          $env:PATH = "`"$root\tools;quoted`";$path"
+          Push-Location $pkg
+          & $driver build 2> "$root\quoted.log"
+          $status = $LASTEXITCODE
+          Pop-Location
+          Get-Content "$root\quoted.log"
+          Expect ($status -eq 0) "a compiler in a quoted PATH entry is found (status $status)"
+          $env:PATH = $path
+          # The directories are relative to where the command starts. The
+          # compiler runs in the package, which has neither.
+          $env:ANDLANG_COMPILER = "$pwd\third_party\andlang\stage2.exe"
+          Copy-Item -Recurse $layout.StdDir "$pkg\sub\near-std"
+          Copy-Item -Recurse $layout.RuntimeDir "$pkg\sub\near-runtime"
+          Push-Location "$pkg\sub"
+          $drive = $pkg.Substring(0, 2)
+          foreach ($at in '', $drive) {
+            Remove-Item -Recurse -Force "$pkg\target" -ErrorAction SilentlyContinue
+            $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-paths-near$($at.Length)"
+            $env:ANDLANG_STD_DIR = "${at}near-std"
+            $env:ANDLANG_RUNTIME_DIR = "${at}near-runtime"
+            & $driver build 2> "$root\near.log"
+            $status = $LASTEXITCODE
+            Get-Content "$root\near.log"
+            Expect ($status -eq 0) "ANDLANG_STD_DIR=$env:ANDLANG_STD_DIR names a directory below the caller's (status $status)"
+          }
+          Pop-Location
+          Remove-Item Env:ANDLANG_COMPILER, Env:ANDLANG_STD_DIR, Env:ANDLANG_RUNTIME_DIR
+          $env:ANDLANG_CACHE_DIR = "$env:LOCALAPPDATA/andlang-paths"
+          # An installed program has a name Windows runs.
+          $home2 = "$root\installed"
+          $bin = "$home2\bin"
+          function Install($label) {
+            Push-Location $pkg
+            & $tool install --root $home2 2> "$root\install.log"
+            $script:status = $LASTEXITCODE
+            Pop-Location
+            $script:said = Get-Content -Raw "$root\install.log"
+            Write-Output "== $label`: status $status"
+            Write-Output $said
+          }
+          Install 'not on PATH'
+          Expect ($status -eq 0 -and $said.Contains('is not on PATH')) 'install notes that its directory is not on PATH'
+          Expect (Test-Path "$bin\andl-hello.exe") 'the program is written as andl-hello.exe'
+          $env:PATH = "$bin;$path"
+          $out = cmd /d /c andl-hello 2>&1 | Out-String
+          Expect ($out.Trim() -eq 'hello from a program') "and runs by its name ($($out.Trim()))"
+          foreach ($entry in $bin, "$bin\", "`"$bin`"", $bin.ToUpperInvariant(), ($bin -replace '\\', '/')) {
+            $env:PATH = "$entry;$path"
+            Install "PATH has $entry"
+            Expect ($status -eq 0 -and !$said.Contains('is not on PATH')) "install again with $entry on PATH: no note"
+          }
+          $env:PATH = $path
+          & $tool uninstall andl-hello --root $home2 2> "$root\uninstall.log"
+          $status = $LASTEXITCODE
+          Get-Content "$root\uninstall.log"
+          $left = @(Get-ChildItem -Force $bin | ForEach-Object Name)
+          Expect ($status -eq 0 -and $left.Count -eq 0) "uninstall removes it (left: $($left -join ' '))"
+          Remove-Item -Recurse -Force $root, "$env:LOCALAPPDATA/andlang-paths*"
+          if ($failed -gt 0) { throw "$failed expectations failed" }
+          exit 0
       # What a child process receives: its environment block, arguments,
       # standard streams and handles. pkgs/sys/test does not build here.
       - name: Child processes (tests/process-env)
