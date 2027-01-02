@@ -1,0 +1,9 @@
+[package]
+name = "proof_actions"
+version = "0.1.0"
+edition = "2027"
+
+[dependencies]
+store = { path = "../../pkgs/store" }
+sha256 = { path = "../../pkgs/sha256" }
+json = { path = "../../pkgs/json" }

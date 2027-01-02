@@ -1,0 +1,53 @@
+// A store experiment for #80. Stand-ins for the toolchain, checked
+// environment, ordered imports and module source are hashed independently.
+import std.env
+import store.{Store, Manifest, Output, Lookup}
+import sha256.{digest_str, hex}
+import json.{Value}
+
+fn main() {}
+
+fn hash(text: str) -> String { hex(digest_str(text)[..]) }
+
+fn key(kind: str, prover: str, config: str, inputs: str, source: str) -> String {
+    var v = Value.object()
+    v.set("schema", Value.str("proof-experiment-1"))
+    v.set("kind", Value.str(kind))
+    v.set("toolchain", Value.str(hash(prover).as_str()))
+    v.set("environment", Value.str(hash(config).as_str()))
+    v.set("dependencies", Value.str(hash(inputs).as_str()))
+    v.set("module", Value.str(hash(source).as_str()))
+    hash(v.to_json().as_str())
+}
+
+fn miss(s: Store, k: String) -> bool {
+    match s.lookup(k.as_str()).unwrap() {
+        .Miss => true,
+        _ => false,
+    }
+}
+
+@test
+fn proof_artifact_reuse_is_scoped() {
+    const root = env.get("PROOF_TEST_ROOT").unwrap()
+    var s = Store.open(root.as_str()).unwrap()
+    const k = key("dev", "rocq-9.3", "Core0", "Syntax.vo/v1", "Graph.v/v1")
+    assert(miss(s, k))
+    // Only represent a successful development artifact. No verdict is cached.
+    var bytes = List[u8].new()
+    bytes.push(42)
+    const blob = s.put_bytes(bytes[..]).unwrap()
+    var outputs = List[Output].new()
+    outputs.push(Output { name: "Graph.vo".to_string(), digest: blob, size: 1 })
+    s.publish(k.as_str(), Manifest { outputs, created_ns: 1 }).unwrap()
+    const same = key("dev", "rocq-9.3", "Core0", "Syntax.vo/v1", "Graph.v/v1")
+    match s.lookup(same.as_str()).unwrap() {
+        .Hit(m) => assert_eq(m.outputs[0].name.as_str(), "Graph.vo"),
+        _ => panic("expected reusable module"),
+    }
+    assert(miss(s, key("replay", "rocq-9.3", "Core0", "Syntax.vo/v1", "Graph.v/v1")))
+    assert(miss(s, key("dev", "lean-4", "Core0", "Syntax.vo/v1", "Graph.v/v1")))
+    assert(miss(s, key("dev", "rocq-9.3", "Core0 -w @all", "Syntax.vo/v1", "Graph.v/v1")))
+    assert(miss(s, key("dev", "rocq-9.3", "Core0", "Syntax.vo/v2", "Graph.v/v1")))
+    assert(miss(s, key("dev", "rocq-9.3", "Core0", "Syntax.vo/v1", "Graph.v/v2")))
+}
