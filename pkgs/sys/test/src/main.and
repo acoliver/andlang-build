@@ -4,7 +4,7 @@ import std.env
 import std.fs
 import std.process
 import std.path
-import sys.fs.{File, metadata, symlink_metadata, read_dir, read_bytes, read_regular, open_regular, open_lock, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
+import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, read_bytes, read_regular, open_regular, open_lock, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
 import sys.os.{EINVAL, ENOTDIR, effective_uid, cpath}
 import sys.time.{Instant, wall_ns, sleep_ns}
 import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs}
@@ -1003,5 +1003,46 @@ fn a_path_below_a_file_is_absent() {
     assert(below is Err(e) && e.is_absent())
     const gone = metadata(p(d.as_str(), "gone").as_str())
     assert(gone is Err(e) && e.is_absent() && e.is_not_found())
+    remove_dir_all(d.as_str()).unwrap()
+}
+
+fn shown(m: Metadata) -> String {
+    "{m.dev} {m.ino} {m.nlink} {m.uid} {m.len} {m.blocks} {m.modified_ns / 1_000_000_000}"
+}
+
+/// What macOS's own `stat` says of `name`, as `shown` writes it.
+fn reported(flags: str, name: str, out: str) -> String {
+    const script = "/usr/bin/stat {flags} -f '%d %i %l %u %z %b %m' '{name}'"
+    assert(sh(script.as_str()).stdout_to(out).status().unwrap().success())
+    text_of(out).as_str().trim().to_string()
+}
+
+fn differs(call: str, ours: String, system: String, mut wrong: List[String]) {
+    if ours != system { wrong.push("{call}: {ours}, and the system says {system}") }
+}
+
+// On Intel macOS the plain C names fill in older structures. Build with
+// `CC="cc -arch x86_64"` to run this there.
+@test
+fn metadata_agrees_with_the_system_s_own_tools() {
+    if env.target_os().as_str() != "macos" { return }
+    const d = scratch("tools")
+    const (file, link, out) = ("{d}/file", "{d}/link", "{d}/out")
+    fs.write_file(file.as_str(), "some text").unwrap()
+    symlink_to(file.as_str(), link.as_str()).unwrap()
+    var wrong = List[String].new()
+    for name in ["/usr/bin", "/etc/hosts", link.as_str()] {
+        differs("stat", shown(metadata(name).unwrap()), reported("-L", name, out.as_str()), mut wrong)
+    }
+    differs("lstat", shown(symlink_metadata(link.as_str()).unwrap()), reported("", link.as_str(), out.as_str()), mut wrong)
+    const opened = File.open(file.as_str()).unwrap()
+    differs("fstat", shown(opened.metadata().unwrap()), reported("", file.as_str(), out.as_str()), mut wrong)
+
+    // Other programs use the disk meanwhile, so the two only have to be close.
+    const ours = available_space(d.as_str()).unwrap()
+    const close = "free=$(/bin/df -k '{d}' | /usr/bin/awk 'NR == 2 {{ print $4 }}'); test $free -gt {ours / 2048} -a $free -lt {ours / 512}"
+    if !sh(close.as_str()).status().unwrap().success() { wrong.push("statfs: {ours} bytes free, and `df` disagrees") }
+    const all = wrong.join("; ")
+    if !all.is_empty() { panic("{all}") }
     remove_dir_all(d.as_str()).unwrap()
 }
