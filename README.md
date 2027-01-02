@@ -111,6 +111,17 @@ repository as an issue or PR
 it: until the change lands, the `sys` package carries its own binding, and
 the pin can point at a branch containing the PR.
 
+## Platforms
+
+| Platform | Status |
+|---|---|
+| macOS arm64 | supported: every suite in CI, and a release package |
+| Linux x86-64, dynamic glibc | supported: every suite in CI, and a release package |
+| Linux arm64, dynamic glibc | supported: the package tests and process checks in CI, no release package |
+| Windows x64, MinGW-w64 GCC | supported within the limits [below](#windows-x64), with its own CI job and a release package |
+| Linux, linked statically (glibc or musl) | not tested in CI. Programs that use only `std` can be linked this way with `CC="cc -static"`. The toolchain's own programs cannot: they fail when they start a child process |
+| macOS on Intel | undecided: not tested in CI ([#186](https://github.com/acoliver/andlang-build/issues/186)) |
+
 ## Windows x64
 
 Use a fresh PowerShell 7.3+ session and 64-bit MinGW-w64 GCC. Start from a recursive checkout

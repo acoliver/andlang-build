@@ -43,8 +43,12 @@ was measured under.
 | `scripts/cli.sh` | #19, the installed `andlang` | yes | yes | yes | yes |
 | `scripts/cargo.sh` | #21, Rust dependencies | yes | yes | yes | yes |
 
-CI runs every suite on both platforms, with the pinned compiler and
-again with andlang `main`. So the 20-worktree gate runs complete on
+On Linux arm64, CI runs `scripts/test.sh` and the process checks
+(`tests/process-env`) on GitHub's `ubuntu-24.04-arm`, with the pinned
+compiler only. The other suites run there by hand, in the container.
+
+CI runs every suite on both platforms in the table, with the pinned
+compiler and again with andlang `main`. So the 20-worktree gate runs complete on
 every PR, not a reduced quick version. In the run above it took 34
 seconds on Ubuntu and 48 seconds on macOS, and the Cargo suite took 3 and
 3.5 minutes. The CI runners are the reference machines for pass or fail. The
