@@ -27,8 +27,8 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-13`, the driver ignores
-older state files, which lack the packages with doc tests, and asks Cargo to
+On the first run after upgrading to `andlang-state-14`, the driver ignores
+older state files, which lack the compiler's `cfg` values, and asks Cargo to
 build. Cargo may keep a local package built by plain Cargo or by an older
 driver that left no record of its inputs. If the driver refuses to start
 the program for that reason, run the `cargo clean` command it prints from
@@ -55,12 +55,20 @@ between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
 
-`andlang cargo test` runs the executables built by `cargo test --no-run`.
-It does not run Rust doc tests. Unless you select `--lib`, it names each
-selected package with doc tests enabled and tells you where to run
-`cargo test --doc`. A library with `test = false` can still have doc tests.
-If there are no harnesses, the driver prints the same notice before it
-refuses to launch. A passing harness says nothing about the doc tests.
+`andlang cargo test` runs the executables built by `cargo test --no-run`,
+then runs one `cargo test --doc` for the same package selection when Cargo
+reports doc tests. It skips doc tests for `--lib` and for packages with
+them disabled. A library with `test = false` can still have doc tests, and
+a package with doc tests does not need a test harness. Harness failures
+return before Cargo starts the doc tests. Doc-test failures return Cargo's
+status. The doc-test command uses the same target directory, profile and
+`-p` selection as the build, so Cargo reuses those artifacts when sources
+remain unchanged. If a source changes after the driver's build and before
+the doc tests, for example because a harness writes it, Cargo rebuilds that
+unit and the driver has no record of what it was built from. The next
+managed run then refuses to launch, and its message names the
+`cargo clean -p NAME` to run first. A source that changes after Cargo has
+compiled it for the doc tests makes the next managed run start Cargo again.
 
 If `cargo build` or `cargo test --no-run` exits with an error, the driver
 returns that exit code (101 for a Rust compile error). It does not start
@@ -888,9 +896,11 @@ so a body edit leaves both files byte for byte the same.
    the driver stays the parent, it normally removes the links after the
    last executable exits. It also removes them on error. On macOS and Linux
    it keeps those that a process left running can still load. If a signal
-   ended a runner, the driver removes nothing: a child of the runner may
-   not have opened the program yet, and it holds the driver's locks until
-   it ends. The next managed command then removes the files.
+   ends a runner or Cargo's doc-test command, the driver leaves the inherited
+   locks and private files in place. A child may not have opened its program
+   or manifest yet. The next managed command removes the files after the
+   child releases the locks. A doc-test Cargo spawn failure is different:
+   no child started, so the driver cleans up normally.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -907,13 +917,28 @@ so a body edit leaves both files byte for byte the same.
 
    A bare runner name uses `PATH`. A relative path starts above `.cargo`
    for a config file and in the invocation directory for the environment.
+   The driver sets `ANDLANG_LAUNCH_MANIFEST` for the doc-test Cargo, which
+   keeps it over an ordinary `[env]` entry. If the entry has `force`, the
+   driver turns that off with `--config`; the other entries still apply.
    The saved state records the target, not the command. A repeat reads the
    setting again without starting Cargo. If an older state lacks a target
    and a runner is configured, Cargo runs once to supply it. A missing
    runner fails the launch.
-   The driver does not evaluate `cfg(...)` runners. If it sees one without
-   an exact match, it stops even if the condition might not apply. Use an
-   exact target setting or run Cargo directly.
+
+   Without a runner for the exact target, the driver evaluates the
+   `cfg(...)` keys as Cargo does. In managed mode the build script runs
+   `rustc --print=cfg` with the compiler, wrappers, target and rustflags
+   Cargo gave it, from Cargo's invocation directory, and leaves the output
+   in `OUT_DIR`. The saved state keeps those values, so a repeat evaluates
+   the conditions without starting Cargo. Like Cargo, it does not notice a
+   change to the contents of a rustflags argument file (`@file`) alone.
+   `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
+   release build, where Cargo still matches it for a runner. A condition
+   that does not match or is malformed has no effect. If two different
+   conditions with runners match, the driver stops, as Cargo does. It also
+   stops at a `cfg(...)` runner if it has no values: when the selection
+   builds no managed crate, or when Cargo kept the build script output of an
+   older andlang-build, which `cargo clean` removes.
 
    On macOS and Linux, `run` without a runner becomes the program by
    `exec`, as plain `cargo run` does. The program keeps the driver's
@@ -961,7 +986,10 @@ so a body edit leaves both files byte for byte the same.
    in the executable's dependencies. It saves the values with that
    executable, so a repeat can skip Cargo. The last setting of a name wins,
    even over a forced `[env]` entry. A script cannot replace the package
-   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way.
+   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way. Cargo
+   itself starts the doc tests and would let the script replace the
+   manifest there, so the driver refuses such a script in a package
+   whose doc tests it is about to run.
 
    On macOS and Linux the driver gives each program and test harness a
    library search path. It takes `rustc-link-search` directories under
@@ -1022,6 +1050,12 @@ the same library, with the same sources and toolchain, gets the provider
 from the shared store.
 
 ## The launch manifest
+
+The driver gives every program and harness a private manifest. It also gives
+a private manifest to Cargo while it runs doc tests, so examples that load
+managed libraries use the same providers. Cargo inherits the driver's locks
+for the duration of the doc-test command. Cargo applies its own `[env]`
+configuration and target runner to doc-test executables.
 
 ```
 andlang-launch 1
@@ -1160,6 +1194,10 @@ provider edit, and two consumers sharing a crate across a signature change.
 Section 30c counts one runner call for a program and two for a pair of
 harnesses, checks the arguments on a build and a repeat, then removes the
 runner and checks that the driver does not launch the program directly.
+Section 30d compares `cfg(...)` runners with plain Cargo: nested, unmatched
+and malformed conditions, two matches, an exact target beside a match, a
+cfg set by rustflags and then removed, and one from a relative `@file`.
+Without the saved values, only a `cfg(...)` runner stops the run.
 Sections 30 and 31 replace a harness's auxiliary binary with a static
 build and watch a directory containing an excluded native tree. Sections
 33 through 36 check lock contention from a harness and a build script,
@@ -1217,8 +1255,14 @@ rest guards what already worked. The others check these:
   Cargo's configuration sets `ANDLANG_MANAGED` to `0`.
 - 85: a Rust source edited and given an old modification time is refused,
   since Cargo would keep the old program. After `touch` the new one runs.
-- 86: `andlang cargo test` says which package's doctests it does not run,
-  also when it skips Cargo or the library has `test = false`.
+- 86: `andlang cargo test` runs doc tests for a library without a harness,
+  skips them when `doctest = false`, and skips Cargo's build on a warm
+  repeat.
+- 86a: managed tests match plain Cargo's doc-test results, statuses and
+  runner calls, including a workspace selection of two doc-test packages.
+  If a harness changes the library before the doc tests, the next managed
+  run refuses until `cargo clean -p`. An `[env]` entry for
+  `ANDLANG_LAUNCH_MANIFEST`, forced or not, does not reach the doc tests.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
@@ -1251,6 +1295,8 @@ rest guards what already worked. The others check these:
   its runner, load their library after another managed command of the same
   kind, which does not wait for them. Once they have ended, the next such
   command leaves no files of theirs.
+- 87i: a signal ends the doc-test Cargo while an example runs. The example
+  loads its library, and no other managed command starts until it ends.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
