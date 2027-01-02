@@ -35,6 +35,11 @@
 // this process takes a token back itself. If the token cannot be lent, the
 // helper is killed: left alone, it would outlive the build and take a
 // token that nothing returns.
+//
+// `run_jobs` holds back SIGTERM, SIGINT and SIGHUP while there is a
+// jobserver, and returns the tokens before one ends this process. The
+// helper starts with them blocked too, so that one sent to the whole
+// process group cannot end it between its read and its report.
 
 import std.env
 import std.fs
