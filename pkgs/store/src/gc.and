@@ -274,12 +274,13 @@ fn own_under(path: str, blob_inos: [u64], mut seen: List[u64]) -> Result[u64, Er
     Ok(m.allocated_bytes())
 }
 
-/// `r`, or `None` if what it reads was removed while staging was scanned.
-/// On Windows a file or directory removed while another process has it
-/// open stays listed, pending deletion, until that process closes it, and
-/// opening it meanwhile is refused as access denied. Staging is written
-/// only by andlang-build, as this user, in a store no one else can write
-/// (`private`), so there that refusal is the removal and nothing else.
+/// `r`, or `None` if what it reads was removed while staging or a scratch
+/// area was scanned. On Windows a file or directory removed while another
+/// process has it open stays listed, pending deletion, until that process
+/// closes it, and opening it meanwhile is refused as access denied. Only
+/// andlang-build and the tools it runs write there, as this user, in a
+/// store no one else can write (`private`), so that refusal is taken as
+/// the removal.
 fn staged[T](take r: Result[T, Error]) -> Result[T?, Error] {
     match take r {
         Ok(v) => Ok(Some(v)),
@@ -336,7 +337,7 @@ fn scan_areas(s: Store) -> Result[List[Area], Error] {
     const root = "{s.dir}/scratch"
     for name in listing(root.as_str())? {
         const path = "{root}/{name}"
-        const m = match present(symlink_metadata(path.as_str()))? {
+        const m = match staged(symlink_metadata(path.as_str()))? {
             Some(m) => m,
             None => continue,
         }
@@ -345,7 +346,7 @@ fn scan_areas(s: Store) -> Result[List[Area], Error] {
                 Some(h) => h.modified_ns,
                 None => m.modified_ns,
             }
-            out.push(Area { name: name.clone(), bytes: allocated_under(path.as_str())?, used_ns })
+            out.push(Area { name: name.clone(), bytes: scratch_under(path.as_str())?, used_ns })
         }
     }
     out.sort_by(area_by_use)
@@ -529,6 +530,26 @@ pub fn allocated_under(path: str) -> Result[u64, Error] {
     if m.is_dir() {
         for name in listing(path)? {
             total += allocated_under("{path}/{name}".as_str())?
+        }
+    }
+    Ok(total)
+}
+
+/// As `allocated_under`, for a path in a scratch area, whose tool may be
+/// removing files while they are measured (`staged`).
+pub fn scratch_under(path: str) -> Result[u64, Error] {
+    const m = match staged(symlink_metadata(path))? {
+        Some(m) => m,
+        None => return Ok(0),
+    }
+    var total = m.allocated_bytes()
+    if m.is_dir() {
+        const names = match staged(read_dir(path))? {
+            Some(n) => n,
+            None => return Ok(total),
+        }
+        for name in names {
+            total += scratch_under("{path}/{name}".as_str())?
         }
     }
     Ok(total)

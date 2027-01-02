@@ -958,8 +958,9 @@ Section 92 covers the crate format, the `version` in
 `andlang-interface.json`. The shim compares the façade with what it would
 write itself, so it builds only crates of its own format. It refuses any
 other in both modes, naming both formats and saying to install the
-toolchain that made the crate or to make the crate again. The format is 2.
-Format 1 had the library's root at `src/main.and`. A change to the crate's
+toolchain that made the crate or to make the crate again. The format is 3.
+Format 1 had the library's root at `src/main.and`, and the loader in format
+2 did not check the library's own interface ID. A change to the crate's
 files, `build.rs`, the façade or the interface takes a new number.
 
 Section 93 covers function pointers: an export that returns an Andlang
