@@ -13,7 +13,8 @@ andlang uninstall NAME... [--root ROOT]
 
 ## Where programs go
 
-`ROOT/bin/NAME`, where `ROOT` is, first found:
+`ROOT/bin/NAME`, or `ROOT/bin/NAME.exe` on Windows, where `ROOT` is, first
+found:
 
 1. `--root ROOT`;
 2. `ANDLANG_INSTALL_ROOT`;

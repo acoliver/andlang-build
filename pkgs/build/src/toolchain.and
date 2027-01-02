@@ -11,7 +11,7 @@ import std.env
 import std.fs
 import sys.text.{from_utf8, log_text}
 import sys.fs.{read_dir, read_bytes, remove_file, metadata, may_execute, create_atomic_str, Metadata}
-import sys.dirs.{current_dir, is_absolute, path_dirs}
+import sys.dirs.{absolute, current_dir, is_absolute, path_dirs}
 import store.{Store}
 import sys.proc.{Command}
 import sha256.{Sha256, digest, digest_str, hex}
@@ -88,19 +88,18 @@ pub fn windows_exe(name: str) -> String {
 
 /// Keep symlinks and `..` intact: the kernel must resolve them in order.
 pub fn absolute_path_for(path: str) -> String? {
-    if env.target_os().as_str() == "windows" || is_absolute(path) {
+    if is_absolute(path) {
         return Some(path.to_string())
     }
     const Ok(cwd) = current_dir() else { return None }
-    Some("{cwd}/{path}")
+    Some(absolute(path, cwd.as_str()))
 }
 
 /// The first file named `program` in the directories of PATH that can be
 /// run: on Windows, the name with `.exe` appended when it has no dot;
-/// elsewhere, a file this user may execute. On Unix the returned path
-/// is absolute, so the working directory it was found from cannot
-/// change what a caller runs or digests; Windows returns the path
-/// as written.
+/// elsewhere, a file this user may execute. The returned path is
+/// absolute, so the working directory it was found from cannot change
+/// what a caller runs or digests.
 pub fn find_on_path(program: str) -> String? {
     const p = env.get("PATH")?
     const target = env.target_os()

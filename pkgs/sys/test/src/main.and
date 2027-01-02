@@ -7,7 +7,7 @@ import std.path
 import sys.fs.{File, Metadata, metadata, symlink_metadata, read_dir, read_bytes, read_regular, open_regular, open_lock, write_bytes, create_new, write_atomic, hard_link, symlink_to, clone_file, available_space, remove_file, remove_dir_all, set_permissions, touch, ignores_ownership, set_modified, entry_for, open_standard, write_byte, can_write}
 import sys.os.{EINVAL, ENOTDIR, effective_uid, cpath}
 import sys.time.{Instant, wall_ns, sleep_ns}
-import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs}
+import sys.dirs.{cache_dir_for, current_dir, absolute, current_exe, canonical, absolute_for, is_absolute_for, path_dirs, path_lists}
 import sys.text.{from_utf8, from_utf8_lossy, log_text}
 import sys.proc.{Command, Child, Exit, TermRelay, HeldSignals, wait_any, environment, SIGKILL}
 import bounded.{in_bounded_child}
@@ -980,6 +980,21 @@ fn a_search_path_is_split_by_each_system_s_rules() {
         ("windows", "\"\"", ""),
     ] {
         assert_eq(path_dirs(os, value).join("|"), want)
+    }
+}
+
+@test
+fn a_directory_is_found_in_a_search_path_by_each_system_s_rules() {
+    for (os, value, dir, want) in [
+        ("linux", "/a:/b/", "/b", true),
+        ("linux", "/a:/B", "/b", false),
+        ("linux", "/a/b", "/a", false),
+        ("windows", "C:\\a;C:\\Tools\\bin\\", "c:/tools/bin", true),
+        ("windows", "\"C:\\a;b\\bin\";C:\\c", "C:/a;b/bin", true),
+        ("windows", "C:\\a\\bin", "C:/a", false),
+        ("windows", "", "C:/a", false),
+    ] {
+        if path_lists(os, value, dir) != want { panic("{os}: {value} and {dir}") }
     }
 }
 
