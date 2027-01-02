@@ -4215,9 +4215,12 @@ fn sync_crate(dir: str, files: [(String, String)]) -> Result[usize, String] {
     Ok(changed)
 }
 
-fn shim_archive_key(mut st: Store, tc: Toolchain, snap: [SnapFile], release: bool, shared: bool, library: str, tools: [String]) -> Result[(String, List[(String, String)]), String] {
-    const action = if shared { "managed-provider 3" } else { "cargo-shim-archive 4" }
+fn shim_archive_key(mut st: Store, tc: Toolchain, snap: [SnapFile], release: bool, interface: String?, library: str, tools: [String]) -> Result[(String, List[(String, String)]), String] {
+    const action = if interface.is_some() { "managed-provider 4" } else { "cargo-shim-archive 4" }
     var key_in = Value.object()
+    if interface is Some(id) {
+        key_in.set("interface", Value.str(id.as_str()))
+    }
     key_in.set("action", Value.str(action))
     key_in.set("library", Value.str(library))
     key_in.set("os", Value.str(env.target_os().as_str()))
@@ -4273,7 +4276,7 @@ fn shim_archive_key(mut st: Store, tc: Toolchain, snap: [SnapFile], release: boo
 /// The managed provider of the crate at `crate_dir`: its library built as
 /// a shared library by the shared store, linked into `providers` under a
 /// name unique to its bytes. Returns how it was got, its digest and path.
-fn managed_provider(mut st: Store, tc: Toolchain, files: [(String, String)], checked: [(String, String)], crate_dir: str, library: str, package: str, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
+fn managed_provider(mut st: Store, tc: Toolchain, files: [(String, String)], checked: [(String, String)], crate_dir: str, library: str, package: str, interface: String, release: bool, providers: str, work: str) -> Result[(String, String, String), String] {
     // One snapshot, keyed and then built from, so an edit between the
     // key and the build cannot leave the provider under a stale digest.
     const snap = match snapshot_sources(crate_dir) {
@@ -4282,13 +4285,14 @@ fn managed_provider(mut st: Store, tc: Toolchain, files: [(String, String)], che
     }
     check_provider_sources(files, snap[..])?
     refuse_external_links(tc.compiler.as_str(), snap[..], release, "{work}/parse.out".as_str())?
-    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, true, library, [][..]) {
+    const named = Some(interface.clone())
+    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, named, library, [][..]) {
         Ok(k) => k,
         Err(m) => return Err(m),
     }
     const incoming = "{providers}/.incoming-{process.id()}"
     const _ = remove_file(incoming.as_str())
-    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], crate_dir, release, true, incoming.as_str(), package, work, checked) {
+    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], crate_dir, release, named, incoming.as_str(), package, work, checked) {
         Ok(o) => o,
         Err((m, _)) => {
             const _ = remove_file(incoming.as_str())
@@ -5875,7 +5879,7 @@ fn cargo_command(args: [String], mut ended_by: i32?, mut next: Successor?, mut h
         }
         crates.push(crate_dir.clone())
         const library = "andlang_{p.name}"
-        const (outcome, digest, file) = match managed_provider(mut st, tc, files[..], checked[..], crate_dir.as_str(), library.as_str(), p.name.as_str(), ca.release, providers.as_str(), work.as_str()) {
+        const (outcome, digest, file) = match managed_provider(mut st, tc, files[..], checked[..], crate_dir.as_str(), library.as_str(), p.name.as_str(), interface, ca.release, providers.as_str(), work.as_str()) {
             Ok(r) => r,
             Err(m) => {
                 eprintln("andlang-build: {m}")
@@ -7467,14 +7471,14 @@ fn cargo_shim() -> i32 {
         }
         tools.push(take path)
     }
-    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, false, iface.library.as_str(), tools[..]) {
+    const (key, reads) = match shim_archive_key(mut st, tc, snap[..], release, None, iface.library.as_str(), tools[..]) {
         Ok(k) => k,
         Err(m) => {
             eprintln("andlang-build: {m}")
             return 2
         },
     }
-    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], manifest.as_str(), release, false, archive.as_str(), iface.package.as_str(), out.as_str(), checked[..]) {
+    const outcome = match shim_archive(mut st, key.as_str(), tc, reads[..], snap[..], manifest.as_str(), release, None, archive.as_str(), iface.package.as_str(), out.as_str(), checked[..]) {
         Ok(o) => o,
         Err((m, status)) => {
             eprintln("andlang-build: {m}")

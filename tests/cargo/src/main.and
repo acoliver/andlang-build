@@ -3073,6 +3073,37 @@ fn replaced_whole(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, first.ok && resumed.ok && resumed.out == first.out && !fs.exists("{geom_dir}/.replaced-geom-0.1.0".as_str()).unwrap(), "andlang cargo run puts the previous crate back too ({first.err.as_str().trim()}; {resumed.err.as_str().trim()})")
 }
 
+/// The manifest joins the interface of one build to the library of another,
+/// so only the library can say that it does not fit the program.
+fn provider_names_its_interface(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("164. The loader checks the interface the library itself was built for")
+    const root = "{work}/own-interface"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const launch = "{app}/target/andl/managed/current.launch"
+    const exe = "{root}/target/debug/reg1"
+    const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const good = read_or_empty(launch.as_str())
+    const one = words_of(line_of(good.as_str(), 1).as_str())
+    edit("{root}/geom/src/lib.and".as_str(), "fn area(r: Rect) -> f64 {{\n    r.w * r.h\n", "fn area(r: Rect) -> i64 {{\n    (r.w * r.h) as! i64\n")
+    // A target directory of its own leaves the first program in place.
+    const second = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], set_var(vars[..], "CARGO_TARGET_DIR", "{root}/target-second")[..])
+    const two = words_of(line_of(read_or_empty(launch.as_str()).as_str(), 1).as_str())
+    const ready = first.ok && first.out == "area 6\n" && second.ok && second.out == "area 6\n" && one.len() == 5 && two.len() == 5 && one[2] != two[2] && one[3] != two[3]
+    expect(mut failed, ready, "a changed result type gives another interface and another library ({first.err.as_str().trim()}; {second.err.as_str().trim()})")
+    if !ready { return }
+    write("{root}/good.launch".as_str(), good.as_str())
+    write("{root}/mixed.launch".as_str(), "andlang-launch 1\nlibrary geom {one[2]} {two[3]} {two[4]}\n")
+    write("{root}/twice.launch".as_str(), "{good}library geom {two[2]} {two[3]} {two[4]}\n")
+    var seen = List[Ran].new()
+    for m in ["good", "mixed", "twice"] {
+        seen.push(ran(c, app.as_str(), exe.as_str(), [][..], with_var(vars[..], "ANDLANG_LAUNCH_MANIFEST", "{root}/{m}.launch")[..]))
+    }
+    expect(mut failed, seen[0].ok && seen[0].out == "area 6\n", "the first program runs with its own manifest ({seen[0].err.as_str().trim()})")
+    expect(mut failed, !seen[1].ok && seen[1].out.is_empty() && seen[1].err.as_str().contains("was not built for interface {one[2]}".as_str()), "a library of another interface is refused, though the manifest gives it the program's ({seen[1].out.as_str().trim()}; {seen[1].err.as_str().trim()})")
+    expect(mut failed, !seen[2].ok && seen[2].out.is_empty() && seen[2].err.as_str().contains("names the library `geom` twice"), "a manifest with two records for one library is refused ({seen[2].out.as_str().trim()}; {seen[2].err.as_str().trim()})")
+}
+
 fn export_keeps_unrelated(mut failed: u64, c: Ctx, work: str, fixture: str) {
     println("163. Cargo export keeps files it did not generate")
     const root = "{work}/keeps-unrelated"
@@ -3661,6 +3692,16 @@ fn macro_that_prints(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, cold.ok && cold.out == "area 6\n" && cold.err.as_str().contains("expanding a macro\n") && cold.err.as_str().contains("and no newline"), "the program runs and the macro's text is shown ({cold.out.as_str().trim()}; {cold.err.as_str().trim()})")
 }
 
+// Rust for a build script: `start` is when Cargo started it. Cargo puts the
+// marker next to OUT_DIR or in its sibling run directory.
+const SCRIPT_START: str = "let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n        let unit = out.parent().unwrap();\n        let run = unit.join(\"run\");\n        let dir = if run.is_dir() {{ run.as_path() }} else {{ unit }};\n        let start = fs::metadata(dir.join(\"invoked.timestamp\")).unwrap().modified().unwrap();"
+
+/// Rust that gives `file` a time after `start`. It checks what the filesystem
+/// stored, which can round two writes to the same tick.
+fn past_start() -> String {
+    "for _ in 0..{WAIT_POLLS} {{\n            file.set_modified(std::time::SystemTime::now()).unwrap();\n            if file.metadata().unwrap().modified().unwrap() > start {{ return; }}\n            std::thread::sleep(std::time::Duration::from_millis(1));\n        }}\n        panic!(\"the file did not advance past the script start\");"
+}
+
 // A script can also find no file and make it, or change its permissions.
 fn script_changes_what_it_found(mut failed: u64, c: Ctx, root: str, fixture: str) {
     for kind in ["absent", "mode"] {
@@ -3669,7 +3710,8 @@ fn script_changes_what_it_found(mut failed: u64, c: Ctx, root: str, fixture: str
         const vars = geom_app(c, base.as_str(), fixture)
         write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"READ\"), geom::area(geom::make(2.0, 3.0))); }}\n")
         const last = if kind == "absent" {
-            write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=data\");\n    let v = std::fs::read_to_string(\"data\").unwrap_or(\"before\".into());\n    println!(\"cargo:rustc-env=READ={{v}}\");\n    if v == \"before\" {{ std::fs::write(\"data\", \"after\").unwrap(); }}\n}}\n")
+            // Written in the tick the script started in, `data` would not make Cargo run it again.
+            write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=data\");\n    let v = fs::read_to_string(\"data\").unwrap_or(\"before\".into());\n    println!(\"cargo:rustc-env=READ={{v}}\");\n    if v == \"before\" {{\n        {SCRIPT_START}\n        fs::write(\"data\", \"after\").unwrap();\n        let file = fs::File::open(\"data\").unwrap();\n        {past_start()}\n    }}\n}}\n".as_str())
             "after 6\n"
         } else {
             write("{app}/data".as_str(), "abc")
@@ -3728,15 +3770,12 @@ fn script_changes_what_it_read(mut failed: u64, c: Ctx, root: str, fixture: str)
         const vars = geom_app(c, base.as_str(), fixture)
         const app = "{base}/app"
         write("{app}/input".as_str(), "old")
-        // Cargo puts the marker next to OUT_DIR or in its sibling run directory.
-        const marker = "let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n        let unit = out.parent().unwrap();\n        let run = unit.join(\"run\");\n        let dir = if run.is_dir() {{ run.as_path() }} else {{ unit }};\n        let start = fs::metadata(dir.join(\"invoked.timestamp\")).unwrap().modified().unwrap();"
-        // Check what the filesystem stored. It can round two writes to the same tick.
         const stamp = if timing == "newer" {
-            "for _ in 0..{WAIT_POLLS} {{\n            file.set_modified(std::time::SystemTime::now()).unwrap();\n            if file.metadata().unwrap().modified().unwrap() > start {{ return; }}\n            std::thread::sleep(std::time::Duration::from_millis(1));\n        }}\n        panic!(\"input did not advance past the script start\");"
+            past_start()
         } else {
             "file.set_modified(start).unwrap();\n        assert_eq!(file.metadata().unwrap().modified().unwrap(), start);".to_string()
         }
-        write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{\n        {marker}\n        fs::write(\"input\", \"new\").unwrap();\n        let file = fs::File::open(\"input\").unwrap();\n        {stamp}\n    }}\n}}\n".as_str())
+        write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=input\");\n    let s = fs::read_to_string(\"input\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{s}}\");\n    if s == \"old\" {{\n        {SCRIPT_START}\n        fs::write(\"input\", \"new\").unwrap();\n        let file = fs::File::open(\"input\").unwrap();\n        {stamp}\n    }}\n}}\n".as_str())
         write("{app}/src/main.rs".as_str(), "fn main() {{ println!(\"{{}} {{}}\", env!(\"VAL\"), geom::area(geom::make(2.0, 3.0))); }}\n")
         const first = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
         expect(mut failed, first.status == "exit status 2" && first.out.is_empty() && first.err.as_str().contains("app/input appeared or got other contents while a build script that watches it ran"), "{timing}: a program made from the old contents does not start ({first.out.as_str().trim()}; {first.err.as_str().trim()})")
@@ -12410,6 +12449,7 @@ fn main() {
     names_rust_reserves(mut failed, c, work.as_str(), args[2].as_str())
     replaced_whole(mut failed, c, work.as_str(), args[2].as_str())
     export_keeps_unrelated(mut failed, c, work.as_str(), args[2].as_str())
+    provider_names_its_interface(mut failed, c, work.as_str(), args[2].as_str())
     stage_is_no_version(mut failed, c, work.as_str(), args[2].as_str())
     optimized_link_test(mut failed, c, work.as_str(), args[2].as_str())
     header_inputs_as_built(mut failed, c, work.as_str(), args[2].as_str())

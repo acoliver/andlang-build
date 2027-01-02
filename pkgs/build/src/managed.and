@@ -180,6 +180,11 @@ pub fn read_launch(text: str) -> Result[List[Selected], String] {
         if parts.len() != 4 || parts[0].as_str() != "library" || rest.is_empty() {
             return Err("its line `{line}` is not a library")
         }
+        for l in out[..] {
+            if l.name == parts[1] {
+                return Err("it names the library `{l.name}` twice")
+            }
+        }
         out.push(Selected { name: parts[1].clone(), interface: parts[2].clone(), digest: parts[3].clone(), path: rest.to_string() })
     }
     if first {
