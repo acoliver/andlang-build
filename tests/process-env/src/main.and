@@ -24,7 +24,7 @@ import std.process
 import sys.dirs.{absolute, current_exe}
 import sys.fs.{read_bytes, remove_dir_all, remove_file, symlink_metadata, write_bytes}
 import sys.os.{set_env}
-import sys.proc.{Command, env_name_equal, environment}
+import sys.proc.{Command, env_name_equal, environment, is_alive, semaphore_exists, semaphore_release, semaphore_wait}
 import sys.text.{from_utf8}
 import sys.time.{sleep_ns, wall_ns}
 
@@ -111,7 +111,7 @@ fn run_child(cmd: Command, what: str) {
 fn exe() -> String {
     match current_exe() {
         Ok(e) => e,
-        Err(_) => fail("current_exe failed"),
+        Err(e) => fail("current_exe failed: {e}"),
     }
 }
 
@@ -354,6 +354,8 @@ fn run_windows() {
     run_quoted_path()
     run_unsearchable_path()
     run_junction()
+    run_semaphore()
+    run_child(Command.new(exe().as_str()).arg("--check-denied"), "the check of a process that may not be opened failed")
 }
 
 fn made(r: Result[(), Error], what: str) {
@@ -605,6 +607,97 @@ fn run_handles() {
 @cfg(not(target_os = "windows"))
 fn run_handles() {}
 
+@cfg(target_os = "windows")
+extern "C" {
+    fn CreateSemaphoreW(security: usize, count: i32, most: i32, name: *u16) -> usize
+    fn WaitForSingleObject(h: usize, timeout: u32) -> u32
+    fn GetLastError() -> u32
+    fn GetCurrentProcess() -> usize
+    fn OpenProcess(access: u32, inherit: i32, pid: i32) -> usize
+    fn OpenProcessToken(h: usize, access: u32, token: *mut usize) -> i32
+    fn AdjustTokenPrivileges(token: usize, disable_all: i32, wanted: *u32, size: u32, previous: usize, returned: usize) -> i32
+    fn InitializeAcl(acl: *mut u64, size: u32, revision: u32) -> i32
+    fn InitializeSecurityDescriptor(descriptor: *mut u64, revision: u32) -> i32
+    fn SetSecurityDescriptorDacl(descriptor: *mut u64, present: i32, acl: *mut u64, defaulted: i32) -> i32
+    fn SetKernelObjectSecurity(h: usize, what: u32, descriptor: *u64) -> i32
+}
+
+// A semaphore's name is UTF-16, whatever the system code page is.
+@cfg(target_os = "windows")
+fn run_semaphore() {
+    const name = "andlang-Grüße-作業-{process.id()}"
+    var units = wide(name.as_str())
+    units.push(0)
+    const h = unsafe { CreateSemaphoreW(0, 1, 1, units[..].as_ptr()) }
+    check(h != 0, "a semaphore is made")
+    check(semaphore_exists(name.as_str()), "the semaphore {name} is found")
+    if semaphore_wait(name.as_str()) is Err(e) {
+        fail("take the semaphore's unit: {e}")
+    }
+    // WAIT_TIMEOUT
+    check(unsafe { WaitForSingleObject(h, 0) } == 258, "the unit was taken from this semaphore")
+    if semaphore_release(name.as_str()) is Err(e) {
+        fail("give the unit back: {e}")
+    }
+    check(unsafe { WaitForSingleObject(h, 0) } == 0, "the unit was given back to this semaphore")
+    unsafe { CloseHandle(h) }
+    check(!semaphore_exists(name.as_str()), "a closed semaphore is not found")
+}
+
+@cfg(not(target_os = "windows"))
+fn run_semaphore() {}
+
+// A process that may not be opened is alive. Run in a process of its own,
+// which gives up SeDebugPrivilege: PowerShell passes that on to what it
+// starts, and with it this could open any process. The others stay, since
+// opening a file by its path can need SeChangeNotifyPrivilege.
+@cfg(target_os = "windows")
+fn denied_child() {
+    var token: usize = 0
+    // TOKEN_ADJUST_PRIVILEGES
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), 0x20, std.ptr.addr_of_mut(mut token)) } != 0, "this process's token opens")
+    // One entry: SeDebugPrivilege, which is 20 in two halves, disabled.
+    const debug = [1u32, 20, 0, 0]
+    check(unsafe { AdjustTokenPrivileges(token, 0, debug.as_ptr(), 0, 0, 0) } != 0, "this process gives up SeDebugPrivilege")
+    unsafe { CloseHandle(token) }
+    const dir = scratch_dir()
+    const go = path.join(dir.as_str(), "go.txt")
+    var child = match Command.new(exe().as_str()).arg("--wait-for").arg(go.as_str()).spawn() {
+        Ok(c) => c,
+        Err(e) => fail("start the waiting child: {e}"),
+    }
+    // An access list with no entry grants nothing.
+    var acl = [0u64; 1]
+    var descriptor = [0u64; 5]
+    unsafe {
+        check(InitializeAcl(acl.as_mut_ptr(), 8, 2) != 0, "an empty access list is made")
+        check(InitializeSecurityDescriptor(descriptor.as_mut_ptr(), 1) != 0, "a security descriptor is made")
+        check(SetSecurityDescriptorDacl(descriptor.as_mut_ptr(), 1, acl.as_mut_ptr(), 0) != 0, "the descriptor takes the list")
+        // WRITE_DAC and DACL_SECURITY_INFORMATION
+        const h = OpenProcess(0x40000, 0, child.id())
+        check(h != 0, "the child opens to change its access list")
+        check(SetKernelObjectSecurity(h, 4, descriptor.as_ptr()) != 0, "the child's access list is replaced")
+        CloseHandle(h)
+    }
+    // SYNCHRONIZE, as is_alive asks for, and ERROR_ACCESS_DENIED.
+    const opened = unsafe { OpenProcess(0x100000, 0, child.id()) }
+    const code = unsafe { GetLastError() }
+    const alive = is_alive(child.id())
+    made(fs.write_file(go.as_str(), ""), "write the go file")
+    match child.wait() {
+        Ok(e) => check(e.success(), "waiting child failed: {e}"),
+        Err(e) => fail("wait for the waiting child: {e}"),
+    }
+    check(opened == 0 && code == 5, "the child may not be opened: handle {opened}, error {code}")
+    check(alive, "a process that may not be opened is alive")
+    if remove_dir_all(dir.as_str()) is Err(e) {
+        fail("remove scratch dir: {e}")
+    }
+}
+
+@cfg(not(target_os = "windows"))
+fn denied_child() {}
+
 fn wait_child(go: str) {
     for _ in 0..600 {
         if symlink_metadata(go) is Ok(_) { return }
@@ -645,6 +738,7 @@ fn main() {
         "--check-mixed" => win_mixed_child(),
         "--check-unicode-case" => win_unicode_child(),
         "--check-drive" => win_drive_child(),
+        "--check-denied" => denied_child(),
         "--spawn-nested" => run_child(Command.new(exe().as_str()).arg("--check-inherited"), "nested child failed"),
         // The drive entry is only inherited here; another variable changes.
         "--spawn-drive" => run_child(Command.new(exe().as_str()).arg("--check-drive").env("ANDLANG_OTHER", "1"), "drive grandchild failed"),

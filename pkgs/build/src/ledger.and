@@ -10,7 +10,7 @@
 import std.fs
 import json.{Value}
 import store.{Store}
-import store.gc.{allocated_under, scan_scratch}
+import store.gc.{allocated_under, scan_scratch, scratch_under}
 import sys.fs.{read_dir}
 
 /// One unit Cargo compiled, from the cargo result's `crates` output.
@@ -366,7 +366,7 @@ pub fn ledger(st: Store, trace: Value, cargo_home: str) -> Result[Value, String]
 }
 
 fn bytes_under(path: str) -> Result[u64, String] {
-    match allocated_under(path) {
+    match scratch_under(path) {
         Ok(n) => Ok(n),
         Err(e) => Err("{e}"),
     }

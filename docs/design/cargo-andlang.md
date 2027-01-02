@@ -27,8 +27,8 @@ andlang cargo test [-p NAME]... [--lib] [--release] [--cargo] [-- ARGS]
 cargo andlang run ...        # the same driver, through `cargo-andlang`
 ```
 
-On the first run after upgrading to `andlang-state-13`, the driver ignores
-older state files, which lack the packages with doc tests, and asks Cargo to
+On the first run after upgrading to `andlang-state-14`, the driver ignores
+older state files, which lack the compiler's `cfg` values, and asks Cargo to
 build. Cargo may keep a local package built by plain Cargo or by an older
 driver that left no record of its inputs. If the driver refuses to start
 the program for that reason, run the `cargo clean` command it prints from
@@ -55,12 +55,20 @@ between selections never launches another selection's executables. In a
 large workspace they keep a test run from building every package's tests:
 `tests/workloads` runs three packages of real-disunity's 33.
 
-`andlang cargo test` runs the executables built by `cargo test --no-run`.
-It does not run Rust doc tests. Unless you select `--lib`, it names each
-selected package with doc tests enabled and tells you where to run
-`cargo test --doc`. A library with `test = false` can still have doc tests.
-If there are no harnesses, the driver prints the same notice before it
-refuses to launch. A passing harness says nothing about the doc tests.
+`andlang cargo test` runs the executables built by `cargo test --no-run`,
+then runs one `cargo test --doc` for the same package selection when Cargo
+reports doc tests. It skips doc tests for `--lib` and for packages with
+them disabled. A library with `test = false` can still have doc tests, and
+a package with doc tests does not need a test harness. Harness failures
+return before Cargo starts the doc tests. Doc-test failures return Cargo's
+status. The doc-test command uses the same target directory, profile and
+`-p` selection as the build, so Cargo reuses those artifacts when sources
+remain unchanged. If a source changes after the driver's build and before
+the doc tests, for example because a harness writes it, Cargo rebuilds that
+unit and the driver has no record of what it was built from. The next
+managed run then refuses to launch, and its message names the
+`cargo clean -p NAME` to run first. A source that changes after Cargo has
+compiled it for the doc tests makes the next managed run start Cargo again.
 
 If `cargo build` or `cargo test --no-run` exits with an error, the driver
 returns that exit code (101 for a Rust compile error). It does not start
@@ -871,7 +879,10 @@ so a body edit leaves both files byte for byte the same.
    names of the programs.
 5. **Launch.** Each run gets its own manifest,
    `target/andl/managed/runs/PID-N.launch`, named to the program by
-   `ANDLANG_LAUNCH_MANIFEST`, and removed when the program exits. Two
+   `ANDLANG_LAUNCH_MANIFEST`. On macOS and Linux it stays until the program
+   and the processes it started have ended. The driver removes it then, or
+   the next managed command if the driver has ended. On Windows the driver
+   removes it when the program ends. Two
    programs started a moment apart therefore keep the builds they were
    given, even if a publication happens between their launch and their
    first call. For `test`, the driver runs harnesses by package name, then
@@ -881,8 +892,15 @@ so a body edit leaves both files byte for byte the same.
    them before saving the list.
    The first failure then stops the same run of tests on a build and on a
    repeat. Each executable gets its own manifest naming the private links.
-   `current.launch` names the published files in `providers/`. The driver
-   normally removes the links after the last executable exits or on error.
+   `current.launch` names the published files in `providers/`. When
+   the driver stays the parent, it normally removes the links after the
+   last executable exits. It also removes them on error. On macOS and Linux
+   it keeps those that a process left running can still load. If a signal
+   ends a runner or Cargo's doc-test command, the driver leaves the inherited
+   locks and private files in place. A child may not have opened its program
+   or manifest yet. The next managed command removes the files after the
+   child releases the locks. A doc-test Cargo spawn failure is different:
+   no child started, so the driver cleans up normally.
 
    For both `run` and `test`, the driver looks up `target.<triple>.runner`
    for the build target. An explicit `host-tuple` means Cargo's host.
@@ -899,28 +917,54 @@ so a body edit leaves both files byte for byte the same.
 
    A bare runner name uses `PATH`. A relative path starts above `.cargo`
    for a config file and in the invocation directory for the environment.
+   The driver sets `ANDLANG_LAUNCH_MANIFEST` for the doc-test Cargo, which
+   keeps it over an ordinary `[env]` entry. If the entry has `force`, the
+   driver turns that off with `--config`; the other entries still apply.
    The saved state records the target, not the command. A repeat reads the
    setting again without starting Cargo. If an older state lacks a target
    and a runner is configured, Cargo runs once to supply it. A missing
    runner fails the launch.
-   The driver does not evaluate `cfg(...)` runners. If it sees one without
-   an exact match, it stops even if the condition might not apply. Use an
-   exact target setting or run Cargo directly.
 
-   On macOS and Linux, if a signal ends the program, `run` releases its
-   resources and ends by the same signal, without a core file of its own.
-   If a signal ends a test harness, `test` names the signal and returns
-   101. Both commands preserve an explicit exit code such as 134. A shell
-   can show 134 for `run` after a `SIGABRT` too, but a parent that waits
-   for the process can tell them apart.
+   Without a runner for the exact target, the driver evaluates the
+   `cfg(...)` keys as Cargo does. In managed mode the build script runs
+   `rustc --print=cfg` with the compiler, wrappers, target and rustflags
+   Cargo gave it, from Cargo's invocation directory, and leaves the output
+   in `OUT_DIR`. The saved state keeps those values, so a repeat evaluates
+   the conditions without starting Cargo. Like Cargo, it does not notice a
+   change to the contents of a rustflags argument file (`@file`) alone.
+   `CARGO_CFG_*` would not do: it lacks `debug_assertions` in a
+   release build, where Cargo still matches it for a runner. A condition
+   that does not match or is malformed has no effect. If two different
+   conditions with runners match, the driver stops, as Cargo does. It also
+   stops at a `cfg(...)` runner if it has no values: when the selection
+   builds no managed crate, or when Cargo kept the build script output of an
+   older andlang-build, which `cargo clean` removes.
 
-   On macOS and Linux, plain `cargo run` becomes the program, so a
-   `SIGTERM` sent to it reaches the program. The driver stays the parent
-   and passes a `SIGTERM` on to the program or its runner. It then releases
-   its resources and ends as the program did, by `SIGTERM` or with the
-   program's exit code. If the signal goes to the whole process group, the
-   program can receive it twice. `cargo test` does not pass the signal on,
-   and neither does `andlang cargo test`: the harness keeps running.
+   On macOS and Linux, `run` without a runner becomes the program by
+   `exec`, as plain `cargo run` does. The program keeps the driver's
+   process id, receives every signal sent to it once, and its exit code or
+   signal is what the caller sees. A parent could not pass signals on
+   reliably: it cannot tell whether one went to the whole process group
+   and reached the program too.
+
+   Nothing is left to remove the manifest and private links when such a
+   program ends. On macOS and Linux, every program, harness and runner
+   inherits a lock on its manifest, and so do the processes it starts. The
+   next managed command removes the files of every manifest that nobody has
+   locked, and keeps the others. So does `clean`, which then leaves `runs/`
+   in place and removes the rest. If `clean` cannot read `runs/`, it stops
+   and removes nothing.
+
+   The driver unlocks its other locks just before `exec`, so a process that
+   a build script left running does not hold up the next command. A managed
+   build that starts in that moment can replace the program before it runs.
+
+   With a runner, and for `test`, the driver stays the parent. `run`
+   passes a `SIGTERM` on to the runner and ends by the signal that ended
+   it, without a core file of its own. If a signal ends a test harness,
+   `test` names the signal and returns 101. A `SIGTERM` sent to `test`
+   ends the driver and leaves the harness running, as under Cargo. Exit
+   codes such as 134 stay distinct from signals.
 
    Each program or test harness gets `CARGO_MANIFEST_DIR`,
    `CARGO_MANIFEST_PATH` and the `CARGO_PKG_*` values of its own package.
@@ -942,7 +986,10 @@ so a body edit leaves both files byte for byte the same.
    in the executable's dependencies. It saves the values with that
    executable, so a repeat can skip Cargo. The last setting of a name wins,
    even over a forced `[env]` entry. A script cannot replace the package
-   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way.
+   variables or the private `ANDLANG_LAUNCH_MANIFEST` this way. Cargo
+   itself starts the doc tests and would let the script replace the
+   manifest there, so the driver refuses such a script in a package
+   whose doc tests it is about to run.
 
    On macOS and Linux the driver gives each program and test harness a
    library search path. It takes `rustc-link-search` directories under
@@ -967,9 +1014,12 @@ so a body edit leaves both files byte for byte the same.
    Plain Cargo does not take the driver's locks. The driver therefore checks
    that every executable of the build is still the file the build left, by
    its inode, size, modification time and change time. It does so before
-   publishing, before each start and right after it. If a file was replaced
-   by then, the driver kills the program it just started and exits with
-   status 2. The replacement can run for a moment before that. Starting a
+   publishing and before each start. When it stays the parent, it also does
+   so right after the start. If a file was replaced by then, it kills the
+   program it just started and exits with status 2. The replacement can run
+   for a moment before that. When `run` becomes the program, nothing can
+   check after the start, so a file replaced between the last check and
+   `exec` runs, as it would under plain Cargo. Starting a
    private copy would close that gap, but a program can look up its own path
    and find other files from there, so the driver starts the file Cargo
    made. A build that runs at the same time as the driver therefore needs a
@@ -986,7 +1036,8 @@ so a body edit leaves both files byte for byte the same.
 
 A program may name several libraries. Each is its own provider, with its
 own copy of the Andlang runtime, and one launch manifest selects them all.
-A provider's only visible symbols are its `@export` functions, on macOS
+A provider's only visible symbols are its `@export` functions and
+`andlang_interface_ID`, named after its interface ID, on macOS
 (`nm -gU`) and on Linux (`nm -D --defined-only`). The runtime inside one
 copy cannot bind to another's, and no copy is shared. The libraries
 therefore share no state: memory one allocates is freed by the same one,
@@ -1000,6 +1051,12 @@ from the shared store.
 
 ## The launch manifest
 
+The driver gives every program and harness a private manifest. It also gives
+a private manifest to Cargo while it runs doc tests, so examples that load
+managed libraries use the same providers. Cargo inherits the driver's locks
+for the duration of the doc-test command. Cargo applies its own `[env]`
+configuration and target runner to doc-test executables.
+
 ```
 andlang-launch 1
 library geom 3f2a...(interface ID) 9c41...(provider SHA-256) /abs/path/andlang_geom-9c41....dylib
@@ -1011,14 +1068,16 @@ On the first call into a managed library, the façade:
 
 1. reads the manifest that `ANDLANG_LAUNCH_MANIFEST` names, and refuses
    it unless its first line is `andlang-launch 1`;
-2. finds its library's line, and refuses it unless its interface ID is
-   the one compiled into the crate;
+2. finds its library's line, and refuses it unless it is the only one for
+   that library and its interface ID is the one compiled into the crate;
 3. reads the provider file and refuses it unless its SHA-256 is the one in
    the manifest. A file this read finds changed is never passed to
    `dlopen`, so none of its initializers run;
 4. opens it with `dlopen(RTLD_NOW | RTLD_LOCAL)`, or on Windows with
-   `LoadLibraryW`, resolves every export with `dlsym` or `GetProcAddress`,
-   and refuses the library if one is missing;
+   `LoadLibraryW`, refuses it unless it exports `andlang_interface_ID` for
+   the crate's interface ID, resolves every export with `dlsym` or
+   `GetProcAddress`, and refuses the library if one is missing. The
+   library's initializers have run by then, but none of its functions;
 5. keeps the table until the process exits. It never unloads or replaces
    it.
 
@@ -1031,7 +1090,10 @@ not a sandbox: whoever can write the store or the program's `target/` can
 already change what runs. Step 4 opens the file by its path again, so a
 file replaced between the two steps is loaded unchecked. The driver never
 writes to a provider file it has published, and the program gets a link of
-its own to it, so only another program writing there can do that.
+its own to it, so only another program writing there can do that. Loading
+a private copy would not stop a program that can write there, and it costs
+time on every start: on macOS, in new processes, the median load took
+0.3 ms for the same file and 623 ms for a fresh copy.
 
 ## What is tested
 
@@ -1054,10 +1116,12 @@ start.
 - **Delayed first call:** nine body edits each produce a new answer without
   running Cargo or rustc. The original provider name has been pruned when
   the waiting program makes its first call and gets the original answer.
-  The run directory is empty after exit.
+  The next run removes the files of the ended ones.
 - **Stale and wrong manifests:** a provider whose bytes do not match,
   another interface, another protocol and no manifest each stop the
-  program with their own message.
+  program with their own message. Section 164 gives a program a library of
+  another interface under the program's own interface ID, and a manifest
+  with two lines for one library. Both are refused.
 - **Interrupted publication:** the driver is sent a kill at six points
   spread across a run after an edit, and each must end it. If the driver
   finishes first, the edit is undone and tried again with a shorter wait.
@@ -1065,8 +1129,9 @@ start.
   whole, and names a provider whose bytes match its digest, and the next
   run shows the edit. Section 90 kills it at two known points: with Cargo
   done and nothing published, and with the program started. The first
-  leaves the old selection and the second the new one. The program left
-  running by the second loads the library it was started with.
+  leaves the old selection and the second the new one. The driver has
+  become the program by then, so the second kill ends the program, and the
+  next run removes its files.
 - **An edit during the provider build:** section 20 holds the compiler
   before it reads any source, edits the generated crate, and resumes.
   The build fails before publication, names the changed path, and no
@@ -1129,6 +1194,10 @@ provider edit, and two consumers sharing a crate across a signature change.
 Section 30c counts one runner call for a program and two for a pair of
 harnesses, checks the arguments on a build and a repeat, then removes the
 runner and checks that the driver does not launch the program directly.
+Section 30d compares `cfg(...)` runners with plain Cargo: nested, unmatched
+and malformed conditions, two matches, an exact target beside a match, a
+cfg set by rustflags and then removed, and one from a relative `@file`.
+Without the saved values, only a `cfg(...)` runner stops the run.
 Sections 30 and 31 replace a harness's auxiliary binary with a static
 build and watch a directory containing an excluded native tree. Sections
 33 through 36 check lock contention from a harness and a build script,
@@ -1163,9 +1232,9 @@ Section 70 runs `cargo-andlang` with `ANDLANG` unset and `andlang` on
 `PATH`.
 
 Sections 81 to 91 cover later fixes. Run against the driver from before
-those fixes, each fails at least one check, except section 90 (described
-above), which passes there too and guards what already worked. The others
-check these:
+those fixes, each fails at least one check. In section 90 (described
+above) that is only the check that the second kill ends the program; the
+rest guards what already worked. The others check these:
 
 - 81: a driver is killed while the script it runs as Cargo is still open.
   The next driver waits for that script at each of the three locks
@@ -1186,8 +1255,14 @@ check these:
   Cargo's configuration sets `ANDLANG_MANAGED` to `0`.
 - 85: a Rust source edited and given an old modification time is refused,
   since Cargo would keep the old program. After `touch` the new one runs.
-- 86: `andlang cargo test` says which package's doctests it does not run,
-  also when it skips Cargo or the library has `test = false`.
+- 86: `andlang cargo test` runs doc tests for a library without a harness,
+  skips them when `doctest = false`, and skips Cargo's build on a warm
+  repeat.
+- 86a: managed tests match plain Cargo's doc-test results, statuses and
+  runner calls, including a workspace selection of two doc-test packages.
+  If a harness changes the library before the doc tests, the next managed
+  run refuses until `cargo clean -p`. An `[env]` entry for
+  `ANDLANG_LAUNCH_MANIFEST`, forced or not, does not reach the doc tests.
 - 87: the program gets the same `[env]` values as under `cargo run`, in a
   run that starts Cargo and in one that skips it. It is refused when a
   configuration has an `include`, which the driver does not read, or cannot
@@ -1203,12 +1278,25 @@ check these:
   Rust tools, and a variable set by one script stays local to its package.
 - 87c: compare the wait status of a program and a test harness that abort
   or exit with 134 under plain and managed Cargo, on a build and a repeat.
-- 87e: send `SIGTERM` to plain Cargo and to the driver while a program
-  runs, with and without a handler in the program, and while a harness
-  runs. Compare the wait status and whether the program is still running.
+- 87e: send `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1` and `SIGTERM` to
+  plain Cargo and to the driver while a program runs, and `SIGTERM` while
+  a harness runs. Compare the wait status and whether the program is still
+  running. A program that counts `SIGINT` receives one, whether it was
+  sent to the process or to its group.
 - 87f: end a program and a harness by `SIGINT`, `SIGKILL`, `SIGTERM` and a
   bad memory access. Compare the wait status with plain Cargo, cold and
   warm.
+- 87g: a program, and a copy that outlives it, load their library after
+  another managed run. Once they have ended, the next run removes their
+  files. `clean` keeps the files of a running program and removes them once
+  it has ended. A process that a build script left running does not hold up
+  the next run.
+- 87h: a copy that outlives its test harness, and a program that outlives
+  its runner, load their library after another managed command of the same
+  kind, which does not wait for them. Once they have ended, the next such
+  command leaves no files of theirs.
+- 87i: a signal ends the doc-test Cargo while an example runs. The example
+  loads its library, and no other managed command starts until it ends.
 - 88: `andlang-managed.toml` is edited while a driver waits for its lock.
   The driver uses the edited file.
 - 89: a generated crate the program depends on but does not list in
@@ -1556,14 +1644,19 @@ Cargo run again. That is the intended behavior.
   without a `[patch]`.
 - Provider files in `target/andl/managed/providers` are pruned to the
   current selection and the seven newest others. Pruning leaves private
-  links alone, including those for libraries not yet loaded. Killing the
-  driver can leave links and manifests in `runs/` until manual cleanup
-  after the programs have exited.
-- A signal sent only to the driver leaves the program running, except a
-  `SIGTERM` during `andlang cargo run` on macOS and Linux. A program
-  that has not loaded its library yet fails if `clean` runs in its
-  directory, and so does a process that outlives the program and loads the
-  library later (issue #190).
+  links alone, including those for libraries not yet loaded. On macOS and
+  Linux, the files of an ended `run` stay in `runs/` until the next managed
+  command or `clean`. On Windows, killing the driver can leave files there until
+  manual cleanup after the programs have exited.
+- A process that outlives its program, harness or runner and has closed the
+  descriptors it inherited no longer holds the lock on its manifest. Its
+  files are then removed, even if it has not loaded its library.
+- A signal sent only to the driver leaves the program running on Windows,
+  for `test`, and with a runner, except a `SIGTERM` to `run` with a runner.
+- On Windows, a process that outlives its program, harness or runner fails
+  if it loads the library later. So does a program started without a runner
+  if `clean` runs in its directory before it has loaded its library
+  (issue #190).
 - The driver trusts a state file that names the same program directory and
   selection and whose SHA-256 matches its contents. An older one put back
   whole is accepted.

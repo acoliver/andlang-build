@@ -452,7 +452,7 @@ pub fn rustup_home(dir: str, take home: String?) -> String? {
 }
 
 /// Whether `file` is there, or cannot be shown not to be.
-fn may_exist(file: str) -> bool {
+pub fn may_exist(file: str) -> bool {
     match metadata(file) {
         Ok(_) => true,
         Err(e) => !e.is_absent(),

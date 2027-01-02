@@ -131,11 +131,12 @@ names its process and its file in a refusal (`build.launch`). The build
 looks for
 `ASP: Security policy would not allow process: PID, PATH` with `log show`,
 twice, a second apart, since the line can arrive just after the process is
-reaped. It reads only the kernel's own lines since the second the program
-was started, so an older refusal of another process with the same number
-does not count. PATH must lead to the program's file, or be the program's
-directory joined to its blob's name, which is the SHA-256 of the program's
-bytes and `.x`. It then prints:
+reaped. It reads only the kernel's own lines, and only those whose
+`machTimestamp` is not before the value `mach_continuous_time` gave just
+before the program was started. An older refusal of another process with the
+same number does not count, even in the same second. PATH must lead to the
+program's file, or be the program's directory joined to its blob's name,
+which is the SHA-256 of the program's bytes and `.x`. It then prints:
 
 ```
 note: macOS refused to start PROGRAM (the system log has "Security policy would not allow process: PID"); running it again
@@ -146,14 +147,19 @@ again, and its status is passed on (`run` exits 128 + 9). A retry on every
 SIGKILL would also hide a program killed for a real reason, such as
 running out of memory. On Linux nothing is looked up.
 
-- **Tested:** the matching is unit-tested on the line the kernel logged for
-  the `tests/cli` failure of 2026-12-11, on pids that share a prefix, on
-  the same pid with another file, on a file named through a link, and on
-  the view's directory with the blob's name. The last test fails on the
-  check as it was before.
+- **Tested:** the matching is unit-tested on a line the kernel logged on
+  2027-01-01, on the same line with a start one tick later, on pids that
+  share a prefix, on the same pid with another file, on a file named through
+  a link, and on the view's directory with the blob's name.
   `tests/cli` runs a program that kills itself before printing. It runs
   once and `run` exits 137. With the log condition removed by hand, it ran
   twice, with a false note.
+- **The two clocks, measured:** on 2027-01-01, 40 lines written with `logger`
+  had a `machTimestamp` 2.4 to 3.8 ms after the clock read before each
+  start. Their wall time was 34 to 35 ms before the wall clock read then, so
+  the wall time cannot decide this. The query starts a second early for the
+  same reason. The Mac had not slept since it started, so the clocks were
+  not compared across a sleep.
 - **Checked against a real refusal by hand:** on 2026-12-23 the kernel
   refused process 8260 at 13:06:42. The query for that process finds the
   line when it starts at that second, and nothing when it starts at the
