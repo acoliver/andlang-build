@@ -12,11 +12,18 @@
 import std.env
 import std.fs
 import std.process
-import sys.proc.{Command, Exit, Child}
-import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, symlink_to, File}
+import sys.proc.{Command, Exit, Child, is_alive, SIGKILL, SIGTERM}
+import sys.fs.{set_permissions, remove_dir_all, read_bytes, read_dir, metadata, set_modified, hard_link, symlink_to, File, open_polled, read_byte, write_byte}
 import sys.dirs.{canonical}
 import sys.time.{Instant, sleep_ns}
 import json.{Value, parse}
+
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize
+}
+
+const SIGHUP: i32 = 1
+const SIGINT: i32 = 2
 
 struct Ran {
     status: String
@@ -282,6 +289,139 @@ fn fresh_js(js: str) {
     }
     const _ = fs.remove_file("{js}/counts".as_str())
     fs.create_dir_all("{js}/running".as_str()).unwrap()
+}
+
+/// Whether a jobserver helper of this installation is running.
+fn helper_runs(c: Ctx) -> bool {
+    const listed = run(c, "ps", strs(["-A", "-ww", "-o", "args="][..])[..], c.scratch.as_str(), "/dev/null", [][..])
+    for line in listed.out.as_str().lines() {
+        if line.contains("{c.prefix}/".as_str()) && line.contains("__jobserver-take") {
+            return true
+        }
+    }
+    false
+}
+
+/// How many of the compiles that recorded themselves in `running` still run.
+fn compiles_alive(running: str) -> usize {
+    var n: usize = 0
+    for name in read_dir(running).unwrap() {
+        if parse_pid(name.as_str()) is Some(pid) && is_alive(pid) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn parse_pid(name: str) -> i32? {
+    var n: i32 = 0
+    for b in name.bytes() {
+        if b < 0x30 || b > 0x39 {
+            return None
+        }
+        n = n * 10 + (b - 0x30) as i32
+    }
+    if n > 0 { Some(n) } else { None }
+}
+
+/// The bytes in the pipe, which are taken out of it.
+fn drained(pipe: File) -> String {
+    var out = String.new()
+    while read_byte(pipe.fd()).unwrap() is Some(b) {
+        out.push_str(if b == 0x7c { "|" } else if b == 0x5a { "Z" } else { "?" })
+    }
+    out
+}
+
+/// A signal to a driver that holds a parent's token (#189). The pipe has one
+/// token and two compiles wait at a gate, so the driver holds the token and,
+/// with inherited descriptors, a helper waits for another. The pipe stays
+/// open here, so what is left in it can be counted.
+fn signals_keep_tokens(mut failed: u64, c: Ctx, js: str) {
+    // A caller may have started this suite with these ignored.
+    unsafe {
+        signal(SIGHUP, 0)
+        signal(SIGINT, 0)
+    }
+    const gate = "{js}/gate"
+    const held = "{js}/held.sh"
+    const running = "{js}/running"
+    write(held.as_str(), "#!/bin/sh\ncase \" $* \" in *unit-*) ;; *) exec cc \"$@\" ;; esac\ncase \" $* \" in *\" -c \"*) ;; *) exec cc \"$@\" ;; esac\ntouch {running}/$$\nn=0; while [ ! -e {gate} ] && [ $n -lt 2400 ]; do sleep 0.05; n=$((n+1)); done\nexec cc \"$@\"\n".as_str())
+    set_permissions(held.as_str(), 0o755).unwrap()
+    const pipe_path = "{js}/signalled"
+    const made = run(c, "mkfifo", strs([pipe_path.as_str()][..])[..], js, "/dev/null", [][..])
+    expect(mut failed, made.status == "exit status 0", "a pipe for the signal checks")
+    const pipe = open_polled(pipe_path.as_str()).unwrap()
+    for (what, sig, whole_group, named, ignored) in [
+        ("SIGTERM to the driver alone", SIGTERM, false, false, false),
+        ("SIGTERM to its process group", SIGTERM, true, false, false),
+        ("SIGINT to its process group", SIGINT, true, false, false),
+        ("SIGHUP to the driver alone", SIGHUP, false, false, false),
+        ("SIGTERM to the driver alone, with a named pipe", SIGTERM, false, true, false),
+        ("SIGHUP, which the caller ignores", SIGHUP, false, false, true),
+    ] {
+        fresh_js(js)
+        const _ = fs.remove_file(gate.as_str())
+        const _ = drained(pipe)
+        write_byte(pipe.fd(), 0x7c).unwrap()
+        const auth = if named { "fifo:{pipe_path}" } else { "3,4".to_string() }
+        const ignore = if ignored { "trap '' HUP; " } else { "" }
+        // The shell and then the dispatcher become the driver.
+        const line = "{ignore}exec 3<>{pipe_path} 4>&3; exec {c.andlang} build"
+        var cmd = Command.new("/bin/sh").arg("-c").arg(line.as_str()).current_dir("{js}/ja".as_str())
+            .env_remove("ANDLANG_STD_DIR").env_remove("ANDLANG_RUNTIME_DIR").env_remove("ANDLANG_COMPILER").env_remove("MAKEFLAGS")
+            .env("ANDLANG_SPLIT_FUNCTIONS", "0").env("ANDLANG_JOBS", "3").env("CC", held.as_str())
+            .env("ANDLANG_CACHE_DIR", "{js}/store".as_str()).env("CARGO_MAKEFLAGS", "-j --jobserver-auth={auth}".as_str())
+            .stdin_from("/dev/null").stdout_to("{js}/signalled.out".as_str()).stderr_to("{js}/signalled.err".as_str())
+        if whole_group {
+            cmd = cmd.own_process_group()
+        }
+        var driver = cmd.spawn().unwrap()
+        var tries = 0
+        while tries < 1200 && driver.try_wait().unwrap() is None && (read_dir(running.as_str()).unwrap().len() < 2 || (!named && !helper_runs(c))) {
+            sleep_ns(50_000_000)
+            tries += 1
+        }
+        const ready = read_dir(running.as_str()).unwrap().len() == 2 && driver.try_wait().unwrap() is None
+        driver.kill(sig).unwrap()
+        if ignored {
+            sleep_ns(500_000_000)
+            expect(mut failed, ready && driver.try_wait().unwrap() is None && compiles_alive(running.as_str()) == 2, "{what}: the build goes on")
+            write(gate.as_str(), "")
+        }
+        tries = 0
+        while tries < 1200 && driver.try_wait().unwrap() is None {
+            sleep_ns(50_000_000)
+            tries += 1
+        }
+        const in_time = driver.try_wait().unwrap() is Some(_)
+        if !in_time {
+            driver.kill(SIGKILL).unwrap()
+        }
+        const ended = driver.wait().unwrap()
+        const compiling = compiles_alive(running.as_str())
+        const left = drained(pipe)
+        // A helper that outlived the driver takes this byte.
+        write_byte(pipe.fd(), 0x5a).unwrap()
+        sleep_ns(500_000_000)
+        const after = drained(pipe)
+        const as_asked = if ignored { ended.success() } else { ended.signal == Some(sig) }
+        expect(mut failed, ready && in_time && as_asked, if ignored { "{what}: and succeeds ({ended})" } else { "{what}: the driver ends by that signal ({ended})" })
+        expect(mut failed, left == "|", "{what}: the pipe has its one token again (left `{left}`)")
+        expect(mut failed, after == "Z", "{what}: no helper is left to take another token (left `{after}`)")
+        expect(mut failed, compiling == 0, "{what}: no compile is left running (saw {compiling})")
+        if !ready || !in_time || !as_asked {
+            const said = fs.read_to_string("{js}/signalled.err".as_str()).unwrap_or(String.new())
+            println("    got {ended}: {said}")
+        }
+        // Compiles the driver left behind end before the next case.
+        write(gate.as_str(), "")
+        tries = 0
+        while tries < 600 && compiles_alive(running.as_str()) > 0 {
+            sleep_ns(50_000_000)
+            tries += 1
+        }
+    }
 }
 
 fn main() {
@@ -1453,6 +1593,7 @@ fn main() {
     if rel1.status != "exit status 0" {
         println("    got {rel1.status}: {rel1.err}")
     }
+    signals_keep_tokens(mut failed, c, js.as_str())
     // The status alone reports the token: the parent has already lost it.
     const mute = run(c, "/bin/sh", strs(["-c", "printf '|' | \"$0\" __jobserver-take fd 0 1</dev/null", "{prefix}/lib/andlang/andlang-build".as_str()][..])[..], js.as_str(), "/dev/null", [][..])
     expect(mut failed, mute.status == "exit status 43", "a helper that took a token says so although it cannot write its value ({mute.status}: {mute.err.as_str().trim()})")

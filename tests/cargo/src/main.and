@@ -8788,7 +8788,9 @@ fn watched_changes_in_the_build(mut failed: u64, c: Ctx, root: str, fixture: str
     // As Git does in `.git`.
     fs.create_dir_all("{root}/locked".as_str()).unwrap()
     write("{root}/locked/value".as_str(), "same")
-    write("{app}/build.rs".as_str(), "fn main() {{\n    println!(\"cargo:rerun-if-changed=../locked\");\n    std::fs::write(\"../locked/lock\", \"\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{}}\", std::fs::read_to_string(\"../locked/value\").unwrap());\n    std::fs::remove_file(\"../locked/lock\").unwrap();\n}}\n")
+    // Linux can give the directory and Cargo's start marker the same time.
+    // This case needs Cargo to rerun the script after it removes the lock.
+    write("{app}/build.rs".as_str(), "use std::fs;\nfn main() {{\n    println!(\"cargo:rerun-if-changed=../locked\");\n    fs::write(\"../locked/lock\", \"\").unwrap();\n    println!(\"cargo:rustc-env=VAL={{}}\", fs::read_to_string(\"../locked/value\").unwrap());\n    fs::remove_file(\"../locked/lock\").unwrap();\n    {{\n        {SCRIPT_START}\n        let file = fs::File::open(\"../locked\").unwrap();\n        {past_start()}\n    }}\n}}\n".as_str())
     const unknown = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
     expect(mut failed, unknown.status == "exit status 2" && unknown.out.is_empty() && unknown.err.as_str().contains("/locked"), "names that may have changed stop the first run ({unknown.out.as_str().trim()}; {unknown.err.as_str().trim()})")
     for turn in ["second", "third"] {

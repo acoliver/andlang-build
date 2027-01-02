@@ -518,7 +518,8 @@ pub fn report_functions(report: Value) -> Result[List[(String, List[u64])], Stri
         Some(p) => p,
         None => return Err(bad.to_string()),
     }
-    for p in pv.as_array().unwrap_or([][..]) {
+    const none: [Value; 0] = []
+    for p in pv.as_array().unwrap_or(none[..]) {
         const pname = match p.get("name") {
             Some(n) => n.as_str().unwrap_or("").to_string(),
             None => return Err(bad.to_string()),
@@ -527,7 +528,7 @@ pub fn report_functions(report: Value) -> Result[List[(String, List[u64])], Stri
             Some(f) => f,
             None => return Err(bad.to_string()),
         }
-        for f in fv.as_array().unwrap_or([][..]) {
+        for f in fv.as_array().unwrap_or(none[..]) {
             const file = match f.get("file") {
                 Some(x) => x.as_str().unwrap_or("").to_string(),
                 None => return Err(bad.to_string()),

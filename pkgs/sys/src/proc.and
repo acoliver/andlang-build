@@ -37,6 +37,8 @@ extern "C" {
     fn sigpending(set: *mut u64) -> i32
     fn sigsuspend(mask: *u64) -> i32
     fn sigwait(set: *u64, sig: *mut i32) -> i32
+    // `act` is a pointer, always null here: the action is only read.
+    fn sigaction(sig: i32, act: usize, old: *mut u64) -> i32
     fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut u64) -> i32
     fn kill(pid: i32, signal: i32) -> i32
     fn execve(path: *u8, argv: *usize, envp: *usize) -> i32
@@ -113,6 +115,8 @@ const WNOHANG: i32 = 1
 
 pub const SIGKILL: i32 = 9
 pub const SIGTERM: i32 = 15
+const SIGHUP: i32 = 1
+const SIGINT: i32 = 2
 
 // struct rusage: ru_utime @0, ru_stime @16 (timeval: seconds, then
 // microseconds in the next 8 bytes), ru_maxrss @32.
@@ -936,6 +940,89 @@ impl TermRelay {
     pub fn prepare(self, take cmd: Command) -> Command { cmd }
 
     pub fn wait(self, mut child: Child) -> Result[Exit, Error] { child.wait() }
+}
+
+/// While it lives, a SIGTERM, SIGINT or SIGHUP sent to this process waits,
+/// and `arrived` tells of it. Dropping this delivers the signal, so a
+/// process can put back what it holds and still end by that signal. One the
+/// caller ignores or has blocked is left alone. It does nothing if it is not
+/// `on`, or on Windows.
+pub struct HeldSignals {
+    on: bool
+    held: [u64; STRUCT_WORDS]
+    mask: [u64; STRUCT_WORDS]
+}
+
+@cfg(not(target_os = "windows"))
+impl HeldSignals {
+    pub fn start(on: bool) -> HeldSignals {
+        var held = [0u64; STRUCT_WORDS]
+        var mask = [0u64; STRUCT_WORDS]
+        if on {
+            var none = [0u64; STRUCT_WORDS]
+            unsafe {
+                sigemptyset(none.as_mut_ptr())
+                sigprocmask(SIG_BLOCK, none.as_ptr(), mask.as_mut_ptr())
+                sigemptyset(held.as_mut_ptr())
+                for sig in [SIGHUP, SIGINT, SIGTERM] {
+                    // The handler is the first word of struct sigaction.
+                    var action = [0u64; STRUCT_WORDS]
+                    sigaction(sig, 0, action.as_mut_ptr())
+                    // Linux keeps an ignored signal pending while it is blocked.
+                    if action[0] != SIG_IGN as u64 && sigismember(mask.as_ptr(), sig) != 1 {
+                        sigaddset(held.as_mut_ptr(), sig)
+                    }
+                }
+                sigprocmask(SIG_BLOCK, held.as_ptr(), none.as_mut_ptr())
+            }
+        }
+        HeldSignals { on, held, mask }
+    }
+
+    /// A signal that waits to be delivered.
+    pub fn arrived(self) -> i32? {
+        if !self.on { return None }
+        var set = [0u64; STRUCT_WORDS]
+        unsafe {
+            sigpending(set.as_mut_ptr())
+            for sig in [SIGHUP, SIGINT, SIGTERM] {
+                if sigismember(self.held.as_ptr(), sig) == 1 && sigismember(set.as_ptr(), sig) == 1 {
+                    return Some(sig)
+                }
+            }
+        }
+        None
+    }
+
+    /// `cmd`, with the signals blocked that were before `start`. A child
+    /// started without this has them blocked as this process does.
+    pub fn prepare(self, take cmd: Command) -> Command {
+        var c = cmd
+        if self.on { c.mask = Some(self.mask) }
+        c
+    }
+}
+
+@cfg(not(target_os = "windows"))
+impl Drop for HeldSignals {
+    fn drop(mut self) {
+        if !self.on { return }
+        var unused = [0u64; STRUCT_WORDS]
+        unsafe {
+            sigprocmask(SIG_SETMASK, self.mask.as_ptr(), unused.as_mut_ptr())
+        }
+    }
+}
+
+@cfg(target_os = "windows")
+impl HeldSignals {
+    pub fn start(on: bool) -> HeldSignals {
+        HeldSignals { on: false, held: [0u64; STRUCT_WORDS], mask: [0u64; STRUCT_WORDS] }
+    }
+
+    pub fn arrived(self) -> i32? { None }
+
+    pub fn prepare(self, take cmd: Command) -> Command { cmd }
 }
 
 /// Blocks until any child of this process ends, and returns its process id

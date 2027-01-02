@@ -54,6 +54,24 @@ jobs:
           scripts/install.sh "$RUNNER_TEMP/relocated"
           "$RUNNER_TEMP/relocated/bin/andlang" run "$src/tests/run/hello.and"
 
+  # Linux arm64 (#186): every package's tests, which include the sys tests,
+  # and the process checks. Both run what they build, since a program for a
+  # platform can build without an error and still be wrong there.
+  linux-arm64:
+    name: pinned compiler (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: env PATH=/usr/bin:/bin scripts/machine.sh
+      - run: test "$(uname -m)" = aarch64
+      - run: env PATH=/usr/bin:/bin scripts/test.sh
+      - name: process checks (tests/process-env)
+        run: |
+          env PATH=/usr/bin:/bin scripts/andlang build --error-format=short tests/process-env -o out/bin/process-env
+          env PATH=/usr/bin:/bin out/bin/process-env
+
   # Rust dependencies built by Cargo (acoliver/andlang#21). Unlike the job
   # above, this one needs Rust, which the runner images provide, and
   # crates.io for the memchr crate.
