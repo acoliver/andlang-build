@@ -52,7 +52,7 @@ import build.cargo_export.{check_crate_identity, crate_name, Part, RustDep, Snap
 import build.lint.{Level, read_levels, with_levels, by_place_of, kept_findings_text, kept_findings_from, copy_finding, Finding, version_of, MIN_VERSION, rule_ids, config, findings_of, fails, findings_json, sarif, file_digest, apply_fixes}
 import build.metrics.{code_under, Kept, kept_measured_text, kept_unparsed_text, kept_from, read_dump, measure_file, has, Budgets, read_budgets, judge, entry_json, report_functions, changes, sources_under}
 import build.package.{plan, plan_with_expected, archive, read_archive, verify_archive, sha256_hex, fresh_dir}
-import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, on_path, has_installed, not_installed}
+import build.install.{install_root, lock_root, read_record, collision, install_program, uninstall_program, program_path, on_path, has_installed, not_installed}
 import build.generate.{declaration, generate, materialize_package, run_root_generators, view_dir, root_generators, generator_key, generator_reads}
 import build.archive.{foreign_names, defined_twice}
 import build.shim.{snapshot_sources, shim_archive}
@@ -3263,7 +3263,7 @@ fn install_command(o: Options) -> i32 {
     const profile = if o.debug { "debug" } else { "release" }
     for k in programs {
         ref mb = ws.members[k]
-        const dest = "{root}/bin/{mb.name}"
+        const dest = program_path(root.as_str(), mb.name.as_str())
         // Refused before building, and checked again under the lock.
         if !o.force {
             const entries = match read_record(root.as_str()) {

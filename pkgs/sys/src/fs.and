@@ -44,6 +44,78 @@ extern "C" {
     fn closedir(stream: usize) -> i32
 }
 
+@cfg(target_os = "macos")
+extern "C" {
+    fn dlsym(handle: usize, name: *u8) -> usize
+}
+
+/// Where the C function `name` with 64-bit inode numbers is, if it is not
+/// the plain one. On Intel macOS the plain names fill in older structures,
+/// and the SDK's headers bind `name$INODE64` instead, which an extern block
+/// cannot spell. `@cfg(target_arch)` names the compiler's architecture, not
+/// that of the C compiler's output, so this asks at run time.
+@cfg(target_os = "macos")
+fn inode64(name: str) -> usize? {
+    if env.target_arch().as_str() != "x86_64" { return None }
+    const symbol = CString.new("{name}$INODE64".as_str()).unwrap()
+    // RTLD_DEFAULT.
+    const at = unsafe { dlsym(0xffff_ffff_ffff_fffe, symbol.as_ptr()) }
+    if at == 0 { panic("libc has no `{name}$INODE64`") }
+    Some(at)
+}
+
+@cfg(target_os = "linux")
+fn inode64(name: str) -> usize? { None }
+
+@cfg(not(target_os = "windows"))
+unsafe fn call_path(at: usize, path: *u8, out: *mut u64) -> i32 {
+    const f = *(std.ptr.addr_of(at) as *extern "C" fn(*u8, *mut u64) -> i32)
+    f(path, out)
+}
+
+@cfg(not(target_os = "windows"))
+unsafe fn c_stat(path: *u8, out: *mut u64) -> i32 {
+    if inode64("stat") is Some(at) { call_path(at, path, out) } else { stat(path, out) }
+}
+
+@cfg(not(target_os = "windows"))
+unsafe fn c_lstat(path: *u8, out: *mut u64) -> i32 {
+    if inode64("lstat") is Some(at) { call_path(at, path, out) } else { lstat(path, out) }
+}
+
+@cfg(target_os = "macos")
+unsafe fn c_statfs(path: *u8, out: *mut u64) -> i32 {
+    if inode64("statfs") is Some(at) { call_path(at, path, out) } else { statfs(path, out) }
+}
+
+@cfg(not(target_os = "windows"))
+unsafe fn c_fstat(fd: i32, out: *mut u64) -> i32 {
+    if inode64("fstat") is Some(at) {
+        const f = *(std.ptr.addr_of(at) as *extern "C" fn(i32, *mut u64) -> i32)
+        return f(fd, out)
+    }
+    fstat(fd, out)
+}
+
+@cfg(not(target_os = "windows"))
+unsafe fn c_fdopendir(fd: i32) -> usize {
+    if inode64("fdopendir") is Some(at) {
+        const f = *(std.ptr.addr_of(at) as *extern "C" fn(i32) -> usize)
+        return f(fd)
+    }
+    fdopendir(fd)
+}
+
+/// `next` is `inode64("readdir")`, found once for a whole directory.
+@cfg(not(target_os = "windows"))
+unsafe fn c_readdir(next: usize?, stream: usize) -> *u8 {
+    if next is Some(at) {
+        const f = *(std.ptr.addr_of(at) as *extern "C" fn(usize) -> *u8)
+        return f(stream)
+    }
+    readdir(stream)
+}
+
 // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
 @cfg(target_os = "macos")
 const OPEN_DIRECTORY: i32 = 0x0110_0100
@@ -264,7 +336,7 @@ unsafe fn decode_stat(b: *u64) -> Metadata {
 fn file_metadata(fd: i32, path: str) -> Result[Metadata, Error] {
     var buf = [0u64; STRUCT_WORDS]
     unsafe {
-        if fstat(fd, buf.as_mut_ptr()) != 0 {
+        if c_fstat(fd, buf.as_mut_ptr()) != 0 {
             return Err(last_error("fstat {path}"))
         }
         Ok(decode_stat(buf.as_ptr()))
@@ -277,7 +349,7 @@ pub fn metadata(path: str) -> Result[Metadata, Error] {
     const c = cpath(path, "stat")?
     var buf = [0u64; STRUCT_WORDS]
     unsafe {
-        if stat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+        if c_stat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
             return Err(last_error("stat {path}"))
         }
         Ok(decode_stat(buf.as_ptr()))
@@ -290,7 +362,7 @@ pub fn symlink_metadata(path: str) -> Result[Metadata, Error] {
     const c = cpath(path, "lstat")?
     var buf = [0u64; STRUCT_WORDS]
     unsafe {
-        if lstat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+        if c_lstat(c.as_ptr(), buf.as_mut_ptr()) != 0 {
             return Err(last_error("lstat {path}"))
         }
         Ok(decode_stat(buf.as_ptr()))
@@ -838,7 +910,7 @@ pub fn available_space(path: str) -> Result[u64, Error] {
     const c = cpath(path, "statfs")?
     var buf = [0u64; STATFS_WORDS]
     unsafe {
-        if statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+        if c_statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
             return Err(last_error("statfs {path}"))
         }
         // struct statfs: f_bsize u32 @0, f_bavail u64 @24.
@@ -854,7 +926,7 @@ pub fn ignores_ownership(path: str) -> Result[bool, Error] {
     const c = cpath(path, "statfs")?
     var buf = [0u64; STATFS_WORDS]
     unsafe {
-        if statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
+        if c_statfs(c.as_ptr(), buf.as_mut_ptr()) != 0 {
             return Err(last_error("statfs {path}"))
         }
         // struct statfs: f_flags u32 @64; MNT_IGNORE_OWNERSHIP 0x00200000.
@@ -1022,7 +1094,8 @@ fn names_in(fd: i32, shown: str) -> Result[List[String], Error] {
     if own < 0 {
         return Err(last_error("read directory {shown}"))
     }
-    const stream = unsafe { fdopendir(own) }
+    const next = inode64("readdir")
+    const stream = unsafe { c_fdopendir(own) }
     if stream == 0 {
         const e = last_error("read directory {shown}")
         unsafe { close(own) }
@@ -1032,7 +1105,7 @@ fn names_in(fd: i32, shown: str) -> Result[List[String], Error] {
     var failed: Error? = None
     loop {
         clear_errno()
-        const entry = unsafe { readdir(stream) }
+        const entry = unsafe { c_readdir(next, stream) }
         if entry.is_null() {
             if errno() != 0 {
                 failed = Some(last_error("read directory {shown}"))

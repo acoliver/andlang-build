@@ -10,7 +10,7 @@ import std.process
 import sys.os.{Error}
 import sys.time.{wall_ns}
 import sys.fs.{File, metadata, symlink_metadata, read_bytes, hard_link, rename_file, remove_file, set_permissions}
-import sys.dirs.{absolute, current_dir}
+import sys.dirs.{absolute, current_dir, path_lists}
 import sha256.{digest, hex}
 import json.{Value, parse}
 
@@ -48,6 +48,13 @@ pub fn install_root(flag: str?) -> Result[String, String] {
         Err(e) => return Err("{e}"),
     }
     Ok(absolute(chosen.as_str(), cwd.as_str()))
+}
+
+/// Where the program `name` is installed. Windows runs a file by its
+/// extension, so it has `.exe` there, even after a name with a dot.
+pub fn program_path(root: str, name: str) -> String {
+    const ext = if env.target_os().as_str() == "windows" { ".exe" } else { "" }
+    "{root}/bin/{name}{ext}"
 }
 
 /// Holds the root's lock while alive.
@@ -121,7 +128,7 @@ fn load_record(root: str) -> Result[(List[Entry], bool), String] {
         const previous = field(next, "previous", bad.as_str())?
         if staged.is_empty() || staged == previous { return Err(bad) }
         const entry = read_entry(name.as_str(), next, bad.as_str())?
-        const current = identity("{root}/bin/{name}".as_str())?
+        const current = identity(program_path(root, name.as_str()).as_str())?
         // Select by file identity, not by contents. In particular, an edit
         // back to the old bytes must still be checked against the new digest.
         if current == staged {
@@ -424,7 +431,7 @@ pub fn collision(entries: [Entry], name: str, source: str, dest: str) -> Result[
 /// records it. The caller holds the root's lock.
 pub fn install_program(root: str, name: str, source: str, exe: str, profile: str, force: bool) -> Result[String, String] {
     var entries = read_record(root)?
-    const dest = "{root}/bin/{name}"
+    const dest = program_path(root, name)
     if collision(entries[..], name, source, dest.as_str())? is Some(why) {
         if !force {
             return Err("{why}; --force replaces it")
@@ -462,7 +469,7 @@ pub fn has_installed(root: str) -> bool {
 /// Why `name` cannot be uninstalled from `root`, whose record does not
 /// list it.
 pub fn not_installed(root: str, name: str) -> String {
-    const dest = "{root}/bin/{name}"
+    const dest = program_path(root, name)
     if symlink_metadata(dest.as_str()).is_ok() {
         return "{dest} was not installed by andlang; remove it yourself if you mean to"
     }
@@ -477,7 +484,7 @@ pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
         Some(k) => k,
         None => return Err(not_installed(root, name)),
     }
-    const dest = "{root}/bin/{name}"
+    const dest = program_path(root, name)
     var said = "removed {dest}"
     const present = program_present(dest.as_str())?
     if present {
@@ -502,14 +509,7 @@ pub fn uninstall_program(root: str, name: str) -> Result[String, String] {
 /// Whether `dir` is one of PATH's entries.
 pub fn on_path(dir: str) -> bool {
     match env.get("PATH") {
-        Some(p) => {
-            for d in p.as_str().split(":") {
-                if d == dir || (d.ends_with("/") && d[0..d.len() - 1] == dir) {
-                    return true
-                }
-            }
-            false
-        },
+        Some(p) => path_lists(env.target_os().as_str(), p.as_str(), dir),
         None => false,
     }
 }

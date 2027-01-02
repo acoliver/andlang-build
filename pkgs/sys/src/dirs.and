@@ -71,6 +71,28 @@ pub fn path_dirs(os: str, value: str) -> List[String] {
     out
 }
 
+/// Whether `value`, a PATH by the rules of `os`, lists the directory `dir`.
+/// A `/` at the end does not matter, nor on Windows the kind of separator
+/// or the case of ASCII letters.
+pub fn path_lists(os: str, value: str, dir: str) -> bool {
+    const wanted = comparable(os, dir)
+    for d in path_dirs(os, value) {
+        if comparable(os, d.as_str()) == wanted { return true }
+    }
+    false
+}
+
+fn comparable(os: str, dir: str) -> List[u8] {
+    var out = List[u8].new()
+    for b in dir.bytes() {
+        out.push(if os != "windows" { b } else if b == 0x5c { 0x2f } else { lower(b) })
+    }
+    if out.len() > 1 && out[out.len() - 1] == 0x2f {
+        const _ = out.pop()
+    }
+    out
+}
+
 /// The per-user configuration directory for `os`, or `None` if the
 /// environment values do not determine one.
 ///
