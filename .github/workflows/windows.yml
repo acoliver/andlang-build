@@ -595,6 +595,237 @@ jobs:
           Run-Managed 'time-settled' '1660000000 106' @('cargo      skipped')
           Pop-Location
           exit 0
+      - name: A process that outlives a managed program, harness or doc test
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with status $LASTEXITCODE" }
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          New-Item -ItemType Directory -Force -Path 'outlives/app/src' | Out-Null
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'outlives/geom'
+          Set-Content 'outlives/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'outlives/app/andlang-managed.toml' 'libraries = ["../geom"]'
+          # `andlang clean` works on Andlang packages, so the app is both.
+          Set-Content 'outlives/app/andlang.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2027`""
+          Set-Content 'outlives/app/src/lib.and' ''
+          # As in tests/cargo sections 87g and 87h: the parent starts a copy
+          # of itself and ends. The copy calls the library only after GO.
+          Set-Content 'outlives/app/src/main.rs' @'
+          use std::{env, fs, path::Path, process::{self, Command}, thread, time::Duration};
+          fn put(name: &str, text: String) {
+              let path = env::var(name).unwrap();
+              let partial = format!("{path}.tmp");
+              fs::write(&partial, text).unwrap();
+              fs::rename(&partial, &path).unwrap();
+          }
+          fn main() {
+              let role = env::var("ROLE").unwrap_or_default();
+              if role == "parent" {
+                  Command::new(env::current_exe().unwrap()).env("ROLE", "waits").spawn().unwrap();
+                  return;
+              }
+              if role == "waits" {
+                  put("READY", process::id().to_string());
+                  let go = env::var("GO").unwrap();
+                  assert!((0..6000).any(|_| {
+                      thread::sleep(Duration::from_millis(100));
+                      Path::new(&go).exists()
+                  }));
+              }
+              let text = format!("area {}", geom::area(geom::make(2.0, 3.0)));
+              if role == "waits" { put("DONE", text) } else { println!("{text}") }
+          }
+          #[test]
+          fn exercise() { main() }
+          '@
+          # rustdoc reads an example's output through pipes until every holder
+          # has closed them, so the example keeps them from its copy.
+          Set-Content 'outlives/app/src/lib.rs' @'
+          /// ```
+          /// use std::{env, fs, path::Path, process::{self, Command, Stdio}, thread, time::Duration};
+          /// extern "system" {
+          ///     fn GetStdHandle(which: u32) -> usize;
+          ///     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32;
+          /// }
+          /// fn put(name: &str, text: String) {
+          ///     let path = env::var(name).unwrap();
+          ///     let partial = format!("{path}.tmp");
+          ///     fs::write(&partial, text).unwrap();
+          ///     fs::rename(&partial, &path).unwrap();
+          /// }
+          /// let role = env::var("ROLE").unwrap_or_default();
+          /// if role == "doc-parent" {
+          ///     for which in [-11i32, -12] {
+          ///         assert!(unsafe { SetHandleInformation(GetStdHandle(which as u32), 1, 0) } != 0);
+          ///     }
+          ///     Command::new(env::current_exe().unwrap()).env("ROLE", "waits")
+          ///         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+          ///     return;
+          /// }
+          /// if role == "waits" {
+          ///     put("READY", process::id().to_string());
+          ///     let go = env::var("GO").unwrap();
+          ///     assert!((0..6000).any(|_| {
+          ///         thread::sleep(Duration::from_millis(100));
+          ///         Path::new(&go).exists()
+          ///     }));
+          /// }
+          /// let text = format!("area {}", app::area());
+          /// if role == "waits" { put("DONE", text) }
+          /// ```
+          pub fn area() -> f64 { geom::area(geom::make(2.0, 3.0)) }
+          '@
+          Push-Location 'outlives/app'
+          $env:READY = "$pwd/../ready"; $env:GO = "$pwd/../go"; $env:DONE = "$pwd/../done"
+          $runs = 'target/andl/managed/runs'
+          # Output goes to files: the copy inherits the handles, and a pipe
+          # would stay open until it ends.
+          function Invoke-Tool($label, $role, $arguments) {
+            $env:ROLE = $role
+            $p = Start-Process -FilePath $tool -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput "../$label.out" -RedirectStandardError "../$label.log"
+            $null = $p.Handle
+            $env:ROLE = ''
+            $ended = $p.WaitForExit(600000)
+            if (!$ended) { $p.Kill($true) }
+            Write-Host "== $label"
+            Get-Content "../$label.out", "../$label.log" | Write-Host
+            if (!$ended) { throw "$label did not end" }
+            if ($p.ExitCode -ne 0) { throw "$label failed with status $($p.ExitCode)" }
+          }
+          function Wait-File($path, $what) {
+            for ($i = 0; !(Test-Path $path) -and $i -lt 600; $i++) { Start-Sleep -Milliseconds 100 }
+            if (!(Test-Path $path)) { throw $what }
+          }
+          foreach ($mode in 'run', 'test', 'doctest') {
+            $sub = if ($mode -eq 'run') { 'run' } else { 'test' }
+            $role = if ($mode -eq 'doctest') { 'doc-parent' } else { 'parent' }
+            Remove-Item -Force -ErrorAction SilentlyContinue $env:READY, $env:GO, $env:DONE
+            $copy = 0
+            try {
+              Invoke-Tool "$mode-parent" $role @('cargo', $sub)
+              Wait-File $env:READY "${mode}: the copy did not start"
+              $copy = [int](Get-Content $env:READY)
+              Invoke-Tool "$mode-other" '' @('cargo', $sub)
+              Invoke-Tool "$mode-clean" '' @('clean')
+              if (!(Select-String -SimpleMatch 'which a running program uses' "../$mode-clean.log")) { throw "${mode}: clean does not say that a program is running" }
+              if (Test-Path 'target/andl/managed/providers') { throw "${mode}: clean kept the providers" }
+              if (Test-Path $env:DONE) { throw "${mode}: the copy did not wait" }
+              New-Item -ItemType File $env:GO | Out-Null
+              Wait-File $env:DONE "${mode}: the copy could not load its library after its parent ended"
+              if ((Get-Content $env:DONE) -ne 'area 6') { throw "${mode}: the copy wrote $(Get-Content $env:DONE)" }
+              Wait-Process -Id $copy -Timeout 60 -ErrorAction SilentlyContinue
+              if (Get-Process -Id $copy -ErrorAction SilentlyContinue) { throw "${mode}: the copy did not end" }
+            } finally {
+              if (!(Test-Path $env:GO)) { New-Item -ItemType File $env:GO | Out-Null }
+            }
+            Invoke-Tool "$mode-last" '' @('cargo', $sub)
+            if (Get-ChildItem -Force $runs) { throw "${mode}: run files left after the copy ended" }
+            Invoke-Tool "$mode-last-clean" '' @('clean')
+            if (Test-Path 'target/andl') { throw "${mode}: clean left target/andl after the copy ended" }
+          }
+          Pop-Location
+          exit 0
+      - name: Doc tests and cfg runners, compared with plain Cargo
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with status $LASTEXITCODE" }
+          $tool = "$pwd/installed tools/bin/andlang.exe"
+          $env:ANDLANG = $tool
+          New-Item -ItemType Directory -Force -Path 'like-cargo/app/src', 'like-cargo/app/.cargo' | Out-Null
+          Copy-Item -Recurse tests/cargo/export-structs/geom 'like-cargo/geom'
+          Set-Content 'like-cargo/app/Cargo.toml' "[package]`nname = `"app`"`nversion = `"0.1.0`"`nedition = `"2021`"`n`n[dependencies]`ngeom = { path = `"../geom/target/andl/package/cargo/geom-0.1.0`" }"
+          Set-Content 'like-cargo/app/andlang-managed.toml' 'libraries = ["../geom"]'
+          Set-Content 'like-cargo/app/src/main.rs' 'fn main() { println!("area {}", app::area()); }'
+          # The runner logs its first argument and runs the rest.
+          Set-Content 'like-cargo/tag.rs' @'
+          use std::{env, fs::OpenOptions, io::Write, process::{exit, Command}};
+          fn main() {
+              let args: Vec<String> = env::args().collect();
+              let mut log = OpenOptions::new().create(true).append(true).open(env::var("CALLS").unwrap()).unwrap();
+              writeln!(log, "{}", args[1]).unwrap();
+              exit(Command::new(&args[2]).args(&args[3..]).status().unwrap().code().unwrap());
+          }
+          '@
+          Push-Location 'like-cargo/app'
+          rustc ../tag.rs -o ../tag.exe
+          if ($LASTEXITCODE -ne 0) { throw "rustc failed with status $LASTEXITCODE" }
+          $env:CALLS = "$pwd/../calls.log"
+          function Write-Lib($doc, $unit = 6, $debug = 'true') {
+            Set-Content src/lib.rs "/// ``````"
+            Add-Content src/lib.rs "/// assert_eq!(app::area() as i32, $doc);"
+            Add-Content src/lib.rs "/// assert_eq!(app::debug(), $debug);"
+            Add-Content src/lib.rs "/// ``````"
+            Add-Content src/lib.rs 'pub fn area() -> f64 { geom::area(geom::make(2.0, 3.0)) }'
+            Add-Content src/lib.rs 'pub fn debug() -> bool { cfg!(debug_assertions) }'
+            Add-Content src/lib.rs "#[test] fn unit() { assert_eq!(area() as i32, $unit); }"
+          }
+          # The status, the results and program output, and the runner calls.
+          function Invoke-Case($label, $plain, $arguments) {
+            Set-Content $env:CALLS $null
+            if ($plain) {
+              $env:CARGO_TARGET_DIR = "$pwd/../plain"
+              $out = cargo @arguments 2> "../$label.log"
+            } else {
+              $out = & $tool cargo @arguments 2> "../$label.log"
+            }
+            $status = $LASTEXITCODE
+            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+            Write-Host "== $label"; $out | Write-Host; Get-Content "../$label.log" | Write-Host
+            $seen = @($out | Where-Object { ($_ -like 'test *' -and $_ -notlike 'test result*') -or $_ -like 'area *' }) -join '; '
+            @{ status = $status; seen = $seen; calls = @(Get-Content $env:CALLS) -join ' ' }
+          }
+          function Compare-Cargo($label, $arguments, $status, $calls) {
+            $want = Invoke-Case "$label-plain" $true $arguments
+            if ($want.status -ne $status) { throw "${label}: plain Cargo ended with $($want.status)" }
+            if ($calls -and $want.calls -notlike "*$calls*") { throw "${label}: plain Cargo called '$($want.calls)'" }
+            foreach ($turn in 'first', 'second') {
+              $got = Invoke-Case "$label-$turn" $false $arguments
+              foreach ($part in 'status', 'seen', 'calls') {
+                if ($got[$part] -ne $want[$part]) { throw "$label, $turn run: $part '$($got[$part])', plain Cargo '$($want[$part])'" }
+              }
+            }
+          }
+          Write-Lib 6
+          Set-Content .cargo/config.toml ''
+          # This also writes the crate that plain Cargo then builds.
+          $made = Invoke-Case 'made' $false @('run')
+          if ($made.status -ne 0 -or $made.seen -ne 'area 6') { throw "the program failed: $($made.status), $($made.seen)" }
+          Compare-Cargo 'doc-pass' @('test') 0
+          Write-Lib 7
+          Compare-Cargo 'doc-fail' @('test') 101
+          Write-Lib 6 7
+          Compare-Cargo 'harness-fail' @('test') 101
+          Write-Lib 6 6 'false'
+          Compare-Cargo 'doc-release' @('test', '--release') 0
+          Write-Lib 6
+          $manifest = Get-Content -Raw Cargo.toml
+          Set-Content Cargo.toml "$manifest`n[lib]`ntest = false`n`n[[bin]]`nname = `"app`"`ntest = false"
+          Compare-Cargo 'no-harness' @('test') 0
+          Set-Content Cargo.toml $manifest
+          $windows = "[target.'cfg(windows)']`nrunner = ['../tag.exe', 'windows']`n"
+          $gnu = "[target.'cfg(all(target_env = `"gnu`", not(unix)))']`nrunner = ['../tag.exe', 'gnu']`n"
+          $exact = "[target.x86_64-pc-windows-gnu]`nrunner = ['../tag.exe', 'exact']`n"
+          Set-Content .cargo/config.toml $windows
+          Compare-Cargo 'cfg-run' @('run') 0 'windows'
+          Compare-Cargo 'cfg-test' @('test') 0 'windows'
+          Set-Content .cargo/config.toml $gnu
+          Compare-Cargo 'cfg-nested' @('run') 0 'gnu'
+          Set-Content .cargo/config.toml "[target.'cfg(unix)']`nrunner = ['../tag.exe', 'unix']`n"
+          Compare-Cargo 'cfg-unmatched' @('run') 0
+          Set-Content .cargo/config.toml ($windows + $exact)
+          Compare-Cargo 'cfg-exact' @('run') 0 'exact'
+          Set-Content .cargo/config.toml ($windows + $gnu)
+          $want = Invoke-Case 'cfg-two-plain' $true @('run')
+          $got = Invoke-Case 'cfg-two' $false @('run')
+          # Cargo itself refuses this, in the build the driver asks it for.
+          if ($want.status -ne 101 -or $got.status -ne 101 -or $got.calls -or $got.seen) { throw "two matching runners: status $($got.status), plain Cargo $($want.status)" }
+          if (!(Select-String -SimpleMatch 'several matching instances' ../cfg-two.log)) { throw 'two matching runners: missing reason' }
+          if (Get-ChildItem -Force target/andl/managed/runs) { throw 'run files left after exit' }
+          Pop-Location
+          exit 0
       - name: A program with no Rust dependency, and a native workspace member
         shell: pwsh
         run: |

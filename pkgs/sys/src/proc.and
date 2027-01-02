@@ -11,6 +11,7 @@ import std.env
 import std.process
 import self.dirs.{path_dirs}
 import self.fs
+import self.fs.{File}
 import self.os
 import self.os.{Error, last_error, cpath, errno, read_i64, check_env_name, STRUCT_WORDS, EINTR, EINVAL, EPERM, EACCES, ENOENT, ENOTDIR, ENAMETOOLONG, ELOOP, ENOTSUP, EILSEQ}
 
@@ -234,6 +235,8 @@ pub struct Command {
     stderr: String?
     append: bool
     own_group: bool
+    // Descriptors of the files `keep_open` named.
+    kept: List[i32]
     // The signals the child starts with blocked; None passes on our own.
     mask: [u64; STRUCT_WORDS]?
 }
@@ -446,7 +449,7 @@ impl Command {
         Command {
             program: program.to_string(), args: List.new(), dir: None, clear_env: false,
             env_edits: List.new(), stdin: None, stdout: None, stderr: None,
-            append: false, own_group: false, mask: None,
+            append: false, own_group: false, kept: List[i32].new(), mask: None,
         }
     }
 
@@ -521,6 +524,17 @@ impl Command {
     pub fn append_output(take self) -> Command {
         var c = self
         c.append = true
+        c
+    }
+
+    /// On Windows, leaves the open file `f` open in the child. A process
+    /// the child starts gets it only if the child passes on all its
+    /// inheritable handles, which `Command` does not. `f` must stay open
+    /// until the child has started. On other systems this does nothing;
+    /// use `File.inherit`.
+    pub fn keep_open(take self, f: File) -> Command {
+        var c = self
+        c.kept.push(f.fd())
         c
     }
 
@@ -1043,6 +1057,7 @@ extern "C" {
     fn GetEnvironmentStringsW() -> *u16
     fn FreeEnvironmentStringsW(p: *u16) -> i32
     fn GetStdHandle(which: u32) -> usize
+    fn _get_osfhandle(fd: i32) -> usize
     fn SetHandleInformation(h: usize, mask: u32, flags: u32) -> i32
     fn CloseHandle(h: usize) -> i32
     fn GetCurrentProcess() -> usize
@@ -1129,10 +1144,15 @@ fn inherited_stream(fd: u32) -> Result[Stream, Error] {
     const own = unsafe { GetStdHandle(0xfffffff6 - fd) }
     if own == 0xffffffffffffffff { return Err(os.win_error(os.win_code(), "standard stream {fd}")) }
     if own == 0 { return Ok(Stream { h: 0, owned: false }) }
+    inheritable(own, "standard stream {fd}")
+}
+
+@cfg(target_os = "windows")
+fn inheritable(own: usize, what: str) -> Result[Stream, Error] {
     var h: usize = 0
     // DUPLICATE_SAME_ACCESS
     if unsafe { DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), std.ptr.addr_of_mut(mut h), 0, 1, 2) } == 0 {
-        return Err(os.win_error(os.win_code(), "duplicate standard stream {fd}"))
+        return Err(os.win_error(os.win_code(), "duplicate {what}"))
     }
     Ok(Stream { h, owned: true })
 }
@@ -1226,6 +1246,12 @@ impl Command {
         var handles = List[u64].new()
         for h in [input.h as u64, output.h as u64, error.h as u64] {
             if h != 0 && !handles.contains(h) { handles.push(h) }
+        }
+        var kept = List[Stream].new()
+        for fd in self.kept {
+            const s = inheritable(unsafe { _get_osfhandle(fd) }, "file kept open for {self.program}")?
+            handles.push(s.h as u64)
+            kept.push(take s)
         }
         var room: usize = 0
         // This call fails by design: it only reports the size.
