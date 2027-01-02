@@ -1647,7 +1647,171 @@ fn managed_target_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
     remove_file("{root}/.cargo/config.toml".as_str()).unwrap()
     write("{app}/.cargo/config.toml".as_str(), "[target.'cfg(unix)']\nrunner = 'missing'\n")
     const conditional = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
-    expect(mut failed, conditional.status == "exit status 2" && conditional.out.is_empty() && conditional.err.as_str().contains("cfg(unix)"), "a conditional runner cannot silently become a direct launch")
+    expect(mut failed, !conditional.ok && conditional.out.is_empty() && conditional.err.as_str().contains("missing"), "a missing conditional runner cannot start the program directly ({conditional.err.as_str().trim()})")
+}
+
+fn managed_cfg_runner(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("30d. A `cfg(...)` runner is chosen as plain Cargo chooses it")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/cfg-runner"
+    const vars = without_var(geom_app(c, root.as_str(), fixture)[..], "CARGO_TARGET_DIR")
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    const app = "{root}/app"
+    const calls = "{root}/calls.log"
+    var host = String.new()
+    for line in ran(c, root.as_str(), "rustc", ["-vV"][..], vars[..]).out.as_str().lines() {
+        if line.starts_with("host: ") { host = line[6..line.len()].trim().to_string() }
+    }
+    write("{root}/tag".as_str(), "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{calls}'\nshift\nexec \"$@\"\n".as_str())
+    set_permissions("{root}/tag".as_str(), 0o755).unwrap()
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    // The crate has to exist before plain Cargo can read the manifest.
+    const made = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, made.ok, "the program runs without a runner ({made.err.as_str().trim()})")
+    const one = "[target.'cfg(unix)']\nrunner = ['../tag', 'unix']\n"
+    const cases = [
+        ("one match", one.to_string()),
+        ("no match", "[target.'cfg(windows)']\nrunner = ['../tag', 'windows']\n".to_string()),
+        ("two matches", "{one}[target.'cfg(target_family = \"unix\")']\nrunner = ['../tag', 'family']\n"),
+        ("an exact target too", "{one}[target.{host}]\nrunner = ['../tag', 'exact']\n"),
+        ("a nested condition", "[target.'cfg(all(unix, not(target_os = \"none\"), any(windows, target_pointer_width = \"64\")))']\nrunner = ['../tag', 'nested']\n".to_string()),
+        ("a flag from rustflags", "[build]\nrustflags = ['--cfg', 'mine']\n[target.'cfg(mine)']\nrunner = ['../tag', 'mine']\n".to_string()),
+        ("that flag removed", "[target.'cfg(mine)']\nrunner = ['../tag', 'mine']\n".to_string()),
+        ("debug_assertions in a release build", "[target.'cfg(debug_assertions)']\nrunner = ['../tag', 'debug']\n".to_string()),
+        ("debug_assertions", "[target.'cfg(debug_assertions)']\nrunner = ['../tag', 'debug']\n".to_string()),
+        ("a malformed condition", "[target.'cfg(unix']\nrunner = ['../tag', 'bad']\n".to_string()),
+    ]
+    for case in cases {
+        const count: usize = if case.0.ends_with("release build") { 3 } else { 2 }
+        const words = ["cargo", "run", "--release"]
+        write("{app}/.cargo/config.toml".as_str(), case.1.as_str())
+        write(calls.as_str(), "")
+        const plain = ran(c, app.as_str(), "cargo", words[1..count], plain_vars[..])
+        const wanted = read(calls.as_str())
+        for turn in ["first", "second"] {
+            write(calls.as_str(), "")
+            const got = ran(c, app.as_str(), c.tool.as_str(), words[0..count], vars[..])
+            const log = read(calls.as_str())
+            expect(mut failed, got.ok == plain.ok && got.out == plain.out && log == wanted, "{case.0}: the {turn} run starts the program as plain Cargo does (runner: {wanted.as_str().trim()}, got {log.as_str().trim()}; {plain.status}, got {got.status}; {got.err.as_str().trim()})")
+            expect(mut failed, !got.ok || got.err.as_str().contains("cargo      skipped") == (turn == "second"), "{case.0}: only the second run skips Cargo")
+        }
+    }
+    write("{app}/.cargo/config.toml".as_str(), "[target.'cfg(relative_flag)']\nrunner = ['../tag', 'relative']\n")
+    const (relative, plain_relative) = (set_var(vars[..], "RUSTFLAGS", "@flags"), set_var(plain_vars[..], "RUSTFLAGS", "@flags"))
+    // Cargo asks for the cfg values where it was started, and compiles the
+    // generated crate in that crate's directory.
+    write("{root}/geom/target/andl/package/cargo/geom-0.1.0/flags".as_str(), "--cfg=crate_flag\n")
+    // Cargo does not read the file again when only its contents change.
+    for flag in ["relative_flag", "other_flag"] {
+        write("{app}/flags".as_str(), "--cfg={flag}\n".as_str())
+        write(calls.as_str(), "")
+        const plain = ran(c, app.as_str(), "cargo", ["run"][..], plain_relative[..])
+        const wanted = read(calls.as_str())
+        write(calls.as_str(), "")
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], relative[..])
+        const log = read(calls.as_str())
+        expect(mut failed, plain.ok && got.ok && got.out == plain.out && log == wanted && (flag == "other_flag" || log == "relative\n"), "`@flags` with {flag} selects plain Cargo's runner ({wanted.as_str().trim()}, got {log.as_str().trim()}; {plain.err.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    // An older andlang-build left no values, and Cargo can take its output
+    // as fresh.
+    write("{app}/.cargo/config.toml".as_str(), "")
+    const before = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    const removed = ran(c, app.as_str(), "find", ["target", "-name", "andlang-cfg.txt", "-delete"][..], vars[..])
+    const without = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run", "--cargo"][..], vars[..])
+    expect(mut failed, before.ok && removed.ok && without.ok && without.out == before.out, "a program without a `cfg(...)` runner does not need the values ({without.err.as_str().trim()})")
+    write("{app}/.cargo/config.toml".as_str(), one)
+    const unknown = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, unknown.status == "exit status 2" && unknown.out.is_empty() && unknown.err.as_str().contains("run `cargo clean`"), "with one, the run says how to get them ({unknown.status}; {unknown.err.as_str().trim()})")
+    const cleaned = ran(c, app.as_str(), "cargo", ["clean"][..], vars[..])
+    write(calls.as_str(), "")
+    const known = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, cleaned.ok && known.ok && read(calls.as_str()) == "unix\n", "after `cargo clean` the runner is used ({known.err.as_str().trim()})")
+}
+
+/// The lines that name a test and its result, without times or paths.
+fn test_lines(out: str) -> String {
+    var found = String.new()
+    for line in out.lines() {
+        if line.starts_with("test ") && !line.starts_with("test result") { found.push_str("{line}\n".as_str()) }
+    }
+    found
+}
+
+fn managed_doctests_run(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("86a. A managed test runs the doc tests plain Cargo runs")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/doctests-run"
+    const vars = without_var(geom_app(c, root.as_str(), fixture)[..], "CARGO_TARGET_DIR")
+    const plain_vars = set_var(vars[..], "CARGO_TARGET_DIR", "{root}/plain".as_str())
+    const app = "{root}/app"
+    const calls = "{root}/calls.log"
+    const made = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "run"][..], vars[..])
+    expect(mut failed, made.ok, "the program runs ({made.err.as_str().trim()})")
+    write("{root}/tag".as_str(), "#!/bin/sh\necho called >> '{calls}'\nexec \"$@\"\n".as_str())
+    set_permissions("{root}/tag".as_str(), 0o755).unwrap()
+    const manifest = read("{app}/Cargo.toml".as_str())
+    for (name, doc, unit, extra, arg, runner) in [("all pass", 6, 6, "", "", false), ("the doc test fails", 7, 6, "", "", false), ("a harness fails first", 6, 7, "", "", false), ("no library harness", 7, 6, "[lib]\ntest = false\n", "", false), ("no harness at all", 6, 6, "[lib]\ntest = false\n[[bin]]\nname = \"reg1\"\ntest = false\n", "", false), ("doctest = false", 7, 6, "[lib]\ndoctest = false\n", "", false), ("a filter", 7, 6, "", "unit", false), ("a runner", 6, 6, "", "", true)] {
+        write("{app}/Cargo.toml".as_str(), "{manifest}{extra}".as_str())
+        // The example loads the managed library too.
+        write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, {doc});\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n\n#[test]\nfn unit() {{ assert_eq!(area() as i32, {unit}); }}\n")
+        fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+        write("{app}/.cargo/config.toml".as_str(), if runner { "[target.'cfg(unix)']\nrunner = '../tag'\n" } else { "" })
+        const words = ["cargo", "test", "--", arg]
+        const count: usize = if arg.is_empty() { 2 } else { 4 }
+        write(calls.as_str(), "")
+        const plain = ran(c, app.as_str(), "cargo", words[1..count], plain_vars[..])
+        const wanted = read(calls.as_str())
+        for turn in ["first", "second"] {
+            write(calls.as_str(), "")
+            const got = ran(c, app.as_str(), c.tool.as_str(), words[0..count], vars[..])
+            const (want, have) = (test_lines(plain.out.as_str()), test_lines(got.out.as_str()))
+            expect(mut failed, got.status == plain.status && have == want && read(calls.as_str()) == wanted, "{name}: the {turn} run has plain Cargo's tests and status ({plain.status}, got {got.status}; {want.as_str().trim()}; got {have.as_str().trim()}; {got.err.as_str().trim()})")
+        }
+    }
+    fs.create_dir_all("{app}/.cargo".as_str()).unwrap()
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// assert_eq!(std::env::var(\"KEPT\").unwrap(), \"yes\");\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n")
+    for entry in ["\"other\"", "{{ value = \"other\", force = true }}"] {
+        write("{app}/.cargo/config.toml".as_str(), "[env]\nKEPT = \"yes\"\nANDLANG_LAUNCH_MANIFEST = {entry}\n".as_str())
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+        expect(mut failed, got.ok && test_lines(got.out.as_str()) == "test src/lib.rs - area (line 1) ... ok\n", "`[env]` with ANDLANG_LAUNCH_MANIFEST = {entry} does not replace the doc tests' manifest ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    write("{app}/.cargo/config.toml".as_str(), "")
+    const script = "{app}/build.rs"
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n\n#[test]\nfn unit() {{ assert_eq!(area() as i32, 6); }}\n")
+    write(script.as_str(), "fn main() {{ println!(\"cargo:rustc-env=ANDLANG_LAUNCH_MANIFEST=other\"); }}\n")
+    for turn in ["first", "second"] {
+        const got = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+        expect(mut failed, got.status == "exit status 2" && got.out.is_empty() && got.err.as_str().contains("the build script of reg1 sets ANDLANG_LAUNCH_MANIFEST"), "the {turn} run refuses a build script that would replace the doc tests' manifest ({got.status}; {got.out.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    const without_docs = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test", "--lib"][..], vars[..])
+    expect(mut failed, without_docs.ok && test_lines(without_docs.out.as_str()) == "test unit ... ok\n", "with `--lib` the same package runs its harness ({without_docs.out.as_str().trim()}; {without_docs.err.as_str().trim()})")
+    const _ = remove_file(script.as_str())
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n")
+    const side = "{app}/side"
+    fs.create_dir_all("{side}/src".as_str()).unwrap()
+    write("{side}/Cargo.toml".as_str(), "[package]\nname = \"side\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+    write("{side}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(side::value(), 2);\n/// ```\npub fn value() -> i32 {{ 2 }}\n")
+    write("{app}/Cargo.toml".as_str(), "{manifest}\n[workspace]\nmembers = [\"side\"]\n")
+    for turn in ["first", "second"] {
+        const args = ["cargo", "test", "-p", "reg1", "-p", "side"]
+        const plain = ran(c, app.as_str(), "cargo", args[1..args.len()], plain_vars[..])
+        const got = ran(c, app.as_str(), c.tool.as_str(), args[..], vars[..])
+        expect(mut failed, got.status == plain.status && test_lines(got.out.as_str()) == test_lines(plain.out.as_str()) && got.out.as_str().contains("test src/lib.rs") && got.out.as_str().contains("test side/src/lib.rs") && got.err.as_str().contains("cargo      skipped") == (turn == "second"), "two selected packages match plain Cargo on the {turn} run ({got.out.as_str().trim()}; {got.err.as_str().trim()})")
+    }
+    write("{app}/Cargo.toml".as_str(), manifest.as_str())
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// std::fs::write(\"src/lib.rs\", \"pub fn changed() {{}}\").unwrap();\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) }}\n")
+    const changed_during_docs = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    const next = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, changed_during_docs.ok && next.ok && next.err.as_str().contains("cargo      ran"), "a source changed by a doc test is noticed by the next managed run ({next.err.as_str().trim()})")
+    // Here Cargo rebuilds the library for the doc tests, and the driver has no record of that build.
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(reg1::area() as i32, 6);\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n\n#[test]\nfn unit() {{\n    let text = std::fs::read_to_string(\"src/lib.rs\").unwrap();\n    if !text.ends_with(\"// changed\\n\") {{ std::fs::write(\"src/lib.rs\", text + \"// changed\\n\").unwrap(); }}\n}}\n")
+    const rebuilt = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, rebuilt.ok && read("{app}/src/lib.rs".as_str()).as_str().ends_with("}}\n// changed\n") && test_lines(rebuilt.out.as_str()).as_str().contains("src/lib.rs - area"), "the doc tests run after a harness changed the library ({rebuilt.out.as_str().trim()}; {rebuilt.err.as_str().trim()})")
+    const refused = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, refused.status == "exit status 2" && refused.out.is_empty() && refused.err.as_str().contains("what it was built from cannot be told") && refused.err.as_str().contains("cargo clean -p reg1"), "the next managed run refuses the library Cargo rebuilt for the doc tests ({refused.status}; {refused.out.as_str().trim()}; {refused.err.as_str().trim()})")
+    const cleaned = ran(c, app.as_str(), "cargo", ["clean", "-p", "reg1"][..], vars[..])
+    const again = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
+    expect(mut failed, cleaned.ok && again.ok && test_lines(again.out.as_str()) == test_lines(rebuilt.out.as_str()), "after `cargo clean -p reg1` the tests run again ({cleaned.err.as_str().trim()}; {again.out.as_str().trim()}; {again.err.as_str().trim()})")
 }
 
 fn managed_bin_exe(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -4742,16 +4906,16 @@ fn edit_with_an_old_time(mut failed: u64, c: Ctx, work: str, fixture: str) {
     expect(mut failed, fresh.ok && fresh.out == "two 6\n", "after `touch` the new program runs ({fresh.out.as_str().trim()}; {fresh.err.as_str().trim()})")
 }
 
-fn doctests_are_named(mut failed: u64, c: Ctx, work: str, fixture: str) {
-    println("86. A managed test names the doctests it does not run")
+fn managed_doctests_run_without_harnesses(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("86. A managed test runs doc tests without a harness")
     const root = "{work}/doctests"
     const vars = geom_app(c, root.as_str(), fixture)
     const app = "{root}/app"
-    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(1, 2);\n/// ```\npub fn documented() {{}}\n\n#[test]\nfn unit() {{ assert_eq!(geom::area(geom::make(2.0, 3.0)), 6.0); }}\n")
-    // The second run skips Cargo, and must say it too.
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn documented() {{}}\n\n#[test]\nfn unit() {{ assert_eq!(geom::area(geom::make(2.0, 3.0)), 6.0); }}\n")
+    // The second run skips the build, and must run them too.
     for turn in ["first", "second"] {
         const t = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
-        expect(mut failed, t.ok && t.err.as_str().contains("doctests   of reg1 are not run here"), "the {turn} run names them ({t.err.as_str().trim()})")
+        expect(mut failed, t.ok && t.out.as_str().contains("test src/lib.rs"), "the {turn} run runs them ({t.err.as_str().trim()})")
         expect(mut failed, t.err.as_str().contains("cargo      skipped") == (turn == "second"), "only the second run skips Cargo")
     }
 
@@ -4767,14 +4931,15 @@ fn doctests_are_named(mut failed: u64, c: Ctx, work: str, fixture: str) {
         write(manifest.as_str(), "{original}[lib]\ntest = false\n{extra}".as_str())
         for turn in ["first", "second"] {
             const t = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], vars[..])
-            var notices: usize = 0
-            for line in t.err.as_str().lines() {
-                if line.starts_with("doctests   of reg1 are not run here") { notices += 1 }
+            var doc_tests: usize = 0
+            for line in t.out.as_str().lines() {
+                if line.starts_with("test src/lib.rs") { doc_tests += 1 }
             }
             const expected: usize = if kind == "disabled" { 0 } else { 1 }
-            expect(mut failed, notices == expected, "{kind}: the {turn} run reports {expected} omissions ({t.err.as_str().trim()})")
+            expect(mut failed, doc_tests == expected, "{kind}: the {turn} run has {expected} doc tests ({t.err.as_str().trim()})")
             if kind == "none" {
-                expect(mut failed, t.status == "exit status 2" && t.out.is_empty() && t.err.as_str().contains("no launchable"), "without a harness the {turn} run still refuses to launch")
+                expect(mut failed, t.ok && t.err.as_str().contains("launch     cargo test --doc"), "without a harness the {turn} run executes doc tests")
+                expect(mut failed, t.err.as_str().contains("cargo      skipped") == (turn == "second"), "without executables only the second run skips Cargo")
             } else {
                 expect(mut failed, t.ok && t.out.as_str().contains("test result: ok") && t.err.as_str().contains("cargo      skipped") == (turn == "second"), "{kind}: the bin harness passes and only the second run skips Cargo")
             }
@@ -5193,6 +5358,37 @@ fn managed_outlives_parent(mut failed: u64, c: Ctx, work: str, fixture: str) {
         const left = read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().len()
         expect(mut failed, ended && last.ok && left == 0, "once it has ended, the next {mode} leaves no files ({left}; {last.err.as_str().trim()})")
     }
+}
+
+fn managed_doctest_outlives_cargo(mut failed: u64, c: Ctx, work: str, fixture: str) {
+    println("87i. A doc test that outlives an interrupted Cargo can still load its library")
+    if env.target_os().as_str() == "windows" { return }
+    const root = "{work}/outlives-doctest-cargo"
+    const vars = geom_app(c, root.as_str(), fixture)
+    const app = "{root}/app"
+    const (ready, go, done, pid) = ("{root}/ready", "{root}/go", "{root}/done", "{root}/pid")
+    write("{app}/src/lib.rs".as_str(), "/// ```\n/// if std::env::var(\"ROLE\").is_ok() {{\n///     std::fs::write(\"{ready}.tmp\", std::env::var(\"ANDLANG_LAUNCH_MANIFEST\").unwrap()).unwrap();\n///     std::fs::rename(\"{ready}.tmp\", \"{ready}\").unwrap();\n///     assert!((0..{WAIT_POLLS}).any(|_| {{\n///         std::thread::sleep(std::time::Duration::from_millis(100));\n///         std::path::Path::new(\"{go}\").exists()\n///     }}));\n/// }}\n/// let text = format!(\"area {{}}\\n\", reg1::area());\n/// if std::env::var(\"ROLE\").is_ok() {{\n///     std::fs::write(\"{done}.tmp\", text).unwrap();\n///     std::fs::rename(\"{done}.tmp\", \"{done}\").unwrap();\n/// }}\n/// ```\npub fn area() -> f64 {{ geom::area(geom::make(2.0, 3.0)) as f64 }}\n")
+    // `exec` keeps the process id, so the signal reaches Cargo alone.
+    write("{root}/cargo".as_str(), "#!/bin/sh\ncase \" $* \" in *' --doc '*) echo $$ > '{pid}';; esac\nexec cargo \"$@\"\n".as_str())
+    set_permissions("{root}/cargo".as_str(), 0o755).unwrap()
+    const with = set_var(vars[..], "CARGO", "{root}/cargo".as_str())
+    const err = "{root}/first.err"
+    var child = held_command(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], set_var(with[..], "ROLE", "waits")[..], "{root}/first.out".as_str(), err.as_str()).spawn().unwrap()
+    const started = wait_flag(ready.as_str())
+    const killed = ran(c, app.as_str(), "kill", ["-9", read_or_empty(pid.as_str()).as_str().trim()][..], vars[..])
+    const status = "{wait_bounded(mut child).unwrap()}"
+    expect(mut failed, started && killed.ok && status == "exit status 101" && read_or_empty(err.as_str()).as_str().contains("signal 9 ended Cargo doc tests"), "a signal ends Cargo during the doc tests ({status}; {killed.err.as_str().trim()}; {read_or_empty(err.as_str()).as_str().trim()})")
+    // So marked, a command fails where it would otherwise wait for a lock.
+    const other = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], set_var(with[..], "ANDLANG_LOCKS_HELD", "1")[..])
+    const early = fs.exists(done.as_str()).unwrap()
+    expect(mut failed, !other.ok && other.out.is_empty() && !early, "another run cannot start while the doc test is left ({other.status}; {other.err.as_str().trim()})")
+    write(go.as_str(), "")
+    const finished = wait_flag(done.as_str())
+    expect(mut failed, finished && read_or_empty(done.as_str()) == "area 6\n", "the doc test that is left loads its library")
+    const ended = wait_unlocked(ready.as_str())
+    const last = ran(c, app.as_str(), c.tool.as_str(), ["cargo", "test"][..], with[..])
+    const left = read_dir("{app}/target/andl/managed/runs".as_str()).unwrap().len()
+    expect(mut failed, ended && last.ok && left == 0, "once it has ended, the next run passes and leaves no files ({left}; {last.err.as_str().trim()})")
 }
 
 fn built_without_the_driver(mut failed: u64, c: Ctx, work: str, fixture: str) {
@@ -11780,7 +11976,8 @@ fn main() {
     const test1 = ran(c, env_app.as_str(), c.tool.as_str(), ["cargo", "test"][..], env_run_vars(test_vars[..], "beta", "two", "script2", Some("present"))[..])
     clear_log(c)
     const test2 = ran(c, env_app.as_str(), c.tool.as_str(), ["cargo", "test"][..], env_run_vars(test_vars[..], "beta", "two", "script2", Some("present"))[..])
-    expect(mut failed, test1.ok && test1.err.as_str().contains("cargo      ran") && fs.exists("{env_app}/target/debug/examples/show".as_str()).unwrap() && test2.ok && test2.err.as_str().contains("cargo      skipped") && rust_tools(c).is_empty(), "a test run builds but does not start an ordinary example, and the repeat skips ({test1.err.as_str().trim()})")
+    const tools = rust_tools(c)
+    expect(mut failed, test1.ok && test1.err.as_str().contains("cargo      ran") && fs.exists("{env_app}/target/debug/examples/show".as_str()).unwrap() && test2.ok && test2.err.as_str().contains("cargo      skipped") && tools.as_str().starts_with("cargo test --doc ") && !tools.as_str().trim().contains("\n"), "a test run builds but does not start an ordinary example, and the repeat starts only the doc tests ({test1.err.as_str().trim()}; {tools.as_str().trim()})")
 
     println("16b. Several managed libraries in one program, and one library in two programs")
     const md2 = "{work}/managed2"
@@ -12204,6 +12401,7 @@ fn main() {
     shared_geom_signature(mut failed, c, work.as_str(), args[2].as_str())
     managed_bin_exe(mut failed, c, work.as_str(), args[2].as_str())
     managed_target_runner(mut failed, c, work.as_str(), args[2].as_str())
+    managed_cfg_runner(mut failed, c, work.as_str(), args[2].as_str())
     managed_test_order(mut failed, c, work.as_str(), args[2].as_str())
     managed_assets_rerun(mut failed, c, work.as_str(), args[2].as_str())
     stale_static_interface(mut failed, c, work.as_str(), args[2].as_str())
@@ -12275,7 +12473,8 @@ fn main() {
     forwarded_library(mut failed, c, work.as_str(), args[2].as_str())
     nested_with_managed_off(mut failed, c, work.as_str(), args[2].as_str())
     edit_with_an_old_time(mut failed, c, work.as_str(), args[2].as_str())
-    doctests_are_named(mut failed, c, work.as_str(), args[2].as_str())
+    managed_doctests_run_without_harnesses(mut failed, c, work.as_str(), args[2].as_str())
+    managed_doctests_run(mut failed, c, work.as_str(), args[2].as_str())
     runtime_cargo_env(mut failed, c, work.as_str(), args[2].as_str())
     managed_package_env(mut failed, c, work.as_str(), args[2].as_str())
     runtime_libraries(mut failed, c, work.as_str(), args[2].as_str())
@@ -12285,6 +12484,7 @@ fn main() {
     managed_signal_status(mut failed, c, work.as_str(), args[2].as_str())
     managed_runs_swept(mut failed, c, work.as_str(), args[2].as_str())
     managed_outlives_parent(mut failed, c, work.as_str(), args[2].as_str())
+    managed_doctest_outlives_cargo(mut failed, c, work.as_str(), args[2].as_str())
     config_edited_during_wait(mut failed, c, work.as_str(), args[2].as_str())
     built_without_the_driver(mut failed, c, work.as_str(), args[2].as_str())
     unreadable_input(mut failed, c, work.as_str(), args[2].as_str())
