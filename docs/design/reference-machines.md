@@ -43,9 +43,10 @@ was measured under.
 | `scripts/cli.sh` | #19, the installed `andlang` | yes | yes | yes | yes |
 | `scripts/cargo.sh` | #21, Rust dependencies | yes | yes | yes | yes |
 
-On Linux arm64, CI runs `scripts/test.sh` and the process checks
-(`tests/process-env`) on GitHub's `ubuntu-24.04-arm`, with the pinned
-compiler only. The other suites run there by hand, in the container.
+On Linux arm64 and Intel macOS, CI runs `scripts/test.sh` and the process
+checks (`tests/process-env`) on GitHub's `ubuntu-24.04-arm` and
+`macos-26-intel`, with the pinned compiler only. The other suites run on
+Linux arm64 by hand, in the container. They do not run on Intel macOS.
 
 CI runs every suite on both platforms in the table, with the pinned
 compiler and again with andlang `main`. So the 20-worktree gate runs complete on
